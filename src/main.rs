@@ -2873,6 +2873,8 @@ enum NinaAction {
 enum NinaResearchAction {
     /// Qualify the numeric grader against the seven frozen fixtures.
     CheckGrader,
+    /// Measure CPU gradient parity and the current right-padding qualification.
+    PaddingCheck,
     /// Freeze and score an ordered evaluation with immutable runtime settings.
     Benchmark {
         #[command(subcommand)]
@@ -9407,6 +9409,9 @@ fn cmd_nina_research(action: NinaResearchAction) -> Result<()> {
             );
             serde_json::to_value(fixtures)?
         }
+        NinaResearchAction::PaddingCheck => {
+            serde_json::to_value(train::lm_padding_qualification()?)?
+        }
         NinaResearchAction::Benchmark { action } => cmd_nina_benchmark(action)?,
         NinaResearchAction::Bundle { root, action } => cmd_nina_bundle(&root, action)?,
         NinaResearchAction::Compare {
@@ -9846,7 +9851,7 @@ fn encode_prompt(text: &str) -> Vec<u16> {
 fn fit_augmented_prompt(
     prompt: &str,
     hits: &[diffusionblocks::interop::ContextHit],
-    mut budget: usize,
+    budget: usize,
     context_window: usize,
     max_new_tokens: usize,
 ) -> Result<(String, Vec<u16>, usize)> {
@@ -9863,25 +9868,11 @@ fn fit_augmented_prompt(
         bare.len(),
         bare.len() + max_new_tokens
     );
-    loop {
-        let augmented = diffusionblocks::interop::augment_prompt(prompt, hits, budget);
-        let ids = encode_prompt(&augmented);
-        if ids.len() + max_new_tokens <= context_window {
-            return Ok((augmented, ids, budget));
-        }
-        anyhow::ensure!(
-            budget > 0,
-            "context overflow with no injectable budget left: the augmented prompt is {} \
-             byte-tokens against a {context_window}-token window and {max_new_tokens} \
-             requested new tokens",
-            ids.len()
-        );
-        // Scale the budget by the observed overflow (the loop only reaches
-        // here when ids.len() exceeds the room, so the ratio shrinks), and
-        // always give up at least an eighth so the loop terminates.
-        let room = context_window - max_new_tokens;
-        budget = (budget * room / ids.len()).min(budget * 7 / 8);
-    }
+    let room = context_window - max_new_tokens - 1;
+    let (augmented, budget) =
+        diffusionblocks::interop::fit_context_prompt(prompt, hits, budget, room);
+    let ids = encode_prompt(&augmented);
+    Ok((augmented, ids, budget))
 }
 
 /// Greedy decode from a specialist: argmax at each step over a full-prefix
@@ -10777,6 +10768,9 @@ mod nina_cli_tests {
             fit_augmented_prompt("q?", std::slice::from_ref(&hit), 64, 90, 4).unwrap();
         assert!(ids.len() + 4 <= 90);
         assert!(budget < 64);
+        let next =
+            diffusionblocks::interop::augment_prompt("q?", std::slice::from_ref(&hit), budget + 1);
+        assert!(encode_prompt(&next).len() + 4 > 90);
         assert!(augmented.contains("[context id=doc-big source=blocks]"));
         assert!(augmented.ends_with("\nq?"));
 

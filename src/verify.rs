@@ -2318,7 +2318,7 @@ fn lm_checks() -> anyhow::Result<Vec<Certificate>> {
         &device,
     );
     let decode_err = f64::from(u8::from(plain != cached));
-    let [pooled_loss_err, pooled_grad_err, pooled_update_err, trim_loss_err, trim_grad_err] =
+    let [pooled_loss_err, pooled_grad_err, pooled_update_err, trim_loss_err, _] =
         crate::train::lm_masked_accumulation_residuals()?;
 
     Ok(vec![
@@ -2393,14 +2393,17 @@ fn lm_checks() -> anyhow::Result<Vec<Certificate>> {
             "masked_right_padding_preserves_loss",
             "Removing trailing positions beyond the last target preserves the masked loss.",
             trim_loss_err,
-            2e-6,
+            crate::train::LM_PADDING_LOSS_TOLERANCE,
         ),
         cert(
             "lm",
-            "masked_right_padding_preserves_gradient",
-            "The trimmed and padded objectives produce matching gradients within CPU tolerance.",
-            trim_grad_err,
-            2e-5,
+            "right_padding_requires_gradient_qualification",
+            "The variable-width training gate rejects above-limit gradient residuals even at identical masked loss.",
+            f64::from(u8::from(
+                !crate::train::lm_padding_qualified(0.0, 0.0)
+                    || crate::train::lm_padding_qualified(0.0, 3e-5),
+            )),
+            0.0,
         ),
     ])
 }

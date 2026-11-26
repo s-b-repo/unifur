@@ -2303,17 +2303,15 @@ pub(crate) fn lm_masked_accumulation_residuals() -> anyhow::Result<[f64; 5]> {
         [*b"Answer is 17.   ", *b"Value is -42.   "].map(|row| row.map(i64::from)),
         &device,
     );
-    let masks = Tensor::<B, 2>::from_floats(
+    let mask_rows = [
         [
-            [
-                0., 0., 0., 0., 0., 0., 0., 1., 1., 1., 1., 1., 1., 0., 0., 0.,
-            ],
-            [
-                0., 0., 0., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 0., 0., 0.,
-            ],
+            0., 0., 0., 0., 0., 0., 0., 1., 1., 1., 1., 1., 1., 0., 0., 0.,
         ],
-        &device,
-    );
+        [
+            0., 0., 0., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 0., 0., 0.,
+        ],
+    ];
+    let masks = Tensor::<B, 2>::from_floats(mask_rows, &device);
     let span = 0..initial.num_layers();
     let trainable = crate::mosme::TrainableSet::all();
     let objective = |model: &LanguageModel<B>, row: Option<usize>| {
@@ -2415,20 +2413,37 @@ pub(crate) fn lm_masked_accumulation_residuals() -> anyhow::Result<[f64; 5]> {
         legacy_gradient.is_finite() && legacy_gradient > 1e-4,
         "legacy gradients must distinguish the fixture"
     );
-    let trimmed = initial.clone();
-    let step = trimmed.next_token_step_masked(
-        windows.clone().narrow(1, 0, 13),
-        masks.clone().narrow(1, 0, 13),
-        crate::lm::LmExtras::plain(),
-        span,
-    );
+    let padded_rows = [*b"Answer is 17.   ", *b"Value is -42.   "].map(|row| {
+        let mut tokens = row.map(u16::from);
+        tokens[13..].fill(crate::tokenizer::Special::Pad.id());
+        tokens
+    });
+    let raw_masks = mask_rows.map(Vec::from);
+    let width = lm_padded_width(&padded_rows.map(Vec::from), &raw_masks);
     anyhow::ensure!(
-        step.metrics.tokens_counted == 16,
-        "trimmed fixture changed target exposure"
+        width == 13,
+        "right-padding fixture did not keep the last target"
     );
-    let trim_loss = f64::from((pooled.metrics.loss - step.metrics.loss).abs());
-    let trim_grads = GradientsParams::from_grads(step.loss.backward(), &trimmed);
-    let trim_gradient = f64::from(gradient_error(&pooled.gradients, &trim_grads));
+    let padded = Tensor::<B, 2, Int>::from_ints(padded_rows.map(|row| row.map(i64::from)), &device);
+    let gradient_at_width = |width| -> anyhow::Result<(f32, GradientsParams)> {
+        let model = initial.clone();
+        let step = model.next_token_step_masked(
+            padded.clone().narrow(1, 0, width),
+            masks.clone().narrow(1, 0, width),
+            crate::lm::LmExtras::plain(),
+            span.clone(),
+        );
+        anyhow::ensure!(
+            step.metrics.tokens_counted == 16,
+            "padding fixture changed target exposure"
+        );
+        let gradients = GradientsParams::from_grads(step.loss.backward(), &model);
+        Ok((step.metrics.loss, gradients))
+    };
+    let (full_loss, full_grad) = gradient_at_width(config.context)?;
+    let (trimmed_loss, trimmed_grad) = gradient_at_width(width)?;
+    let trim_loss = f64::from((full_loss - trimmed_loss).abs());
+    let trim_gradient = f64::from(gradient_error(&full_grad, &trimmed_grad));
 
     #[derive(Default)]
     struct Parameters(Vec<f32>);
@@ -2475,6 +2490,35 @@ fn lm_padded_width(windows: &[Vec<u16>], masks: &[Vec<f32>]) -> usize {
         })
         .max()
         .unwrap_or(2)
+}
+
+pub(crate) const LM_PADDING_LOSS_TOLERANCE: f64 = 2e-6;
+const LM_PADDING_GRADIENT_TOLERANCE: f64 = 2e-5;
+
+pub(crate) fn lm_padding_qualified(loss: f64, gradient: f64) -> bool {
+    (0.0..=LM_PADDING_LOSS_TOLERANCE).contains(&loss)
+        && (0.0..=LM_PADDING_GRADIENT_TOLERANCE).contains(&gradient)
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct PaddingQualification {
+    pub loss_residual: f64,
+    pub gradient_residual: f64,
+    pub loss_tolerance: f64,
+    pub gradient_tolerance: f64,
+    pub qualified: bool,
+}
+
+/// Check CPU parity for the fixed padding fixture before using variable widths.
+pub fn lm_padding_qualification() -> anyhow::Result<PaddingQualification> {
+    let [_, _, _, loss, gradient] = lm_masked_accumulation_residuals()?;
+    Ok(PaddingQualification {
+        loss_residual: loss,
+        gradient_residual: gradient,
+        loss_tolerance: LM_PADDING_LOSS_TOLERANCE,
+        gradient_tolerance: LM_PADDING_GRADIENT_TOLERANCE,
+        qualified: lm_padding_qualified(loss, gradient),
+    })
 }
 
 pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
@@ -2592,6 +2636,22 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
         !config.trim_right_padding || (supports_tokens && mix.any_masks() && !mix.any_weights()),
         "trimming right padding requires a dense masked next-token LM with dropout and auxiliary losses disabled"
     );
+    if config.trim_right_padding {
+        anyhow::ensure!(
+            std::any::TypeId::of::<B>() == std::any::TypeId::of::<DefaultTrainBackend>(),
+            "padding qualification currently covers the dense CPU backend"
+        );
+        let qualification = lm_padding_qualification()?;
+        anyhow::ensure!(
+            qualification.qualified,
+            "padding qualification failed: loss {:.3e} (limit {:.3e}), gradient {:.3e} (limit {:.3e})",
+            qualification.loss_residual,
+            qualification.loss_tolerance,
+            qualification.gradient_residual,
+            qualification.gradient_tolerance,
+        );
+        <B as burn::tensor::backend::Backend>::seed(device, config.seed);
+    }
     let every = config.accumulate.max(1);
     let weighting = resolve_lm_accumulation_weighting(
         config.accumulation_weighting,
@@ -3354,6 +3414,13 @@ struct LmExtras {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_right_padding_gate_rejects_excess_gradient_drift() {
+        assert!(lm_padding_qualified(0.0, 0.0));
+        assert!(!lm_padding_qualified(0.0, 3e-5));
+        assert!(!lm_padding_qualified(0.0, f64::NAN));
+    }
 
     fn resident_parameters(
         model: &LanguageModel<DefaultTrainBackend>,

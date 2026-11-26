@@ -13,7 +13,7 @@ use unicode_normalization::UnicodeNormalization;
 use super::{create_run_directory, read_json, write_json};
 use crate::{
     checkpoint::file_sha256_hex,
-    interop::{augment_prompt, ContextHit, LocalRetriever, Provenance},
+    interop::{fit_context_prompt, ContextHit, LocalRetriever, Provenance},
     nina_eval::{Answer, EvaluationBudget, EvaluationCase, EvaluationPair, EvaluationSet},
 };
 
@@ -136,20 +136,10 @@ struct RetrievalTotals {
 }
 
 fn render(question: &str, hits: &[ContextHit], budget: GroundingBudget) -> String {
-    let mut words = budget.context_words;
-    loop {
-        let prompt = augment_prompt(question, hits, words);
-        if prompt
-            .len()
-            .saturating_add(budget.max_output_tokens)
-            .saturating_add(1)
-            <= budget.context_bytes
-            || words == 0
-        {
-            return prompt;
-        }
-        words /= 2;
-    }
+    let room = budget
+        .context_bytes
+        .saturating_sub(budget.max_output_tokens.saturating_add(1));
+    fit_context_prompt(question, hits, budget.context_words, room).0
 }
 
 #[derive(Serialize)]

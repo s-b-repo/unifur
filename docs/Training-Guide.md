@@ -287,12 +287,11 @@ conflicts, and intact short, long and over-width counts.
 parent and verifier digests, and reports admitted families, target
 diversity and wall cost under a pinned policy.
 
-Use `lm train --trim-right-padding` for dense masked next-token training
-with dropout and auxiliary losses disabled. It retains each supervised
-prefix, trims trailing padding common to the batch, and records processed
-positions and supervised targets separately. Resume with the saved padding
-policy. CPU certificates check the masked loss and gradients while the
-tensor width changes.
+Use `nina research padding-check` to measure variable-width CPU
+qualification. A qualified `lm train --trim-right-padding` run retains
+each supervised prefix and records processed positions and supervised
+targets separately. The trainer requires the CPU fixture to meet the fixed
+loss and gradient tolerances. Resume with the saved padding policy.
 
 ### Converted XSum checkpoints
 
