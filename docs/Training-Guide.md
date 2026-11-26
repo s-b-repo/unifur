@@ -230,6 +230,70 @@ The archived control measured the difference using windows with six and ten
 targets. Compare effective target exposure before interpreting a throughput or
 accuracy change. [Accumulation study](https://huggingface.co/blog/gradient_accumulation)
 
+#### Evaluation contracts and staged releases
+
+`nina research benchmark freeze` binds an ordered case file to a JSON spec
+containing `incumbent` and `challenger` model pins, a `readout` pin and a
+`policy`. A model pin identifies weights, config and an optional codec by
+SHA-256. The readout pin records the binary, prompt and decoder digests,
+route, backend, precision, fallback, seed, thread count, batch size and
+timeout. The command records its own executable digest as the scorer.
+
+For each arm, pass `benchmark append` a batch with its plan digest, arm,
+model and readout pins, zero-based start index, elapsed milliseconds and
+ordered predictions. An identical retry is idempotent. `benchmark decide`
+counts all ordered outcomes, protects the named slices, and weights
+questions by family. A quality policy takes
+`{"quality":{"minimum_gain":0.05}}` as its objective. An efficiency policy
+takes `{"efficiency":{"minimum_wall_saving":0.10,"maximum_accuracy_drop":0.01}}`.
+Specify minimum families, answer coverage and the per-arm wall budget in
+both policies.
+
+Use `benchmark freeze-confirmation` with the qualified development plan,
+both development journals and a fresh case file. Keep the confirmation case
+file and journals in the evaluator's storage. The decision reports aggregate
+counts and a one-sided 95% lower bound from paired family resampling. Use
+`bundle --root DIR stage` with a request containing the confirmation
+inputs, pinned runtime shadow matrix, staged readout and release assets.
+Staging verifies both checkpoints across the two runtimes, copies checked
+bytes and writes the manifest last. `activate` compares the expected
+generation before changing the reference. `rollback` verifies the stored
+previous generation before switching back.
+
+#### Publisher targets, grounding and training exposure
+
+`publisher-answers` takes the archived publisher lessons with rendered
+questions and answer letters, plus the structured development file from
+`science-screen`. It compares the letters and publisher answer text at
+the same model width, seed, context and ordered row exposure. Each corpus
+row occupies one complete record. The saved plans measure intact and
+longer prompts, swapped questions, output status, supervised targets and
+fit and scoring time. Use `--prepare-only` to inspect the contracts.
+The equal-row trial reports target bytes and wall time for each arm.
+
+`grounding` reads independent labels, supporting passages and two foil
+sets, then runs the local block retriever on the corresponding context
+world directories. It reports retrieved and fully rendered support, with
+literal answer coverage identified explicitly. The five plans cover
+gold, retrieved, omitted, irrelevant and contradictory evidence.
+`infer` runs a byte LM over one such plan. `score` reports strict and
+semantic results for its predictions, including explicit abstentions.
+
+`corpus-audit` takes a source manifest pinned to a JSONL ledger of record
+IDs, families, splits, source revisions, prompts and completions. It
+reports approved training records, exact normalized prompt and family
+conflicts, and intact short, long and over-width counts.
+`verified-yield` audits the first wave before allowing retries, checks the
+parent and verifier digests, and reports admitted families, target
+diversity and wall cost under a pinned policy.
+
+Use `lm train --trim-right-padding` for dense masked next-token training
+with dropout and auxiliary losses disabled. It retains each supervised
+prefix, trims trailing padding common to the batch, and records processed
+positions and supervised targets separately. Resume with the saved padding
+policy. CPU certificates check the masked loss and gradients while the
+tensor width changes.
+
 ### Converted XSum checkpoints
 
 The native Rust CLI also loads the converted Hazy Research XSum release with

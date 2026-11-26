@@ -21,16 +21,16 @@ fn rank(seed: &str, id: &str) -> [u8; 32] {
 }
 
 #[derive(Deserialize)]
-struct ScienceRow {
-    id: String,
-    question: String,
-    options: Vec<String>,
-    correct: usize,
-    source: String,
+pub(super) struct ScienceRow {
+    pub id: String,
+    pub question: String,
+    pub options: Vec<String>,
+    pub correct: usize,
+    pub source: String,
 }
 
 impl ScienceRow {
-    fn evaluation_case(&self) -> Result<EvaluationCase> {
+    pub(super) fn evaluation_case(&self) -> Result<EvaluationCase> {
         ensure!(
             !self.id.trim().is_empty() && !self.question.trim().is_empty(),
             "science case has an empty ID or question"
@@ -60,7 +60,7 @@ impl ScienceRow {
         })
     }
 
-    fn longest_is_correct(&self) -> bool {
+    pub(super) fn longest_is_correct(&self) -> bool {
         self.options
             .iter()
             .enumerate()
@@ -190,7 +190,7 @@ struct ValidationRow {
     answer: String,
 }
 
-fn stem(question: &str) -> [u8; 32] {
+pub(super) fn stem(question: &str) -> [u8; 32] {
     let text: String = question.nfkc().flat_map(char::to_lowercase).collect();
     let mut hash = Sha256::new();
     for word in text

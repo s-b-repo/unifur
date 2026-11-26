@@ -482,7 +482,7 @@ impl<'a> CorpusMix<'a> {
                 if c.has_grades() {
                     paths.push(crate::grade::grades_path(c.path()));
                 }
-                crate::checkpoint::DatasetIdentity::of_paths(&paths, "corpus")
+                crate::checkpoint::DatasetIdentity::of_paths(&paths, c.sampling_identity())
             })
             .collect()
     }

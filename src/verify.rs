@@ -641,8 +641,17 @@ fn stats_certificates() -> Vec<Certificate> {
         .iter()
         .map(|&(x, expected)| (norm_cdf(x) - expected).abs() / expected)
         .fold(0.0f64, worst);
+    let bootstrap_error = crate::nina_research::benchmark::bootstrap_lower(&[0.5; 8])
+        .map_or(f64::INFINITY, |lower| (lower - 0.5).abs());
 
     vec![
+        cert(
+            "stats",
+            "paired_family_bootstrap_preserves_a_constant_effect",
+            "The lower resampling bound equals the observed effect when every family has the same effect.",
+            bootstrap_error,
+            0.0,
+        ),
         cert(
             "stats",
             "erf_erfc_complementary",
@@ -2309,7 +2318,7 @@ fn lm_checks() -> anyhow::Result<Vec<Certificate>> {
         &device,
     );
     let decode_err = f64::from(u8::from(plain != cached));
-    let (pooled_loss_err, pooled_grad_err, pooled_update_err) =
+    let [pooled_loss_err, pooled_grad_err, pooled_update_err, trim_loss_err, trim_grad_err] =
         crate::train::lm_masked_accumulation_residuals()?;
 
     Ok(vec![
@@ -2378,6 +2387,20 @@ fn lm_checks() -> anyhow::Result<Vec<Certificate>> {
             "AdamW applies the pooled masked update within CPU tolerance when both paths use the same tensor shapes.",
             pooled_update_err,
             1e-5,
+        ),
+        cert(
+            "lm",
+            "masked_right_padding_preserves_loss",
+            "Removing trailing positions beyond the last target preserves the masked loss.",
+            trim_loss_err,
+            2e-6,
+        ),
+        cert(
+            "lm",
+            "masked_right_padding_preserves_gradient",
+            "The trimmed and padded objectives produce matching gradients within CPU tolerance.",
+            trim_grad_err,
+            2e-5,
         ),
     ])
 }

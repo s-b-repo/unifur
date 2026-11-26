@@ -105,6 +105,12 @@ enum GradeSource {
     Streaming { file: File, scratch: Vec<u8> },
 }
 
+#[derive(Debug)]
+struct RecordSampling {
+    span: usize,
+    draws: Vec<usize>,
+}
+
 /// A pre-tokenized corpus, addressed by token index.
 #[derive(Debug)]
 pub struct TokenCorpus {
@@ -114,6 +120,7 @@ pub struct TokenCorpus {
     masks: Option<MaskSource>,
     /// Present once [`TokenCorpus::open_grades`] has succeeded.
     grades: Option<GradeSource>,
+    records: Option<RecordSampling>,
     path: PathBuf,
     /// Tokens in the file.
     len: usize,
@@ -361,6 +368,7 @@ impl TokenCorpus {
             labels: None,
             masks: None,
             grades: None,
+            records: None,
             path: path.to_path_buf(),
             len,
         })
@@ -379,6 +387,7 @@ impl TokenCorpus {
             labels: None,
             masks: None,
             grades: None,
+            records: None,
             path: path.to_path_buf(),
             len,
         })
@@ -404,6 +413,41 @@ impl TokenCorpus {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Use one complete fixed-stride record for every sampled window.
+    pub(crate) fn align_records(&mut self, span: usize) -> Result<()> {
+        anyhow::ensure!(
+            span >= 2 && self.len >= span && self.len.is_multiple_of(span),
+            "corpus of {} tokens is not a sequence of records with span {span}",
+            self.len
+        );
+        self.records = Some(RecordSampling {
+            span,
+            draws: Vec::new(),
+        });
+        Ok(())
+    }
+
+    pub(crate) fn record_draws(&self) -> &[usize] {
+        self.records
+            .as_ref()
+            .map_or(&[], |records| records.draws.as_slice())
+    }
+
+    pub(crate) fn sampling_identity(&self) -> String {
+        self.records.as_ref().map_or_else(
+            || "corpus".to_owned(),
+            |records| format!("corpus with aligned record span {}", records.span),
+        )
+    }
+
+    fn observe_draws(&mut self, starts: &[usize]) {
+        if let Some(records) = &mut self.records {
+            records
+                .draws
+                .extend(starts.iter().map(|start| start / records.span));
+        }
     }
 
     /// Whether windows are read from disk rather than memory.
@@ -595,10 +639,12 @@ impl TokenCorpus {
     ) -> Result<Vec<Vec<u16>>> {
         let span = context + 1;
         let starts = self.draw_starts(batch_size, span, rng)?;
-        starts
-            .into_iter()
-            .map(|start| self.window(start, span))
-            .collect()
+        let batch = starts
+            .iter()
+            .map(|&start| self.window(start, span))
+            .collect::<Result<_>>()?;
+        self.observe_draws(&starts);
+        Ok(batch)
     }
 
     /// Token windows, optionally paired with their per-token label bytes, mask
@@ -637,7 +683,7 @@ impl TokenCorpus {
         let mut labels = want_labels.then(|| Vec::with_capacity(batch_size));
         let mut masks = want_masks.then(|| Vec::with_capacity(batch_size));
         let mut grades = want_grades.then(|| Vec::with_capacity(batch_size));
-        for start in starts {
+        for &start in &starts {
             tokens.push(self.window(start, span)?);
             if let Some(rows) = labels.as_mut() {
                 rows.push(self.window_labels(start, span)?);
@@ -649,6 +695,7 @@ impl TokenCorpus {
                 rows.push(self.window_grades(start, span)?);
             }
         }
+        self.observe_draws(&starts);
         Ok((tokens, labels, masks, grades))
     }
 
@@ -676,10 +723,11 @@ impl TokenCorpus {
         let starts = self.draw_starts(batch_size, span, rng)?;
         let mut tokens = Vec::with_capacity(batch_size);
         let mut labels = Vec::with_capacity(batch_size);
-        for start in starts {
+        for &start in &starts {
             tokens.push(self.window(start, span)?);
             labels.push(self.window_labels(start, span)?);
         }
+        self.observe_draws(&starts);
         Ok((tokens, labels))
     }
 
@@ -723,6 +771,17 @@ impl TokenCorpus {
             "corpus has {} tokens, fewer than the {span} one window needs",
             self.len
         );
+        if let Some(records) = &self.records {
+            anyhow::ensure!(
+                span == records.span,
+                "requested LM window span {span} differs from record span {}",
+                records.span
+            );
+            let count = self.len / span;
+            return Ok((0..batch_size)
+                .map(|_| rng.random_range(0..count) * span)
+                .collect());
+        }
         let last_start = self.len - span;
         Ok((0..batch_size)
             .map(|_| {

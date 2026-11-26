@@ -1,4 +1,4 @@
-//! Bounded Nina development experiments over independently checked arithmetic.
+//! Bounded Nina development experiments and evaluation contracts.
 //!
 //! The two fresh fits per seed see the same prompts, answer byte lengths,
 //! label histogram, mask, initialization, and draw order. The reference arm
@@ -29,7 +29,17 @@ use crate::nina_eval::{
 use crate::tokenizer::{ByteTokenizer, Special};
 use crate::train::{self, DefaultTrainBackend, LmTrainConfig};
 
+mod admission;
+pub mod benchmark;
+mod grounding;
+mod provenance;
+pub mod release;
+mod science;
 mod validation;
+pub use admission::verified_yield;
+pub use grounding::{grounding_trial, GroundingBudget};
+pub use provenance::corpus_audit;
+pub use science::{publisher_answer_trial, PublisherBudget};
 pub use validation::{long_record_validation, science_screen};
 
 const SEEDS: [u64; 2] = [42, 2026];
@@ -186,6 +196,20 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
         .with_context(|| format!("decode {}", path.display()))
 }
 
+fn read_jsonl<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
+    use std::io::{BufRead, BufReader};
+
+    let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    BufReader::new(file)
+        .lines()
+        .enumerate()
+        .map(|(line, text)| {
+            serde_json::from_str(&text?)
+                .with_context(|| format!("decode {} line {}", path.display(), line + 1))
+        })
+        .collect()
+}
+
 pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let mut bytes = serde_json::to_vec_pretty(value)?;
     bytes.push(b'\n');
@@ -311,6 +335,14 @@ fn run_predictions(
         let mut input = vec![Special::Bos.id()];
         input.extend(tokenizer.encode(prompt));
         let limit = set.budget.max_output_tokens;
+        if input.len().saturating_add(limit) > model.context() {
+            predictions.push(Prediction {
+                id: case.id.clone(),
+                response: None,
+                status: InferenceStatus::Unsupported,
+            });
+            continue;
+        }
         let output = if cached {
             model.generate_cached(&input, limit, &Sampling::Greedy, &mut rng, device)
         } else {
@@ -350,6 +382,44 @@ fn run_predictions(
         predictions,
         protocol_sha256: Some(set.sha256()?),
     })
+}
+
+/// Run an immutable byte LM over the supplied development prompts on CPU.
+pub fn infer_byte_checkpoint(
+    checkpoint: &Path,
+    model_config: Option<&Path>,
+    set: &EvaluationSet,
+    cached: bool,
+) -> Result<PredictionRun> {
+    let hash = file_sha256_hex(checkpoint)?;
+    let state = TrainState::for_model(checkpoint)?;
+    let explicit = model_config.map(read_json::<LmConfig>).transpose()?;
+    let recorded = state
+        .as_ref()
+        .and_then(|state| state.config.get("model_config"))
+        .filter(|value| !value.is_null())
+        .cloned()
+        .map(serde_json::from_value::<LmConfig>)
+        .transpose()?;
+    if let Some(state) = &state {
+        ensure!(
+            state.kind == "lm" && state.model.sha256 == hash,
+            "invalid LM checkpoint identity"
+        );
+    }
+    if let (Some(explicit), Some(recorded)) = (&explicit, &recorded) {
+        ensure!(
+            serde_json::to_value(explicit)? == serde_json::to_value(recorded)?,
+            "LM config differs from the checkpoint"
+        );
+    }
+    let shape = explicit
+        .or(recorded)
+        .context("LM inference needs a model config")?;
+    let device = Default::default();
+    let model =
+        checkpoint::load::<Cpu, _>(LanguageModel::new(&shape, &device)?, checkpoint, &device)?;
+    run_predictions(&model, set, &hash, cached, &device)
 }
 
 struct ArmRun {

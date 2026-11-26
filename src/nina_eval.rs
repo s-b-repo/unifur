@@ -1,33 +1,55 @@
-//! Fixed-budget evaluation for Nina's numeric and multiple-choice probes.
+//! Fixed-budget evaluation for Nina's numeric, choice and short-answer probes.
 //!
 //! Score the frozen case population by ID, including failed and missing
 //! attempts. The same verified case file can be scored against multiple
 //! checkpoints or runtimes without changing the denominator.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Borrow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// The answer domain for an independently labelled case.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum Answer {
     Integer(i64),
     Choice(char),
+    Text { text: String },
+    Abstain { abstain: bool },
 }
 
 impl Answer {
-    fn validate(self) -> Result<()> {
-        if let Self::Choice(letter) = self {
-            ensure!(matches!(letter, 'A'..='H'), "choice must be ASCII A–H");
+    fn validate(&self) -> Result<()> {
+        match self {
+            Self::Choice(letter) => {
+                ensure!(matches!(letter, 'A'..='H'), "choice must be ASCII A–H")
+            }
+            Self::Text { text } => ensure!(
+                !normalized_text(text).is_empty() && !text.trim().contains(['\n', '\r']),
+                "short answer text must be a nonempty single line"
+            ),
+            Self::Abstain { abstain } => ensure!(*abstain, "abstention marker must be true"),
+            Self::Integer(_) => {}
         }
         Ok(())
     }
 
-    fn same_domain(self, other: Self) -> bool {
-        std::mem::discriminant(&self) == std::mem::discriminant(&other)
+    fn same_domain(&self, other: &Self) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+    }
+
+    fn equivalent(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Text { text: left }, Self::Text { text: right }) => {
+                normalized_text(left) == normalized_text(right)
+            }
+            _ => self == other,
+        }
     }
 }
 
@@ -136,7 +158,7 @@ pub enum OutcomeStatus {
     Timeout,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Verdict {
     pub status: OutcomeStatus,
     pub parsed: Option<Answer>,
@@ -187,11 +209,37 @@ fn strip_period(text: &str) -> &str {
     text.strip_suffix('.').unwrap_or(text)
 }
 
+fn normalized_text(text: &str) -> String {
+    strip_period(text.trim())
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn grade_text(expected: &str, text: &str, payload: &str) -> Verdict {
+    let parsed = normalized_text(payload);
+    if parsed.is_empty() || payload.contains(['\n', '\r']) {
+        return Verdict::without_answer(OutcomeStatus::Invalid);
+    }
+    let semantic_correct = parsed == normalized_text(expected);
+    let canonical_format =
+        text == payload && text == text.split_whitespace().collect::<Vec<_>>().join(" ");
+    Verdict {
+        status: OutcomeStatus::Answered,
+        strict_correct: canonical_format && text == expected.trim(),
+        semantic_correct,
+        canonical_format,
+        parsed: Some(Answer::Text { text: parsed }),
+    }
+}
+
 /// Check format and correctness independently. Integer semantics accept one
 /// signed ASCII integer, optionally labelled `Answer:` or ending in a period.
 /// Multiple plausible values remain ambiguous. Decimal, fractional and free
 /// prose explanations are outside this research rubric.
-pub fn grade(answer: Answer, prediction: Option<&Prediction>) -> Verdict {
+pub fn grade(answer: impl Borrow<Answer>, prediction: Option<&Prediction>) -> Verdict {
+    let answer = answer.borrow();
     let Some(prediction) = prediction else {
         return Verdict::without_answer(OutcomeStatus::Missing);
     };
@@ -205,17 +253,30 @@ pub fn grade(answer: Answer, prediction: Option<&Prediction>) -> Verdict {
         InferenceStatus::Timeout => Some(OutcomeStatus::Timeout),
     };
     if let Some(status) = status {
+        if status == OutcomeStatus::Abstained && matches!(answer, Answer::Abstain { abstain: true })
+        {
+            return abstention_verdict();
+        }
         return Verdict::without_answer(status);
     }
     let text = prediction.response.as_deref().unwrap_or_default().trim();
     if text.is_empty() {
         return Verdict::without_answer(OutcomeStatus::Empty);
     }
+    if text == "ABSTAIN" && matches!(answer, Answer::Text { .. } | Answer::Abstain { .. }) {
+        return if matches!(answer, Answer::Abstain { abstain: true }) {
+            abstention_verdict()
+        } else {
+            Verdict::without_answer(OutcomeStatus::Abstained)
+        };
+    }
 
     let payload = answer_payload(text);
     let parse: fn(&str) -> Option<Answer> = match answer {
         Answer::Integer(_) => |value| integer(value).map(Answer::Integer),
         Answer::Choice(_) => |value| choice(value).map(Answer::Choice),
+        Answer::Text { text: expected } => return grade_text(expected, text, payload),
+        Answer::Abstain { .. } => return Verdict::without_answer(OutcomeStatus::Invalid),
     };
     let Some(parsed) = parse(strip_period(payload)) else {
         let multiple = payload
@@ -234,14 +295,25 @@ pub fn grade(answer: Answer, prediction: Option<&Prediction>) -> Verdict {
     let canonical_format = match parsed {
         Answer::Integer(value) => text == value.to_string() || (value == 0 && text == "-0"),
         Answer::Choice(letter) => text.len() == 1 && text.starts_with(letter),
+        Answer::Text { .. } | Answer::Abstain { .. } => false,
     };
-    let semantic_correct = parsed == answer;
+    let semantic_correct = &parsed == answer;
     Verdict {
         status: OutcomeStatus::Answered,
         parsed: Some(parsed),
         canonical_format,
         strict_correct: canonical_format && semantic_correct,
         semantic_correct,
+    }
+}
+
+fn abstention_verdict() -> Verdict {
+    Verdict {
+        status: OutcomeStatus::Abstained,
+        parsed: Some(Answer::Abstain { abstain: true }),
+        canonical_format: true,
+        strict_correct: true,
+        semantic_correct: true,
     }
 }
 
@@ -298,7 +370,7 @@ pub struct ScoreTotals {
 }
 
 impl ScoreTotals {
-    fn record(&mut self, verdict: Verdict) {
+    fn record(&mut self, verdict: &Verdict) {
         self.planned += 1;
         self.canonical_format += usize::from(verdict.canonical_format);
         self.strict_correct += usize::from(verdict.strict_correct);
@@ -335,8 +407,8 @@ pub struct PairCounts {
 }
 
 impl PairCounts {
-    fn record(&mut self, left: Verdict, right: Verdict, kind: PairKind) -> (bool, bool) {
-        if let (Some(left), Some(right)) = (left.parsed, right.parsed) {
+    fn record(&mut self, left: &Verdict, right: &Verdict, kind: PairKind) -> (bool, bool) {
+        if let (Some(left), Some(right)) = (&left.parsed, &right.parsed) {
             self.both_parsed += 1;
             self.relation_observed += usize::from((left == right) == (kind == PairKind::Invariant));
         }
@@ -366,7 +438,7 @@ pub struct SliceReport {
 }
 
 impl SliceReport {
-    fn record(&mut self, incumbent: Verdict, challenger: Verdict) {
+    fn record(&mut self, incumbent: &Verdict, challenger: &Verdict) {
         self.incumbent.record(incumbent);
         self.challenger.record(challenger);
         self.strict
@@ -416,7 +488,6 @@ pub struct PairedReport {
     pub cases: Vec<CaseComparison>,
 }
 
-#[derive(Clone, Copy)]
 struct Observation<'a> {
     prediction: Option<&'a Prediction>,
     verdict: Verdict,
@@ -429,7 +500,7 @@ struct PreparedSet<'a> {
     pairs: Vec<(PairKind, usize, usize)>,
 }
 
-fn valid_sha256(digest: &str) -> bool {
+pub(crate) fn valid_sha256(digest: &str) -> bool {
     digest.len() == 64
         && digest
             .bytes()
@@ -476,10 +547,10 @@ impl<'a> PreparedSet<'a> {
                 pair.left,
                 pair.right
             );
-            let a = set.cases[left].answer;
-            let b = set.cases[right].answer;
+            let a = &set.cases[left].answer;
+            let b = &set.cases[right].answer;
             ensure!(
-                a.same_domain(b) && (a == b) == (pair.kind == PairKind::Invariant),
+                a.same_domain(b) && a.equivalent(b) == (pair.kind == PairKind::Invariant),
                 "gold answers disagree with {:?} pair {:?} and {:?}",
                 pair.kind,
                 pair.left,
@@ -529,7 +600,7 @@ impl<'a> PreparedSet<'a> {
             .zip(&self.set.cases)
             .map(|(prediction, case)| Observation {
                 prediction,
-                verdict: grade(case.answer, prediction),
+                verdict: grade(&case.answer, prediction),
             })
             .collect())
     }
@@ -549,17 +620,17 @@ impl<'a> PreparedSet<'a> {
             .iter()
             .zip(incumbent.iter().zip(challenger))
             .map(|(case, (incumbent, challenger))| {
-                totals.record(incumbent.verdict, challenger.verdict);
+                totals.record(&incumbent.verdict, &challenger.verdict);
                 if let Some(slice) = &case.slice {
                     slices
                         .entry(slice.clone())
                         .or_default()
-                        .record(incumbent.verdict, challenger.verdict);
+                        .record(&incumbent.verdict, &challenger.verdict);
                 }
                 CaseComparison {
                     id: case.id.clone(),
-                    incumbent: incumbent.verdict,
-                    challenger: challenger.verdict,
+                    incumbent: incumbent.verdict.clone(),
+                    challenger: challenger.verdict.clone(),
                 }
             })
             .collect();
@@ -575,11 +646,12 @@ impl<'a> PreparedSet<'a> {
             let (incumbent_strict, incumbent_semantic) =
                 report
                     .incumbent
-                    .record(incumbent[left].verdict, incumbent[right].verdict, kind);
-            let (challenger_strict, challenger_semantic) =
-                report
-                    .challenger
-                    .record(challenger[left].verdict, challenger[right].verdict, kind);
+                    .record(&incumbent[left].verdict, &incumbent[right].verdict, kind);
+            let (challenger_strict, challenger_semantic) = report.challenger.record(
+                &challenger[left].verdict,
+                &challenger[right].verdict,
+                kind,
+            );
             report.strict.record(incumbent_strict, challenger_strict);
             report
                 .semantic
@@ -618,6 +690,39 @@ pub fn score_paired(
         .observe(challenger)
         .context("challenger predictions")?;
     Ok(prepared.compare(incumbent, challenger, &a, &b))
+}
+
+/// Aggregate a frozen single draw while retaining each case's verdict.
+#[derive(Debug, Clone, Serialize)]
+pub struct SingleRunReport {
+    pub protocol_sha256: String,
+    pub run: RunIdentity,
+    pub totals: ScoreTotals,
+    pub slices: BTreeMap<String, ScoreTotals>,
+    pub cases: BTreeMap<String, Verdict>,
+}
+
+pub fn score_run(set: &EvaluationSet, run: &PredictionRun) -> Result<SingleRunReport> {
+    let prepared = PreparedSet::new(set)?;
+    let observed = prepared.observe(run)?;
+    let mut totals = ScoreTotals::default();
+    let mut slices = BTreeMap::<String, ScoreTotals>::new();
+    let mut cases = BTreeMap::new();
+    for (case, observation) in set.cases.iter().zip(observed) {
+        let verdict = observation.verdict;
+        totals.record(&verdict);
+        if let Some(slice) = &case.slice {
+            slices.entry(slice.clone()).or_default().record(&verdict);
+        }
+        cases.insert(case.id.clone(), verdict);
+    }
+    Ok(SingleRunReport {
+        protocol_sha256: prepared.sha256,
+        run: run.into(),
+        totals,
+        slices,
+        cases,
+    })
 }
 
 /// Counts from one first-draw wave. `observed` counts decoded outcomes and
@@ -965,13 +1070,13 @@ pub fn score_runtime(set: &EvaluationSet, matrix: &RuntimeMatrix) -> Result<Runt
 }
 
 /// Majority reference derived exclusively from the supplied training labels.
-/// Ties choose the smallest numeric value or earliest choice letter.
+/// Ties choose the lowest value in the selected answer domain.
 pub fn train_majority(training_answers: &[Answer]) -> Result<Answer> {
-    let first = *training_answers
+    let first = training_answers
         .first()
         .context("majority requires training labels")?;
-    let mut histogram: BTreeMap<Answer, usize> = BTreeMap::new();
-    for &answer in training_answers {
+    let mut histogram: BTreeMap<&Answer, usize> = BTreeMap::new();
+    for answer in training_answers {
         answer.validate()?;
         ensure!(
             answer.same_domain(first),
@@ -982,7 +1087,7 @@ pub fn train_majority(training_answers: &[Answer]) -> Result<Answer> {
     histogram
         .into_iter()
         .max_by_key(|&(answer, count)| (count, std::cmp::Reverse(answer)))
-        .map(|(answer, _)| answer)
+        .map(|(answer, _)| answer.clone())
         .context("majority requires training labels")
 }
 
@@ -1134,8 +1239,8 @@ pub fn score_choice_positions(items: &[ChoiceCase], run: &PredictionRun) -> Resu
         let mut count = 0;
         let mut original_options = BTreeSet::new();
         for (layout, observation) in layouts.iter().zip(observed) {
-            let mut verdict = observation.verdict;
-            if let Some(Answer::Choice(letter)) = observation.verdict.parsed {
+            let mut verdict = observation.verdict.clone();
+            if let Some(Answer::Choice(letter)) = verdict.parsed {
                 if let Some(displayed) = CHOICE_LABELS.iter().position(|&label| label == letter) {
                     *report.by_predicted_slot.entry(letter).or_default() += 1;
                     original_options.insert(layout.displayed_to_original[displayed]);
@@ -1148,7 +1253,7 @@ pub fn score_choice_positions(items: &[ChoiceCase], run: &PredictionRun) -> Resu
                 .by_gold_slot
                 .entry(layout.answer)
                 .or_default()
-                .record(verdict);
+                .record(&verdict);
         }
         let score = PositionCaseScore {
             id: item.id.clone(),

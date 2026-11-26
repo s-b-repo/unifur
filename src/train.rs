@@ -1892,6 +1892,9 @@ pub struct LmTrainConfig {
     /// Denominator used to pool microbatch losses and gradients.
     #[serde(default)]
     pub accumulation_weighting: LmAccumulationWeighting,
+    /// Skip trailing pad positions beyond every row's supervised prefix.
+    #[serde(default)]
+    pub trim_right_padding: bool,
     /// Rescale the accumulated gradient above this global norm (roadmap
     /// 20.3). `0.0` disables clipping exactly.
     #[serde(default)]
@@ -1948,6 +1951,7 @@ impl Default for LmTrainConfig {
             lr_schedule: default_lm_lr_schedule(),
             accumulate: default_accumulate(),
             accumulation_weighting: LmAccumulationWeighting::default(),
+            trim_right_padding: false,
             clip_norm: 0.0,
             ema_decay: None,
             weight_decay: 0.01,
@@ -2004,6 +2008,8 @@ pub struct LmTrainReport {
     /// Labeled targets seen over the whole run.
     pub penalized_tokens: usize,
     pub tokens_seen: usize,
+    /// Positions submitted to training across all sampled windows.
+    pub training_positions: usize,
     pub elapsed_secs: f64,
     /// The final checkpoint, when `out_dir` was set.
     pub checkpoint: Option<PathBuf>,
@@ -2274,7 +2280,7 @@ impl LmCycle {
 
 /// Residuals against a fused loss and a same-shape summed gradient on fixed
 /// six- and ten-target windows. The legacy reduction is a negative control.
-pub(crate) fn lm_masked_accumulation_residuals() -> anyhow::Result<(f64, f64, f64)> {
+pub(crate) fn lm_masked_accumulation_residuals() -> anyhow::Result<[f64; 5]> {
     use burn::module::{ModuleVisitor, Param};
     use burn::tensor::{backend::Backend, Int};
     type B = DefaultTrainBackend;
@@ -2409,6 +2415,20 @@ pub(crate) fn lm_masked_accumulation_residuals() -> anyhow::Result<(f64, f64, f6
         legacy_gradient.is_finite() && legacy_gradient > 1e-4,
         "legacy gradients must distinguish the fixture"
     );
+    let trimmed = initial.clone();
+    let step = trimmed.next_token_step_masked(
+        windows.clone().narrow(1, 0, 13),
+        masks.clone().narrow(1, 0, 13),
+        crate::lm::LmExtras::plain(),
+        span,
+    );
+    anyhow::ensure!(
+        step.metrics.tokens_counted == 16,
+        "trimmed fixture changed target exposure"
+    );
+    let trim_loss = f64::from((pooled.metrics.loss - step.metrics.loss).abs());
+    let trim_grads = GradientsParams::from_grads(step.loss.backward(), &trimmed);
+    let trim_gradient = f64::from(gradient_error(&pooled.gradients, &trim_grads));
 
     #[derive(Default)]
     struct Parameters(Vec<f32>);
@@ -2438,7 +2458,23 @@ pub(crate) fn lm_masked_accumulation_residuals() -> anyhow::Result<(f64, f64, f6
             f64::INFINITY
         }
     });
-    Ok((loss, gradient, parameters))
+    Ok([loss, gradient, parameters, trim_loss, trim_gradient])
+}
+
+fn lm_padded_width(windows: &[Vec<u16>], masks: &[Vec<f32>]) -> usize {
+    let pad = crate::tokenizer::Special::Pad.id();
+    windows
+        .iter()
+        .zip(masks)
+        .map(|(tokens, mask)| {
+            tokens
+                .iter()
+                .zip(mask)
+                .rposition(|(&token, &weight)| token != pad || weight != 0.0)
+                .map_or(2, |position| (position + 1).max(2))
+        })
+        .max()
+        .unwrap_or(2)
 }
 
 pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
@@ -2552,6 +2588,10 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
         && config.bias_balance_rate == 0.0
         && config.ema_decay.is_none()
         && config.heretic.is_none();
+    anyhow::ensure!(
+        !config.trim_right_padding || (supports_tokens && mix.any_masks() && !mix.any_weights()),
+        "trimming right padding requires a dense masked next-token LM with dropout and auxiliary losses disabled"
+    );
     let every = config.accumulate.max(1);
     let weighting = resolve_lm_accumulation_weighting(
         config.accumulation_weighting,
@@ -2608,6 +2648,19 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
                 // A sidecar written before weighting was stored used the legacy
                 // objective. Compare the resolved modes, independent of CLI spelling.
                 state.config["accumulation_weighting"] = weighting_json;
+                let saved_trim = state
+                    .config
+                    .get("trim_right_padding")
+                    .cloned()
+                    .map(serde_json::from_value::<bool>)
+                    .transpose()
+                    .context("parse LM checkpoint right-padding policy")?
+                    .unwrap_or_default();
+                anyhow::ensure!(
+                    saved_trim == config.trim_right_padding,
+                    "resume must preserve the saved right-padding policy"
+                );
+                state.config["trim_right_padding"] = serde_json::Value::Bool(saved_trim);
                 validate_lm_resume_scope(&state, &resident.scope, &config_json)?;
                 state.verify_files(&dir)?;
                 anyhow::ensure!(
@@ -2686,6 +2739,7 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
         last_penalized_prob: 0.0,
         penalized_tokens: 0,
         tokens_seen: 0,
+        training_positions: 0,
         elapsed_secs: 0.0,
         checkpoint: None,
         resumed_from_step: 0,
@@ -2794,6 +2848,12 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
         report.first_penalized_prob = extras.first_penalized_prob;
         report.penalized_tokens = extras.penalized_tokens;
         report.tokens_seen = extras.tokens_seen;
+        report.training_positions = extras.training_positions.unwrap_or_else(|| {
+            state
+                .step
+                .saturating_mul(config.batch_size)
+                .saturating_mul(context)
+        });
         loss_sum = extras.loss_sum;
         elapsed_before = extras.elapsed_secs;
         // `take()` only once the shadow file is known present (see the image
@@ -2849,6 +2909,7 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
             first_penalized_prob: report.first_penalized_prob,
             penalized_tokens: report.penalized_tokens,
             tokens_seen: report.tokens_seen,
+            training_positions: Some(report.training_positions),
             loss_sum,
             elapsed_secs: elapsed,
             ema_updates: ema.map(Ema::updates),
@@ -2902,7 +2963,7 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
         if config.checkpoint_every > 0 && (step + 1) % config.checkpoint_every == 0 {
             checkpoint_pending = true;
         }
-        let (windows, weight_rows, mask_rows, origin) = if mix.any_masks() || mix.any_grades() {
+        let (windows, weight_rows, mut mask_rows, origin) = if mix.any_masks() || mix.any_grades() {
             let (windows, weights, masks, origin) =
                 mix.sample_with_masks(config.batch_size, context - 1, &mut rng)?;
             (windows, weights, masks, origin)
@@ -2911,19 +2972,30 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
                 mix.sample(config.batch_size, context - 1, &mut rng)?;
             (windows, weights, None, origin)
         };
+        let width = if config.trim_right_padding {
+            let masks = mask_rows
+                .as_mut()
+                .context("trimming needs supervised masks")?;
+            let width = lm_padded_width(&windows, masks);
+            masks.iter_mut().for_each(|row| row.truncate(width));
+            width
+        } else {
+            context
+        };
+        report.training_positions += config.batch_size * width;
         let flat: Vec<i64> = windows
             .iter()
-            .flat_map(|w| w.iter().map(|t| i64::from(*t)))
+            .flat_map(|w| w[..width].iter().map(|t| i64::from(*t)))
             .collect();
         let tokens = Tensor::<B, 1, burn::tensor::Int>::from_ints(flat.as_slice(), device)
-            .reshape([config.batch_size, context]);
+            .reshape([config.batch_size, width]);
         // Kimi K2 lesson: the max attention logit is the early warning for
         // blowup, and loss/grad-norm miss it until it spikes the run. Probe
         // one truncated sample on log steps (linear layers report None); the
         // tokens are moved into the step below, so the probe input is cut now.
         let probing = log_pending;
         let probe_tokens = probing.then(|| {
-            let len = context.min(128);
+            let len = width.min(128);
             tokens.clone().narrow(0, 0, 1).narrow(1, 0, len)
         });
         let loss_mask = mask_rows
@@ -3252,6 +3324,8 @@ struct LmExtras {
     first_penalized_prob: f32,
     penalized_tokens: usize,
     tokens_seen: usize,
+    #[serde(default)]
+    training_positions: Option<usize>,
     loss_sum: f64,
     elapsed_secs: f64,
     #[serde(default)]
