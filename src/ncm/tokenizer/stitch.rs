@@ -128,7 +128,7 @@ pub fn reconstruct_rows<B: Backend, C: ConceptCodec<B>>(
 
 // ------------------------------------------------------------ certificates --
 
-type CertBackend = burn::backend::NdArray<f32>;
+type CertBackend = burn_ndarray::NdArray<f32>;
 
 fn stitch_cert(
     name: &'static str,

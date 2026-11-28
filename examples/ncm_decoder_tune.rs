@@ -3,10 +3,11 @@
 use std::path::PathBuf;
 
 use anyhow::{ensure, Context, Result};
-use burn::backend::{Autodiff, NdArray};
 use burn::module::AutodiffModule;
-use burn::optim::{adaptor::OptimizerAdaptor, AdamW, AdamWConfig, GradientsParams, Optimizer};
 use burn::tensor::{backend::Backend, Int, Tensor};
+use burn_autodiff::Autodiff;
+use burn_ndarray::NdArray;
+use burn_optim::{adaptor::OptimizerAdaptor, AdamW, AdamWConfig, GradientsParams, Optimizer};
 use clap::Parser;
 use diffusionblocks::ncm::generator::{
     generate_levels, load_generator, CodeSampling, ConceptFieldLm,

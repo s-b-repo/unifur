@@ -15,12 +15,12 @@ use crate::ncm::tokenizer::train::{
 };
 use crate::ncm::tokenizer::NcmTokenizerConfig;
 use anyhow::Result;
-use burn::backend::Autodiff;
 use burn::tensor::backend::Backend;
+use burn_autodiff::Autodiff;
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
 
-type Cpu = burn::backend::NdArray<f32>;
+type Cpu = burn_ndarray::NdArray<f32>;
 
 /// Next-Concept Modeling: each stage is one variant.
 #[derive(Subcommand, Debug, Clone)]
@@ -355,7 +355,7 @@ fn train_config(args: TokenizerTrainArgs) -> Result<TokenizerTrainConfig> {
 
 /// Run one `ncm` action on the CPU backend. Progress lines go to `progress`.
 pub fn run(action: NcmAction, progress: &mut dyn FnMut(&str)) -> Result<NcmReport> {
-    let device = burn::backend::ndarray::NdArrayDevice::Cpu;
+    let device = burn_ndarray::NdArrayDevice::Cpu;
     match action {
         NcmAction::Released(args) => super::released::run(*args).map(NcmReport::Released),
         NcmAction::ReleasedTune(args) => {
@@ -489,7 +489,7 @@ pub fn run_native<B: Backend<FloatElem = f32>>(
 
 fn reconstruct_tokenizer(
     args: TokenizerReconstructArgs,
-    device: &burn::backend::ndarray::NdArrayDevice,
+    device: &burn_ndarray::NdArrayDevice,
 ) -> Result<String> {
     use crate::ncm::tokenizer::stitch;
     use crate::ncm::ConceptCodec as _;
@@ -1096,7 +1096,7 @@ pub(super) fn lexicalize_checkpoint(
     out: &std::path::Path,
     special: super::instruction::SpecialTokens,
     pack: Option<&super::workflow::Pack>,
-    device: &burn::backend::ndarray::NdArrayDevice,
+    device: &burn_ndarray::NdArrayDevice,
 ) -> Result<PathBuf> {
     use crate::checkpoint::{self, TrainState};
     use anyhow::Context as _;
@@ -1895,7 +1895,7 @@ fn write_json<T: serde::Serialize>(path: &std::path::Path, value: &T) -> Result<
 
 fn calibrate_exit_cli(
     args: CalibrateExitArgs,
-    device: &burn::backend::ndarray::NdArrayDevice,
+    device: &burn_ndarray::NdArrayDevice,
     progress: &mut dyn FnMut(&str),
 ) -> Result<String> {
     use crate::ncm::decode::conformal::{

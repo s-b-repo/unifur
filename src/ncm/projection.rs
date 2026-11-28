@@ -1,9 +1,9 @@
 //! Sparse projected cross-entropy with bounded vocabulary-logit storage.
 
 use anyhow::{ensure, Context as _, Result};
-use burn::nn::Linear;
 use burn::tensor::activation::log_softmax;
 use burn::tensor::{backend::Backend, IndexingUpdateOp, Int, Tensor};
+use burn_nn::Linear;
 
 pub(super) struct ProjectedLoss<B: Backend> {
     pub(super) loss: Tensor<B, 1>,
@@ -127,8 +127,8 @@ pub(super) fn affine_cross_entropy<B: Backend>(
 }
 
 pub(crate) fn certificates() -> Result<Vec<crate::verify::Certificate>> {
-    type B = burn::backend::Autodiff<burn::backend::NdArray<f32>>;
-    use burn::nn::LinearConfig;
+    type B = burn_autodiff::Autodiff<burn_ndarray::NdArray<f32>>;
+    use burn_nn::LinearConfig;
     let device = Default::default();
     let projection = LinearConfig::new(3, 5).init(&device);
     let x = Tensor::<B, 3>::from_floats(

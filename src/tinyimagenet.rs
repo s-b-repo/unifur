@@ -74,7 +74,7 @@ mod tests {
     use super::*;
     use crate::data::TrainDataset;
     use anyhow::Context as _;
-    use burn::backend::NdArray;
+    use burn_ndarray::NdArray;
     use rand::{rngs::StdRng, SeedableRng};
     use std::io::Write;
 

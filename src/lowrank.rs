@@ -501,8 +501,8 @@ mod tests {
 
     #[test]
     fn test_projector_truncates_a_linear_layer() -> anyhow::Result<()> {
-        use burn::nn::LinearConfig;
-        type B = burn::backend::NdArray<f32>;
+        use burn_nn::LinearConfig;
+        type B = burn_ndarray::NdArray<f32>;
         let device = Default::default();
         let layer = LinearConfig::new(12, 20).init::<B>(&device);
         crate::tensor_ext::force_initialization(&layer);

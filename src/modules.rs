@@ -1874,7 +1874,7 @@ impl ExpertTrainingPlan {
     /// only.
     pub fn mask_gradients<B: burn::tensor::backend::AutodiffBackend>(
         &self,
-        grads: &mut burn::optim::GradientsParams,
+        grads: &mut burn_optim::GradientsParams,
     ) {
         for (id, rank) in &self.shared {
             match rank {
@@ -2042,7 +2042,7 @@ pub struct ModuleSizing {
 /// Count the base and per-expert parameters of `config` from a one-box
 /// student built on the CPU backend and split exactly as an export would.
 pub fn sizing(config: &StudentConfig) -> Result<ModuleSizing> {
-    type Cpu = burn::backend::NdArray<f32>;
+    type Cpu = burn_ndarray::NdArray<f32>;
     let mut one_box = config.clone();
     one_box.coding_boxes = vec!["rust".to_string()];
     one_box.field_boxes = Vec::new();
@@ -2105,7 +2105,7 @@ pub type CertificateRow = (&'static str, &'static str, f64);
 /// - `module_files_tile_and_reread_exactly`: every file reads back through
 ///   the strict safetensors reader with the exact stored bits.
 pub fn certificates() -> Result<Vec<CertificateRow>> {
-    type Cpu = burn::backend::NdArray<f32>;
+    type Cpu = burn_ndarray::NdArray<f32>;
     let device = Default::default();
     let config = StudentConfig {
         hidden_size: 16,

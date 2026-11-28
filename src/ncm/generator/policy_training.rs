@@ -13,18 +13,18 @@ use crate::ncm::workflow::{ids, lock_run, Pack};
 use crate::ncm::{ConceptCodec as _, LevelModel as _};
 use crate::verify::Certificate;
 use anyhow::{ensure, Context as _, Result};
-use burn::backend::ndarray::NdArrayDevice;
 use burn::module::AutodiffModule as _;
-use burn::optim::{GradientsParams, Optimizer as _};
 use burn::tensor::{activation::log_softmax, backend::Backend, Int, Tensor};
+use burn_ndarray::NdArrayDevice;
+use burn_optim::{GradientsParams, Optimizer as _};
 use clap::Args;
 use rand::{Rng as _, SeedableRng as _};
 use rand_chacha::ChaCha12Rng;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-type Cpu = burn::backend::NdArray<f32>;
-type Train = burn::backend::Autodiff<Cpu>;
+type Cpu = burn_ndarray::NdArray<f32>;
+type Train = burn_autodiff::Autodiff<Cpu>;
 
 /// Grouped post-training settings, saved with the optimizer and run identity.
 #[derive(Args, Debug, Clone, PartialEq, Serialize, Deserialize)]

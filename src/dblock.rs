@@ -721,8 +721,8 @@ mod tests {
     use super::*;
     use crate::vit::ViTDiTConfig;
     use anyhow::Context as _;
-    use burn::backend::NdArray;
     use burn::tensor::Distribution;
+    use burn_ndarray::NdArray;
 
     type B = NdArray<f32>;
     type Fixture = (DblockClassifier<B>, Tensor<B, 4>, Tensor<B, 1, Int>);

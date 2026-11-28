@@ -1906,8 +1906,8 @@ mod tests {
 
     #[test]
     fn test_parameter_digest_covers_values_and_ignores_ids() -> Result<()> {
-        use burn::backend::NdArray;
-        use burn::nn::Linear;
+        use burn_ndarray::NdArray;
+        use burn_nn::Linear;
         type B = NdArray<f32>;
         let device = Default::default();
         let linear = |weight: [[f32; 2]; 3]| Linear::<B> {

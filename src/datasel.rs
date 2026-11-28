@@ -33,12 +33,12 @@ use std::collections::HashSet;
 
 use burn::{
     module::{AutodiffModule, Module, ModuleMapper, ModuleVisitor, Param, ParamId},
-    optim::GradientsParams,
     tensor::{
         backend::{AutodiffBackend, Backend},
         Int, Tensor, TensorData,
     },
 };
+use burn_optim::GradientsParams;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha12Rng;
 use serde::{Deserialize, Serialize};
@@ -705,7 +705,7 @@ pub struct SelectArgs {
 /// `model_autodiff`, the same weights on an autodiff backend.
 pub fn select<B: Backend<FloatElem = f32>>(
     model: &LanguageModel<B>,
-    model_autodiff: Option<&LanguageModel<burn::backend::Autodiff<B>>>,
+    model_autodiff: Option<&LanguageModel<burn_autodiff::Autodiff<B>>>,
     pool: &[Vec<u16>],
     dev: &[Vec<u16>],
     args: &SelectArgs,
@@ -843,7 +843,7 @@ pub fn certificate_checks() -> anyhow::Result<Vec<crate::verify::Certificate>> {
 }
 
 fn tail_forward_residual() -> anyhow::Result<f64> {
-    type B = burn::backend::NdArray<f32>;
+    type B = burn_ndarray::NdArray<f32>;
     let device = Default::default();
     let config = crate::lm::LmConfig::tiny();
     <B as Backend>::seed(&device, 11);
@@ -1025,8 +1025,8 @@ mod tests {
 
     #[test]
     fn test_selection_methods_keep_the_requested_fraction() -> anyhow::Result<()> {
-        type B = burn::backend::NdArray<f32>;
-        type AD = burn::backend::Autodiff<B>;
+        type B = burn_ndarray::NdArray<f32>;
+        type AD = burn_autodiff::Autodiff<B>;
         let device = Default::default();
         let config = crate::lm::LmConfig::tiny();
         <B as Backend>::seed(&device, 5);

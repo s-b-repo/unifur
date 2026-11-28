@@ -1,8 +1,8 @@
 use anyhow::{bail, ensure, Result};
 use burn::module::{AutodiffModule, ModuleVisitor, Param};
-use burn::optim::{adaptor::OptimizerAdaptor, AdamW, GradientsParams, Optimizer};
 use burn::tensor::backend::{AutodiffBackend, Backend};
 use burn::tensor::Tensor;
+use burn_optim::{adaptor::OptimizerAdaptor, AdamW, GradientsParams, Optimizer};
 use serde::{Deserialize, Serialize};
 
 /// Retry and acceptance policy for an individual AdamW update.

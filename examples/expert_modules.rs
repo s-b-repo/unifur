@@ -25,7 +25,8 @@ use std::{
 };
 
 use anyhow::{ensure, Context, Result};
-use burn::{backend::NdArray, module::Module};
+use burn::module::Module;
+use burn_ndarray::NdArray;
 use clap::{Parser, Subcommand};
 use diffusionblocks::{
     checkpoint,

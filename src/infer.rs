@@ -261,8 +261,8 @@ mod tests {
     use super::*;
     use crate::{dblock::DblockConfig, vit::ViTDiTConfig};
     use anyhow::Context as _;
-    use burn::backend::NdArray;
     use burn::tensor::Distribution;
+    use burn_ndarray::NdArray;
     use rand::{rngs::StdRng, SeedableRng};
 
     type B = NdArray<f32>;

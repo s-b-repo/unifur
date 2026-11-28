@@ -428,7 +428,7 @@ pub const ADAMW_BETA2: f64 = 0.999;
 struct MomentVisitor<'a, B: burn::tensor::backend::AutodiffBackend> {
     lookup: &'a dyn Fn(
         &burn::module::ParamId,
-    ) -> Option<burn::optim::record::AdaptorRecord<burn::optim::AdamW, B>>,
+    ) -> Option<burn_optim::record::AdaptorRecord<burn_optim::AdamW, B>>,
     beta2: f64,
     out: Vec<f32>,
     missing: usize,
@@ -478,7 +478,7 @@ pub fn adam_second_moments<B: burn::tensor::backend::AutodiffBackend<FloatElem =
     model_path: &std::path::Path,
     device: &B::Device,
 ) -> anyhow::Result<(Vec<f32>, usize)> {
-    use burn::optim::Optimizer;
+    use burn_optim::Optimizer;
     let state = crate::checkpoint::TrainState::for_model(model_path)?.ok_or_else(|| {
         anyhow::anyhow!("{} has no training state beside it", model_path.display())
     })?;
@@ -489,7 +489,7 @@ pub fn adam_second_moments<B: burn::tensor::backend::AutodiffBackend<FloatElem =
         )
     })?;
     let dir = crate::checkpoint::TrainState::dir_for(model_path);
-    let mut optim = burn::optim::AdamWConfig::new().init::<B, crate::lm::LanguageModel<B>>();
+    let mut optim = burn_optim::AdamWConfig::new().init::<B, crate::lm::LanguageModel<B>>();
     let record = crate::checkpoint::load_record::<B, _>(&dir, file, device)?;
     optim = optim.load_record(record);
     let records = optim.to_record();
@@ -507,7 +507,7 @@ pub fn adam_second_moments<B: burn::tensor::backend::AutodiffBackend<FloatElem =
 /// Every parameter's gradient (traversal order; zero where the loss does not
 /// reach), flattened.
 struct FlatGrads<'a, B: burn::tensor::backend::AutodiffBackend> {
-    grads: &'a burn::optim::GradientsParams,
+    grads: &'a burn_optim::GradientsParams,
     out: Vec<f32>,
     _backend: std::marker::PhantomData<B>,
 }
@@ -544,7 +544,7 @@ pub fn empirical_fisher<B: burn::tensor::backend::AutodiffBackend<FloatElem = f3
             .reshape([1, window.len()]);
         let logits = model.forward(model.window_inputs(&tokens)?).logits;
         let loss = crate::lm::window_nll(logits, tokens).sum();
-        let grads = burn::optim::GradientsParams::from_grads(loss.backward(), model);
+        let grads = burn_optim::GradientsParams::from_grads(loss.backward(), model);
         let mut flat = FlatGrads::<B> {
             grads: &grads,
             out: Vec::new(),
@@ -707,8 +707,8 @@ fn weighted_merge_residuals() -> anyhow::Result<(f64, f64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::backend::NdArray;
-    use burn::nn::LinearConfig;
+    use burn_ndarray::NdArray;
+    use burn_nn::LinearConfig;
 
     type B = NdArray<f32>;
 

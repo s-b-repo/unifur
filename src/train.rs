@@ -32,16 +32,15 @@ use crate::{
     lm::{LanguageModel, Unlikelihood},
 };
 use burn::{
-    backend::{
-        autodiff::checkpoint::strategy::{
-            BalancedCheckpointing, CheckpointStrategy, NoCheckpointing,
-        },
-        Autodiff, NdArray,
-    },
     module::{AutodiffModule, Module},
-    optim::{AdamWConfig, GradientsParams, Optimizer},
     tensor::{backend::AutodiffBackend, Distribution, Tensor},
 };
+use burn_autodiff::checkpoint::strategy::{
+    BalancedCheckpointing, CheckpointStrategy, NoCheckpointing,
+};
+use burn_autodiff::Autodiff;
+use burn_ndarray::NdArray;
+use burn_optim::{AdamWConfig, GradientsParams, Optimizer};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha12Rng;
 
@@ -69,15 +68,15 @@ pub fn step_seed(seed: u64, step: usize) -> u64 {
 }
 
 type TrainBackend<C> = Autodiff<NdArray<f32>, C>;
-type ModelOptim<C> = burn::optim::adaptor::OptimizerAdaptor<
-    burn::optim::AdamW,
+type ModelOptim<C> = burn_optim::adaptor::OptimizerAdaptor<
+    burn_optim::AdamW,
     DblockClassifier<TrainBackend<C>>,
     TrainBackend<C>,
 >;
 type Teachers<C> = Vec<(DblockClassifier<TrainBackend<C>>, f64)>;
 type TeacherRefs<'a, C> = Vec<(&'a DblockClassifier<TrainBackend<C>>, f64)>;
-type HeadOptim<C> = burn::optim::adaptor::OptimizerAdaptor<
-    burn::optim::AdamW,
+type HeadOptim<C> = burn_optim::adaptor::OptimizerAdaptor<
+    burn_optim::AdamW,
     LogVarianceHead<TrainBackend<C>>,
     TrainBackend<C>,
 >;
@@ -2671,70 +2670,68 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
         start_step = state.step;
         report.resumed_from_step = start_step;
     }
-    let save_state = |step: usize,
-                      model: &LanguageModel<B>,
-                      optim: &burn::optim::adaptor::OptimizerAdaptor<
-        burn::optim::AdamW,
-        LanguageModel<B>,
-        B,
-    >,
-                      ema: Option<&Ema<LanguageModel<B>>>,
-                      rng: &ChaCha12Rng,
-                      report: &LmTrainReport,
-                      loss_sum: f64,
-                      elapsed: f64|
-     -> anyhow::Result<Option<PathBuf>> {
-        let Some(dir) = &config.out_dir else {
-            return Ok(None);
-        };
-        checkpoint::save_training_checkpoint(model, dir, "lm", |model_file, state_dir| {
-            let optimizer = Some(checkpoint::save_record::<B, _>(
-                optim.to_record(),
-                state_dir,
-                "optimizer",
-            )?);
-            let ema_file = ema
-                .map(|e| {
-                    checkpoint::save_record::<B, _>(
-                        e.shadow().clone().into_record(),
-                        state_dir,
-                        "ema",
-                    )
-                })
-                .transpose()?;
-            let extras = LmExtras {
-                steps_taken: report.steps_taken,
-                steps_skipped: report.steps_skipped,
-                steps_accumulated: report.steps_accumulated,
-                steps_clipped: report.steps_clipped,
-                first_loss: report.first_loss,
-                first_penalized_prob: report.first_penalized_prob,
-                penalized_tokens: report.penalized_tokens,
-                tokens_seen: report.tokens_seen,
-                loss_sum,
-                elapsed_secs: elapsed,
-                ema_updates: ema.map(Ema::updates),
+    let save_state =
+        |step: usize,
+         model: &LanguageModel<B>,
+         optim: &burn_optim::adaptor::OptimizerAdaptor<burn_optim::AdamW, LanguageModel<B>, B>,
+         ema: Option<&Ema<LanguageModel<B>>>,
+         rng: &ChaCha12Rng,
+         report: &LmTrainReport,
+         loss_sum: f64,
+         elapsed: f64|
+         -> anyhow::Result<Option<PathBuf>> {
+            let Some(dir) = &config.out_dir else {
+                return Ok(None);
             };
-            Ok(TrainState {
-                format_version: checkpoint::STATE_FORMAT_VERSION,
-                kind: "lm".into(),
-                step,
-                seed: config.seed,
-                host_rng: serde_json::to_value(rng).context("serialize host RNG")?,
-                config: config_json.clone(),
-                build: checkpoint::BuildInfo::current(),
-                datasets: dataset_identity.clone(),
-                model: model_file,
-                optimizer,
-                ema: ema_file,
-                head: None,
-                head_optimizer: None,
-                extras: serde_json::to_value(&extras).context("serialize lm training extras")?,
-                saved_unix_secs: checkpoint::unix_now(),
+            checkpoint::save_training_checkpoint(model, dir, "lm", |model_file, state_dir| {
+                let optimizer = Some(checkpoint::save_record::<B, _>(
+                    optim.to_record(),
+                    state_dir,
+                    "optimizer",
+                )?);
+                let ema_file = ema
+                    .map(|e| {
+                        checkpoint::save_record::<B, _>(
+                            e.shadow().clone().into_record(),
+                            state_dir,
+                            "ema",
+                        )
+                    })
+                    .transpose()?;
+                let extras = LmExtras {
+                    steps_taken: report.steps_taken,
+                    steps_skipped: report.steps_skipped,
+                    steps_accumulated: report.steps_accumulated,
+                    steps_clipped: report.steps_clipped,
+                    first_loss: report.first_loss,
+                    first_penalized_prob: report.first_penalized_prob,
+                    penalized_tokens: report.penalized_tokens,
+                    tokens_seen: report.tokens_seen,
+                    loss_sum,
+                    elapsed_secs: elapsed,
+                    ema_updates: ema.map(Ema::updates),
+                };
+                Ok(TrainState {
+                    format_version: checkpoint::STATE_FORMAT_VERSION,
+                    kind: "lm".into(),
+                    step,
+                    seed: config.seed,
+                    host_rng: serde_json::to_value(rng).context("serialize host RNG")?,
+                    config: config_json.clone(),
+                    build: checkpoint::BuildInfo::current(),
+                    datasets: dataset_identity.clone(),
+                    model: model_file,
+                    optimizer,
+                    ema: ema_file,
+                    head: None,
+                    head_optimizer: None,
+                    extras: serde_json::to_value(&extras)
+                        .context("serialize lm training extras")?,
+                    saved_unix_secs: checkpoint::unix_now(),
+                })
             })
-        })
-        .map(Some)
-    };
+            .map(Some)
+        };
 
     // Per-cycle bookkeeping. With `accumulate > 1` an optimizer step is made
     // of several micro-batches, and the step's loss is their mean -- not the
@@ -3384,7 +3381,7 @@ mod tests {
         selected: &crate::mosme::TrainableSet,
     ) -> anyhow::Result<()> {
         type B = DefaultTrainBackend;
-        type O = burn::optim::adaptor::OptimizerAdaptor<burn::optim::AdamW, LanguageModel<B>, B>;
+        type O = burn_optim::adaptor::OptimizerAdaptor<burn_optim::AdamW, LanguageModel<B>, B>;
         let state = TrainState::for_model(path)?.context("expected a value")?;
         let dir = TrainState::dir_for(path);
         state.verify_files(&dir)?;

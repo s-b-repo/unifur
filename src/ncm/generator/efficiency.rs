@@ -5,10 +5,10 @@ use std::ops::AddAssign;
 
 use anyhow::{ensure, Result};
 use burn::module::{Module, Param};
-use burn::nn::{Initializer, Linear, LinearConfig};
 use burn::tensor::activation::{silu, softmax};
 use burn::tensor::backend::Backend;
 use burn::tensor::{Distribution, IndexingUpdateOp, Int, Tensor};
+use burn_nn::{Initializer, Linear, LinearConfig};
 use serde::{Deserialize, Serialize};
 
 use super::{

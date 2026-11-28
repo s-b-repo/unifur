@@ -2,8 +2,9 @@
 
 use super::*;
 
-use burn::backend::{Autodiff, NdArray};
-use burn::optim::{AdamWConfig, Optimizer};
+use burn_autodiff::Autodiff;
+use burn_ndarray::NdArray;
+use burn_optim::{AdamWConfig, Optimizer};
 
 type Cpu = NdArray<f32>;
 type Train = Autodiff<Cpu>;

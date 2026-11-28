@@ -3,11 +3,12 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
-use burn::backend::{Autodiff, NdArray};
 use burn::module::{AutodiffModule, Module};
-use burn::optim::{AdamWConfig, GradientsParams, Optimizer};
 use burn::tensor::activation::{log_softmax, softmax};
 use burn::tensor::{backend::Backend, Int, Tensor};
+use burn_autodiff::Autodiff;
+use burn_ndarray::NdArray;
+use burn_optim::{AdamWConfig, GradientsParams, Optimizer};
 use clap::Parser;
 use diffusionblocks::ncm::generator::{
     decode_tokens, load_generator, sample_rows, CodeSampling, GeneratorOptim, GeneratorOptimRecord,
@@ -24,7 +25,7 @@ use serde::Serialize;
 
 type Cpu = NdArray<f32>;
 type B = Autodiff<Cpu>;
-type Device = burn::backend::ndarray::NdArrayDevice;
+type Device = burn_ndarray::NdArrayDevice;
 
 #[derive(Parser)]
 struct Args {

@@ -12,16 +12,16 @@ use crate::bpe::BpeTokenizer;
 use crate::checkpoint::file_sha256_hex;
 use crate::corpus::TokenCorpus;
 use anyhow::{ensure, Context as _, Result};
-use burn::backend::ndarray::NdArrayDevice;
-use burn::backend::NdArray;
 use burn::tensor::{backend::Backend, Int, Tensor};
+use burn_ndarray::NdArray;
+use burn_ndarray::NdArrayDevice;
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 type Cpu = NdArray<f32>;
-type Train = burn::backend::Autodiff<Cpu>;
+type Train = burn_autodiff::Autodiff<Cpu>;
 
 pub(super) fn lock_run(directory: &Path) -> Result<std::fs::File> {
     std::fs::create_dir_all(directory)?;

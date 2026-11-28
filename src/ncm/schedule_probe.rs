@@ -423,8 +423,8 @@ fn read_tokens(path: &std::path::Path) -> Result<Vec<u16>> {
 
 /// Run `ncm tokenizer schedules` on the CPU backend.
 pub fn run_schedules(args: &SchedulesArgs) -> Result<SchedulesReport> {
-    type Cpu = burn::backend::NdArray<f32>;
-    let device = burn::backend::ndarray::NdArrayDevice::Cpu;
+    type Cpu = burn_ndarray::NdArray<f32>;
+    let device = burn_ndarray::NdArrayDevice::Cpu;
     let config = NcmTokenizerConfig::resolve(&args.reader_config)?;
     let l = config.seq_len();
     let mut tiles: Vec<i64> = Vec::new();
@@ -537,8 +537,8 @@ fn cert(name: &'static str, theorem: &'static str, residual: f64, tolerance: f64
 
 /// The schedule surrogate's certificates (group `ncm`).
 pub(crate) fn certificates() -> Result<Vec<Certificate>> {
-    type Cpu = burn::backend::NdArray<f32>;
-    let device = burn::backend::ndarray::NdArrayDevice::Cpu;
+    type Cpu = burn_ndarray::NdArray<f32>;
+    let device = burn_ndarray::NdArrayDevice::Cpu;
     let mut rng = ChaCha8Rng::seed_from_u64(116);
     let (rows, d) = (96usize, 6usize);
     let x = random_matrix(&mut rng, rows, d);
@@ -663,7 +663,7 @@ mod tests {
 
     #[test]
     fn test_score_is_the_mean_kappa_at_alpha_one() -> anyhow::Result<()> {
-        type Cpu = burn::backend::NdArray<f32>;
+        type Cpu = burn_ndarray::NdArray<f32>;
         let device = Default::default();
         let mut rng = ChaCha8Rng::seed_from_u64(3);
         let states =

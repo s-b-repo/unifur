@@ -41,12 +41,13 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use burn::{
-    backend::{Autodiff, NdArray},
     module::{AutodiffModule, Module, ModuleVisitor, Param, ParamId},
-    optim::{adaptor::OptimizerAdaptor, Optimizer, SimpleOptimizer},
     record::Record,
     tensor::{backend::Backend, Int, Tensor},
 };
+use burn_autodiff::Autodiff;
+use burn_ndarray::NdArray;
+use burn_optim::{adaptor::OptimizerAdaptor, Optimizer, SimpleOptimizer};
 use clap::Parser;
 use diffusionblocks::{
     checkpoint::{self, BuildProvenance, TrainState},

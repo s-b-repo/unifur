@@ -1962,7 +1962,7 @@ pub fn write_fixture_store(
     context: usize,
     seed: u64,
 ) -> Result<Manifest> {
-    type Cpu = burn::backend::NdArray<f32>;
+    type Cpu = burn_ndarray::NdArray<f32>;
     let config = fixture_config(modules, context)?;
     let device: <Cpu as burn::tensor::backend::BackendTypes>::Device = Default::default();
     <Cpu as Backend>::seed(&device, seed);
@@ -2193,7 +2193,7 @@ fn max_abs_diff<B: Backend<FloatElem = f32>>(a: Tensor<B, 3>, b: Tensor<B, 3>) -
 ///    its confidence reaches the threshold and the store holds it, and
 ///    base-only otherwise; the classification is the same on a second call.
 pub fn certificate_checks() -> Result<Vec<crate::verify::Certificate>> {
-    type Cpu = burn::backend::NdArray<f32>;
+    type Cpu = burn_ndarray::NdArray<f32>;
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let device: <Cpu as burn::tensor::backend::BackendTypes>::Device = Default::default();
     let dir = std::env::temp_dir().join(format!(
@@ -2215,9 +2215,9 @@ fn certificates_on(
     modules: &[ModuleId],
     rust: &ModuleId,
     web: &ModuleId,
-    device: &<burn::backend::NdArray<f32> as burn::tensor::backend::BackendTypes>::Device,
+    device: &<burn_ndarray::NdArray<f32> as burn::tensor::backend::BackendTypes>::Device,
 ) -> Result<Vec<crate::verify::Certificate>> {
-    type Cpu = burn::backend::NdArray<f32>;
+    type Cpu = burn_ndarray::NdArray<f32>;
     let serving = ModuleServing::open(dir)?;
     let tokens = || {
         Tensor::<Cpu, 1, burn::tensor::Int>::from_ints(

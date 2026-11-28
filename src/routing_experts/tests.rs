@@ -2,7 +2,7 @@
 
 use super::*;
 
-type Cpu = burn::backend::NdArray<f32>;
+type Cpu = burn_ndarray::NdArray<f32>;
 
 fn scratch(name: &str) -> Result<PathBuf> {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

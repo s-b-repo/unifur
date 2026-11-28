@@ -10,8 +10,9 @@
 //! below while they train: no other test can draw between a seed and the
 //! draws it governs.
 use anyhow::Context as _;
-use burn::backend::{Autodiff, NdArray};
 use burn::tensor::backend::Backend;
+use burn_autodiff::Autodiff;
+use burn_ndarray::NdArray;
 use diffusionblocks::corpus::TokenCorpus;
 use diffusionblocks::ncm::generator::{
     train_generator, CodecShape, CorruptionSchedule, NcmGenerator, NcmGeneratorConfig,

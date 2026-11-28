@@ -3,10 +3,8 @@
 use std::{io::Read, path::PathBuf};
 
 use anyhow::{ensure, Context, Result};
-use burn::{
-    backend::NdArray,
-    tensor::{Int, Tensor},
-};
+use burn::tensor::{Int, Tensor};
+use burn_ndarray::NdArray;
 use clap::Parser;
 use diffusionblocks::{
     checkpoint::{self, TrainState},

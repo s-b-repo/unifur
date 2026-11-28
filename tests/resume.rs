@@ -8,8 +8,9 @@
 //! own process, and the lock below keeps these two tests from overlapping each
 //! other, so this file is the one place the guarantee can be asserted.
 use anyhow::Context as _;
-use burn::backend::{Autodiff, NdArray};
 use burn::tensor::backend::BackendTypes;
+use burn_autodiff::Autodiff;
+use burn_ndarray::NdArray;
 
 type B = Autodiff<NdArray<f32>>;
 type Device = <B as BackendTypes>::Device;

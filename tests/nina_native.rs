@@ -392,7 +392,7 @@ fn max_weight_delta(left: &[f32], right: &[f32]) -> f32 {
 }
 
 fn model_weights(report: &Value) -> Result<Vec<f32>> {
-    type B = burn::backend::NdArray<f32>;
+    type B = burn_ndarray::NdArray<f32>;
     struct Weights(Vec<f32>);
     impl ModuleVisitor<B> for Weights {
         fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {

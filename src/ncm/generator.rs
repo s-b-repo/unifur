@@ -133,14 +133,14 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use burn::module::{AutodiffModule, Module, Param};
-use burn::nn::{
-    Dropout, DropoutConfig, Embedding, EmbeddingConfig, Initializer, LayerNorm, LayerNormConfig,
-    Linear, LinearConfig,
-};
-use burn::optim::{AdamW, AdamWConfig, GradientsParams, Optimizer};
 use burn::tensor::activation::{log_softmax, silu, softmax};
 use burn::tensor::backend::{AutodiffBackend, Backend};
 use burn::tensor::{Bool, Distribution, Int, Tensor, TensorData};
+use burn_nn::{
+    Dropout, DropoutConfig, Embedding, EmbeddingConfig, Initializer, LayerNorm, LayerNormConfig,
+    Linear, LinearConfig,
+};
+use burn_optim::{AdamW, AdamWConfig, GradientsParams, Optimizer};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha12Rng;
 use serde::{Deserialize, Serialize};
@@ -2712,7 +2712,7 @@ fn decoded_level_logits<B: Backend<FloatElem = f32>, C: SoftConceptCodec<B>>(
 }
 
 fn cert_target_padding_loss() -> Result<f64> {
-    type B = burn::backend::Autodiff<burn::backend::NdArray<f32>>;
+    type B = burn_autodiff::Autodiff<burn_ndarray::NdArray<f32>>;
     let device = Default::default();
     let windows = super::tokenizer::level_windows(5, 3)?;
     let targets = [3, 2, 1, 2, 2, 1, 2, 2, 2, 2];
@@ -4048,7 +4048,7 @@ impl NcmTrainConfig {
 }
 
 /// The generator's optimizer: AdamW with `β = (0.9, 0.95)`.
-pub type GeneratorOptim<B> = burn::optim::adaptor::OptimizerAdaptor<AdamW, NcmGenerator<B>, B>;
+pub type GeneratorOptim<B> = burn_optim::adaptor::OptimizerAdaptor<AdamW, NcmGenerator<B>, B>;
 /// Its record.
 pub type GeneratorOptimRecord<B> = <GeneratorOptim<B> as Optimizer<NcmGenerator<B>, B>>::Record;
 
@@ -7095,7 +7095,7 @@ fn ncm_cert(
     }
 }
 
-type CertBackend = burn::backend::NdArray<f32>;
+type CertBackend = burn_ndarray::NdArray<f32>;
 
 fn max_abs_diff<B: Backend, const D: usize>(a: &Tensor<B, D>, b: &Tensor<B, D>) -> Result<f64> {
     let x = host_f32(a.clone())?;
@@ -7162,13 +7162,13 @@ fn cert_config() -> NcmGeneratorConfig {
 }
 
 /// A prompt `[2, 4]` whose second row is half padding.
-fn cert_prompt(device: &burn::backend::ndarray::NdArrayDevice) -> Tensor<CertBackend, 2, Int> {
+fn cert_prompt(device: &burn_ndarray::NdArrayDevice) -> Tensor<CertBackend, 2, Int> {
     let pad = default_pad_id() as i64;
     int_tensor::<CertBackend>(&[72, 101, 108, 112, pad, pad, 111, 33], 2, 4, device)
 }
 
 fn cert_greedy_rollout() -> Result<f64> {
-    type B = burn::backend::Autodiff<CertBackend>;
+    type B = burn_autodiff::Autodiff<CertBackend>;
     let device = Default::default();
     let config = cert_config();
     let codec = ReferenceCodec::<B>::new(
@@ -7207,7 +7207,7 @@ fn cert_greedy_rollout() -> Result<f64> {
 }
 
 fn cert_decoded_token_gradient() -> Result<f64> {
-    type B = burn::backend::Autodiff<CertBackend>;
+    type B = burn_autodiff::Autodiff<CertBackend>;
     let device = Default::default();
     let codec = ReferenceCodec::<B> {
         schedule: LevelSchedule::new(vec![1, 2])?,
@@ -7608,7 +7608,7 @@ fn cert_weighted_loss() -> Result<f64> {
 fn random_metric(
     dim: usize,
     rng: &mut ChaCha12Rng,
-    device: &burn::backend::ndarray::NdArrayDevice,
+    device: &burn_ndarray::NdArrayDevice,
 ) -> Tensor<CertBackend, 2> {
     let mut l = vec![0.0f32; dim * dim];
     for i in 0..dim {
@@ -8298,7 +8298,7 @@ fn cert_crystals_hold() -> Result<f64> {
     Ok(residual)
 }
 
-type CertAutodiff = burn::backend::Autodiff<CertBackend>;
+type CertAutodiff = burn_autodiff::Autodiff<CertBackend>;
 
 /// The largest absolute difference between two gradient sets over every
 /// parameter of `module`, and how many parameters have a gradient in one set
@@ -8677,7 +8677,7 @@ fn cert_compact_queries() -> Result<f64> {
 
 /// The generator's certificates (group `ncm`).
 fn chunked_metric_residual(with_adapter: bool) -> Result<f64> {
-    type B = burn::backend::Autodiff<CertBackend>;
+    type B = burn_autodiff::Autodiff<CertBackend>;
     let device = Default::default();
     let state = Tensor::<B, 3>::from_floats(
         [[[1., -0.2], [0.5, 1.]], [[-0.3, 0.4], [0.1, 1.2]]],
@@ -9042,8 +9042,8 @@ fn cert_invariant_reuse() -> Result<f64> {
 mod tests {
     use super::*;
 
-    type B = burn::backend::NdArray<f32>;
-    type AB = burn::backend::Autodiff<B>;
+    type B = burn_ndarray::NdArray<f32>;
+    type AB = burn_autodiff::Autodiff<B>;
 
     #[test]
     fn test_resize_windows_partition_and_pool() -> anyhow::Result<()> {
