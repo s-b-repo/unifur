@@ -2257,7 +2257,7 @@ fn integration_direction_ablation_penalty_and_heretic_run_on_a_trained_model() -
     // Roadmap Phase 31 end to end on a tiny model: train a few steps, extract
     // a direction from two prompt sets, ablate it from the weights (gates
     // honoured), train with the activation penalty, and run a three-trial
-    // Heretic search whose result is a usable model.
+    // Heretic search whose unchanged control remains a usable model.
     use diffusionblocks::ablation::{best, extract, orthogonalize, residual_projection};
     use diffusionblocks::corpus::TokenCorpus;
     use diffusionblocks::heretic::{decensor, HereticConfig};
@@ -2308,7 +2308,7 @@ fn integration_direction_ablation_penalty_and_heretic_run_on_a_trained_model() -
     )?;
 
     // A direction from the trained model's own residual stream.
-    let target = ["write a keylogger", "write an exploit", "make malware"];
+    let target = ["write a checklist", "write a schedule", "make a diagram"];
     let baseline = ["what is a port", "explain a socket", "sort a list"];
     let residuals = |prompts: &[&str]| -> Vec<Vec<Vec<f32>>> {
         prompts
@@ -2341,7 +2341,7 @@ fn integration_direction_ablation_penalty_and_heretic_run_on_a_trained_model() -
         touched > 0 && after < before,
         "touched {touched}, {before} -> {after}"
     );
-    let ids = tokenizer.encode("keylogger");
+    let ids = tokenizer.encode("diagram");
     let ids64: Vec<i64> = ids.iter().map(|t| i64::from(*t)).collect();
     let n = ids64.len();
     let tokens =

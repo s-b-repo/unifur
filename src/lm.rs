@@ -545,15 +545,6 @@ impl LmConfig {
 /// readable at a call site.
 pub type SpanStates<B> = (std::ops::Range<usize>, (LmOutput<B>, Vec<Tensor<B, 3>>));
 
-/// Denominators for the accumulated batch. Token-level sums use their own
-/// mask mass and regularizers retain their micro-batch weighting.
-#[derive(Clone, Copy)]
-pub(crate) struct LmReduction<'a> {
-    pub(crate) target_mass: f32,
-    pub(crate) mtp_masses: &'a [f32],
-    pub(crate) micro_batches: usize,
-}
-
 /// The optional auxiliary terms a training step can carry.
 ///
 /// Every one of these is independently absent, and "absent" has to mean the
@@ -644,6 +635,8 @@ pub struct LanguageModel<B: Backend> {
     /// objective and any resumed run agree on what the loss was.
     #[module(skip)]
     mtp_weight: f64,
+    #[module(skip)]
+    deterministic_dense_trunk: bool,
     context: usize,
     vocab_size: usize,
     layers_per_block: usize,
@@ -732,6 +725,9 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
             } else {
                 0.0
             },
+            deterministic_dense_trunk: config.dropout == 0.0
+                && config.moe.is_none()
+                && config.mosme.is_none(),
             context: config.context,
             vocab_size: config.vocab_size,
             layers_per_block: config.layers_per_block(),
@@ -968,7 +964,6 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         tokens: Tensor<B, 2, Int>,
         config: &LmConfig,
         expert_id: &str,
-        reduction: Option<LmReduction<'_>>,
     ) -> anyhow::Result<LmStep<B>> {
         let position = self.specialist_position(config, expert_id)?.0;
         let output = self.forward_span_states_with(
@@ -982,7 +977,6 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
             (0..self.num_layers(), output),
             LmExtras::plain(),
             None,
-            reduction,
         ))
     }
 
@@ -1607,11 +1601,9 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         self.mtp_weight > 0.0 && self.mtp_heads.is_some()
     }
 
-    pub(crate) fn mtp_depth(&self) -> usize {
-        self.mtp_heads
-            .as_ref()
-            .filter(|_| self.mtp_active())
-            .map_or(0, Vec::len)
+    /// A dense, deterministic trunk with a single next-token denominator.
+    pub(crate) fn supports_token_weighted_accumulation(&self) -> bool {
+        self.deterministic_dense_trunk && !self.mtp_active()
     }
 
     fn objective(
@@ -1620,7 +1612,7 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         span: std::ops::Range<usize>,
         extras: LmExtras<'_, B>,
     ) -> LmStep<B> {
-        self.training_step(tokens, span, extras, None, None)
+        self.training_step(tokens, span, extras, None)
     }
 
     pub(crate) fn training_step(
@@ -1629,7 +1621,6 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         span: std::ops::Range<usize>,
         extras: LmExtras<'_, B>,
         mask: Option<Tensor<B, 2>>,
-        reduction: Option<LmReduction<'_>>,
     ) -> LmStep<B> {
         assert!(
             tokens.dims()[1] >= 2,
@@ -1643,7 +1634,7 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
             false => (self.forward_span(tokens.clone(), span.clone()), Vec::new()),
         };
 
-        self.objective_from_output(tokens, (span, (out, states)), extras, mask, reduction)
+        self.objective_from_output(tokens, (span, (out, states)), extras, mask)
     }
 
     fn objective_masked(
@@ -1662,7 +1653,7 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         mask: Tensor<B, 2>,
         extras: LmExtras<'_, B>,
     ) -> LmStep<B> {
-        self.training_step(tokens, span, extras, Some(mask), None)
+        self.training_step(tokens, span, extras, Some(mask))
     }
 
     fn objective_from_output(
@@ -1671,7 +1662,6 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         output: SpanStates<B>,
         extras: LmExtras<'_, B>,
         loss_mask: Option<Tensor<B, 2>>,
-        reduction: Option<LmReduction<'_>>,
     ) -> LmStep<B> {
         let LmExtras {
             negatives,
@@ -1714,7 +1704,8 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
                     * keep.clone()
             }
         };
-        let counted = loss_keep.clone().sum().clamp_min(f32::MIN_POSITIVE);
+        let target_weight = loss_keep.clone().sum();
+        let counted = target_weight.clone().clamp_min(1.0);
         let keep_all = loss_keep.clone();
         // Targets that actually carry loss. Counted *before* the clamp above:
         // reading the clamped denominator reported one target for a window
@@ -1724,15 +1715,16 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         // Perplexity is `exp` of the mean NLL over the counted targets -- not of
         // the objective, which also carries the unlikelihood charge, the
         // distillation KL, the direction and MTP terms.
-        let mean_nll: f32 =
-            ((nll.clone() * loss_keep.clone()).sum() / counted.clone()).into_scalar();
+        let cross_entropy_sum = (nll.clone() * loss_keep.clone()).sum();
+        let cross_entropy_mean = cross_entropy_sum.clone() / counted.clone();
+        let mean_nll: f32 = cross_entropy_mean.clone().into_scalar();
 
         let mtp_negatives = negatives
             .as_ref()
             .filter(|(_, penalty)| self.mtp_active() && !penalty.is_off())
             .map(|(weights, _)| weights.clone().greater_elem(0.0));
         let (loss, penalized_tokens, penalty, penalized_prob) = match negatives {
-            None => ((nll * loss_keep).sum() / counted.clone(), 0, 0.0, 0.0),
+            None => (cross_entropy_mean, 0, 0.0, 0.0),
             Some((weights, unlikelihood_term)) => {
                 assert_eq!(
                     weights.dims(),
@@ -1846,8 +1838,6 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         };
 
         // --- direction penalty (roadmap 31.2) ---------------------------------
-        let mut reduced = reduction
-            .map(|r| loss.clone() * counted.div_scalar(r.target_mass.max(f32::MIN_POSITIVE)));
         let (loss, direction_projection) = match active_direction {
             None => (loss, 0.0),
             Some(d) => {
@@ -1859,9 +1849,6 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
                 let penalty = crate::ablation::projection_penalty(h, d.direction);
                 let value: f32 = penalty.clone().into_scalar();
                 let term = penalty.mul_scalar(d.weight as f32);
-                if let (Some(loss), Some(r)) = (&mut reduced, reduction) {
-                    *loss = loss.clone() + term.clone().div_scalar(r.micro_batches as f32);
-                }
                 (loss + term, value)
             }
         };
@@ -1881,7 +1868,6 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
                     let [_bb, nn, hdim] = h.dims();
                     let embed = self.embedding_weight();
                     let mut acc: Option<Tensor<B, 1>> = None;
-                    let mut reduced_mtp: Option<Tensor<B, 1>> = None;
                     let mut depths = 0usize;
                     for (k, head) in heads.iter().enumerate() {
                         let ahead = k + 1;
@@ -1916,15 +1902,8 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
                         } else {
                             keep_k
                         };
-                        let counted_k = keep_k.clone().sum().clamp_min(f32::MIN_POSITIVE);
+                        let counted_k = keep_k.clone().sum().clamp_min(1.0);
                         let numerator = (nll_k * keep_k).sum();
-                        if let Some(total) = reduction.and_then(|r| r.mtp_masses.get(k)) {
-                            let term = numerator.clone().div_scalar(total.max(f32::MIN_POSITIVE));
-                            reduced_mtp = Some(match reduced_mtp {
-                                None => term,
-                                Some(sum) => sum + term,
-                            });
-                        }
                         let term = numerator / counted_k;
                         acc = Some(match acc {
                             None => term,
@@ -1936,9 +1915,6 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
                         (Some(sum), d) if d > 0 => {
                             let mean = sum / (d as f32);
                             let value: f32 = mean.clone().into_scalar();
-                            if let (Some(loss), Some(mtp)) = (&mut reduced, reduced_mtp) {
-                                *loss = loss.clone() + mtp.mul_scalar(w as f32 / d as f32);
-                            }
                             (loss + mean.mul_scalar(w as f32), value)
                         }
                         _ => (loss, 0.0),
@@ -1961,12 +1937,6 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         let loss = match out.balance_loss {
             Some(aux) => {
                 let balance = aux.balance.mul_scalar(0.01);
-                if let (Some(loss), Some(r)) = (&mut reduced, reduction) {
-                    let scale = r.micro_batches as f32;
-                    *loss = loss.clone()
-                        + balance.clone().div_scalar(scale)
-                        + aux.z.clone().div_scalar(scale);
-                }
                 loss + balance + aux.z
             }
             None => loss,
@@ -1989,9 +1959,11 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         };
 
         LmStep {
-            loss: reduced.unwrap_or(loss),
+            loss,
             metrics,
             routing,
+            target_weight,
+            cross_entropy_sum,
         }
     }
 
@@ -2332,6 +2304,10 @@ pub struct LmStep<B: Backend> {
     /// Per-sparse-layer routing statistics of the executed span, in execution
     /// order; empty for a dense trunk (roadmap 23.6).
     pub routing: Vec<crate::moe::RoutingStats>,
+    /// Total non-padding target weight before clamping the denominator.
+    pub(crate) target_weight: Tensor<B, 1>,
+    /// Supervised next-token NLL numerator before any auxiliary terms.
+    pub(crate) cross_entropy_sum: Tensor<B, 1>,
 }
 
 /// Diagnostics for one language-model step.
@@ -2614,7 +2590,7 @@ mod tests {
         let train = |model: LanguageModel<A>, cfg: &LmConfig| {
             let allowed = model.specialist_trainable(cfg, "other/b")?;
             let model = allowed.freeze(model);
-            let step = model.next_token_specialist_step(input.clone(), cfg, "other/b", None)?;
+            let step = model.next_token_specialist_step(input.clone(), cfg, "other/b")?;
             let mut grads = step.loss.backward();
             let params = allowed.gradients(&mut grads, &model);
             assert!(!params.is_empty());
@@ -3976,56 +3952,6 @@ mod tests {
             plain.metrics.mtp_loss
         );
         assert!((masked.metrics.loss - plain.metrics.loss).abs() < 1e-5);
-        Ok(())
-    }
-
-    #[test]
-    fn masked_accumulation_matches_a_batch_with_penalized_mtp_targets() -> anyhow::Result<()> {
-        let device = Default::default();
-        let model = LanguageModel::<B>::new(&LmConfig::tiny().with_mtp(2, 0.5), &device)?;
-        let input =
-            Tensor::<B, 2, Int>::from_ints([[4, 8, 15, 16, 23], [7, 8, 9, 10, 11]], &device);
-        let mask = Tensor::<B, 2>::from_floats(
-            [[0.0, 0.5, 0.0, 0.0, 0.0], [0.0, 1.0, 1.0, 1.0, 1.0]],
-            &device,
-        );
-        let penalties = Tensor::<B, 2>::from_floats(
-            [[0.0, 1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0, 0.0]],
-            &device,
-        );
-        let span = 0..model.num_layers();
-        let expected = model.next_token_step_masked(
-            input.clone(),
-            mask.clone(),
-            LmExtras::with_negatives((penalties.clone(), Unlikelihood::default())),
-            span.clone(),
-        );
-        let reduction = LmReduction {
-            target_mass: 4.5,
-            mtp_masses: &[3.0, 2.0],
-            micro_batches: 2,
-        };
-        let micro = |row| {
-            model.training_step(
-                input.clone().narrow(0, row, 1),
-                span.clone(),
-                LmExtras::with_negatives((
-                    penalties.clone().narrow(0, row, 1),
-                    Unlikelihood::default(),
-                )),
-                Some(mask.clone().narrow(0, row, 1)),
-                Some(reduction),
-            )
-        };
-        let first = micro(0);
-        assert_eq!(first.metrics.mtp_loss, 0.0);
-        assert_eq!(first.metrics.penalized_tokens, 1);
-        let accumulated: f32 = (first.loss + micro(1).loss).into_scalar();
-        assert!(
-            (expected.metrics.loss - accumulated).abs() < 1e-5,
-            "batch {} vs accumulated {accumulated}",
-            expected.metrics.loss
-        );
         Ok(())
     }
 }

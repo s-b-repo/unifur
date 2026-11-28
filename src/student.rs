@@ -2482,6 +2482,11 @@ pub(crate) fn train_language_specialist_controlled<
             dir.display(),
             state.kind
         );
+        anyhow::ensure!(
+            state.optimizer.is_some(),
+            "student resume requires optimizer state in {}; start a fresh run to change the optimizer",
+            dir.display()
+        );
         state.verify_files(&dir)?;
         anyhow::ensure!(
             checkpoint::same_datasets(&state.datasets, std::slice::from_ref(&dataset_identity)),
@@ -4405,6 +4410,23 @@ mod tests {
         )?
         .context("training state beside the model")?;
         assert_eq!(state_b.step, 4);
+
+        let state_dir = TrainState::dir_for(&halfway);
+        let saved = TrainState::for_model(&halfway)?.context("intermediate training state")?;
+        let mut missing_optimizer = saved.clone();
+        missing_optimizer.optimizer = None;
+        missing_optimizer.write(&state_dir)?;
+        let failed = SpecialistTrainConfig {
+            out_dir: Some(dir.join("no-optimizer")),
+            ..resumed
+        };
+        let error = train_language_specialist(init.clone(), &data, &failed, &device)
+            .err()
+            .context("a resume without optimizer state must be refused")?
+            .to_string();
+        assert!(error.contains("requires optimizer state"), "{error}");
+        assert!(!dir.join("no-optimizer").exists());
+        saved.write(&state_dir)?;
 
         // A different specialist may not continue the run.
         let wrong_language = SpecialistTrainConfig {

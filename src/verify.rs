@@ -692,8 +692,17 @@ fn stats_certificates() -> Vec<Certificate> {
         .iter()
         .map(|&(x, expected)| (norm_cdf(x) - expected).abs() / expected)
         .fold(0.0f64, worst);
+    let bootstrap_error = crate::nina_research::benchmark::bootstrap_lower(&[0.5; 8])
+        .map_or(f64::INFINITY, |lower| (lower - 0.5).abs());
 
     vec![
+        cert(
+            "stats",
+            "paired_family_bootstrap_preserves_a_constant_effect",
+            "The lower resampling bound equals the observed effect when every family has the same effect.",
+            bootstrap_error,
+            0.0,
+        ),
         cert(
             "stats",
             "erf_erfc_complementary",
@@ -2445,6 +2454,8 @@ fn lm_checks() -> anyhow::Result<Vec<Certificate>> {
         &device,
     );
     let decode_err = f64::from(u8::from(plain != cached));
+    let [pooled_loss_err, pooled_grad_err, pooled_update_err, trim_loss_err, _] =
+        crate::train::lm_masked_accumulation_residuals()?;
 
     Ok(vec![
         cert(
@@ -2490,6 +2501,44 @@ fn lm_checks() -> anyhow::Result<Vec<Certificate>> {
             "cached_decoding_emits_the_same_tokens",
             "Cached and uncached generation produce identical sequences from the same seed.",
             decode_err,
+            0.0,
+        ),
+        cert(
+            "lm",
+            "masked_accumulation_matches_pooled_loss",
+            "Pooling six and ten supervised targets, with a skipped microbatch, reproduces one combined batch loss.",
+            pooled_loss_err,
+            2e-6,
+        ),
+        cert(
+            "lm",
+            "masked_accumulation_matches_pooled_gradient",
+            "Accumulation matches one backward pass through the pooled masked objective on the same tensor shapes.",
+            pooled_grad_err,
+            2e-6,
+        ),
+        cert(
+            "lm",
+            "masked_accumulation_matches_pooled_adamw_update",
+            "AdamW applies the pooled masked update within CPU tolerance when both paths use the same tensor shapes.",
+            pooled_update_err,
+            1e-5,
+        ),
+        cert(
+            "lm",
+            "masked_right_padding_preserves_loss",
+            "Removing trailing positions beyond the last target preserves the masked loss.",
+            trim_loss_err,
+            crate::train::LM_PADDING_LOSS_TOLERANCE,
+        ),
+        cert(
+            "lm",
+            "right_padding_requires_gradient_qualification",
+            "The variable-width training gate rejects above-limit gradient residuals even at identical masked loss.",
+            f64::from(u8::from(
+                !crate::train::lm_padding_qualified(0.0, 0.0)
+                    || crate::train::lm_padding_qualified(0.0, 3e-5),
+            )),
             0.0,
         ),
     ])

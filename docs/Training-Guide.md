@@ -176,7 +176,7 @@ export. `ncm prompts --catalog prompts.csv render --template TITLE --var
 NAME=VALUE` renders `${name}` and `${name:default}` variables. The same catalog,
 template and variable arguments work on `ncm generate`.
 
-### Native research controls
+### Native research controls: science readout harness
 
 `examples/nina_science_eval.rs` wraps the science letter readout
 (`examples/nina_arc_choice.rs`) with position, conditioning, calibration and
@@ -448,12 +448,52 @@ validation batch. Keep the runtime, matching codec and generator, and both
 `.state` sidecars together. Cosine is the default. WSD remains available for
 measured comparisons.
 
-The standard generation path reuses prompt embeddings, masks and fixed
-codebook statistics. On the local CPU parity set, 64 greedy and eight
+The standard generation path reuses prompt embeddings, masks, the frozen
+concept metric and fixed codebook statistics. On the local CPU parity set, 64 greedy and eight
 seeded sampling requests reproduced the previous reports. For public
 release, verify clean-restart reproducibility and evaluate long-answer
 reconstruction, held-out answer quality, geometry and external-context
 behavior.
+
+### Reproduce the compact grounding pilot
+
+The [grounding scripts](../experiments/nina_grounding/) build paired questions
+with two different supported answers, related distractors and evidence-free
+controls. The codec defaults to 16-byte targets with balanced frequencies,
+disjoint synthetic values and 160 ordered updates. Evaluation uses different
+source identities and paraphrased questions.
+
+```bash
+cargo build --locked --release --bin dblocks
+pilot=experiments/nina_grounding
+run=$(mktemp -d)
+python3 -B "$pilot/grounding.py" prepare --out "$run/corpus"
+python3 -B "$pilot/pilot.py" --data "$run/corpus" --out "$run/codec" \
+  --codec-only --threads 3 --val-windows 24
+tokenizer=$(jq -er '.tokenizer.path' "$run/codec/codec.json")
+python3 -B "$pilot/grounding.py" oracle --cases "$run/corpus/test.jsonl" \
+  --tokenizer "$tokenizer" --out "$run/codec-test.json"
+```
+
+The codec reproduced 60 of 72 targets through EOS, including 24 of 36
+supported answers. The generator trained with this codec scored 0 of 36
+on the supported holdout. `--no-balance-codec`, `--no-augment-codec` and
+`--no-ordered-codec` provide corpus and training controls. Use
+`grounding.py evaluate` to score a generator with the same cases.
+
+`grounding_stress.py` uses the pinned Subnext reader and answerability
+models to measure the trade-off between abstention and exact supported
+answers. Set `NINA_SUBNEXT_SCRIPTS` if Subnext is outside the sibling
+checkout layout. Pass the public SQuAD 2.0 development set with
+`--squad-dev`, the prepared corpus with `--corpus`, the Subnext model
+directory with `--model`, and a report path with `--out`.
+[Subnext semantic model setup](https://github.com/s-b-repo/subnext/blob/main/README.md#learned-retrieval-for-compact-evidence) · [SQuAD 2.0](https://rajpurkar.github.io/SQuAD-explorer/) · [Selective QA under domain shift](https://aclanthology.org/2020.acl-main.503/)
+
+GLM-5.2 uses index reuse to reduce repeated attention selection. The
+Nina runtime applies the related idea to tensors fixed within one request.
+Subnext's hybrid shortlist and reranking follow the same broad two-stage
+pattern as the context selection studied by DeepSeek and MiniMax.
+[GLM-5.2](https://huggingface.co/blog/zai-org/glm-52-blog) · [DeepSeek-V4](https://arxiv.org/abs/2606.19348) · [MiniMax Sparse Attention](https://arxiv.org/abs/2606.13392)
 
 ### Gate a trained candidate
 
@@ -474,6 +514,131 @@ packed splits, verifies the checkpoint digests, and compares one and two
 latent updates. It uses isolated Subnext stores for the context controls
 and writes the pass or fail report and fingerprints to `report.json`.
 [Evaluator source](../experiments/model_matrix/nina_release.py)
+
+### Native research controls: `dblocks nina research`
+
+Use `dblocks nina research check-grader` to check the seven pinned numeric
+fixtures. `compare` scores a single greedy output per case under a shared
+limit. The report keeps every planned case in its denominator and records
+strict correctness, semantic correctness, output status, paired gains and
+losses, and joint correctness on reworded and answer-changing pairs. The
+`runtime` command crosses two checkpoints with two runtimes using the same
+case plan. Use its per-case output comparison to detect changes that leave
+aggregate accuracy unchanged.
+
+`first-draws` joins the first prediction for every scheduled case, with
+coverage broken out by skill or length slice. Its report records pending
+draws, timeouts and incomplete outputs. Wait for its readiness flag before
+spending a retry budget. The archived capped pass decoded 58 of 96 prompts,
+including ten multiplication prompts and zero division prompts. `early-rank`
+requires both rungs to cover every candidate and seed on the same cohort.
+The historical science ranking reversed all three pairs from 60 to 120
+updates, so use the early screen for integrity and minimum-quality checks.
+
+```bash
+RAYON_NUM_THREADS=2 MATMUL_NUM_THREADS=2 dblocks nina research arithmetic \
+  --cases experiments/nina_research/arithmetic-cases.json \
+  --out-dir runs/arithmetic-96
+```
+
+The CPU pilot checks arithmetic independently and rejects any additive or
+multiplicative family shared by training and development. It fits two seeds
+with verified labels and two matched scrambled controls. The controls keep
+the same answer histogram, byte lengths and supervised positions. The run
+directory records the protocol before fitting, every attempt's elapsed time,
+the checkpoint digests, and the two CPU readouts for each fit. Use
+`--prepare-only` to inspect the protocol and byte masks before scheduling fits.
+
+Advancement requires both solver seeds to beat the train-only majority and
+their matched controls on canonical cases, improve on alternate phrasing,
+and answer both members of at least one answer-changing pair. In the original
+research the 384-step solver arms got 4/96 and 3/96, with zero jointly correct
+answer-changing pairs. Both fit all ten repeated training mappings. The
+result closed that recipe at development.
+
+`science-screen --development PATH --out-dir DIR` preserves unabridged
+science prompts, supplies the first- and longest-answer reference scores,
+and prepares four-choice rotations for `positions`. The historical 256-byte
+screen included 131 of 297 cases. The full plan retains the over-width slice
+for a longer-context evaluation. `long-record-validation --source PACK
+--out-dir DIR` verifies the existing byte pack, excludes normalized stems
+seen in raw training, and emits aligned and codec validation views together.
+The historical pack yielded 7,531 clean rows and a 384-row stratified screen.
+Treat both fast screens as development evidence. The retained research plan
+defines the separate family-disjoint confirmation gate.
+
+During a dense masked `lm train --accumulate N` run, `--accumulation-weighting
+auto` pools the loss and gradients over the accepted supervised targets.
+`tokens` requires a poolable objective, and `microbatches` selects the
+equal-window weighting. Resuming uses the reduction recorded in the sidecar.
+Keep the optimizer and state JSON with the weight file. LM and student
+snapshots retain distinct training boundaries when canonical weights repeat.
+The archived control measured the difference using windows with six and ten
+targets. Compare effective target exposure before interpreting a throughput or
+accuracy change. [Accumulation study](https://huggingface.co/blog/gradient_accumulation)
+
+#### Evaluation contracts and staged releases
+
+`nina research benchmark freeze` binds an ordered case file to a JSON spec
+containing `incumbent` and `challenger` model pins, a `readout` pin and a
+`policy`. A model pin identifies weights, config and an optional codec by
+SHA-256. The readout pin records the binary, prompt and decoder digests,
+route, backend, precision, fallback, seed, thread count, batch size and
+timeout. The command records its own executable digest as the scorer.
+
+For each arm, pass `benchmark append` a batch with its plan digest, arm,
+model and readout pins, zero-based start index, elapsed milliseconds and
+ordered predictions. An identical retry is idempotent. `benchmark decide`
+counts all ordered outcomes, protects the named slices, and weights
+questions by family. A quality policy takes
+`{"quality":{"minimum_gain":0.05}}` as its objective. An efficiency policy
+takes `{"efficiency":{"minimum_wall_saving":0.10,"maximum_accuracy_drop":0.01}}`.
+Specify minimum families, answer coverage and the per-arm wall budget in
+both policies.
+
+Use `benchmark freeze-confirmation` with the qualified development plan,
+both development journals and a fresh case file. Keep the confirmation case
+file and journals in the evaluator's storage. The decision reports aggregate
+counts and a one-sided 95% lower bound from paired family resampling. Use
+`bundle --root DIR stage` with a request containing the confirmation
+inputs, pinned runtime shadow matrix, staged readout and release assets.
+Staging verifies both checkpoints across the two runtimes, copies checked
+bytes and writes the manifest last. `activate` compares the expected
+generation before changing the reference. `rollback` verifies the stored
+previous generation before switching back.
+
+#### Publisher targets, grounding and training exposure
+
+`publisher-answers` takes the archived publisher lessons with rendered
+questions and answer letters, plus the structured development file from
+`science-screen`. It compares the letters and publisher answer text at
+the same model width, seed, context and ordered row exposure. Each corpus
+row occupies one complete record. The saved plans measure intact and
+longer prompts, swapped questions, output status, supervised targets and
+fit and scoring time. Use `--prepare-only` to inspect the contracts.
+The equal-row trial reports target bytes and wall time for each arm.
+
+`grounding` reads independent labels, supporting passages and two foil
+sets, then runs the local block retriever on the corresponding context
+world directories. It reports retrieved and fully rendered support, with
+literal answer coverage identified explicitly. The five plans cover
+gold, retrieved, omitted, irrelevant and contradictory evidence.
+`infer` runs a byte LM over one such plan. `score` reports strict and
+semantic results for its predictions, including explicit abstentions.
+
+`corpus-audit` takes a source manifest pinned to a JSONL ledger of record
+IDs, families, splits, source revisions, prompts and completions. It
+reports approved training records, exact normalized prompt and family
+conflicts, and intact short, long and over-width counts.
+`verified-yield` audits the first wave before allowing retries, checks the
+parent and verifier digests, and reports admitted families, target
+diversity and wall cost under a pinned policy.
+
+Use `nina research padding-check` to measure variable-width CPU
+qualification. A qualified `lm train --trim-right-padding` run retains
+each supervised prefix and records processed positions and supervised
+targets separately. The trainer requires the CPU fixture to meet the fixed
+loss and gradient tolerances. Resume with the saved padding policy.
 
 ### Converted XSum checkpoints
 

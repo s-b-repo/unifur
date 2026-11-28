@@ -1057,6 +1057,33 @@ pub fn augment_prompt(prompt: &str, hits: &[ContextHit], max_context_tokens: usi
     }
 }
 
+/// Fit the longest retrieved prefix within both word and byte limits. When
+/// the bare prompt exceeds the byte limit, its caller handles the overflow.
+pub fn fit_context_prompt(
+    prompt: &str,
+    hits: &[ContextHit],
+    word_limit: usize,
+    byte_limit: usize,
+) -> (String, usize) {
+    if prompt.len() > byte_limit {
+        return (prompt.to_owned(), 0);
+    }
+    let full = augment_prompt(prompt, hits, word_limit);
+    if full.len() <= byte_limit {
+        return (full, word_limit);
+    }
+    let (mut low, mut high) = (0, word_limit);
+    while low < high {
+        let budget = low + (high - low).div_ceil(2);
+        if augment_prompt(prompt, hits, budget).len() <= byte_limit {
+            low = budget;
+        } else {
+            high = budget - 1;
+        }
+    }
+    (augment_prompt(prompt, hits, low), low)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

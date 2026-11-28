@@ -24,7 +24,7 @@ use crate::{
     rawdata::RawImageDataset,
     reweight::{LogVarianceHead, SigmaImportanceSampler, UncertaintyWeighting},
     schedule::BalanceSchedule,
-    schedule::{BalanceScope, Ema, GlobalLoad, GradientAccumulator, LossScales, LrSchedule},
+    schedule::{BalanceScope, Cycle, Ema, GlobalLoad, GradientAccumulator, LossScales, LrSchedule},
     vit::ViTDiTConfig,
 };
 use crate::{
@@ -1941,6 +1941,20 @@ fn default_accumulate() -> usize {
     1
 }
 
+/// How a language-model optimizer step combines its microbatches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LmAccumulationWeighting {
+    /// Pool targets when accumulating supported masked and graded SFT.
+    /// Resumes use the checkpoint's weighting, including legacy sidecars.
+    #[default]
+    Auto,
+    /// Pool the masked loss numerator and total supervised target weight.
+    Tokens,
+    /// Give every scheduled microbatch the same weight.
+    Microbatches,
+}
+
 /// Configuration for [`train_lm`] (roadmap Phase 24).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LmTrainConfig {
@@ -1951,10 +1965,15 @@ pub struct LmTrainConfig {
     /// image loop). `Constant` at the peak reproduces the old fixed-lr loop.
     #[serde(default = "default_lm_lr_schedule")]
     pub lr_schedule: LrSchedule,
-    /// Micro-batches per optimizer step, averaged not summed (roadmap 20.2).
-    /// `1` steps on every micro-batch, exactly as before.
+    /// Microbatches per optimizer step. `1` steps on every microbatch.
     #[serde(default = "default_accumulate")]
     pub accumulate: usize,
+    /// Denominator used to pool microbatch losses and gradients.
+    #[serde(default)]
+    pub accumulation_weighting: LmAccumulationWeighting,
+    /// Skip trailing pad positions beyond every row's supervised prefix.
+    #[serde(default)]
+    pub trim_right_padding: bool,
     /// Rescale the accumulated gradient above this global norm (roadmap
     /// 20.3). `0.0` disables clipping exactly.
     #[serde(default)]
@@ -2043,6 +2062,8 @@ impl Default for LmTrainConfig {
             lr: 3e-4,
             lr_schedule: default_lm_lr_schedule(),
             accumulate: default_accumulate(),
+            accumulation_weighting: LmAccumulationWeighting::default(),
+            trim_right_padding: false,
             clip_norm: 0.0,
             ema_decay: None,
             weight_decay: 0.01,
@@ -2104,6 +2125,8 @@ pub struct LmTrainReport {
     /// Labeled targets seen over the whole run.
     pub penalized_tokens: usize,
     pub tokens_seen: usize,
+    /// Positions submitted to training across all sampled windows.
+    pub training_positions: usize,
     pub elapsed_secs: f64,
     /// The final checkpoint, when `out_dir` was set.
     pub checkpoint: Option<PathBuf>,
@@ -2212,36 +2235,6 @@ pub struct LmResidentTraining {
     pub base_weights: Option<PathBuf>,
 }
 
-/// Host-side denominator calculation for the windows that share an update.
-fn lm_target_masses(
-    batches: &std::collections::VecDeque<crate::mix::MaskedWindows>,
-    mtp_depth: usize,
-    penalize: bool,
-) -> (f32, Vec<f32>) {
-    let mut target_mass = 0.0;
-    let mut mtp = vec![0.0; mtp_depth];
-    for (windows, penalties, masks, _) in batches {
-        for (row, tokens) in windows.iter().enumerate() {
-            let mask = masks.as_ref().map(|rows| &rows[row]);
-            let penalties = penalties.as_ref().map(|rows| &rows[row]);
-            for (pos, &token) in tokens.iter().enumerate().skip(1) {
-                if token == crate::tokenizer::Special::Pad.id() {
-                    continue;
-                }
-                let weight = mask.map_or(1.0, |row| row[pos].max(0.0));
-                target_mass += weight;
-                if mtp_depth > 0 && !(penalize && penalties.is_some_and(|row| row[pos] > 0.0)) {
-                    mtp[pos.min(mtp_depth) - 1] += weight;
-                }
-            }
-        }
-    }
-    for k in (1..mtp_depth).rev() {
-        mtp[k - 1] += mtp[k];
-    }
-    (target_mass, mtp)
-}
-
 fn validate_lm_resume_scope(
     state: &TrainState,
     scope: &LmTrainingScope,
@@ -2276,6 +2269,398 @@ fn validate_lm_resume_scope(
         );
     }
     Ok(())
+}
+
+fn resolve_lm_accumulation_weighting(
+    requested: LmAccumulationWeighting,
+    prefer_tokens: bool,
+    supports_tokens: bool,
+    restored: Option<&TrainState>,
+) -> anyhow::Result<LmAccumulationWeighting> {
+    use LmAccumulationWeighting::{Auto, Microbatches, Tokens};
+    let saved = restored
+        .map(|state| {
+            let saved = state
+                .config
+                .get("accumulation_weighting")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .context("parse LM checkpoint accumulation weighting")?
+                .unwrap_or(Microbatches);
+            anyhow::ensure!(
+                saved != Auto,
+                "LM checkpoint has unresolved accumulation weighting"
+            );
+            Ok::<_, anyhow::Error>(saved)
+        })
+        .transpose()?;
+    let resolved = match (requested, saved) {
+        (Auto, Some(saved)) => saved,
+        (Auto, None) if prefer_tokens && supports_tokens => Tokens,
+        (Auto, None) => Microbatches,
+        (requested, Some(saved)) => {
+            anyhow::ensure!(
+                requested == saved,
+                "checkpoint accumulation weighting is {saved:?}; use it for resume or use base weights for a new optimizer"
+            );
+            saved
+        }
+        (requested, None) => requested,
+    };
+    anyhow::ensure!(
+        resolved != Tokens || supports_tokens,
+        "token-weighted accumulation requires a dense LM with dropout off, plain next-token loss and live final weights"
+    );
+    Ok(resolved)
+}
+
+/// One LM optimizer window. Numerical weighting and reporting use the same
+/// numerator and denominator, then clipping is applied to the pooled gradient.
+struct LmCycle {
+    gradients: GradientAccumulator,
+    pool_targets: bool,
+    denominator: f64,
+    loss: f64,
+    nll: f64,
+    last: Option<(crate::lm::LmMetrics, Vec<crate::moe::RoutingStats>)>,
+}
+
+struct LmUpdate {
+    gradients: GradientsParams,
+    metrics: crate::lm::LmMetrics,
+    routing: Vec<crate::moe::RoutingStats>,
+}
+
+impl LmCycle {
+    fn new(every: usize, weighting: LmAccumulationWeighting) -> Self {
+        Self {
+            gradients: GradientAccumulator::new(every),
+            pool_targets: weighting == LmAccumulationWeighting::Tokens && every > 1,
+            denominator: 0.0,
+            loss: 0.0,
+            nll: 0.0,
+            last: None,
+        }
+    }
+
+    fn fold<B: AutodiffBackend<FloatElem = f32>>(
+        &mut self,
+        step: crate::lm::LmStep<B>,
+        model: &LanguageModel<B>,
+        trainable: &crate::mosme::TrainableSet,
+    ) -> anyhow::Result<Option<LmUpdate>> {
+        let (weight, numerator_scale, loss) = if self.pool_targets {
+            let weight = f64::from(step.target_weight.into_scalar());
+            anyhow::ensure!(
+                weight.is_finite() && weight > 0.0,
+                "invalid LM target weight {weight}"
+            );
+            // Each step's local mean divided by max(weight, 1). Undo that
+            // divisor before adding its contribution to the pool.
+            let local_divisor = weight.max(1.0);
+            (weight, local_divisor, step.cross_entropy_sum)
+        } else {
+            let loss = if self.gradients.every() > 1 {
+                step.loss.mul_scalar(self.gradients.loss_scale() as f32)
+            } else {
+                step.loss
+            };
+            (1.0, 1.0, loss)
+        };
+        self.denominator += weight;
+        self.loss += f64::from(step.metrics.loss) * numerator_scale;
+        self.nll += f64::from(step.metrics.perplexity.ln()) * numerator_scale;
+        self.last = Some((step.metrics, step.routing));
+        let grads = trainable.gradients(&mut loss.backward(), model);
+        let cycle = self.gradients.fold(grads, model);
+        self.finish(cycle, model)
+    }
+
+    /// Whether the window has folded or skipped microbatches it has not
+    /// stepped with yet.
+    fn has_pending(&self) -> bool {
+        self.gradients.has_pending()
+    }
+
+    fn skip<B: AutodiffBackend<FloatElem = f32>>(
+        &mut self,
+        model: &LanguageModel<B>,
+    ) -> anyhow::Result<Option<LmUpdate>> {
+        let cycle = self.gradients.skip();
+        self.finish(cycle, model)
+    }
+
+    fn finish<B: AutodiffBackend<FloatElem = f32>>(
+        &mut self,
+        cycle: Cycle,
+        model: &LanguageModel<B>,
+    ) -> anyhow::Result<Option<LmUpdate>> {
+        let Cycle::Ready(gradients) = cycle else {
+            return Ok(None);
+        };
+        let last = self.last.take();
+        let denominator = std::mem::take(&mut self.denominator).max(1.0);
+        let loss = std::mem::take(&mut self.loss);
+        let nll = std::mem::take(&mut self.nll);
+        let Some(mut gradients) = gradients else {
+            return Ok(None);
+        };
+        let (mut metrics, routing) = last.context("LM cycle completed without its loss metrics")?;
+        if self.pool_targets {
+            crate::schedule::scale_gradients(&mut gradients, model, denominator.recip() as f32);
+        }
+        metrics.loss = (loss / denominator) as f32;
+        metrics.perplexity = (nll / denominator).exp() as f32;
+        Ok(Some(LmUpdate {
+            gradients,
+            metrics,
+            routing,
+        }))
+    }
+}
+
+/// Residuals against a fused loss and a same-shape summed gradient on fixed
+/// six- and ten-target windows. The legacy reduction is a negative control.
+pub(crate) fn lm_masked_accumulation_residuals() -> anyhow::Result<[f64; 5]> {
+    use burn::module::{ModuleVisitor, Param};
+    use burn::tensor::{backend::Backend, Int};
+    type B = DefaultTrainBackend;
+
+    let device = Default::default();
+    let config = crate::lm::LmConfig {
+        context: 16,
+        hidden_size: 32,
+        num_layers: 2,
+        num_blocks: 1,
+        num_heads: 4,
+        intermediate_size: 64,
+        positions: crate::hybrid::PositionKind::Rotary,
+        ..crate::lm::LmConfig::tiny()
+    };
+    B::seed(&device, 42);
+    let initial = LanguageModel::<B>::new(&config, &device)?;
+    crate::tensor_ext::force_initialization(&initial);
+    let windows = Tensor::<B, 2, Int>::from_ints(
+        [*b"Answer is 17.   ", *b"Value is -42.   "].map(|row| row.map(i64::from)),
+        &device,
+    );
+    let mask_rows = [
+        [
+            0., 0., 0., 0., 0., 0., 0., 1., 1., 1., 1., 1., 1., 0., 0., 0.,
+        ],
+        [
+            0., 0., 0., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 0., 0., 0.,
+        ],
+    ];
+    let masks = Tensor::<B, 2>::from_floats(mask_rows, &device);
+    let span = 0..initial.num_layers();
+    let trainable = crate::mosme::TrainableSet::all();
+    let objective = |model: &LanguageModel<B>, row: Option<usize>| {
+        let (tokens, mask) = row.map_or_else(
+            || (windows.clone(), masks.clone()),
+            |row| {
+                (
+                    windows.clone().narrow(0, row, 1),
+                    masks.clone().narrow(0, row, 1),
+                )
+            },
+        );
+        model.next_token_step_masked(tokens, mask, crate::lm::LmExtras::plain(), span.clone())
+    };
+    let pooled_model = initial.clone();
+    let pooled = LmCycle::new(1, LmAccumulationWeighting::Tokens)
+        .fold(objective(&pooled_model, None), &pooled_model, &trainable)?
+        .context("pooled checkpoint fixture did not produce an optimizer update")?;
+    let accumulated = |weighting, steps: usize| -> anyhow::Result<LmUpdate> {
+        let model = initial.clone();
+        let mut cycle = LmCycle::new(steps, weighting);
+        let first = objective(&model, Some(0));
+        anyhow::ensure!(
+            first.metrics.tokens_counted == 6,
+            "accumulation fixture changed its first target count"
+        );
+        anyhow::ensure!(cycle.fold(first, &model, &trainable)?.is_none());
+        if steps == 3 {
+            anyhow::ensure!(cycle.skip(&model)?.is_none());
+        }
+        let second = objective(&model, Some(1));
+        anyhow::ensure!(
+            second.metrics.tokens_counted == 10,
+            "accumulation fixture changed its second target count"
+        );
+        cycle
+            .fold(second, &model, &trainable)?
+            .context("missing accumulation fixture update")
+    };
+    let corrected = accumulated(LmAccumulationWeighting::Tokens, 3)?;
+    let legacy = accumulated(LmAccumulationWeighting::Microbatches, 2)?;
+    let loss = f64::from((pooled.metrics.loss - corrected.metrics.loss).abs());
+    anyhow::ensure!(
+        (pooled.metrics.loss - legacy.metrics.loss).abs() > 1e-4,
+        "legacy accumulation negative control did not change masked loss"
+    );
+
+    // Different matrix shapes can select different backend reductions.
+    // Compare to one backward pass through the pooled objective at the
+    // same per-window tensor shapes to isolate accumulation and AdamW.
+    let same_shape = initial.clone();
+    let first = objective(&same_shape, Some(0));
+    let second = objective(&same_shape, Some(1));
+    let joint = (first.cross_entropy_sum + second.cross_entropy_sum).div_scalar(16.0);
+    let joint_gradients = GradientsParams::from_grads(joint.backward(), &same_shape);
+
+    struct GradDiff<'a> {
+        reference: &'a GradientsParams,
+        candidate: &'a GradientsParams,
+        max: f32,
+        compared: usize,
+    }
+    impl ModuleVisitor<B> for GradDiff<'_> {
+        fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
+            let reference = self.reference.get::<NdArray<f32>, D>(param.id);
+            let candidate = self.candidate.get::<NdArray<f32>, D>(param.id);
+            match (reference, candidate) {
+                (Some(a), Some(b)) => {
+                    self.compared += 1;
+                    let diff = (a - b).abs().max().into_scalar();
+                    self.max = if diff.is_finite() {
+                        self.max.max(diff)
+                    } else {
+                        f32::INFINITY
+                    };
+                }
+                (None, None) => {}
+                _ => self.max = f32::INFINITY,
+            }
+        }
+    }
+    let gradient_error = |reference, candidate| {
+        let mut diff = GradDiff {
+            reference,
+            candidate,
+            max: 0.0,
+            compared: 0,
+        };
+        initial.visit(&mut diff);
+        if diff.compared == 0 {
+            f32::INFINITY
+        } else {
+            diff.max
+        }
+    };
+    let gradient = f64::from(gradient_error(&joint_gradients, &corrected.gradients));
+    let legacy_gradient = gradient_error(&joint_gradients, &legacy.gradients);
+    anyhow::ensure!(
+        legacy_gradient.is_finite() && legacy_gradient > 1e-4,
+        "legacy gradients must distinguish the fixture"
+    );
+    let padded_rows = [*b"Answer is 17.   ", *b"Value is -42.   "].map(|row| {
+        let mut tokens = row.map(u16::from);
+        tokens[13..].fill(crate::tokenizer::Special::Pad.id());
+        tokens
+    });
+    let raw_masks = mask_rows.map(Vec::from);
+    let width = lm_padded_width(&padded_rows.map(Vec::from), &raw_masks);
+    anyhow::ensure!(
+        width == 13,
+        "right-padding fixture did not keep the last target"
+    );
+    let padded = Tensor::<B, 2, Int>::from_ints(padded_rows.map(|row| row.map(i64::from)), &device);
+    let gradient_at_width = |width| -> anyhow::Result<(f32, GradientsParams)> {
+        let model = initial.clone();
+        let step = model.next_token_step_masked(
+            padded.clone().narrow(1, 0, width),
+            masks.clone().narrow(1, 0, width),
+            crate::lm::LmExtras::plain(),
+            span.clone(),
+        );
+        anyhow::ensure!(
+            step.metrics.tokens_counted == 16,
+            "padding fixture changed target exposure"
+        );
+        let gradients = GradientsParams::from_grads(step.loss.backward(), &model);
+        Ok((step.metrics.loss, gradients))
+    };
+    let (full_loss, full_grad) = gradient_at_width(config.context)?;
+    let (trimmed_loss, trimmed_grad) = gradient_at_width(width)?;
+    let trim_loss = f64::from((full_loss - trimmed_loss).abs());
+    let trim_gradient = f64::from(gradient_error(&full_grad, &trimmed_grad));
+
+    #[derive(Default)]
+    struct Parameters(Vec<f32>);
+    impl ModuleVisitor<B> for Parameters {
+        fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
+            self.0.extend(param.val().into_data().iter::<f32>());
+        }
+    }
+    let compare_update = |gradients| {
+        let mut adam = AdamWConfig::new().with_weight_decay(0.01).init();
+        let changed = adam.step(0.002, initial.clone(), gradients);
+        let mut params = Parameters::default();
+        changed.visit(&mut params);
+        params.0
+    };
+    let pooled = compare_update(joint_gradients);
+    let corrected = compare_update(corrected.gradients);
+    anyhow::ensure!(
+        !pooled.is_empty() && pooled.len() == corrected.len(),
+        "optimizer fixture parameter shape mismatch"
+    );
+    let parameters = pooled.iter().zip(corrected).fold(0.0f64, |max, (a, b)| {
+        let diff = f64::from((a - b).abs());
+        if diff.is_finite() {
+            max.max(diff)
+        } else {
+            f64::INFINITY
+        }
+    });
+    Ok([loss, gradient, parameters, trim_loss, trim_gradient])
+}
+
+fn lm_padded_width(windows: &[Vec<u16>], masks: &[Vec<f32>]) -> usize {
+    let pad = crate::tokenizer::Special::Pad.id();
+    windows
+        .iter()
+        .zip(masks)
+        .map(|(tokens, mask)| {
+            tokens
+                .iter()
+                .zip(mask)
+                .rposition(|(&token, &weight)| token != pad || weight != 0.0)
+                .map_or(2, |position| (position + 1).max(2))
+        })
+        .max()
+        .unwrap_or(2)
+}
+
+pub(crate) const LM_PADDING_LOSS_TOLERANCE: f64 = 2e-6;
+const LM_PADDING_GRADIENT_TOLERANCE: f64 = 2e-5;
+
+pub(crate) fn lm_padding_qualified(loss: f64, gradient: f64) -> bool {
+    (0.0..=LM_PADDING_LOSS_TOLERANCE).contains(&loss)
+        && (0.0..=LM_PADDING_GRADIENT_TOLERANCE).contains(&gradient)
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct PaddingQualification {
+    pub loss_residual: f64,
+    pub gradient_residual: f64,
+    pub loss_tolerance: f64,
+    pub gradient_tolerance: f64,
+    pub qualified: bool,
+}
+
+/// Check CPU parity for the fixed padding fixture before using variable widths.
+pub fn lm_padding_qualification() -> anyhow::Result<PaddingQualification> {
+    let [_, _, _, loss, gradient] = lm_masked_accumulation_residuals()?;
+    Ok(PaddingQualification {
+        loss_residual: loss,
+        gradient_residual: gradient,
+        loss_tolerance: LM_PADDING_LOSS_TOLERANCE,
+        gradient_tolerance: LM_PADDING_GRADIENT_TOLERANCE,
+        qualified: lm_padding_qualified(loss, gradient),
+    })
 }
 
 pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
@@ -2372,19 +2757,67 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
         .with_weight_decay(config.weight_decay as f32)
         .init();
     let mut rng = ChaCha12Rng::seed_from_u64(config.seed);
-    let mut logger = config
-        .log_path
-        .as_ref()
-        .map(|path| crate::logging::MetricsLogger::open(path))
-        .transpose()?;
     let span = 0..model.num_layers();
 
     // Training state (roadmap Phase 28): identity of the data, the config as
     // JSON, and whatever an earlier run left beside the model being resumed.
     let dataset_identity = mix.identities()?;
+    let resume_state = config
+        .resume
+        .as_deref()
+        .map(TrainState::for_model)
+        .transpose()?
+        .flatten();
+    let supports_tokens = model.supports_token_weighted_accumulation()
+        && matches!(resident.scope, LmTrainingScope::Joint)
+        && config.penalty.is_off()
+        && (config.direction.is_none() || config.direction_weight == 0.0)
+        && (teacher_refs.is_empty() || config.distill_weight == 0.0)
+        && (inputs.negative_teacher.is_none() || config.negative_penalty == 0.0)
+        && config.bias_balance_rate == 0.0
+        && config.ema_decay.is_none()
+        && config.heretic.is_none();
+    anyhow::ensure!(
+        !config.trim_right_padding || (supports_tokens && mix.any_masks() && !mix.any_weights()),
+        "trimming right padding requires a dense masked next-token LM with dropout and auxiliary losses disabled"
+    );
+    if config.trim_right_padding {
+        anyhow::ensure!(
+            std::any::TypeId::of::<B>() == std::any::TypeId::of::<DefaultTrainBackend>(),
+            "padding qualification currently covers the dense CPU backend"
+        );
+        let qualification = lm_padding_qualification()?;
+        anyhow::ensure!(
+            qualification.qualified,
+            "padding qualification failed: loss {:.3e} (limit {:.3e}), gradient {:.3e} (limit {:.3e})",
+            qualification.loss_residual,
+            qualification.loss_tolerance,
+            qualification.gradient_residual,
+            qualification.gradient_tolerance,
+        );
+        <B as burn::tensor::backend::Backend>::seed(device, config.seed);
+    }
+    let every = config.accumulate.max(1);
+    let weighting = resolve_lm_accumulation_weighting(
+        config.accumulation_weighting,
+        every > 1 && (mix.any_masks() || mix.any_grades()),
+        supports_tokens,
+        resume_state.as_ref(),
+    )?;
+    if weighting == LmAccumulationWeighting::Tokens {
+        anyhow::ensure!(
+            config.steps.is_multiple_of(every),
+            "token-weighted LM steps ({}) must end on an accumulation boundary of {every} microbatches",
+            config.steps
+        );
+    }
     let mut config_json = serde_json::to_value(config).context("serialize LM training config")?;
+    let weighting_json = serde_json::to_value(weighting)?;
+    config_json["accumulation_weighting"] = weighting_json.clone();
     config_json["training_scope"] = serde_json::to_value(&resident.scope)?;
-    if matches!(resident.scope, LmTrainingScope::Specialist { .. }) {
+    if matches!(resident.scope, LmTrainingScope::Specialist { .. })
+        || weighting == LmAccumulationWeighting::Tokens
+    {
         config_json["mix_mode"] = serde_json::to_value(mix.mode())?;
         config_json["mix_weights"] = serde_json::to_value(mix.weights())?;
     }
@@ -2407,8 +2840,8 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
         model = checkpoint::load::<B, _>(model, path, device)?;
     }
     if let Some(path) = &config.resume {
-        match TrainState::for_model(path)? {
-            Some(state) => {
+        match resume_state {
+            Some(mut state) => {
                 let dir = TrainState::dir_for(path);
                 anyhow::ensure!(
                     state.kind == "lm",
@@ -2416,6 +2849,26 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
                     dir.display(),
                     state.kind
                 );
+                anyhow::ensure!(
+                    state.config.is_object(),
+                    "LM checkpoint config is not an object"
+                );
+                // A sidecar written before weighting was stored used the legacy
+                // objective. Compare the resolved modes, independent of CLI spelling.
+                state.config["accumulation_weighting"] = weighting_json;
+                let saved_trim = state
+                    .config
+                    .get("trim_right_padding")
+                    .cloned()
+                    .map(serde_json::from_value::<bool>)
+                    .transpose()
+                    .context("parse LM checkpoint right-padding policy")?
+                    .unwrap_or_default();
+                anyhow::ensure!(
+                    saved_trim == config.trim_right_padding,
+                    "resume must preserve the saved right-padding policy"
+                );
+                state.config["trim_right_padding"] = serde_json::Value::Bool(saved_trim);
                 validate_lm_resume_scope(&state, &resident.scope, &config_json)?;
                 state.verify_files(&dir)?;
                 anyhow::ensure!(
@@ -2425,6 +2878,22 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
                     checkpoint::describe_datasets(&dataset_identity)
                 );
                 let differences = state.config_differences(&config_json);
+                if weighting == LmAccumulationWeighting::Tokens {
+                    anyhow::ensure!(
+                        state.optimizer.is_some() && state.step.is_multiple_of(every) && state.step < config.steps,
+                        "token-weighted LM resume requires optimizer state at a completed accumulation boundary before the requested endpoint"
+                    );
+                    anyhow::ensure!(
+                        differences.iter().all(|key| key == "log_every"),
+                        "incompatible token-weighted LM resume configuration: {}",
+                        differences.join(", ")
+                    );
+                    anyhow::ensure!(
+                        !matches!(config.lr_schedule, LrSchedule::WarmupCosine { .. })
+                            || state.config.get("steps") == config_json.get("steps"),
+                        "token-weighted LM resume must preserve the cosine schedule horizon"
+                    );
+                }
                 if !differences.is_empty() {
                     println!(
                         "warning: resuming with a different configuration in {}",
@@ -2439,6 +2908,11 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
                 restored = Some(state);
             }
             None => {
+                anyhow::ensure!(
+                    !TrainState::dir_for(path).exists(),
+                    "LM training state beside {} is incomplete; use base weights to start fresh",
+                    path.display()
+                );
                 anyhow::ensure!(
                     resident.scope == LmTrainingScope::Joint,
                     "specialist resume requires training state; use base_weights to start fresh"
@@ -2473,6 +2947,7 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
         last_penalized_prob: 0.0,
         penalized_tokens: 0,
         tokens_seen: 0,
+        training_positions: 0,
         elapsed_secs: 0.0,
         checkpoint: None,
         evaluation_checkpoint: None,
@@ -2526,10 +3001,7 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
             warmup_steps: *warmup_steps,
         },
     };
-    // Loss-reduction levers ported from the image loop (roadmap Phase 20):
-    // warmup-aware LR, mean-averaged accumulation, post-accumulation
-    // clipping, and the bias-corrected EMA shadow returned for evaluation.
-    let mut accumulator = GradientAccumulator::new(config.accumulate);
+    let mut cycle = LmCycle::new(every, weighting);
     let mut ema = config.ema_decay.map(|d| {
         // The shadow is a clone, and cloning a lazily initialized parameter
         // draws a second, *different* value under the same id: the "average"
@@ -2546,11 +3018,12 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
             e.decay()
         );
     }
-    if config.accumulate > 1 {
-        println!(
-            "gradient accumulation: {} micro-batches per optimizer step (averaged)",
-            accumulator.every()
-        );
+    if every > 1 {
+        let reduction = match weighting {
+            LmAccumulationWeighting::Tokens => "pooled supervised targets",
+            _ => "equal microbatch weights",
+        };
+        println!("gradient accumulation: {every} micro-batches per optimizer step ({reduction})");
     }
     if config.clip_norm > 0.0 {
         println!(
@@ -2645,6 +3118,12 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
         report.first_penalized_prob = extras.first_penalized_prob;
         report.penalized_tokens = extras.penalized_tokens;
         report.tokens_seen = extras.tokens_seen;
+        report.training_positions = extras.training_positions.unwrap_or_else(|| {
+            state
+                .step
+                .saturating_mul(config.batch_size)
+                .saturating_mul(context)
+        });
         loss_sum = extras.loss_sum;
         elapsed_before = extras.elapsed_secs;
         // `take()` only once the shadow file is known present (see the image
@@ -2670,6 +3149,11 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
         start_step = state.step;
         report.resumed_from_step = start_step;
     }
+    let mut logger = config
+        .log_path
+        .as_ref()
+        .map(|path| crate::logging::MetricsLogger::open(path))
+        .transpose()?;
     let save_state =
         |step: usize,
          model: &LanguageModel<B>,
@@ -2707,6 +3191,7 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
                     first_penalized_prob: report.first_penalized_prob,
                     penalized_tokens: report.penalized_tokens,
                     tokens_seen: report.tokens_seen,
+                    training_positions: Some(report.training_positions),
                     loss_sum,
                     elapsed_secs: elapsed,
                     ema_updates: ema.map(Ema::updates),
@@ -2733,30 +3218,16 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
             .map(Some)
         };
 
-    // Per-cycle bookkeeping. With `accumulate > 1` an optimizer step is made
-    // of several micro-batches, and the step's loss is their mean -- not the
-    // last one's, which is all the report used to see. Logging and periodic
-    // checkpoints fall due on micro-batch indices but can only happen once a
-    // step has been taken, so a due one waits for the next completed cycle
-    // instead of being dropped (with `accumulate = 4, log_every = 10` no
-    // step index was ever both, and the run logged nothing).
-    let mut cycle_loss = 0.0f64;
-    let mut cycle_nll = 0.0f64;
-    let mut cycle_micro = 0usize;
-    let mut cycle_last: Option<crate::lm::LmMetrics> = None;
-    let mut cycle_routing: Vec<crate::moe::RoutingStats> = Vec::new();
+    // A due log or checkpoint waits for the next completed optimizer update.
     let mut log_pending = false;
     let mut checkpoint_pending = false;
-    let mut batches = std::collections::VecDeque::new();
-    let mut target_mass = 0.0;
-    let mut mtp_masses = Vec::new();
-    let mtp_depth = model.mtp_depth().min(context - 1);
     let mut cycle_start = None;
     for step in start_step..config.steps {
-        if !accumulator.has_pending() {
+        if !cycle.has_pending() {
             let remaining = config.steps - step;
-            let cycle_size = accumulator.every().min(remaining);
-            if remaining < accumulator.every() && config.out_dir.is_some() {
+            // A run that ends inside an accumulation cycle checkpoints the
+            // cycle's start, so a resume replays the unfinished cycle.
+            if remaining < every && config.out_dir.is_some() {
                 cycle_start = Some((
                     step,
                     rng.clone(),
@@ -2765,26 +3236,7 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
                     elapsed_before + started.elapsed().as_secs_f64(),
                 ));
             }
-            for _ in 0..cycle_size {
-                let batch = if mix.any_masks() || mix.any_grades() {
-                    mix.sample_with_masks(config.batch_size, context - 1, &mut rng)?
-                } else {
-                    let (windows, weights, origin) =
-                        mix.sample(config.batch_size, context - 1, &mut rng)?;
-                    (windows, weights, None, origin)
-                };
-                batches.push_back(batch);
-            }
-            if accumulator.every() > 1 {
-                (target_mass, mtp_masses) =
-                    lm_target_masses(&batches, mtp_depth, !config.penalty.is_off());
-            }
         }
-        let reduction = (accumulator.every() > 1).then_some(crate::lm::LmReduction {
-            target_mass,
-            mtp_masses: &mtp_masses,
-            micro_batches: accumulator.every(),
-        });
         <B as burn::tensor::backend::Backend>::seed(device, step_seed(config.seed, step));
         if config.log_every > 0 && (step % config.log_every == 0 || step + 1 == config.steps) {
             log_pending = true;
@@ -2792,22 +3244,39 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
         if config.checkpoint_every > 0 && (step + 1) % config.checkpoint_every == 0 {
             checkpoint_pending = true;
         }
-        let (windows, weight_rows, mask_rows, origin) = batches
-            .pop_front()
-            .context("LM accumulation cycle has no batch")?;
+        let (windows, weight_rows, mut mask_rows, origin) = if mix.any_masks() || mix.any_grades() {
+            let (windows, weights, masks, origin) =
+                mix.sample_with_masks(config.batch_size, context - 1, &mut rng)?;
+            (windows, weights, masks, origin)
+        } else {
+            let (windows, weights, origin) =
+                mix.sample(config.batch_size, context - 1, &mut rng)?;
+            (windows, weights, None, origin)
+        };
+        let width = if config.trim_right_padding {
+            let masks = mask_rows
+                .as_mut()
+                .context("trimming needs supervised masks")?;
+            let width = lm_padded_width(&windows, masks);
+            masks.iter_mut().for_each(|row| row.truncate(width));
+            width
+        } else {
+            context
+        };
+        report.training_positions += config.batch_size * width;
         let flat: Vec<i64> = windows
             .iter()
-            .flat_map(|w| w.iter().map(|t| i64::from(*t)))
+            .flat_map(|w| w[..width].iter().map(|t| i64::from(*t)))
             .collect();
         let tokens = Tensor::<B, 1, burn::tensor::Int>::from_ints(flat.as_slice(), device)
-            .reshape([config.batch_size, context]);
+            .reshape([config.batch_size, width]);
         // Kimi K2 lesson: the max attention logit is the early warning for
         // blowup, and loss/grad-norm miss it until it spikes the run. Probe
         // one truncated sample on log steps (linear layers report None); the
         // tokens are moved into the step below, so the probe input is cut now.
         let probing = log_pending;
         let probe_tokens = probing.then(|| {
-            let len = context.min(128);
+            let len = width.min(128);
             tokens.clone().narrow(0, 0, 1).narrow(1, 0, len)
         });
         let loss_mask = mask_rows
@@ -2852,23 +3321,23 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
             distill,
             direction: penalty,
         };
-        let crate::lm::LmStep {
-            loss,
-            metrics,
-            routing,
-        } = match &resident.scope {
-            LmTrainingScope::Joint => {
-                model.training_step(tokens, span.clone(), extras, loss_mask, reduction)
-            }
-            LmTrainingScope::Specialist { expert_id } => {
-                let shape = config
-                    .model_config
-                    .as_ref()
-                    .context("specialist training requires model_config")?;
-                model.next_token_specialist_step(tokens, shape, expert_id, reduction)?
+        let current = if let Some(mask) = loss_mask {
+            model.next_token_step_masked(tokens, mask, extras, span.clone())
+        } else {
+            match &resident.scope {
+                LmTrainingScope::Joint => {
+                    model.next_token_step_directed(tokens, extras, span.clone())
+                }
+                LmTrainingScope::Specialist { expert_id } => {
+                    let model_config = config.model_config.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!("a specialist scope needs a model config to train against")
+                    })?;
+                    model.next_token_specialist_step(tokens, model_config, expert_id)?
+                }
             }
         };
 
+        let metrics = current.metrics;
         let rejection = if metrics.tokens_counted == 0 {
             Some("window has no supervised target".to_string())
         } else if !metrics.loss.is_finite() {
@@ -2879,7 +3348,7 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
             None
         };
         let accepted = rejection.is_none();
-        let cycle = match rejection {
+        let update = match rejection {
             Some(reason) => {
                 report.steps_skipped += 1;
                 println!("step {step}: {reason}, micro-batch discarded");
@@ -2887,7 +3356,7 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
                 // the one that completes it, the gradients the cycle already
                 // folded are stepped with below; ignoring this `Cycle` (as an
                 // earlier version did) silently threw them away.
-                accumulator.skip()
+                cycle.skip(&model)?
             }
             None => {
                 // Every accepted micro-batch counts toward the run's totals,
@@ -2896,43 +3365,20 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
                 report.penalized_tokens += metrics.penalized_tokens;
                 report.negative_teacher_tokens += metrics.negative_teacher_tokens;
                 source_stats.record(&origin, metrics.loss);
-                cycle_loss += f64::from(metrics.loss);
-                cycle_nll += f64::from(metrics.perplexity.ln());
-                cycle_micro += 1;
-                cycle_last = Some(metrics);
-                cycle_routing = routing;
-                let grads = trainable.gradients::<B, _>(&mut loss.backward(), &model);
-                accumulator.fold(grads, &model)
+                cycle.fold(current, &model, &trainable)?
             }
         };
-        let cycle_done = cycle.is_ready();
-        let Some(mut summed) = cycle.into_gradients() else {
-            if cycle_done {
-                // Every micro-batch of the cycle was rejected: nothing to step
-                // with, and nothing carried into the next cycle.
-                cycle_loss = 0.0;
-                cycle_nll = 0.0;
-                cycle_micro = 0;
-                cycle_last = None;
-                cycle_routing.clear();
-            } else if accepted {
-                // Still filling the cycle: no step yet.
+        let Some(LmUpdate {
+            gradients: mut summed,
+            metrics,
+            routing,
+        }) = update
+        else {
+            if accepted {
                 report.steps_accumulated += 1;
             }
             continue;
         };
-        // What the step reports: the mean loss (and perplexity) over the
-        // cycle's accepted micro-batches, the last accepted one's diagnostics.
-        let micro = cycle_micro.max(1) as f64;
-        let metrics = crate::lm::LmMetrics {
-            loss: (cycle_loss / micro) as f32,
-            perplexity: (cycle_nll / micro).exp() as f32,
-            ..cycle_last.take().unwrap_or(metrics)
-        };
-        let routing = std::mem::take(&mut cycle_routing);
-        cycle_loss = 0.0;
-        cycle_nll = 0.0;
-        cycle_micro = 0;
         // The sketch reads the step's gradient before clipping rescales it
         // (as-01: clipping changes the gradient distribution the ratio is
         // meant to measure).
@@ -3175,8 +3621,7 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
     anyhow::ensure!(
         report.steps_taken > 0,
         "no optimizer step was taken: every micro-batch was rejected, or the run \
-         ended before an accumulation cycle of {} completed",
-        accumulator.every()
+         ended before an accumulation cycle of {every} completed"
     );
     report.mean_loss = (loss_sum / report.steps_taken as f64) as f32;
     report.elapsed_secs = elapsed_before + started.elapsed().as_secs_f64();
@@ -3347,6 +3792,8 @@ struct LmExtras {
     first_penalized_prob: f32,
     penalized_tokens: usize,
     tokens_seen: usize,
+    #[serde(default)]
+    training_positions: Option<usize>,
     loss_sum: f64,
     elapsed_secs: f64,
     #[serde(default)]
@@ -3356,6 +3803,13 @@ struct LmExtras {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_right_padding_gate_rejects_excess_gradient_drift() {
+        assert!(lm_padding_qualified(0.0, 0.0));
+        assert!(!lm_padding_qualified(0.0, 3e-5));
+        assert!(!lm_padding_qualified(0.0, f64::NAN));
+    }
 
     fn resident_parameters(
         model: &LanguageModel<DefaultTrainBackend>,

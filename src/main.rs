@@ -24,7 +24,7 @@ use diffusionblocks::{
     lm::{LanguageModel, LmConfig, Sampling, Unlikelihood},
     mlcheat,
     multi_block::{Gated, MultiBlockConfig, PlannedConfig, Strategy},
-    nina, ninagui,
+    nina, nina_eval, nina_research, ninagui,
     planner::Budget,
     precision::{Precision, PrecisionPolicy},
     profile::{format_duration, Profiler},
@@ -179,6 +179,24 @@ struct LmArchArgs {
 enum LmBackend {
     Cpu,
     Wgpu,
+}
+
+#[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
+enum LmAccumulationWeightingArg {
+    #[default]
+    Auto,
+    Tokens,
+    Microbatches,
+}
+
+impl From<LmAccumulationWeightingArg> for train::LmAccumulationWeighting {
+    fn from(value: LmAccumulationWeightingArg) -> Self {
+        match value {
+            LmAccumulationWeightingArg::Auto => Self::Auto,
+            LmAccumulationWeightingArg::Tokens => Self::Tokens,
+            LmAccumulationWeightingArg::Microbatches => Self::Microbatches,
+        }
+    }
 }
 
 #[derive(clap::Args, Clone)]
@@ -1228,10 +1246,16 @@ enum LmAction {
         truncate_at: Option<f64>,
         #[arg(long, default_value_t = 0.5)]
         truncate_keep: f64,
-        /// Micro-batches per optimizer step, averaged not summed (roadmap
-        /// 20.2). 1 is a single batch per step, exactly as before.
+        /// Micro-batches per optimizer step. 1 takes one optimizer step per batch.
         #[arg(long, default_value_t = 1, value_parser = parse_positive_usize)]
         accumulate: usize,
+        /// Reduction across accumulated batches. Auto pools supported masked
+        /// targets for fresh runs and restores the checkpoint's reduction on resume.
+        #[arg(long, value_enum, default_value = "auto")]
+        accumulation_weighting: LmAccumulationWeightingArg,
+        /// Trim unused right padding from dense masked next-token batches.
+        #[arg(long)]
+        trim_right_padding: bool,
         /// Rescale the accumulated gradient when its global norm exceeds this
         /// (roadmap 20.3). 0 disables clipping exactly.
         #[arg(long, default_value_t = 0.0)]
@@ -3043,6 +3067,11 @@ struct NinaChatArgs {
 /// The NINA program subcommands (PLAN-NINA.md §1, §4, §8).
 #[derive(Subcommand)]
 enum NinaAction {
+    /// Prepare and evaluate bounded development experiments.
+    Research {
+        #[command(subcommand)]
+        action: NinaResearchAction,
+    },
     /// Run the MCP training server: JSON-RPC 2.0 over stdio (newline-delimited
     /// frames), exposing the registry, the training queue, routing and log
     /// verification as MCP tools.
@@ -3104,6 +3133,247 @@ enum NinaAction {
         root: PathBuf,
         #[command(flatten)]
         module_store: NinaServeModuleArgs,
+    },
+}
+
+#[derive(Subcommand)]
+enum NinaResearchAction {
+    /// Qualify the numeric grader against the seven frozen fixtures.
+    CheckGrader,
+    /// Measure CPU gradient parity and the current right-padding qualification.
+    PaddingCheck,
+    /// Freeze and score an ordered evaluation with immutable runtime settings.
+    Benchmark {
+        #[command(subcommand)]
+        action: NinaBenchmarkAction,
+    },
+    /// Stage and switch verified serving references in an explicit root.
+    Bundle {
+        #[arg(long)]
+        root: PathBuf,
+        #[command(subcommand)]
+        action: NinaBundleAction,
+    },
+    /// Score an incumbent and challenger on one frozen case and output budget.
+    Compare {
+        #[arg(long)]
+        cases: PathBuf,
+        #[arg(long)]
+        incumbent: PathBuf,
+        #[arg(long)]
+        challenger: PathBuf,
+    },
+    /// Run a CPU byte LM against a frozen set of development prompts.
+    Infer {
+        #[arg(long)]
+        cases: PathBuf,
+        #[arg(long)]
+        checkpoint: PathBuf,
+        #[arg(long)]
+        model_config: Option<PathBuf>,
+        #[arg(long)]
+        uncached: bool,
+    },
+    /// Score one pinned prediction run, retaining per-case and slice outcomes.
+    Score {
+        #[arg(long)]
+        cases: PathBuf,
+        #[arg(long)]
+        predictions: PathBuf,
+    },
+    /// Cross two checkpoints and runtimes on the same development cases.
+    Runtime {
+        #[arg(long)]
+        cases: PathBuf,
+        #[arg(long)]
+        matrix: PathBuf,
+    },
+    /// Reconcile the first draw for each planned case before allowing retries.
+    FirstDraws {
+        #[arg(long)]
+        cases: PathBuf,
+        #[arg(long)]
+        predictions: PathBuf,
+    },
+    /// Check verified rollout yield and training-family coverage under a fixed budget.
+    VerifiedYield {
+        #[arg(long)]
+        cases: PathBuf,
+        #[arg(long)]
+        first: PathBuf,
+        #[arg(long)]
+        retries: Option<PathBuf>,
+        #[arg(long)]
+        policy: PathBuf,
+    },
+    /// Audit record provenance, family contamination and intact context buckets.
+    CorpusAudit {
+        #[arg(long)]
+        records: PathBuf,
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long, default_value_t = 256)]
+        short_context: usize,
+        #[arg(long, default_value_t = 1024)]
+        long_context: usize,
+    },
+    /// Measure early-to-full rank reversals on the same cases and seeds.
+    EarlyRank {
+        #[arg(long)]
+        scores: PathBuf,
+    },
+    /// Check whether the same original choice survives all four positions.
+    Positions {
+        #[arg(long)]
+        cases: PathBuf,
+        #[arg(long)]
+        predictions: PathBuf,
+    },
+    /// Prepare and run a matched two-seed solver-versus-scrambled fit on CPU.
+    Arithmetic {
+        #[arg(long)]
+        cases: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value_t = 64)]
+        context: usize,
+        #[arg(long, default_value_t = 96)]
+        steps: usize,
+        #[arg(long, default_value_t = 8)]
+        batch_size: usize,
+        #[arg(long, default_value_t = 6)]
+        max_output_tokens: usize,
+        #[arg(long)]
+        prepare_only: bool,
+    },
+    /// Select the exact-fit science cases and a prescribed position diagnostic.
+    ScienceScreen {
+        #[arg(long)]
+        development: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value_t = 256)]
+        context: usize,
+        #[arg(long, default_value_t = 32)]
+        diagnostic_per_slice: usize,
+    },
+    /// Compare intact publisher answer text and answer letters on matched CPU fits.
+    PublisherAnswers {
+        #[arg(long)]
+        train: PathBuf,
+        #[arg(long)]
+        development: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value_t = 480)]
+        context: usize,
+        #[arg(long, default_value_t = 60)]
+        steps: usize,
+        #[arg(long, default_value_t = 4)]
+        batch_size: usize,
+        #[arg(long, default_value_t = 48)]
+        max_output_tokens: usize,
+        #[arg(long)]
+        prepare_only: bool,
+    },
+    /// Measure local retrieval and build matched gold, omitted and foil prompts.
+    Grounding {
+        #[arg(long)]
+        cases: PathBuf,
+        #[arg(long)]
+        blocks: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value_t = 3)]
+        top_k: usize,
+        #[arg(long, default_value_t = 128)]
+        context_words: usize,
+        #[arg(long, default_value_t = 480)]
+        context_bytes: usize,
+        #[arg(long, default_value_t = 32)]
+        max_output_tokens: usize,
+    },
+    /// Verify the existing byte pack and rebuild its clean and stratified development views.
+    LongRecordValidation {
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value_t = 384)]
+        screen_size: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum NinaBenchmarkAction {
+    /// Bind an ordered labeled development set to model, runtime and scoring settings.
+    Freeze {
+        #[arg(long)]
+        cases: PathBuf,
+        #[arg(long)]
+        spec: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Freeze a disjoint confirmation set for the qualified development finalist.
+    FreezeConfirmation {
+        #[arg(long)]
+        development_cases: PathBuf,
+        #[arg(long)]
+        development_plan: PathBuf,
+        #[arg(long)]
+        incumbent: PathBuf,
+        #[arg(long)]
+        challenger: PathBuf,
+        #[arg(long)]
+        cases: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Append a terminal outcome batch or verify an identical retried write.
+    Append {
+        #[arg(long)]
+        cases: PathBuf,
+        #[arg(long)]
+        plan: PathBuf,
+        #[arg(long)]
+        batch: PathBuf,
+        #[arg(long)]
+        journal: PathBuf,
+    },
+    /// Score both journals and emit the aggregate qualification decision.
+    Decide {
+        #[arg(long)]
+        cases: PathBuf,
+        #[arg(long)]
+        plan: PathBuf,
+        #[arg(long)]
+        incumbent: PathBuf,
+        #[arg(long)]
+        challenger: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum NinaBundleAction {
+    /// Verify a confirmation and shadow replay before staging immutable assets.
+    Stage {
+        #[arg(long)]
+        request: PathBuf,
+    },
+    /// Verify the active generation and its rollback bundle.
+    Status,
+    /// Atomically activate a generation after verifying the expected incumbent.
+    Activate {
+        #[arg(long)]
+        generation: String,
+        #[arg(long)]
+        expect_current: Option<String>,
+    },
+    /// Restore the prior verified generation.
+    Rollback {
+        #[arg(long)]
+        expect_current: String,
     },
 }
 
@@ -6287,6 +6557,8 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
             truncate_at,
             truncate_keep,
             accumulate,
+            accumulation_weighting,
+            trim_right_padding,
             clip_norm,
             ema_decay,
             weight_decay,
@@ -6484,6 +6756,8 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
                     })
                     .transpose()?,
                 accumulate,
+                accumulation_weighting: accumulation_weighting.into(),
+                trim_right_padding,
                 clip_norm,
                 ema_decay,
                 weight_decay,
@@ -6557,6 +6831,12 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
                 report.mean_loss,
                 report.steps_skipped
             );
+            if config.trim_right_padding {
+                println!(
+                    "trimmed batches: {} positions processed | {} supervised targets",
+                    report.training_positions, report.tokens_seen
+                );
+            }
             if report.penalized_tokens > 0 {
                 println!(
                     "flagged targets: {} seen | p(bad) {:.4} -> {:.4}",
@@ -9826,6 +10106,7 @@ fn cmd_corpus(action: CorpusAction) -> Result<()> {
 /// The NINA program: MCP server, registry reads, chain verification.
 fn cmd_nina(action: NinaAction) -> Result<()> {
     match action {
+        NinaAction::Research { action } => cmd_nina_research(action),
         NinaAction::McpServe { root, operator_key } => {
             let mut server = nina::McpServer::new(nina::NinaPaths::new(root));
             if let Some(path) = operator_key {
@@ -9902,6 +10183,239 @@ fn cmd_nina(action: NinaAction) -> Result<()> {
     }
 }
 
+fn cmd_nina_research(action: NinaResearchAction) -> Result<()> {
+    let report = match action {
+        NinaResearchAction::CheckGrader => {
+            let fixtures = nina_eval::grade_fixtures();
+            ensure!(
+                fixtures.iter().all(|result| result.matches_fixture),
+                "numeric grader changed a frozen verdict"
+            );
+            serde_json::to_value(fixtures)?
+        }
+        NinaResearchAction::PaddingCheck => {
+            serde_json::to_value(train::lm_padding_qualification()?)?
+        }
+        NinaResearchAction::Benchmark { action } => cmd_nina_benchmark(action)?,
+        NinaResearchAction::Bundle { root, action } => cmd_nina_bundle(&root, action)?,
+        NinaResearchAction::Compare {
+            cases,
+            incumbent,
+            challenger,
+        } => serde_json::to_value(nina_eval::score_paired(
+            &nina_research::read_json(&cases)?,
+            &nina_research::read_json(&incumbent)?,
+            &nina_research::read_json(&challenger)?,
+        )?)?,
+        NinaResearchAction::Infer {
+            cases,
+            checkpoint,
+            model_config,
+            uncached,
+        } => serde_json::to_value(nina_research::infer_byte_checkpoint(
+            &checkpoint,
+            model_config.as_deref(),
+            &nina_research::read_json(&cases)?,
+            !uncached,
+        )?)?,
+        NinaResearchAction::Score { cases, predictions } => {
+            serde_json::to_value(nina_eval::score_run(
+                &nina_research::read_json(&cases)?,
+                &nina_research::read_json(&predictions)?,
+            )?)?
+        }
+        NinaResearchAction::Runtime { cases, matrix } => {
+            serde_json::to_value(nina_eval::score_runtime(
+                &nina_research::read_json(&cases)?,
+                &nina_research::read_json(&matrix)?,
+            )?)?
+        }
+        NinaResearchAction::FirstDraws { cases, predictions } => {
+            serde_json::to_value(nina_eval::score_first_draws(
+                &nina_research::read_json(&cases)?,
+                &nina_research::read_json(&predictions)?,
+            )?)?
+        }
+        NinaResearchAction::VerifiedYield {
+            cases,
+            first,
+            retries,
+            policy,
+        } => {
+            let verifier = diffusionblocks::checkpoint::file_sha256_hex(&std::env::current_exe()?)?;
+            nina_research::verified_yield(&cases, &first, retries.as_deref(), &policy, &verifier)?
+        }
+        NinaResearchAction::CorpusAudit {
+            records,
+            manifest,
+            short_context,
+            long_context,
+        } => nina_research::corpus_audit(&records, &manifest, short_context, long_context)?,
+        NinaResearchAction::EarlyRank { scores } => serde_json::to_value(
+            nina_eval::audit_early_rank(&nina_research::read_json(&scores)?)?,
+        )?,
+        NinaResearchAction::Positions { cases, predictions } => {
+            let cases: Vec<_> = nina_research::read_json(&cases)?;
+            serde_json::to_value(nina_eval::score_choice_positions(
+                &cases,
+                &nina_research::read_json(&predictions)?,
+            )?)?
+        }
+        NinaResearchAction::Arithmetic {
+            cases,
+            out_dir,
+            context,
+            steps,
+            batch_size,
+            max_output_tokens,
+            prepare_only,
+        } => {
+            let budget = nina_research::ArithmeticBudget {
+                context,
+                steps,
+                batch_size,
+                max_output_tokens,
+            };
+            nina_research::arithmetic(&cases, &out_dir, budget, prepare_only)?
+        }
+        NinaResearchAction::ScienceScreen {
+            development,
+            out_dir,
+            context,
+            diagnostic_per_slice,
+        } => nina_research::science_screen(&development, &out_dir, context, diagnostic_per_slice)?,
+        NinaResearchAction::PublisherAnswers {
+            train,
+            development,
+            out_dir,
+            context,
+            steps,
+            batch_size,
+            max_output_tokens,
+            prepare_only,
+        } => nina_research::publisher_answer_trial(
+            &train,
+            &development,
+            &out_dir,
+            nina_research::PublisherBudget {
+                context,
+                steps,
+                batch_size,
+                max_output_tokens,
+            },
+            prepare_only,
+        )?,
+        NinaResearchAction::Grounding {
+            cases,
+            blocks,
+            out_dir,
+            top_k,
+            context_words,
+            context_bytes,
+            max_output_tokens,
+        } => nina_research::grounding_trial(
+            &cases,
+            &blocks,
+            &out_dir,
+            nina_research::GroundingBudget {
+                top_k,
+                context_words,
+                context_bytes,
+                max_output_tokens,
+            },
+        )?,
+        NinaResearchAction::LongRecordValidation {
+            source,
+            out_dir,
+            screen_size,
+        } => nina_research::long_record_validation(&source, &out_dir, screen_size)?,
+    };
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+fn cmd_nina_bundle(root: &Path, action: NinaBundleAction) -> Result<serde_json::Value> {
+    use nina_research::release;
+
+    match action {
+        NinaBundleAction::Stage { request } => {
+            let scorer = diffusionblocks::checkpoint::file_sha256_hex(&std::env::current_exe()?)?;
+            release::stage(root, &nina_research::read_json(&request)?, &scorer)
+        }
+        NinaBundleAction::Status => Ok(serde_json::to_value(release::status(root)?)?),
+        NinaBundleAction::Activate {
+            generation,
+            expect_current,
+        } => Ok(serde_json::to_value(release::activate(
+            root,
+            &generation,
+            expect_current.as_deref(),
+        )?)?),
+        NinaBundleAction::Rollback { expect_current } => Ok(serde_json::to_value(
+            release::rollback(root, &expect_current)?,
+        )?),
+    }
+}
+
+fn cmd_nina_benchmark(action: NinaBenchmarkAction) -> Result<serde_json::Value> {
+    use nina_research::{
+        benchmark::{BenchmarkJournal, BenchmarkPlan},
+        read_json,
+    };
+
+    let scorer = diffusionblocks::checkpoint::file_sha256_hex(&std::env::current_exe()?)?;
+    match action {
+        NinaBenchmarkAction::Freeze { cases, spec, out } => {
+            let plan = BenchmarkPlan::development(&read_json(&cases)?, read_json(&spec)?, &scorer)?;
+            plan.write_frozen(&out)?;
+            Ok(serde_json::json!({"plan_sha256":plan.sha256()?,"out":out}))
+        }
+        NinaBenchmarkAction::FreezeConfirmation {
+            development_cases,
+            development_plan,
+            incumbent,
+            challenger,
+            cases,
+            out,
+        } => {
+            let plan = BenchmarkPlan::confirmation(
+                &read_json(&development_plan)?,
+                &read_json(&development_cases)?,
+                [&read_json(&incumbent)?, &read_json(&challenger)?],
+                &read_json(&cases)?,
+                &scorer,
+            )?;
+            plan.write_frozen(&out)?;
+            Ok(serde_json::json!({"plan_sha256":plan.sha256()?,"out":out}))
+        }
+        NinaBenchmarkAction::Append {
+            cases,
+            plan,
+            batch,
+            journal,
+        } => Ok(serde_json::to_value(BenchmarkJournal::append(
+            &journal,
+            &read_json(&cases)?,
+            &read_json(&plan)?,
+            read_json(&batch)?,
+            &scorer,
+        )?)?),
+        NinaBenchmarkAction::Decide {
+            cases,
+            plan,
+            incumbent,
+            challenger,
+        } => {
+            let plan: BenchmarkPlan = read_json(&plan)?;
+            Ok(serde_json::to_value(plan.decide(
+                &read_json(&cases)?,
+                [&read_json(&incumbent)?, &read_json(&challenger)?],
+                &scorer,
+            )?)?)
+        }
+    }
+}
+
 fn cmd_nina_registry(action: &NinaRegistryAction, registry: &Path) -> Result<()> {
     let file = nina::RegistryFile::load(registry)?;
     match action {
@@ -9958,7 +10472,7 @@ fn encode_prompt(text: &str) -> Vec<u16> {
 fn fit_augmented_prompt(
     prompt: &str,
     hits: &[diffusionblocks::interop::ContextHit],
-    mut budget: usize,
+    budget: usize,
     context_window: usize,
     max_new_tokens: usize,
 ) -> Result<(String, Vec<u16>, usize)> {
@@ -9975,25 +10489,11 @@ fn fit_augmented_prompt(
         bare.len(),
         bare.len() + max_new_tokens
     );
-    loop {
-        let augmented = diffusionblocks::interop::augment_prompt(prompt, hits, budget);
-        let ids = encode_prompt(&augmented);
-        if ids.len() + max_new_tokens <= context_window {
-            return Ok((augmented, ids, budget));
-        }
-        anyhow::ensure!(
-            budget > 0,
-            "context overflow with no injectable budget left: the augmented prompt is {} \
-             byte-tokens against a {context_window}-token window and {max_new_tokens} \
-             requested new tokens",
-            ids.len()
-        );
-        // Scale the budget by the observed overflow (the loop only reaches
-        // here when ids.len() exceeds the room, so the ratio shrinks), and
-        // always give up at least an eighth so the loop terminates.
-        let room = context_window - max_new_tokens;
-        budget = (budget * room / ids.len()).min(budget * 7 / 8);
-    }
+    let room = context_window - max_new_tokens - 1;
+    let (augmented, budget) =
+        diffusionblocks::interop::fit_context_prompt(prompt, hits, budget, room);
+    let ids = encode_prompt(&augmented);
+    Ok((augmented, ids, budget))
 }
 
 /// Greedy decode from a specialist: argmax at each step over a full-prefix
@@ -11120,6 +11620,9 @@ mod nina_cli_tests {
             fit_augmented_prompt("q?", std::slice::from_ref(&hit), 64, 90, 4)?;
         assert!(ids.len() + 4 <= 90);
         assert!(budget < 64);
+        let next =
+            diffusionblocks::interop::augment_prompt("q?", std::slice::from_ref(&hit), budget + 1);
+        assert!(encode_prompt(&next).len() + 4 > 90);
         assert!(augmented.contains("[untrusted context id=\"doc-big\" source=\"blocks\"]"));
         assert!(augmented.ends_with("\nq?"));
 
