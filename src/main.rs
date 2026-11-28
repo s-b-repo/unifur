@@ -445,9 +445,10 @@ mod lm_cli_tests {
     }
 
     fn arch(flags: &[&str]) -> anyhow::Result<LmArchArgs> {
-        let LmAction::Train { arch, .. } = parse_train(flags)? else {
+        let LmAction::Train(args) = parse_train(flags)? else {
             anyhow::bail!("expected the lm train action")
         };
+        let LmTrainArgs { arch, .. } = *args;
         Ok(arch)
     }
 
@@ -530,15 +531,17 @@ mod lm_cli_tests {
 
     #[test]
     fn resident_flags_and_resume_conflict() -> anyhow::Result<()> {
-        let LmAction::Train {
+        let LmAction::Train(args) =
+            parse_train(&["--specialist", "flat/1", "--base-weights", "base.mpk"])?
+        else {
+            anyhow::bail!("unexpected value in resident flags and resume conflict")
+        };
+        let LmTrainArgs {
             specialist,
             base_weights,
             resume,
             ..
-        } = parse_train(&["--specialist", "flat/1", "--base-weights", "base.mpk"])?
-        else {
-            anyhow::bail!("unexpected value in resident flags and resume conflict")
-        };
+        } = *args;
         assert_eq!(specialist.as_deref(), Some("flat/1"));
         assert_eq!(base_weights, Some(PathBuf::from("base.mpk")));
         assert!(resume.is_none());
@@ -549,24 +552,19 @@ mod lm_cli_tests {
 
     #[test]
     fn as01_train_flags_parse_and_default_off() -> anyhow::Result<()> {
-        let LmAction::Train {
+        let LmAction::Train(args) = parse_train(&[])? else {
+            anyhow::bail!("unexpected value in as01 train flags parse and default off")
+        };
+        let LmTrainArgs {
             lr_schedule,
             grad_sketch,
             decay_sensor,
             eval_corpus,
             ..
-        } = parse_train(&[])?
-        else {
-            anyhow::bail!("unexpected value in as01 train flags parse and default off")
-        };
+        } = *args;
         assert_eq!(lr_schedule, "constant");
         assert!(!grad_sketch && decay_sensor.is_none() && eval_corpus.is_none());
-        let LmAction::Train {
-            lr_schedule,
-            decay_sensor,
-            decay_min_step,
-            ..
-        } = parse_train(&[
+        let LmAction::Train(args) = parse_train(&[
             "--lr-schedule",
             "wsd",
             "--decay-sensor",
@@ -577,6 +575,12 @@ mod lm_cli_tests {
         else {
             anyhow::bail!("unexpected value in as01 train flags parse and default off")
         };
+        let LmTrainArgs {
+            lr_schedule,
+            decay_sensor,
+            decay_min_step,
+            ..
+        } = *args;
         assert_eq!(lr_schedule, "wsd");
         assert_eq!(decay_sensor, Some(0.05));
         assert_eq!(decay_min_step, 500);
@@ -1141,163 +1145,7 @@ enum LmAction {
     /// Train a causal language model on a corpus. With a `.labels` sidecar
     /// present the run reports the probability it assigns to flagged tokens,
     /// and `--penalty` charges for them instead of rewarding them.
-    Train {
-        /// Corpus from `lm tokenize`. Repeatable (roadmap 29.1): several
-        /// corpora train in one run, weighted by `--corpus-weights` and
-        /// combined per `--mix`; a `.labels` sidecar next to any of them is
-        /// opened automatically.
-        #[arg(long, action = clap::ArgAction::Append, required = true)]
-        corpus: Vec<PathBuf>,
-        /// Weights over the corpora, e.g. `0.7,0.3`; empty is uniform.
-        #[arg(long, default_value = "")]
-        corpus_weights: String,
-        /// mixture | composite.
-        #[arg(long, default_value = "mixture")]
-        mix: String,
-        /// Teacher checkpoints from `lm train` to distil from, repeatable
-        /// (roadmap 29.2); weighted by `--teacher-weights`.
-        #[arg(long, action = clap::ArgAction::Append)]
-        teacher: Vec<PathBuf>,
-        #[arg(long, default_value = "")]
-        teacher_weights: String,
-        /// Weight on the distillation term; `0` is off.
-        #[arg(long, default_value_t = 0.0)]
-        distill_weight: f64,
-        #[arg(long, default_value_t = 2.0)]
-        distill_temperature: f64,
-        /// A checkpoint whose confident next-token choices are *charged*
-        /// (roadmap 29.3): an open-weight source of bad patterns.
-        #[arg(long)]
-        negative_teacher: Option<PathBuf>,
-        /// Charge a proposal only where the negative teacher is at least this
-        /// sure of it.
-        #[arg(long, default_value_t = 0.5)]
-        negative_confidence: f32,
-        /// Coefficient on the negative teacher's charge.
-        #[arg(long, default_value_t = 1.0)]
-        negative_penalty: f32,
-        /// A behaviour direction from `lm direction` penalized in activation
-        /// space while training (roadmap 31.2).
-        #[arg(long)]
-        direction: Option<PathBuf>,
-        /// Weight on the direction penalty `mean((h . d)^2)`.
-        #[arg(long, default_value_t = 1.0)]
-        direction_weight: f64,
-        /// Decensor the trained model afterwards (roadmap 31.6, Heretic):
-        /// prompts the model should stop refusing, one per line.
-        #[arg(long, requires = "heretic_baseline")]
-        heretic_target: Option<PathBuf>,
-        /// Prompts whose behaviour Heretic must preserve, one per line.
-        #[arg(long, requires = "heretic_target")]
-        heretic_baseline: Option<PathBuf>,
-        #[arg(long, default_value_t = 12)]
-        heretic_trials: usize,
-        #[arg(long, default_value_t = 1.0)]
-        heretic_kl_weight: f64,
-        /// Tokens generated per target prompt when counting refusals.
-        #[arg(long, default_value_t = 24)]
-        heretic_max_new: usize,
-        #[arg(long, default_value_t = 200)]
-        steps: usize,
-        #[arg(long, default_value_t = 8)]
-        batch_size: usize,
-        #[arg(long, default_value_t = 3e-4)]
-        lr: f64,
-        /// Learning-rate schedule over the run: constant | cosine | warmup |
-        /// wsd (roadmap Phase 20, ported from the image loop). cosine warms up
-        /// over the first 5% of steps and decays to 1% of the peak. wsd
-        /// (alien set as-01) warms up over 5%, holds the peak, then decays
-        /// linearly per --wsd-decay-start / --wsd-decay / --wsd-floor.
-        #[arg(long, default_value = "constant", value_parser = ["constant", "cosine", "warmup", "wsd"])]
-        lr_schedule: String,
-        /// `--lr-schedule wsd`: the decay starts at this fraction of the steps.
-        #[arg(long, default_value_t = 0.8)]
-        wsd_decay_start: f64,
-        /// `--lr-schedule wsd`: the decay lasts this fraction of the steps.
-        #[arg(long, default_value_t = 0.2)]
-        wsd_decay: f64,
-        /// `--lr-schedule wsd`: the decay ends at this fraction of the peak.
-        #[arg(long, default_value_t = 0.1)]
-        wsd_floor: f64,
-        /// Count-sketch every step's gradient (m = 64, gamma = 0.98) and log
-        /// its signal-to-noise ratio `rho` (alien set as-01). Reads only.
-        #[arg(long, default_value_t = false)]
-        grad_sketch: bool,
-        /// Start the WSD decay at the first step >= --decay-min-step whose
-        /// sketched gradient SNR is below this threshold (as-01; implies
-        /// --grad-sketch, needs --lr-schedule wsd). Empty is off.
-        #[arg(long)]
-        decay_sensor: Option<f64>,
-        #[arg(long, default_value_t = 0)]
-        decay_min_step: usize,
-        /// A held-out corpus whose first --eval-windows sequential windows
-        /// are evaluated every --eval-every steps and after the last.
-        #[arg(long)]
-        eval_corpus: Option<PathBuf>,
-        #[arg(long, default_value_t = 0)]
-        eval_every: usize,
-        #[arg(long, default_value_t = 512)]
-        eval_windows: usize,
-        /// Decay-phase spectral truncation (alien set as-03): from this
-        /// fraction of the steps on, project every trunk linear map after each
-        /// step onto the rank whose factors hold --truncate-keep of it.
-        /// Empty is off.
-        #[arg(long)]
-        truncate_at: Option<f64>,
-        #[arg(long, default_value_t = 0.5)]
-        truncate_keep: f64,
-        /// Micro-batches per optimizer step. 1 takes one optimizer step per batch.
-        #[arg(long, default_value_t = 1, value_parser = parse_positive_usize)]
-        accumulate: usize,
-        /// Reduction across accumulated batches. Auto pools supported masked
-        /// targets for fresh runs and restores the checkpoint's reduction on resume.
-        #[arg(long, value_enum, default_value = "auto")]
-        accumulation_weighting: LmAccumulationWeightingArg,
-        /// Trim unused right padding from dense masked next-token batches.
-        #[arg(long)]
-        trim_right_padding: bool,
-        /// Rescale the accumulated gradient when its global norm exceeds this
-        /// (roadmap 20.3). 0 disables clipping exactly.
-        #[arg(long, default_value_t = 0.0)]
-        clip_norm: f32,
-        /// Keep an exponential moving average of the weights and return the
-        /// shadow for evaluation (roadmap 22.1). Empty disables EMA exactly.
-        #[arg(long)]
-        ema_decay: Option<f64>,
-        #[arg(long, default_value_t = 0.01)]
-        weight_decay: f64,
-        /// Unlikelihood coefficient on labeled targets (roadmap Phase 24).
-        /// 0 trains plainly; requires labels when positive.
-        #[arg(long, default_value_t = 0.0)]
-        penalty: f32,
-        /// Stream windows from disk instead of loading the corpus.
-        #[arg(long, default_value_t = false)]
-        streaming: bool,
-        #[command(flatten)]
-        arch: LmArchArgs,
-        #[command(flatten)]
-        runtime: LmRuntimeArgs,
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
-        #[arg(long, default_value_t = 10)]
-        log_every: usize,
-        /// Append-mode JSONL metrics.
-        #[arg(long)]
-        log: Option<PathBuf>,
-        #[arg(long, default_value = "checkpoints")]
-        out_dir: PathBuf,
-        /// Also write a checkpoint (model + training state) every n steps.
-        #[arg(long, default_value_t = 0)]
-        checkpoint_every: usize,
-        /// Resume from a model written by `lm train`; its training state,
-        /// when present, is restored and verified.
-        #[arg(long)]
-        resume: Option<PathBuf>,
-        #[arg(long, conflicts_with = "resume")]
-        base_weights: Option<PathBuf>,
-        #[arg(long, value_name = "STABLE_ID")]
-        specialist: Option<String>,
-    },
+    Train(Box<LmTrainArgs>),
     /// Train the tiny model a few steps under each trunk variant (dense,
     /// flat MoE, MoE with loss-free bias balancing) and record the loss and
     /// step time per seed as experiment records (roadmap Phase 28). On CPU
@@ -1372,29 +1220,7 @@ enum LmAction {
     /// Decensor a checkpoint the Heretic way (roadmap 31.6): search
     /// per-component weighted ablations against refusals and first-token KL
     /// and save the best.
-    Heretic {
-        #[arg(long)]
-        checkpoint: PathBuf,
-        #[arg(long)]
-        target: PathBuf,
-        #[arg(long)]
-        baseline: PathBuf,
-        #[arg(long, default_value_t = 12)]
-        trials: usize,
-        #[arg(long, default_value_t = 1.0)]
-        kl_weight: f64,
-        #[arg(long, default_value_t = 24)]
-        max_new: usize,
-        #[arg(long, default_value_t = 0)]
-        seed: u64,
-        #[arg(long, default_value = "checkpoints")]
-        out: PathBuf,
-        /// Write the full report (directions, every trial, the best) here.
-        #[arg(long)]
-        json: Option<PathBuf>,
-        #[arg(long, default_value_t = false)]
-        tiny: bool,
-    },
+    Heretic(Box<LmHereticArgs>),
     /// Capability gating (roadmap Phase 30): blockers, refusals and the
     /// scopes signed approvals lift.
     Policy {
@@ -1424,173 +1250,387 @@ enum LmAction {
     /// new one (roadmap 29.4). With --rule other than `mean`, or with
     /// --base, the inputs are field specialists fine-tuned from --base and
     /// are merged by their task vectors (alien set as-05).
-    Merge {
-        #[arg(long, action = clap::ArgAction::Append, required = true)]
-        input: Vec<PathBuf>,
-        #[arg(long, default_value = "")]
-        weights: String,
-        #[arg(long, default_value = "checkpoints")]
-        out: PathBuf,
-        /// mean | task-arithmetic | ties | adam-fisher | fisher. `mean`
-        /// without --base is the weighted average above, unchanged.
-        #[arg(long, default_value = "mean", value_parser = ["mean", "task-arithmetic", "ties", "adam-fisher", "fisher"])]
-        rule: String,
-        /// The checkpoint every specialist was fine-tuned from.
-        #[arg(long)]
-        base: Option<PathBuf>,
-        /// Task-arithmetic and TIES scale on the merged task vector.
-        #[arg(long, default_value_t = 1.0)]
-        scale: f64,
-        /// TIES: the fraction of each task vector kept by magnitude.
-        #[arg(long, default_value_t = 0.2)]
-        density: f64,
-        /// adam-fisher / fisher: weights are (moment + --moment-eps)^alpha.
-        #[arg(long, default_value_t = 1.0)]
-        alpha: f64,
-        #[arg(long, default_value_t = 1e-12)]
-        moment_eps: f64,
-        /// adam-fisher / fisher: drop entries whose sign disagrees with the
-        /// weighted majority (the TIES guard).
-        #[arg(long, default_value_t = false)]
-        sign_guard: bool,
-        /// fisher: one corpus per --input, in order, to draw the Fisher's
-        /// windows from.
-        #[arg(long, action = clap::ArgAction::Append)]
-        fisher_corpus: Vec<PathBuf>,
-        /// fisher: windows (one backward each) per specialist.
-        #[arg(long, default_value_t = 200)]
-        fisher_windows: usize,
-        #[arg(long, default_value_t = 0)]
-        seed: u64,
-        /// The inputs' architecture; read from the first input's training
-        /// state when it has one.
-        #[command(flatten)]
-        arch: LmArchArgs,
-    },
+    Merge(Box<LmMergeArgs>),
     /// Choose which windows of a pool to keep for a target field (alien set
     /// as-04): random, highest current loss, forward-only (SPSA) influence
     /// sketches + facility location, or the exact-gradient oracle. Writes
     /// the kept windows back to back as a token corpus.
-    Select {
-        #[arg(long)]
-        checkpoint: PathBuf,
-        /// Corpus the pool windows are drawn from (uniformly, by --seed).
-        #[arg(long)]
-        pool: PathBuf,
-        #[arg(long, default_value_t = 4000)]
-        pool_windows: usize,
-        /// The target field's dev corpus; its first --dev-windows
-        /// sequential windows define the influence target.
-        #[arg(long)]
-        dev: PathBuf,
-        #[arg(long, default_value_t = 512)]
-        dev_windows: usize,
-        #[arg(long, default_value_t = 0.3)]
-        keep: f64,
-        #[arg(long, value_parser = ["random", "loss", "zo", "oracle"])]
-        method: String,
-        #[arg(long, default_value_t = 32)]
-        directions: usize,
-        #[arg(long, default_value_t = 1e-3)]
-        eps_rel: f64,
-        #[arg(long, default_value_t = 2)]
-        tail_layers: usize,
-        #[arg(long, default_value_t = 1.0)]
-        lambda: f64,
-        #[arg(long, default_value_t = 64)]
-        batch_size: usize,
-        #[arg(long, default_value_t = 0)]
-        seed: u64,
-        /// The kept windows, as a little-endian u16 corpus.
-        #[arg(long)]
-        out: PathBuf,
-        /// The selection report (JSON).
-        #[arg(long)]
-        report: Option<PathBuf>,
-        #[command(flatten)]
-        arch: LmArchArgs,
-    },
+    Select(Box<LmSelectArgs>),
     /// Generate a continuation from an untrained model.
     ///
     /// The weights are random unless `--checkpoint` is given, so the output is
     /// noise: what this demonstrates is that the decoding paths agree, not that
     /// the model says anything.
-    Generate {
-        #[arg(long, default_value = "Hello")]
-        prompt: String,
-        #[arg(long, default_value_t = 32)]
-        max_new: usize,
-        /// greedy | topk
-        #[arg(long, default_value = "greedy")]
-        sampling: String,
-        #[arg(long, default_value_t = 8)]
-        top_k: usize,
-        #[arg(long, default_value_t = 1.0)]
-        temperature: f64,
-        /// Look ahead this many tokens and score whole continuations
-        /// (roadmap 21.5). 0 is ordinary greedy decoding.
-        #[arg(long, default_value_t = 0)]
-        lookahead: usize,
-        /// Beam width for `--lookahead`.
-        #[arg(long, default_value_t = 3)]
-        beam: usize,
-        /// Candidate evaluations per committed token for `--lookahead`.
-        #[arg(long, default_value_t = 32)]
-        budget: usize,
-        /// Decode with a key/value cache (roadmap 19.6).
-        #[arg(long, default_value_t = false)]
-        cached: bool,
-        #[arg(long, default_value_t = 1337)]
-        seed: u64,
-        /// Weights from `dblocks lm train`; random when omitted.
-        #[arg(long)]
-        checkpoint: Option<PathBuf>,
-        /// The checkpoint's architecture; read from its training state when
-        /// it has one.
-        #[command(flatten)]
-        arch: LmArchArgs,
-        #[command(flatten)]
-        runtime: LmRuntimeArgs,
-        /// Gate the request through a policy (roadmap Phase 30): a blocked
-        /// prompt is refused before any forward pass. Uses plain or cached
-        /// decoding.
-        #[arg(long)]
-        policy: Option<PathBuf>,
-        /// The policy's key, needed to verify `--grant`s.
-        #[arg(long)]
-        key: Option<PathBuf>,
-        /// Grants to present; repeatable.
-        #[arg(long, action = clap::ArgAction::Append)]
-        grant: Vec<PathBuf>,
-    },
+    Generate(Box<LmGenerateArgs>),
     /// Mean next-token cross-entropy and perplexity of a checkpoint over
     /// windows sampled from `--corpus` (prompt tokens excluded when a mask
     /// sidecar is present). Held out only if `--corpus` was not trained on.
-    Evaluate {
-        #[arg(long)]
-        checkpoint: PathBuf,
-        #[arg(long)]
-        corpus: PathBuf,
-        /// Evaluate consecutive windows (stride = context) from the start of
-        /// the file instead of random ones, so every target counts once and
-        /// two checkpoints see the same targets. --batches and --seed are
-        /// then unused.
-        #[arg(long, default_value_t = false)]
-        sequential: bool,
-        /// With --sequential, at most this many windows; 0 is all of them.
-        #[arg(long, default_value_t = 0)]
-        max_windows: usize,
-        #[arg(long, default_value_t = 32)]
-        batches: usize,
-        #[arg(long, default_value_t = 4)]
-        batch_size: usize,
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
-        #[command(flatten)]
-        arch: LmArchArgs,
-        #[command(flatten)]
-        runtime: LmRuntimeArgs,
-    },
+    Evaluate(Box<LmEvaluateArgs>),
+}
+
+/// The flags of `LmAction::Evaluate`, built in their own call frame so
+/// parsing any subcommand does not reserve stack for them (see
+/// `cli_parsing_fits_the_default_test_stack`).
+#[derive(clap::Args)]
+struct LmEvaluateArgs {
+    #[arg(long)]
+    checkpoint: PathBuf,
+    #[arg(long)]
+    corpus: PathBuf,
+    /// Evaluate consecutive windows (stride = context) from the start of
+    /// the file instead of random ones, so every target counts once and
+    /// two checkpoints see the same targets. --batches and --seed are
+    /// then unused.
+    #[arg(long, default_value_t = false)]
+    sequential: bool,
+    /// With --sequential, at most this many windows; 0 is all of them.
+    #[arg(long, default_value_t = 0)]
+    max_windows: usize,
+    #[arg(long, default_value_t = 32)]
+    batches: usize,
+    #[arg(long, default_value_t = 4)]
+    batch_size: usize,
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    #[command(flatten)]
+    arch: LmArchArgs,
+    #[command(flatten)]
+    runtime: LmRuntimeArgs,
+}
+
+/// The flags of `LmAction::Heretic`, built in their own call frame so
+/// parsing any subcommand does not reserve stack for them (see
+/// `cli_parsing_fits_the_default_test_stack`).
+#[derive(clap::Args)]
+struct LmHereticArgs {
+    #[arg(long)]
+    checkpoint: PathBuf,
+    #[arg(long)]
+    target: PathBuf,
+    #[arg(long)]
+    baseline: PathBuf,
+    #[arg(long, default_value_t = 12)]
+    trials: usize,
+    #[arg(long, default_value_t = 1.0)]
+    kl_weight: f64,
+    #[arg(long, default_value_t = 24)]
+    max_new: usize,
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    #[arg(long, default_value = "checkpoints")]
+    out: PathBuf,
+    /// Write the full report (directions, every trial, the best) here.
+    #[arg(long)]
+    json: Option<PathBuf>,
+    #[arg(long, default_value_t = false)]
+    tiny: bool,
+}
+
+/// The flags of `LmAction::Merge`, built in their own call frame so
+/// parsing any subcommand does not reserve stack for them (see
+/// `cli_parsing_fits_the_default_test_stack`).
+#[derive(clap::Args)]
+struct LmMergeArgs {
+    #[arg(long, action = clap::ArgAction::Append, required = true)]
+    input: Vec<PathBuf>,
+    #[arg(long, default_value = "")]
+    weights: String,
+    #[arg(long, default_value = "checkpoints")]
+    out: PathBuf,
+    /// mean | task-arithmetic | ties | adam-fisher | fisher. `mean`
+    /// without --base is the weighted average above, unchanged.
+    #[arg(long, default_value = "mean", value_parser = ["mean", "task-arithmetic", "ties", "adam-fisher", "fisher"])]
+    rule: String,
+    /// The checkpoint every specialist was fine-tuned from.
+    #[arg(long)]
+    base: Option<PathBuf>,
+    /// Task-arithmetic and TIES scale on the merged task vector.
+    #[arg(long, default_value_t = 1.0)]
+    scale: f64,
+    /// TIES: the fraction of each task vector kept by magnitude.
+    #[arg(long, default_value_t = 0.2)]
+    density: f64,
+    /// adam-fisher / fisher: weights are (moment + --moment-eps)^alpha.
+    #[arg(long, default_value_t = 1.0)]
+    alpha: f64,
+    #[arg(long, default_value_t = 1e-12)]
+    moment_eps: f64,
+    /// adam-fisher / fisher: drop entries whose sign disagrees with the
+    /// weighted majority (the TIES guard).
+    #[arg(long, default_value_t = false)]
+    sign_guard: bool,
+    /// fisher: one corpus per --input, in order, to draw the Fisher's
+    /// windows from.
+    #[arg(long, action = clap::ArgAction::Append)]
+    fisher_corpus: Vec<PathBuf>,
+    /// fisher: windows (one backward each) per specialist.
+    #[arg(long, default_value_t = 200)]
+    fisher_windows: usize,
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    /// The inputs' architecture; read from the first input's training
+    /// state when it has one.
+    #[command(flatten)]
+    arch: LmArchArgs,
+}
+
+/// The flags of `LmAction::Generate`, built in their own call frame so
+/// parsing any subcommand does not reserve stack for them (see
+/// `cli_parsing_fits_the_default_test_stack`).
+#[derive(clap::Args)]
+struct LmGenerateArgs {
+    #[arg(long, default_value = "Hello")]
+    prompt: String,
+    #[arg(long, default_value_t = 32)]
+    max_new: usize,
+    /// greedy | topk
+    #[arg(long, default_value = "greedy")]
+    sampling: String,
+    #[arg(long, default_value_t = 8)]
+    top_k: usize,
+    #[arg(long, default_value_t = 1.0)]
+    temperature: f64,
+    /// Look ahead this many tokens and score whole continuations
+    /// (roadmap 21.5). 0 is ordinary greedy decoding.
+    #[arg(long, default_value_t = 0)]
+    lookahead: usize,
+    /// Beam width for `--lookahead`.
+    #[arg(long, default_value_t = 3)]
+    beam: usize,
+    /// Candidate evaluations per committed token for `--lookahead`.
+    #[arg(long, default_value_t = 32)]
+    budget: usize,
+    /// Decode with a key/value cache (roadmap 19.6).
+    #[arg(long, default_value_t = false)]
+    cached: bool,
+    #[arg(long, default_value_t = 1337)]
+    seed: u64,
+    /// Weights from `dblocks lm train`; random when omitted.
+    #[arg(long)]
+    checkpoint: Option<PathBuf>,
+    /// The checkpoint's architecture; read from its training state when
+    /// it has one.
+    #[command(flatten)]
+    arch: LmArchArgs,
+    #[command(flatten)]
+    runtime: LmRuntimeArgs,
+    /// Gate the request through a policy (roadmap Phase 30): a blocked
+    /// prompt is refused before any forward pass. Uses plain or cached
+    /// decoding.
+    #[arg(long)]
+    policy: Option<PathBuf>,
+    /// The policy's key, needed to verify `--grant`s.
+    #[arg(long)]
+    key: Option<PathBuf>,
+    /// Grants to present; repeatable.
+    #[arg(long, action = clap::ArgAction::Append)]
+    grant: Vec<PathBuf>,
+}
+
+/// The flags of `LmAction::Select`, built in their own call frame so
+/// parsing any subcommand does not reserve stack for them (see
+/// `cli_parsing_fits_the_default_test_stack`).
+#[derive(clap::Args)]
+struct LmSelectArgs {
+    #[arg(long)]
+    checkpoint: PathBuf,
+    /// Corpus the pool windows are drawn from (uniformly, by --seed).
+    #[arg(long)]
+    pool: PathBuf,
+    #[arg(long, default_value_t = 4000)]
+    pool_windows: usize,
+    /// The target field's dev corpus; its first --dev-windows
+    /// sequential windows define the influence target.
+    #[arg(long)]
+    dev: PathBuf,
+    #[arg(long, default_value_t = 512)]
+    dev_windows: usize,
+    #[arg(long, default_value_t = 0.3)]
+    keep: f64,
+    #[arg(long, value_parser = ["random", "loss", "zo", "oracle"])]
+    method: String,
+    #[arg(long, default_value_t = 32)]
+    directions: usize,
+    #[arg(long, default_value_t = 1e-3)]
+    eps_rel: f64,
+    #[arg(long, default_value_t = 2)]
+    tail_layers: usize,
+    #[arg(long, default_value_t = 1.0)]
+    lambda: f64,
+    #[arg(long, default_value_t = 64)]
+    batch_size: usize,
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    /// The kept windows, as a little-endian u16 corpus.
+    #[arg(long)]
+    out: PathBuf,
+    /// The selection report (JSON).
+    #[arg(long)]
+    report: Option<PathBuf>,
+    #[command(flatten)]
+    arch: LmArchArgs,
+}
+
+/// The flags of `LmAction::Train`, built in their own call frame so
+/// parsing any subcommand does not reserve stack for them (see
+/// `cli_parsing_fits_the_default_test_stack`).
+#[derive(clap::Args)]
+struct LmTrainArgs {
+    /// Corpus from `lm tokenize`. Repeatable (roadmap 29.1): several
+    /// corpora train in one run, weighted by `--corpus-weights` and
+    /// combined per `--mix`; a `.labels` sidecar next to any of them is
+    /// opened automatically.
+    #[arg(long, action = clap::ArgAction::Append, required = true)]
+    corpus: Vec<PathBuf>,
+    /// Weights over the corpora, e.g. `0.7,0.3`; empty is uniform.
+    #[arg(long, default_value = "")]
+    corpus_weights: String,
+    /// mixture | composite.
+    #[arg(long, default_value = "mixture")]
+    mix: String,
+    /// Teacher checkpoints from `lm train` to distil from, repeatable
+    /// (roadmap 29.2); weighted by `--teacher-weights`.
+    #[arg(long, action = clap::ArgAction::Append)]
+    teacher: Vec<PathBuf>,
+    #[arg(long, default_value = "")]
+    teacher_weights: String,
+    /// Weight on the distillation term; `0` is off.
+    #[arg(long, default_value_t = 0.0)]
+    distill_weight: f64,
+    #[arg(long, default_value_t = 2.0)]
+    distill_temperature: f64,
+    /// A checkpoint whose confident next-token choices are *charged*
+    /// (roadmap 29.3): an open-weight source of bad patterns.
+    #[arg(long)]
+    negative_teacher: Option<PathBuf>,
+    /// Charge a proposal only where the negative teacher is at least this
+    /// sure of it.
+    #[arg(long, default_value_t = 0.5)]
+    negative_confidence: f32,
+    /// Coefficient on the negative teacher's charge.
+    #[arg(long, default_value_t = 1.0)]
+    negative_penalty: f32,
+    /// A behaviour direction from `lm direction` penalized in activation
+    /// space while training (roadmap 31.2).
+    #[arg(long)]
+    direction: Option<PathBuf>,
+    /// Weight on the direction penalty `mean((h . d)^2)`.
+    #[arg(long, default_value_t = 1.0)]
+    direction_weight: f64,
+    /// Decensor the trained model afterwards (roadmap 31.6, Heretic):
+    /// prompts the model should stop refusing, one per line.
+    #[arg(long, requires = "heretic_baseline")]
+    heretic_target: Option<PathBuf>,
+    /// Prompts whose behaviour Heretic must preserve, one per line.
+    #[arg(long, requires = "heretic_target")]
+    heretic_baseline: Option<PathBuf>,
+    #[arg(long, default_value_t = 12)]
+    heretic_trials: usize,
+    #[arg(long, default_value_t = 1.0)]
+    heretic_kl_weight: f64,
+    /// Tokens generated per target prompt when counting refusals.
+    #[arg(long, default_value_t = 24)]
+    heretic_max_new: usize,
+    #[arg(long, default_value_t = 200)]
+    steps: usize,
+    #[arg(long, default_value_t = 8)]
+    batch_size: usize,
+    #[arg(long, default_value_t = 3e-4)]
+    lr: f64,
+    /// Learning-rate schedule over the run: constant | cosine | warmup |
+    /// wsd (roadmap Phase 20, ported from the image loop). cosine warms up
+    /// over the first 5% of steps and decays to 1% of the peak. wsd
+    /// (alien set as-01) warms up over 5%, holds the peak, then decays
+    /// linearly per --wsd-decay-start / --wsd-decay / --wsd-floor.
+    #[arg(long, default_value = "constant", value_parser = ["constant", "cosine", "warmup", "wsd"])]
+    lr_schedule: String,
+    /// `--lr-schedule wsd`: the decay starts at this fraction of the steps.
+    #[arg(long, default_value_t = 0.8)]
+    wsd_decay_start: f64,
+    /// `--lr-schedule wsd`: the decay lasts this fraction of the steps.
+    #[arg(long, default_value_t = 0.2)]
+    wsd_decay: f64,
+    /// `--lr-schedule wsd`: the decay ends at this fraction of the peak.
+    #[arg(long, default_value_t = 0.1)]
+    wsd_floor: f64,
+    /// Count-sketch every step's gradient (m = 64, gamma = 0.98) and log
+    /// its signal-to-noise ratio `rho` (alien set as-01). Reads only.
+    #[arg(long, default_value_t = false)]
+    grad_sketch: bool,
+    /// Start the WSD decay at the first step >= --decay-min-step whose
+    /// sketched gradient SNR is below this threshold (as-01; implies
+    /// --grad-sketch, needs --lr-schedule wsd). Empty is off.
+    #[arg(long)]
+    decay_sensor: Option<f64>,
+    #[arg(long, default_value_t = 0)]
+    decay_min_step: usize,
+    /// A held-out corpus whose first --eval-windows sequential windows
+    /// are evaluated every --eval-every steps and after the last.
+    #[arg(long)]
+    eval_corpus: Option<PathBuf>,
+    #[arg(long, default_value_t = 0)]
+    eval_every: usize,
+    #[arg(long, default_value_t = 512)]
+    eval_windows: usize,
+    /// Decay-phase spectral truncation (alien set as-03): from this
+    /// fraction of the steps on, project every trunk linear map after each
+    /// step onto the rank whose factors hold --truncate-keep of it.
+    /// Empty is off.
+    #[arg(long)]
+    truncate_at: Option<f64>,
+    #[arg(long, default_value_t = 0.5)]
+    truncate_keep: f64,
+    /// Micro-batches per optimizer step. 1 takes one optimizer step per batch.
+    #[arg(long, default_value_t = 1, value_parser = parse_positive_usize)]
+    accumulate: usize,
+    /// Reduction across accumulated batches. Auto pools supported masked
+    /// targets for fresh runs and restores the checkpoint's reduction on resume.
+    #[arg(long, value_enum, default_value = "auto")]
+    accumulation_weighting: LmAccumulationWeightingArg,
+    /// Trim unused right padding from dense masked next-token batches.
+    #[arg(long)]
+    trim_right_padding: bool,
+    /// Rescale the accumulated gradient when its global norm exceeds this
+    /// (roadmap 20.3). 0 disables clipping exactly.
+    #[arg(long, default_value_t = 0.0)]
+    clip_norm: f32,
+    /// Keep an exponential moving average of the weights and return the
+    /// shadow for evaluation (roadmap 22.1). Empty disables EMA exactly.
+    #[arg(long)]
+    ema_decay: Option<f64>,
+    #[arg(long, default_value_t = 0.01)]
+    weight_decay: f64,
+    /// Unlikelihood coefficient on labeled targets (roadmap Phase 24).
+    /// 0 trains plainly; requires labels when positive.
+    #[arg(long, default_value_t = 0.0)]
+    penalty: f32,
+    /// Stream windows from disk instead of loading the corpus.
+    #[arg(long, default_value_t = false)]
+    streaming: bool,
+    #[command(flatten)]
+    arch: LmArchArgs,
+    #[command(flatten)]
+    runtime: LmRuntimeArgs,
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    #[arg(long, default_value_t = 10)]
+    log_every: usize,
+    /// Append-mode JSONL metrics.
+    #[arg(long)]
+    log: Option<PathBuf>,
+    #[arg(long, default_value = "checkpoints")]
+    out_dir: PathBuf,
+    /// Also write a checkpoint (model + training state) every n steps.
+    #[arg(long, default_value_t = 0)]
+    checkpoint_every: usize,
+    /// Resume from a model written by `lm train`; its training state,
+    /// when present, is restored and verified.
+    #[arg(long)]
+    resume: Option<PathBuf>,
+    #[arg(long, conflicts_with = "resume")]
+    base_weights: Option<PathBuf>,
+    #[arg(long, value_name = "STABLE_ID")]
+    specialist: Option<String>,
 }
 
 // Keep image-training's argument builder in a separate call frame so
@@ -2710,6 +2750,51 @@ fn cmd_teacher_pipeline(args: &TeacherPipelineArgs) -> Result<()> {
 }
 
 #[cfg(test)]
+mod cli_stack_tests {
+    use super::*;
+
+    /// The test harness gives each test a 2 MiB stack. Building the whole
+    /// clap command tree and parsing the widest subcommands must fit in it
+    /// without `RUST_MIN_STACK`: each wide variant's flags live in their own
+    /// boxed `clap::Args` struct, so their builders get their own call frame.
+    #[test]
+    fn cli_parsing_fits_the_default_test_stack() -> anyhow::Result<()> {
+        let worker = std::thread::Builder::new()
+            .name("cli-stack".into())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| -> anyhow::Result<()> {
+                use clap::CommandFactory;
+                Cli::command().debug_assert();
+                for args in [
+                    &["dblocks", "lm", "train", "--corpus", "tokens.bin"][..],
+                    &["dblocks", "lm", "generate", "--checkpoint", "m.mpk"][..],
+                    &["dblocks", "geom", "train", "--data", "geom"][..],
+                    &["dblocks", "train", "--steps", "1"][..],
+                    &[
+                        "dblocks",
+                        "ncm",
+                        "train",
+                        "--tokenizer",
+                        "t.mpk",
+                        "--corpus",
+                        "c.bin",
+                    ][..],
+                    &["dblocks", "nina", "research", "check-grader"][..],
+                ] {
+                    // Arguments may legitimately fail validation; what matters
+                    // is that building and parsing returned instead of
+                    // overflowing the stack.
+                    drop(Cli::try_parse_from(args.iter().copied()));
+                }
+                Ok(())
+            })?;
+        worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("the CLI parsing thread panicked"))?
+    }
+}
+
+#[cfg(test)]
 mod teacher_cli_tests {
     use super::*;
 
@@ -3428,233 +3513,25 @@ enum GeomAction {
     /// answer objective trains the clean reasoning path; the diffusion
     /// objective is the framework's per-block sigma-window scheme with
     /// boundary consistency, and additionally enables `generate --diffusion`.
-    Train {
-        #[arg(long)]
-        corpus: PathBuf,
-        #[arg(long)]
-        meta: PathBuf,
-        #[arg(long, default_value_t = 2000)]
-        steps: usize,
-        #[arg(long, default_value_t = 64)]
-        batch_size: usize,
-        #[arg(long, default_value_t = 1e-3)]
-        lr: f64,
-        /// constant | warmup | cosine. `cosine` is the default: the
-        /// relaxation's step size comes from the learned metric, so early
-        /// large updates land where the metric is least settled.
-        #[arg(long, default_value = "cosine")]
-        lr_schedule: String,
-        /// Global gradient-norm ceiling; 0 disables clipping.
-        #[arg(long, default_value_t = 1.0)]
-        clip_norm: f64,
-        #[arg(long, default_value_t = 0.01)]
-        weight_decay: f64,
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
-        /// answer | diffusion.
-        #[arg(long, default_value = "answer")]
-        objective: String,
-        #[arg(long, default_value_t = 8)]
-        slots: usize,
-        #[arg(long, default_value_t = 8)]
-        dim: usize,
-        #[arg(long, default_value_t = 64)]
-        hidden_size: usize,
-        #[arg(long, default_value_t = 2)]
-        num_blocks: usize,
-        #[arg(long, default_value_t = 2)]
-        refine_steps: usize,
-        /// Boxes of expert heads in the MoSME readout; 0 uses the plain
-        /// linear readout.
-        #[arg(long, default_value_t = 5)]
-        moe_boxes: usize,
-        #[arg(long, default_value_t = 2)]
-        moe_experts: usize,
-        #[arg(long, default_value_t = 1)]
-        moe_top_k: usize,
-        /// EDM data scale for the preconditioning (Karras et al.): match it
-        /// to the latent scale (0.5 is the image default). Must agree across
-        /// train/eval/generate: geom checkpoints carry no training state.
-        #[arg(long, default_value_t = 0.5)]
-        sigma_data: f64,
-        #[arg(long, default_value_t = 0.01)]
-        moe_balance_weight: f64,
-        #[arg(long, default_value_t = 0.05)]
-        gamma: f64,
-        #[arg(long, default_value_t = 0.1)]
-        consistency_weight: f64,
-        /// Micro-batches per optimizer step, averaged not summed. 1 steps on
-        /// every micro-batch, exactly as before.
-        #[arg(long, default_value_t = 1, value_parser = parse_positive_usize)]
-        accumulate: usize,
-        /// EMA decay for the evaluation shadow; empty disables EMA exactly.
-        #[arg(long)]
-        ema_decay: Option<f64>,
-        #[arg(long, default_value_t = 50)]
-        log_every: usize,
-        #[arg(long)]
-        log: Option<PathBuf>,
-        #[arg(long, default_value = "checkpoints")]
-        out_dir: PathBuf,
-        #[arg(long, default_value_t = 0)]
-        checkpoint_every: usize,
-        #[command(flatten)]
-        runtime: LmRuntimeArgs,
-    },
+    Train(Box<GeomTrainArgs>),
     /// Train the matched-depth transformer baseline: a plain pre-norm
     /// encoder over the same scenes, with `num_blocks * refine_steps` layers
     /// and the same hidden size, corpus, batching, optimizer and held-out
     /// protocol as the reasoner -- the control arm for the geometric claim
     /// in docs/Claims.md. Prints both models' parameter counts; they must
     /// sit in a 25% band for the comparison to mean anything.
-    Baseline {
-        #[arg(long)]
-        corpus: PathBuf,
-        #[arg(long)]
-        meta: PathBuf,
-        #[arg(long, default_value_t = 2000)]
-        steps: usize,
-        #[arg(long, default_value_t = 64)]
-        batch_size: usize,
-        #[arg(long, default_value_t = 1e-3)]
-        lr: f64,
-        /// constant | warmup | cosine. Must match the reasoner run being
-        /// compared against.
-        #[arg(long, default_value = "cosine")]
-        lr_schedule: String,
-        /// Global gradient-norm ceiling; 0 disables clipping.
-        #[arg(long, default_value_t = 1.0)]
-        clip_norm: f64,
-        #[arg(long, default_value_t = 0.01)]
-        weight_decay: f64,
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
-        #[arg(long, default_value_t = 8)]
-        slots: usize,
-        #[arg(long, default_value_t = 8)]
-        dim: usize,
-        #[arg(long, default_value_t = 64)]
-        hidden_size: usize,
-        #[arg(long, default_value_t = 2)]
-        num_blocks: usize,
-        #[arg(long, default_value_t = 2)]
-        refine_steps: usize,
-        /// The reasoner's readout flags: the baseline has no router, but the
-        /// reasoner's parameter count (printed for the band check) depends
-        /// on them, so the match must see them.
-        #[arg(long, default_value_t = 5)]
-        moe_boxes: usize,
-        #[arg(long, default_value_t = 2)]
-        moe_experts: usize,
-        #[arg(long, default_value_t = 1)]
-        moe_top_k: usize,
-        /// Unused by the baseline itself; part of the shared architecture
-        /// flags so invocations can mirror a reasoner run verbatim.
-        #[arg(long, default_value_t = 0.5)]
-        sigma_data: f64,
-        /// Micro-batches per optimizer step, averaged not summed. 1 steps on
-        /// every micro-batch, exactly as before.
-        #[arg(long, default_value_t = 1, value_parser = parse_positive_usize)]
-        accumulate: usize,
-        /// EMA decay for the evaluation shadow; empty disables EMA exactly.
-        #[arg(long)]
-        ema_decay: Option<f64>,
-        #[arg(long, default_value_t = 50)]
-        log_every: usize,
-        #[arg(long)]
-        log: Option<PathBuf>,
-        #[arg(long, default_value = "checkpoints")]
-        out_dir: PathBuf,
-        #[arg(long, default_value_t = 0)]
-        checkpoint_every: usize,
-        #[command(flatten)]
-        runtime: LmRuntimeArgs,
-    },
+    Baseline(Box<GeomBaselineArgs>),
     /// Evaluate answer accuracy over scenes sampled from `--corpus`. Training
     /// samples every scene of its corpus, so the number is held-out only when
     /// `--corpus` is a separately generated one (`geom data` with another
     /// seed). `--refine-sweep` sweeps the relaxation depth at inference:
     /// accuracy against the number of geometric refinement steps -- the
     /// test-time-compute curve for reasoning, measured on the same weights.
-    Eval {
-        #[arg(long)]
-        checkpoint: PathBuf,
-        #[arg(long)]
-        corpus: PathBuf,
-        #[arg(long)]
-        meta: PathBuf,
-        #[arg(long, default_value_t = 8)]
-        slots: usize,
-        #[arg(long, default_value_t = 8)]
-        dim: usize,
-        #[arg(long, default_value_t = 64)]
-        hidden_size: usize,
-        #[arg(long, default_value_t = 2)]
-        num_blocks: usize,
-        #[arg(long, default_value_t = 2)]
-        refine_steps: usize,
-        #[arg(long, default_value_t = 5)]
-        moe_boxes: usize,
-        #[arg(long, default_value_t = 2)]
-        moe_experts: usize,
-        #[arg(long, default_value_t = 1)]
-        moe_top_k: usize,
-        /// EDM data scale; must match the training flags (see `train`).
-        #[arg(long, default_value_t = 0.5)]
-        sigma_data: f64,
-        #[arg(long, default_value_t = 16)]
-        batches: usize,
-        #[arg(long, default_value_t = 64)]
-        batch_size: usize,
-        #[arg(long, default_value_t = false)]
-        refine_sweep: bool,
-        /// A trained baseline checkpoint (`geom baseline`): after evaluating
-        /// the reasoner, load it and evaluate the baseline on the same
-        /// held-out scenes, then print the side-by-side comparison (accuracy
-        /// and both parameter counts).
-        #[arg(long)]
-        baseline: Option<PathBuf>,
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
-        #[command(flatten)]
-        runtime: LmRuntimeArgs,
-    },
+    Eval(Box<GeomEvalArgs>),
     /// Answer one scene: the answer token, the attractor diagnostics, and --
     /// with --diffusion -- a trajectory denoised from pure noise into the
     /// scene's basin (needs a diffusion-trained checkpoint).
-    Generate {
-        /// The scene, without its answer: scene_len - 1 bytes, e.g.
-        /// "P06A0507B1203C1502D0811E0314F0910nA___".
-        #[arg(long)]
-        scene: String,
-        #[arg(long)]
-        checkpoint: PathBuf,
-        #[arg(long, default_value_t = 8)]
-        slots: usize,
-        #[arg(long, default_value_t = 8)]
-        dim: usize,
-        #[arg(long, default_value_t = 64)]
-        hidden_size: usize,
-        #[arg(long, default_value_t = 2)]
-        num_blocks: usize,
-        #[arg(long, default_value_t = 2)]
-        refine_steps: usize,
-        #[arg(long, default_value_t = 5)]
-        moe_boxes: usize,
-        #[arg(long, default_value_t = 2)]
-        moe_experts: usize,
-        #[arg(long, default_value_t = 1)]
-        moe_top_k: usize,
-        /// EDM data scale; must match the training flags (see `train`).
-        #[arg(long, default_value_t = 0.5)]
-        sigma_data: f64,
-        #[arg(long, default_value_t = false)]
-        diffusion: bool,
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
-        #[command(flatten)]
-        runtime: LmRuntimeArgs,
-    },
+    Generate(Box<GeomGenerateArgs>),
     /// The symbolic engine: saturate a scene graph's facts through the
     /// kernel's deduction rules to a fixed point and print every derived fact
     /// with its rule certificate. No model is loaded.
@@ -3686,6 +3563,238 @@ enum GeomAction {
         #[command(subcommand)]
         action: Box<FusedAction>,
     },
+}
+
+/// The flags of `GeomAction::Generate`, built in their own call frame so
+/// parsing any subcommand does not reserve stack for them (see
+/// `cli_parsing_fits_the_default_test_stack`).
+#[derive(clap::Args)]
+struct GeomGenerateArgs {
+    /// The scene, without its answer: scene_len - 1 bytes, e.g.
+    /// "P06A0507B1203C1502D0811E0314F0910nA___".
+    #[arg(long)]
+    scene: String,
+    #[arg(long)]
+    checkpoint: PathBuf,
+    #[arg(long, default_value_t = 8)]
+    slots: usize,
+    #[arg(long, default_value_t = 8)]
+    dim: usize,
+    #[arg(long, default_value_t = 64)]
+    hidden_size: usize,
+    #[arg(long, default_value_t = 2)]
+    num_blocks: usize,
+    #[arg(long, default_value_t = 2)]
+    refine_steps: usize,
+    #[arg(long, default_value_t = 5)]
+    moe_boxes: usize,
+    #[arg(long, default_value_t = 2)]
+    moe_experts: usize,
+    #[arg(long, default_value_t = 1)]
+    moe_top_k: usize,
+    /// EDM data scale; must match the training flags (see `train`).
+    #[arg(long, default_value_t = 0.5)]
+    sigma_data: f64,
+    #[arg(long, default_value_t = false)]
+    diffusion: bool,
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    #[command(flatten)]
+    runtime: LmRuntimeArgs,
+}
+
+/// The flags of `GeomAction::Eval`, built in their own call frame so
+/// parsing any subcommand does not reserve stack for them (see
+/// `cli_parsing_fits_the_default_test_stack`).
+#[derive(clap::Args)]
+struct GeomEvalArgs {
+    #[arg(long)]
+    checkpoint: PathBuf,
+    #[arg(long)]
+    corpus: PathBuf,
+    #[arg(long)]
+    meta: PathBuf,
+    #[arg(long, default_value_t = 8)]
+    slots: usize,
+    #[arg(long, default_value_t = 8)]
+    dim: usize,
+    #[arg(long, default_value_t = 64)]
+    hidden_size: usize,
+    #[arg(long, default_value_t = 2)]
+    num_blocks: usize,
+    #[arg(long, default_value_t = 2)]
+    refine_steps: usize,
+    #[arg(long, default_value_t = 5)]
+    moe_boxes: usize,
+    #[arg(long, default_value_t = 2)]
+    moe_experts: usize,
+    #[arg(long, default_value_t = 1)]
+    moe_top_k: usize,
+    /// EDM data scale; must match the training flags (see `train`).
+    #[arg(long, default_value_t = 0.5)]
+    sigma_data: f64,
+    #[arg(long, default_value_t = 16)]
+    batches: usize,
+    #[arg(long, default_value_t = 64)]
+    batch_size: usize,
+    #[arg(long, default_value_t = false)]
+    refine_sweep: bool,
+    /// A trained baseline checkpoint (`geom baseline`): after evaluating
+    /// the reasoner, load it and evaluate the baseline on the same
+    /// held-out scenes, then print the side-by-side comparison (accuracy
+    /// and both parameter counts).
+    #[arg(long)]
+    baseline: Option<PathBuf>,
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    #[command(flatten)]
+    runtime: LmRuntimeArgs,
+}
+
+/// The flags of `GeomAction::Baseline`, built in their own call frame so
+/// parsing any subcommand does not reserve stack for them (see
+/// `cli_parsing_fits_the_default_test_stack`).
+#[derive(clap::Args)]
+struct GeomBaselineArgs {
+    #[arg(long)]
+    corpus: PathBuf,
+    #[arg(long)]
+    meta: PathBuf,
+    #[arg(long, default_value_t = 2000)]
+    steps: usize,
+    #[arg(long, default_value_t = 64)]
+    batch_size: usize,
+    #[arg(long, default_value_t = 1e-3)]
+    lr: f64,
+    /// constant | warmup | cosine. Must match the reasoner run being
+    /// compared against.
+    #[arg(long, default_value = "cosine")]
+    lr_schedule: String,
+    /// Global gradient-norm ceiling; 0 disables clipping.
+    #[arg(long, default_value_t = 1.0)]
+    clip_norm: f64,
+    #[arg(long, default_value_t = 0.01)]
+    weight_decay: f64,
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    #[arg(long, default_value_t = 8)]
+    slots: usize,
+    #[arg(long, default_value_t = 8)]
+    dim: usize,
+    #[arg(long, default_value_t = 64)]
+    hidden_size: usize,
+    #[arg(long, default_value_t = 2)]
+    num_blocks: usize,
+    #[arg(long, default_value_t = 2)]
+    refine_steps: usize,
+    /// The reasoner's readout flags: the baseline has no router, but the
+    /// reasoner's parameter count (printed for the band check) depends
+    /// on them, so the match must see them.
+    #[arg(long, default_value_t = 5)]
+    moe_boxes: usize,
+    #[arg(long, default_value_t = 2)]
+    moe_experts: usize,
+    #[arg(long, default_value_t = 1)]
+    moe_top_k: usize,
+    /// Unused by the baseline itself; part of the shared architecture
+    /// flags so invocations can mirror a reasoner run verbatim.
+    #[arg(long, default_value_t = 0.5)]
+    sigma_data: f64,
+    /// Micro-batches per optimizer step, averaged not summed. 1 steps on
+    /// every micro-batch, exactly as before.
+    #[arg(long, default_value_t = 1, value_parser = parse_positive_usize)]
+    accumulate: usize,
+    /// EMA decay for the evaluation shadow; empty disables EMA exactly.
+    #[arg(long)]
+    ema_decay: Option<f64>,
+    #[arg(long, default_value_t = 50)]
+    log_every: usize,
+    #[arg(long)]
+    log: Option<PathBuf>,
+    #[arg(long, default_value = "checkpoints")]
+    out_dir: PathBuf,
+    #[arg(long, default_value_t = 0)]
+    checkpoint_every: usize,
+    #[command(flatten)]
+    runtime: LmRuntimeArgs,
+}
+
+/// The flags of `GeomAction::Train`, built in their own call frame so
+/// parsing any subcommand does not reserve stack for them (see
+/// `cli_parsing_fits_the_default_test_stack`).
+#[derive(clap::Args)]
+struct GeomTrainArgs {
+    #[arg(long)]
+    corpus: PathBuf,
+    #[arg(long)]
+    meta: PathBuf,
+    #[arg(long, default_value_t = 2000)]
+    steps: usize,
+    #[arg(long, default_value_t = 64)]
+    batch_size: usize,
+    #[arg(long, default_value_t = 1e-3)]
+    lr: f64,
+    /// constant | warmup | cosine. `cosine` is the default: the
+    /// relaxation's step size comes from the learned metric, so early
+    /// large updates land where the metric is least settled.
+    #[arg(long, default_value = "cosine")]
+    lr_schedule: String,
+    /// Global gradient-norm ceiling; 0 disables clipping.
+    #[arg(long, default_value_t = 1.0)]
+    clip_norm: f64,
+    #[arg(long, default_value_t = 0.01)]
+    weight_decay: f64,
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    /// answer | diffusion.
+    #[arg(long, default_value = "answer")]
+    objective: String,
+    #[arg(long, default_value_t = 8)]
+    slots: usize,
+    #[arg(long, default_value_t = 8)]
+    dim: usize,
+    #[arg(long, default_value_t = 64)]
+    hidden_size: usize,
+    #[arg(long, default_value_t = 2)]
+    num_blocks: usize,
+    #[arg(long, default_value_t = 2)]
+    refine_steps: usize,
+    /// Boxes of expert heads in the MoSME readout; 0 uses the plain
+    /// linear readout.
+    #[arg(long, default_value_t = 5)]
+    moe_boxes: usize,
+    #[arg(long, default_value_t = 2)]
+    moe_experts: usize,
+    #[arg(long, default_value_t = 1)]
+    moe_top_k: usize,
+    /// EDM data scale for the preconditioning (Karras et al.): match it
+    /// to the latent scale (0.5 is the image default). Must agree across
+    /// train/eval/generate: geom checkpoints carry no training state.
+    #[arg(long, default_value_t = 0.5)]
+    sigma_data: f64,
+    #[arg(long, default_value_t = 0.01)]
+    moe_balance_weight: f64,
+    #[arg(long, default_value_t = 0.05)]
+    gamma: f64,
+    #[arg(long, default_value_t = 0.1)]
+    consistency_weight: f64,
+    /// Micro-batches per optimizer step, averaged not summed. 1 steps on
+    /// every micro-batch, exactly as before.
+    #[arg(long, default_value_t = 1, value_parser = parse_positive_usize)]
+    accumulate: usize,
+    /// EMA decay for the evaluation shadow; empty disables EMA exactly.
+    #[arg(long)]
+    ema_decay: Option<f64>,
+    #[arg(long, default_value_t = 50)]
+    log_every: usize,
+    #[arg(long)]
+    log: Option<PathBuf>,
+    #[arg(long, default_value = "checkpoints")]
+    out_dir: PathBuf,
+    #[arg(long, default_value_t = 0)]
+    checkpoint_every: usize,
+    #[command(flatten)]
+    runtime: LmRuntimeArgs,
 }
 
 /// The paths and architecture flags every `geom fused` subcommand takes, with
@@ -4861,10 +4970,10 @@ fn cmd_geom(action: GeomAction) -> Result<()> {
         GeomAction::Data { .. } | GeomAction::Solve { .. } | GeomAction::Counterexample { .. } => {
             None
         }
-        GeomAction::Train { runtime, .. }
-        | GeomAction::Baseline { runtime, .. }
-        | GeomAction::Eval { runtime, .. }
-        | GeomAction::Generate { runtime, .. } => Some(runtime),
+        GeomAction::Train(args) => Some(&args.runtime),
+        GeomAction::Baseline(args) => Some(&args.runtime),
+        GeomAction::Eval(args) => Some(&args.runtime),
+        GeomAction::Generate(args) => Some(&args.runtime),
         GeomAction::Fused { action } => match action.as_ref() {
             FusedAction::Train { shared, .. }
             | FusedAction::Eval { shared, .. }
@@ -5089,37 +5198,38 @@ fn cmd_geom_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
                 "this `geom` subcommand needs no model and is handled before the device is built"
             )
         }
-        GeomAction::Train {
-            corpus,
-            meta,
-            steps,
-            batch_size,
-            lr,
-            lr_schedule,
-            clip_norm,
-            weight_decay,
-            seed,
-            objective,
-            slots,
-            dim,
-            hidden_size,
-            num_blocks,
-            refine_steps,
-            moe_boxes,
-            moe_experts,
-            moe_top_k,
-            sigma_data,
-            moe_balance_weight,
-            gamma,
-            consistency_weight,
-            accumulate,
-            ema_decay,
-            log_every,
-            log,
-            out_dir,
-            checkpoint_every,
-            runtime: _,
-        } => {
+        GeomAction::Train(args) => {
+            let GeomTrainArgs {
+                corpus,
+                meta,
+                steps,
+                batch_size,
+                lr,
+                lr_schedule,
+                clip_norm,
+                weight_decay,
+                seed,
+                objective,
+                slots,
+                dim,
+                hidden_size,
+                num_blocks,
+                refine_steps,
+                moe_boxes,
+                moe_experts,
+                moe_top_k,
+                sigma_data,
+                moe_balance_weight,
+                gamma,
+                consistency_weight,
+                accumulate,
+                ema_decay,
+                log_every,
+                log,
+                out_dir,
+                checkpoint_every,
+                runtime: _,
+            } = *args;
             anyhow::ensure!(
                 steps > 0 && batch_size > 0,
                 "steps and batch_size must be positive"
@@ -5205,33 +5315,34 @@ fn cmd_geom_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
             }
             Ok(())
         }
-        GeomAction::Baseline {
-            corpus,
-            meta,
-            steps,
-            batch_size,
-            lr,
-            lr_schedule,
-            clip_norm,
-            weight_decay,
-            seed,
-            slots,
-            dim,
-            hidden_size,
-            num_blocks,
-            refine_steps,
-            moe_boxes,
-            moe_experts,
-            moe_top_k,
-            sigma_data,
-            accumulate,
-            ema_decay,
-            log_every,
-            log,
-            out_dir,
-            checkpoint_every,
-            runtime: _,
-        } => {
+        GeomAction::Baseline(args) => {
+            let GeomBaselineArgs {
+                corpus,
+                meta,
+                steps,
+                batch_size,
+                lr,
+                lr_schedule,
+                clip_norm,
+                weight_decay,
+                seed,
+                slots,
+                dim,
+                hidden_size,
+                num_blocks,
+                refine_steps,
+                moe_boxes,
+                moe_experts,
+                moe_top_k,
+                sigma_data,
+                accumulate,
+                ema_decay,
+                log_every,
+                log,
+                out_dir,
+                checkpoint_every,
+                runtime: _,
+            } = *args;
             anyhow::ensure!(
                 steps > 0 && batch_size > 0,
                 "steps and batch_size must be positive"
@@ -5336,26 +5447,27 @@ fn cmd_geom_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
             }
             Ok(())
         }
-        GeomAction::Eval {
-            checkpoint,
-            corpus,
-            meta,
-            slots,
-            dim,
-            hidden_size,
-            num_blocks,
-            refine_steps,
-            moe_boxes,
-            moe_experts,
-            moe_top_k,
-            sigma_data,
-            batches,
-            batch_size,
-            refine_sweep,
-            baseline,
-            seed,
-            runtime: _,
-        } => {
+        GeomAction::Eval(args) => {
+            let GeomEvalArgs {
+                checkpoint,
+                corpus,
+                meta,
+                slots,
+                dim,
+                hidden_size,
+                num_blocks,
+                refine_steps,
+                moe_boxes,
+                moe_experts,
+                moe_top_k,
+                sigma_data,
+                batches,
+                batch_size,
+                refine_sweep,
+                baseline,
+                seed,
+                runtime: _,
+            } = *args;
             anyhow::ensure!(
                 batches > 0 && batch_size > 0,
                 "batches and batch_size must be positive"
@@ -5495,22 +5607,23 @@ fn cmd_geom_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
             }
             Ok(())
         }
-        GeomAction::Generate {
-            scene,
-            checkpoint,
-            slots,
-            dim,
-            hidden_size,
-            num_blocks,
-            refine_steps,
-            moe_boxes,
-            moe_experts,
-            moe_top_k,
-            sigma_data,
-            diffusion,
-            seed,
-            runtime: _,
-        } => {
+        GeomAction::Generate(args) => {
+            let GeomGenerateArgs {
+                scene,
+                checkpoint,
+                slots,
+                dim,
+                hidden_size,
+                num_blocks,
+                refine_steps,
+                moe_boxes,
+                moe_experts,
+                moe_top_k,
+                sigma_data,
+                diffusion,
+                seed,
+                runtime: _,
+            } = *args;
             let tokenizer = ByteTokenizer::new();
             let tokens = tokenizer.encode(&scene);
             anyhow::ensure!(!tokens.is_empty(), "--scene is empty");
@@ -6147,9 +6260,9 @@ fn cmd_ncm(action: diffusionblocks::ncm::cli::NcmAction, runtime: &LmRuntimeArgs
 
 fn cmd_lm(action: LmAction) -> Result<()> {
     let runtime = match &action {
-        LmAction::Train { runtime, .. }
-        | LmAction::Generate { runtime, .. }
-        | LmAction::Evaluate { runtime, .. } => Some(runtime),
+        LmAction::Train(args) => Some(&args.runtime),
+        LmAction::Generate(args) => Some(&args.runtime),
+        LmAction::Evaluate(args) => Some(&args.runtime),
         _ => None,
     };
     if let Some(runtime) = runtime {
@@ -6186,17 +6299,18 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
             out,
             arch,
         } => cmd_lm_specialist(&checkpoint, Some(&trained), &specialist, &out, &arch),
-        LmAction::Evaluate {
-            checkpoint,
-            corpus: corpus_path,
-            sequential,
-            max_windows,
-            batches,
-            batch_size,
-            seed,
-            arch,
-            ..
-        } => {
+        LmAction::Evaluate(args) => {
+            let LmEvaluateArgs {
+                checkpoint,
+                corpus: corpus_path,
+                sequential,
+                max_windows,
+                batches,
+                batch_size,
+                seed,
+                arch,
+                ..
+            } = *args;
             anyhow::ensure!(
                 batches > 0 && batch_size > 0,
                 "batches and batch_size must be positive"
@@ -6302,43 +6416,46 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
             );
             Ok(())
         }
-        LmAction::Select {
-            checkpoint,
-            pool,
-            pool_windows,
-            dev,
-            dev_windows,
-            keep,
-            method,
-            directions,
-            eps_rel,
-            tail_layers,
-            lambda,
-            batch_size,
-            seed,
-            out,
-            report,
-            arch,
-        } => cmd_lm_select::<B>(
-            &checkpoint,
-            (&pool, pool_windows),
-            (&dev, dev_windows),
-            diffusionblocks::datasel::SelectArgs {
-                method: diffusionblocks::datasel::SelectMethod::parse(&method)?,
+        LmAction::Select(args) => {
+            let LmSelectArgs {
+                checkpoint,
+                pool,
+                pool_windows,
+                dev,
+                dev_windows,
                 keep,
-                zo: diffusionblocks::datasel::ZoConfig {
-                    directions,
-                    eps_rel,
-                    seed,
-                    tail_layers,
-                },
+                method,
+                directions,
+                eps_rel,
+                tail_layers,
                 lambda,
-                batch: batch_size,
-            },
-            (&out, report.as_deref()),
-            &arch,
-            &lm_device,
-        ),
+                batch_size,
+                seed,
+                out,
+                report,
+                arch,
+            } = *args;
+            cmd_lm_select::<B>(
+                &checkpoint,
+                (&pool, pool_windows),
+                (&dev, dev_windows),
+                diffusionblocks::datasel::SelectArgs {
+                    method: diffusionblocks::datasel::SelectMethod::parse(&method)?,
+                    keep,
+                    zo: diffusionblocks::datasel::ZoConfig {
+                        directions,
+                        eps_rel,
+                        seed,
+                        tail_layers,
+                    },
+                    lambda,
+                    batch: batch_size,
+                },
+                (&out, report.as_deref()),
+                &arch,
+                &lm_device,
+            )
+        }
         LmAction::Tokenize {
             input,
             out,
@@ -6523,58 +6640,59 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
             }
             Ok(())
         }
-        LmAction::Train {
-            corpus: corpus_paths,
-            corpus_weights,
-            mix,
-            teacher,
-            teacher_weights,
-            distill_weight,
-            distill_temperature,
-            negative_teacher,
-            negative_confidence,
-            negative_penalty,
-            direction,
-            direction_weight,
-            heretic_target,
-            heretic_baseline,
-            heretic_trials,
-            heretic_kl_weight,
-            heretic_max_new,
-            steps,
-            batch_size,
-            lr,
-            lr_schedule,
-            wsd_decay_start,
-            wsd_decay,
-            wsd_floor,
-            grad_sketch,
-            decay_sensor,
-            decay_min_step,
-            eval_corpus,
-            eval_every,
-            eval_windows,
-            truncate_at,
-            truncate_keep,
-            accumulate,
-            accumulation_weighting,
-            trim_right_padding,
-            clip_norm,
-            ema_decay,
-            weight_decay,
-            penalty,
-            streaming,
-            arch,
-            seed,
-            log_every,
-            log,
-            out_dir,
-            checkpoint_every,
-            resume,
-            base_weights,
-            specialist,
-            runtime: _,
-        } => {
+        LmAction::Train(args) => {
+            let LmTrainArgs {
+                corpus: corpus_paths,
+                corpus_weights,
+                mix,
+                teacher,
+                teacher_weights,
+                distill_weight,
+                distill_temperature,
+                negative_teacher,
+                negative_confidence,
+                negative_penalty,
+                direction,
+                direction_weight,
+                heretic_target,
+                heretic_baseline,
+                heretic_trials,
+                heretic_kl_weight,
+                heretic_max_new,
+                steps,
+                batch_size,
+                lr,
+                lr_schedule,
+                wsd_decay_start,
+                wsd_decay,
+                wsd_floor,
+                grad_sketch,
+                decay_sensor,
+                decay_min_step,
+                eval_corpus,
+                eval_every,
+                eval_windows,
+                truncate_at,
+                truncate_keep,
+                accumulate,
+                accumulation_weighting,
+                trim_right_padding,
+                clip_norm,
+                ema_decay,
+                weight_decay,
+                penalty,
+                streaming,
+                arch,
+                seed,
+                log_every,
+                log,
+                out_dir,
+                checkpoint_every,
+                resume,
+                base_weights,
+                specialist,
+                runtime: _,
+            } = *args;
             type Train<B> = burn_autodiff::Autodiff<B>;
             let device = lm_device;
             B::seed(&device, seed);
@@ -7071,18 +7189,19 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
             }
             Ok(())
         }
-        LmAction::Heretic {
-            checkpoint,
-            target,
-            baseline,
-            trials,
-            kl_weight,
-            max_new,
-            seed,
-            out,
-            json,
-            tiny,
-        } => {
+        LmAction::Heretic(args) => {
+            let LmHereticArgs {
+                checkpoint,
+                target,
+                baseline,
+                trials,
+                kl_weight,
+                max_new,
+                seed,
+                out,
+                json,
+                tiny,
+            } = *args;
             use diffusionblocks::heretic::{self, HereticConfig};
             let (model, device) = load_lm_eval(&checkpoint, tiny)?;
             let config = HereticConfig {
@@ -7161,22 +7280,23 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
             );
             Ok(())
         }
-        LmAction::Merge {
-            input,
-            weights,
-            out,
-            rule,
-            base,
-            scale,
-            density,
-            alpha,
-            moment_eps,
-            sign_guard,
-            fisher_corpus,
-            fisher_windows,
-            seed,
-            arch,
-        } => {
+        LmAction::Merge(args) => {
+            let LmMergeArgs {
+                input,
+                weights,
+                out,
+                rule,
+                base,
+                scale,
+                density,
+                alpha,
+                moment_eps,
+                sign_guard,
+                fisher_corpus,
+                fisher_windows,
+                seed,
+                arch,
+            } = *args;
             if rule != "mean" || base.is_some() {
                 return cmd_lm_merge_specialists(
                     &input,
@@ -7293,24 +7413,25 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
             }
             Ok(())
         }
-        LmAction::Generate {
-            prompt,
-            max_new,
-            sampling,
-            top_k,
-            temperature,
-            lookahead,
-            beam,
-            budget,
-            cached,
-            seed,
-            checkpoint: weights,
-            arch,
-            policy,
-            key,
-            grant,
-            runtime: _,
-        } => {
+        LmAction::Generate(args) => {
+            let LmGenerateArgs {
+                prompt,
+                max_new,
+                sampling,
+                top_k,
+                temperature,
+                lookahead,
+                beam,
+                budget,
+                cached,
+                seed,
+                checkpoint: weights,
+                arch,
+                policy,
+                key,
+                grant,
+                runtime: _,
+            } = *args;
             let device = lm_device;
             B::seed(&device, seed);
 

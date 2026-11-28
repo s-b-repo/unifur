@@ -9801,7 +9801,7 @@ mod tests {
             .map(|c| format!("{}: residual {} > {}", c.name, c.residual, c.tolerance))
             .collect();
         assert!(failed.is_empty(), "{failed:#?}");
-        assert_eq!(certificates.len(), 33);
+        assert_eq!(certificates.len(), 34);
         Ok(())
     }
 }
