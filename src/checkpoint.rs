@@ -718,26 +718,47 @@ impl TrainState {
     /// Keys of `config` whose values differ from `other`, ignoring the keys
     /// that legitimately change between a run and its continuation.
     pub fn config_differences(&self, other: &serde_json::Value) -> Vec<String> {
-        const VOLATILE: [&str; 6] = [
-            "resume",
-            "steps",
-            "out_dir",
-            "checkpoint_every",
-            "log_file",
-            "log_path",
-        ];
-        let (Some(a), Some(b)) = (self.config.as_object(), other.as_object()) else {
-            return vec!["config is not an object".into()];
-        };
-        let mut keys: Vec<&String> = a.keys().chain(b.keys()).collect();
-        keys.sort();
-        keys.dedup();
-        keys.into_iter()
-            .filter(|k| !VOLATILE.contains(&k.as_str()))
-            .filter(|k| a.get(*k) != b.get(*k))
-            .cloned()
-            .collect()
+        config_value_differences(&self.config, other)
     }
+
+    /// [`Self::config_differences`] in this build's canonical form: the saved
+    /// config is parsed as `T` and written back before the comparison. A
+    /// field an older build did not record reads as its `serde` default
+    /// (the behaviour that build had), and a default this build leaves out
+    /// of the record compares equal to one an older build wrote explicitly.
+    pub fn canonical_config_differences<T>(&self, current: &T) -> anyhow::Result<Vec<String>>
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned,
+    {
+        let saved: T = serde_json::from_value(self.config.clone())
+            .context("parse the saved training config")?;
+        let saved = serde_json::to_value(saved).context("serialize the saved training config")?;
+        let current = serde_json::to_value(current).context("serialize the training config")?;
+        Ok(config_value_differences(&saved, &current))
+    }
+}
+
+/// The non-volatile keys whose values differ between two config objects.
+fn config_value_differences(a: &serde_json::Value, b: &serde_json::Value) -> Vec<String> {
+    const VOLATILE: [&str; 6] = [
+        "resume",
+        "steps",
+        "out_dir",
+        "checkpoint_every",
+        "log_file",
+        "log_path",
+    ];
+    let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else {
+        return vec!["config is not an object".into()];
+    };
+    let mut keys: Vec<&String> = a.keys().chain(b.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    keys.into_iter()
+        .filter(|k| !VOLATILE.contains(&k.as_str()))
+        .filter(|k| a.get(*k) != b.get(*k))
+        .cloned()
+        .collect()
 }
 
 /// A path recorded in a state file, relative to the state directory unless

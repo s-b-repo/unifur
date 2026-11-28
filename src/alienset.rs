@@ -530,7 +530,7 @@ impl CoherenceConfig {
         );
         ensure!(self.d_model >= 1, "d_model must be positive");
         ensure!(
-            self.n_heads >= 1 && self.d_model % self.n_heads == 0,
+            self.n_heads >= 1 && self.d_model.is_multiple_of(self.n_heads),
             "d_model {} must be divisible by n_heads {}",
             self.d_model,
             self.n_heads

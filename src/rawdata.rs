@@ -162,7 +162,7 @@ impl RawImageFormat {
         if len == 0 {
             anyhow::bail!("{} is empty", path.display());
         }
-        if len % record != 0 {
+        if !len.is_multiple_of(record) {
             anyhow::bail!(
                 "{}: size {len} is not a multiple of the {record}-byte record size",
                 path.display()

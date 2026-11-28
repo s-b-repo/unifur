@@ -3047,7 +3047,7 @@ fn synthetic_proposal(i: usize, rng: &mut StdRng) -> (Proposal, bool) {
         generator,
         nearest_knowns: Vec::new(),
         nearest_distance_scaled: 1.0 + rng.random::<f64>(),
-        category_cross: i % 3 == 0,
+        category_cross: i.is_multiple_of(3),
         residual: 0.0,
         likelihood_raw: 0.0,
         survival: None,

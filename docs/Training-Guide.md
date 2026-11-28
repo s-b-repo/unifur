@@ -351,6 +351,167 @@ Changing the codec changes the code targets, so every NCM generator paired
 with a codec needs retraining against the new codec. Generators record the
 digest of their codec. Old generators keep decoding through their old codec,
 and that path is unchanged.
+Nina trains a multiscale residual-VQ codec with `dblocks ncm tokenizer train`.
+The concept-field generator uses the frozen codec and combines geometric
+scoring with latent vector updates at each NCM level. The 4B worker recipe
+uses two latent updates per level. At inference, Omni passes the current
+question and a bounded Subnext working set to `dblocks ncm generate
+--prompt-stdin --json`. Subnext stores durable context, and the generator
+reports its level calls and trunk evaluations. [Omni contract](https://github.com/s-b-repo/omni/blob/main/docs/CONTRACT.md#the-native-nina-route)
+
+### Training resources
+
+| Resource | Verified work and limits |
+|---|---|
+| Laptop, i5-1235U, 12 threads, 23 GiB RAM | CPU pilots, corpus preparation and checkpoint replay. Release-build samples measured 3.9 GFLOP/s for the tiny codec and 2.7–15.3 GFLOP/s for generator widths 64–512. |
+| Standard public GitHub Ubuntu runner | 4 vCPUs, 16 GB RAM and 14 GB SSD per job. The capacity run completed 40 independent Geometry3K fits of 384 updates each, peaked at 20 active fits, and verified 80 checkpoints. |
+| Single discrete GPU worker | The self-hosted workflow uses one WGPU device. Profile peak memory, scratch disk, sustained non-padding tokens per second and resume on the actual device. A 24 GiB card can run smaller pilots. |
+| Multi-GPU worker group | The native gradient probe compares synchronized CPU ranks with a full-batch update on one machine. Production multi-host collectives and sharded resume still require implementation and profiling. |
+
+The 40-job run validated independent fits. One hosted checkpoint resumed on
+the laptop at step 192 and agreed on all 120 development predictions through
+step 384. The two final weight hashes differ. The local gradient probe with a
+trained codec passed at two and 40 ranks. The four-step codec exceeded the
+gradient tolerance at 40 ranks, so the hosted preflight checks two ranks.
+[Hosted capacity run](https://github.com/s-b-repo/unifur/actions/runs/44946149797)
+· [Gradient probe](../examples/ncm_grid_probe.rs)
+
+Standard hosted jobs have a six-hour cap. GitHub lists 20, 40 and 60 concurrent
+standard jobs for Free, Pro and Team respectively. Concurrent jobs each get
+their own VM and memory. GitHub lists larger CPU runners up to 96 vCPUs and
+384 GB RAM and a larger GPU option with a 16 GB T4. Access and billing depend
+on the repository's account and runner group.
+[Hosted runner specs](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
+· [Actions limits](https://docs.github.com/en/actions/reference/limits)
+· [Larger runner specs](https://docs.github.com/en/actions/reference/runners/larger-runners)
+
+The proposed **3.98 billion generator parameters per text model** use 35
+blocks, width 3,072, 48 heads and aligned 1,024-byte prompt and target
+records. FP32 weights, gradients and two AdamW moments alone take about
+64 GB (59 GiB). A checkpoint retaining weights and both moments needs
+roughly 48 GB (45 GiB) of uncompressed tensor data before codec files,
+staging copies and retained checkpoints. The full fit and its wall time
+are unverified. Qualify one full replica per device or verify the sharded
+backend, then estimate duration from measured throughput at the chosen
+batch and sequence size.
+
+### Dispatch a worker
+
+Run the public four-step codec and generator preflight with the [Nina worker workflow](../.github/workflows/nina-worker.yml).
+
+```bash
+gh workflow run nina-worker.yml --repo s-b-repo/unifur --ref main -f mode=preflight
+```
+
+For a full fit, set the repository variable `NINA_WORKER_ROOT` to durable
+storage on the authorized runner labeled `nina-gpu`. Place the corpus under
+`$NINA_WORKER_ROOT/corpora/$corpus_id` with `manifest.json` and each of
+`{train,validation}.{aligned,codec}.bin`. The [worker script](../experiments/model_matrix/nina_worker.py)
+validates the hashes, record widths, split counts and disjoint packed IDs.
+The current combined instruction pack has 145,310 training and 7,662
+validation records, with about 33.0 million non-padding target tokens per
+training pass. Its inputs include an expanded pool of 120,807 training and
+6,711 validation pairs and 110,178 packed longer-response records. The
+367 million byte-token field archive is a separate corpus. Track unique
+target tokens and repeated exposures explicitly if the campaign also targets
+four billion **training tokens**.
+
+```bash
+records=$(python3 -B experiments/model_matrix/nina_worker.py \
+  validate "$NINA_WORKER_ROOT/corpora/$corpus_id" | jq -er .records.train)
+codec_steps=$(( (records + codec_batch - 1) / codec_batch ))
+recipe=(-f stage=codec -f corpus="$corpus_id" -f run_key="$run_key"
+  -F steps="$codec_steps" -F batch_size="$codec_batch" -F checkpoint_every="$save_every")
+gh workflow run nina-worker.yml --repo s-b-repo/unifur --ref "$training_ref" \
+  -f mode=gpu-qualify "${recipe[@]}"
+gh workflow run nina-worker.yml --repo s-b-repo/unifur --ref "$training_ref" \
+  -f mode=gpu-fit -F stop_at="$next_step" "${recipe[@]}"
+```
+
+Pin `training_ref` for both stages and any retries. Wait for qualification
+before the first fit. Qualification performs four updates of the full
+schedule and reloads a verified model and optimizer after the first step.
+It records end-to-end non-padding target throughput, peak host RSS, sampled
+GPU framebuffer use and the runtime, corpus and recipe fingerprints. Use
+a discrete WGPU accelerator with NVIDIA or AMD Linux framebuffer telemetry.
+Generator qualification checks the FP32 parameter-state lower bound and
+room for two checkpoint writes before allocating the model.
+
+Set `next_step` to an absolute optimizer step above the saved step. Choose
+slices that fit the workflow's 300-minute runtime and retain the planned
+total `steps` across retries. Training uses that total for the learning-rate
+schedule and visits prepared records in order. The codec must finish
+before generator qualification. Use the same run key and corpus with
+`stage=generator` and the generator batch and step counts. Set
+`validation_windows` in both dispatches if the chosen GPU needs a smaller
+validation batch. Keep the runtime, matching codec and generator, and both
+`.state` sidecars together. Cosine is the default. WSD remains available for
+measured comparisons.
+
+The standard generation path reuses prompt embeddings, masks and fixed
+codebook statistics. On the local CPU parity set, 64 greedy and eight
+seeded sampling requests reproduced the previous reports. For public
+release, verify clean-restart reproducibility and evaluate long-answer
+reconstruction, held-out answer quality, geometry and external-context
+behavior.
+
+### Gate a trained candidate
+
+Stage `cases.jsonl` and `policy.json` under
+`$NINA_WORKER_ROOT/evaluations/$run_key` and dispatch `mode=gpu-release-eval`
+with the corpus, run key and training revision. Set the worker variables
+`NINA_OMNI_BIN` and `NINA_DCR_BIN` for the external-context cases.
+
+Each case carries `id`, `field`, `source`, `prompt` and `answers`
+(accepted answer strings). Context cases also carry `context.relevant`
+and `context.distractor` source text. The policy gives
+`min_codec_token_accuracy`, a `fields` map with `min_cases` and
+`min_accuracy` for every trained field, and a `context` section with
+`min_cases`, `min_relevant_accuracy` and `min_distractor_accuracy`.
+Use reviewed held-out questions with answers that normalized exact match
+can score. The evaluator checks case IDs and normalized prompts against both
+packed splits, verifies the checkpoint digests, and compares one and two
+latent updates. It uses isolated Subnext stores for the context controls
+and writes the pass or fail report and fingerprints to `report.json`.
+[Evaluator source](../experiments/model_matrix/nina_release.py)
+
+### Converted XSum checkpoints
+
+The native Rust CLI also loads the converted Hazy Research XSum release with
+MoSME routing and geometric scoring. The bundle includes the trained codec,
+shared generator and 17 initially byte-identical expert shards with
+`specialized_training_steps: 0`. The optional adapter fits expert output
+biases. Full expert specialization and public instruction quality need
+their own training and behavioral evaluations. [Upstream XSum weights](https://huggingface.co/hazyresearch/ncm-checkpoints/tree/main/xsum)
+
+| Native XSum probe | Result |
+|---|---|
+| Shared-prefix adapter training | Source passes fell from 4 to 1 and concept-level passes from 36 to 33. The original release probe returned identical adapter biases and held-out losses. |
+| Pooling before the value projection | The isolated diagnostic moved from 360 to 48 value projections with maximum FP32 difference `8.94e-8`. |
+| Certified integer attention | All 48 decisions matched the full integer reference, and 32 of 1,440 token scores were skipped. Agreement with the floating-point readout was 46/48. |
+| Generation and certificates | The reference comparison matched 200 concept codes and 48 output tokens. The original XSum build passed all 34 NCM certificates with LTO disabled. The integrated build matched generation again and passed all 36 NCM and eight NCM-decode certificates. |
+
+Shared-prefix reuse is the adapter training default. The pooled projection
+comparison and integer readout run on demand with
+`--attention-certificate`. Generation uses its floating-point path.
+An integrated two-thread debug replay reproduced the training pass counts
+with maximum differences of `3.63e-7` in adapter biases and `1.06e-5` nats
+in held-out losses. Record the build and thread settings with parity results.
+
+```bash
+CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+  cargo build --locked --release --bin dblocks
+target/release/dblocks ncm released --model weights/nina-1b \
+  --prompt 'The library approved its revised opening schedule.' \
+  --attention-certificate --json
+```
+
+Prepare `weights/nina-1b` with
+[the release converter](../experiments/nina_1b/convert_release.py). Run
+`ncm released-tune` with disjoint labeled training and validation JSONL
+files, or dispatch the [CPU adapter workflow](../.github/workflows/nina-adapter.yml)
+with the run ID of a labeled corpus artifact. Use `--no-share-prefix` for a
+reference run with the same records and optimizer settings.
 
 ---
 

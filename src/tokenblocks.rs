@@ -172,7 +172,7 @@ impl TbConfig {
             self.num_heads
         );
         anyhow::ensure!(
-            self.hidden_size > 0 && self.hidden_size % self.num_heads == 0,
+            self.hidden_size > 0 && self.hidden_size.is_multiple_of(self.num_heads),
             "hidden_size ({}) must be a positive multiple of num_heads ({})",
             self.hidden_size,
             self.num_heads

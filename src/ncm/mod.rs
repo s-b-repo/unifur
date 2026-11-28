@@ -54,6 +54,20 @@ use anyhow::{bail, ensure, Result};
 use burn::tensor::{backend::Backend, Int, Tensor};
 use serde::{Deserialize, Serialize};
 
+fn check_stop_step(steps: usize, stop_at: Option<usize>, can_checkpoint: bool) -> Result<()> {
+    if let Some(step) = stop_at {
+        ensure!(
+            step > 0 && step <= steps,
+            "stop_at must be between 1 and the planned {steps} steps, got {step}"
+        );
+        ensure!(
+            can_checkpoint,
+            "stop_at requires a checkpoint output directory"
+        );
+    }
+    Ok(())
+}
+
 pub mod cli;
 pub mod decode;
 pub mod generator;
@@ -62,6 +76,7 @@ pub mod instruction;
 pub(crate) mod projection;
 pub mod prompts;
 pub mod quality;
+pub mod released;
 pub mod schedule_probe;
 pub mod tokenizer;
 pub mod workflow;
@@ -166,6 +181,22 @@ impl LevelSchedule {
             .map(|&l| (l as f64).powf(-alpha) / norm)
             .collect())
     }
+}
+
+/// Traverse the prepared corpus order, starting at a resumable batch index.
+pub(crate) fn ordered_record_offsets(
+    tokens: usize,
+    width: usize,
+    count: usize,
+    batch_index: usize,
+) -> Result<impl Iterator<Item = usize>> {
+    ensure!(
+        width > 0 && tokens >= width && tokens.is_multiple_of(width),
+        "expected whole records of width {width}, got {tokens} tokens"
+    );
+    let records = (tokens / width) as u128;
+    let start = (batch_index as u128 * count as u128) % records;
+    Ok((0..count).map(move |offset| ((start + offset as u128) % records) as usize * width))
 }
 
 /// Codes for every level, coarse to fine: `codes[k]` is `[batch, ℓ_k]` with
@@ -273,6 +304,18 @@ pub trait LevelModel<B: Backend> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordered_batches_cover_each_record_and_resume_at_wrap() -> anyhow::Result<()> {
+        let offsets = |batch| -> Result<Vec<usize>> {
+            Ok(ordered_record_offsets(20, 4, 3, batch)?.collect())
+        };
+        assert_eq!(offsets(0)?, [0, 4, 8]);
+        assert_eq!(offsets(1)?, [12, 16, 0]);
+        assert_eq!(offsets(2)?, [4, 8, 12]);
+        assert!(ordered_record_offsets(22, 4, 3, 0).is_err());
+        Ok(())
+    }
 
     #[test]
     fn test_geometric_schedule_is_strictly_increasing_and_ends_at_l() -> anyhow::Result<()> {

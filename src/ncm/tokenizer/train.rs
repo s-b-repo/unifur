@@ -598,9 +598,15 @@ pub struct TokenizerTrainConfig {
     /// Held-out sets, one report each; empty holds out the corpus tail.
     #[serde(default)]
     pub val_corpora: Vec<PathBuf>,
+    /// Train on whole pre-shuffled response records in corpus order.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ordered_records: bool,
     /// Tail fraction held out when `val_corpora` is empty.
     pub val_fraction: f64,
     pub steps: usize,
+    /// End this invocation after saving the given step of the full schedule.
+    #[serde(skip)]
+    pub stop_at: Option<usize>,
     pub batch_size: usize,
     /// Micro-batches per optimizer step.
     pub accumulate: usize,
@@ -652,8 +658,10 @@ impl TokenizerTrainConfig {
             tokenizer,
             corpus,
             val_corpora: Vec::new(),
+            ordered_records: false,
             val_fraction: 0.05,
             steps: 300,
+            stop_at: None,
             batch_size: 16,
             accumulate: 1,
             lr,
@@ -685,6 +693,7 @@ impl TokenizerTrainConfig {
             "loss_chunk_rows must be positive"
         );
         ensure!(self.steps >= 1, "steps must be at least 1");
+        super::super::check_stop_step(self.steps, self.stop_at, self.out_dir.is_some())?;
         ensure!(self.batch_size >= 1, "batch_size must be at least 1");
         ensure!(self.accumulate >= 1, "accumulate must be at least 1");
         ensure!(
@@ -719,6 +728,14 @@ impl TokenizerTrainConfig {
                 padding.weight
             );
         }
+        ensure!(
+            !self.ordered_records || !self.val_corpora.is_empty(),
+            "ordered codec records require a separate validation corpus"
+        );
+        ensure!(
+            !self.ordered_records || self.field_dro.is_none(),
+            "ordered codec records visit the corpus in order; field-DRO sampling cannot be combined with it"
+        );
         if let Some(intent) = &self.intent {
             ensure!(
                 intent.weight >= 0.0 && intent.weight.is_finite(),
@@ -847,6 +864,10 @@ pub fn load_data(config: &TokenizerTrainConfig) -> Result<(Vec<u16>, Vec<ValSet>
             config.corpus.display()
         );
     }
+    ensure!(
+        !config.ordered_records || tokens.len().is_multiple_of(l),
+        "ordered codec training data must contain whole records of {l} tokens"
+    );
     let make_set = |name: String, stream: &[u16]| -> ValSet {
         let windows = tile_windows(stream, l, config.val_windows);
         let note = windows.is_empty().then(|| {
@@ -886,6 +907,10 @@ pub fn load_data(config: &TokenizerTrainConfig) -> Result<(Vec<u16>, Vec<ValSet>
                     path.display()
                 );
             }
+            ensure!(
+                !config.ordered_records || validation.len().is_multiple_of(l),
+                "ordered codec validation data must contain whole records of {l} tokens"
+            );
             sets.push(make_set(set_name(path), &validation));
         }
         (tokens, sets)
@@ -941,6 +966,33 @@ impl TrainingTokens {
         match self {
             Self::Resident(tokens) => tokens.len(),
             Self::Aligned(corpus) => corpus.len(),
+        }
+    }
+
+    /// The `len` tokens starting at `start`.
+    fn window(&mut self, start: usize, len: usize) -> Result<Vec<u16>> {
+        match self {
+            Self::Resident(tokens) => {
+                let total = tokens.len();
+                tokens
+                    .get(start..start.saturating_add(len))
+                    .map(<[u16]>::to_vec)
+                    .with_context(|| {
+                        format!("window {start}+{len} is past the {total} training tokens")
+                    })
+            }
+            Self::Aligned(corpus) => corpus.window(start, len),
+        }
+    }
+
+    /// The first `count` whole `len`-token records, in corpus order.
+    fn tile(&mut self, len: usize, count: usize) -> Result<Vec<Vec<u16>>> {
+        match self {
+            Self::Resident(tokens) => Ok(tile_windows(tokens, len, count)),
+            Self::Aligned(corpus) => {
+                let count = count.min(corpus.len() / len);
+                Ok(tile_windows(&corpus.window(0, count * len)?, len, count))
+            }
         }
     }
 
@@ -1971,7 +2023,11 @@ pub(in crate::ncm) fn train_tokenizer_reporting<B: AutodiffBackend<FloatElem = f
                         .div_ceil(tok_config.schedule.len_of(0).unwrap_or(1)),
                 )
                 .min(config.batch_size * 8);
-            let windows = train.draw(l, init_count, stride, &mut rng)?;
+            let windows = if config.ordered_records {
+                train.tile(l, init_count)?
+            } else {
+                train.draw(l, init_count, stride, &mut rng)?
+            };
             let tokenizer = tokenizer
                 .init_codebooks_from_data(tokens_tensor::<B>(&windows, l, device), &mut rng)?;
             // The head is built after the tokenizer and draws nothing from the
@@ -2008,6 +2064,11 @@ pub(in crate::ncm) fn train_tokenizer_reporting<B: AutodiffBackend<FloatElem = f
             mix.state = state;
         }
     }
+    let end_step = config.stop_at.unwrap_or(config.steps);
+    ensure!(
+        start_step <= end_step,
+        "checkpoint step {start_step} exceeds this invocation's final step {end_step}"
+    );
     let ctx = SaveContext {
         config,
         config_json: &config_json,
@@ -2079,7 +2140,7 @@ pub(in crate::ncm) fn train_tokenizer_reporting<B: AutodiffBackend<FloatElem = f
     let clock = std::time::Instant::now();
     let elapsed_before = extras.elapsed_secs;
     let mut last_checkpoint = None;
-    for step in start_step..config.steps {
+    for step in start_step..end_step {
         B::seed(device, crate::train::step_seed(config.seed, step));
         let lr = schedule.at(step);
         let mut accumulator = GradientAccumulator::new(config.accumulate);
@@ -2089,8 +2150,25 @@ pub(in crate::ncm) fn train_tokenizer_reporting<B: AutodiffBackend<FloatElem = f
         let mut ready = None;
         let mut rows: Vec<RowLoss> = Vec::new();
         let mut last_fields: Vec<usize> = Vec::new();
-        for _ in 0..config.accumulate {
+        for micro in 0..config.accumulate {
             let (windows, fields) = match mix.as_mut() {
+                None if config.ordered_records => {
+                    let batch_index = step
+                        .checked_mul(config.accumulate)
+                        .and_then(|index| index.checked_add(micro))
+                        .context("ordered codec batch index overflow")?;
+                    let starts = crate::ncm::ordered_record_offsets(
+                        train.len(),
+                        l,
+                        config.batch_size,
+                        batch_index,
+                    )?;
+                    let mut windows = Vec::with_capacity(config.batch_size);
+                    for start in starts {
+                        windows.push(train.window(start, l)?);
+                    }
+                    (windows, Vec::new())
+                }
                 None => (
                     train.draw(l, config.batch_size, stride, &mut rng)?,
                     Vec::new(),
@@ -2198,7 +2276,7 @@ pub(in crate::ncm) fn train_tokenizer_reporting<B: AutodiffBackend<FloatElem = f
             "codec step {}: codebook maintenance produced {invalid} non-finite tensors",
             step + 1
         );
-        let done = step + 1 == config.steps;
+        let done = step + 1 == end_step;
         let save_log = config.log_every > 0 && (step % config.log_every == 0 || done);
         if report_every_step || save_log {
             let log = StepLog {
@@ -2279,7 +2357,7 @@ pub(in crate::ncm) fn train_tokenizer_reporting<B: AutodiffBackend<FloatElem = f
             .then(|| extras.windows_seen as f64 * tok_config.training_window_matmul_flops()),
         trainable_parameters: trainable_parameters::<B, _>(&trainee),
         codebook_floats,
-        total_steps: config.steps,
+        total_steps: end_step,
         resumed_from: start_step,
         train_tokens: train.len(),
         windows_seen: extras.windows_seen,

@@ -547,13 +547,13 @@ impl NcmGeneratorConfig {
         );
         ensure!(self.hidden >= 2, "hidden must be at least 2");
         ensure!(
-            self.heads >= 1 && self.hidden % self.heads == 0,
+            self.heads >= 1 && self.hidden.is_multiple_of(self.heads),
             "hidden {} must be a multiple of heads {}",
             self.hidden,
             self.heads
         );
         ensure!(
-            self.head_dim() % 2 == 0,
+            self.head_dim().is_multiple_of(2),
             "rotary positions need an even head dimension, got {}",
             self.head_dim()
         );
@@ -796,7 +796,10 @@ impl RelaxOptions {
     }
 
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.steps >= 1, "relaxation needs at least one step");
+        ensure!(
+            self.steps > 0 || self.adaptive.is_none(),
+            "adaptive relaxation needs at least one step"
+        );
         ensure!(
             self.step_size.is_finite() && self.step_size > 0.0 && self.step_size <= 2.0,
             "step_size must be in (0, 2], got {}",
@@ -1262,6 +1265,7 @@ pub struct ThinkingUsage {
 }
 
 /// The prompt as the field sees it.
+#[derive(Clone)]
 struct PromptContext<B: Backend> {
     embedded: Tensor<B, 3>,
     /// `[b·P]`, true for a real (non-padding) token.
@@ -1617,6 +1621,26 @@ impl<B: Backend<FloatElem = f32>> NcmGenerator<B> {
         self.forward_level_jump(codec, level, zhat_coarser, prompt, relax, 1)
     }
 
+    /// [`Self::forward_level`] with the prompt context prepared once for a
+    /// whole request (every level and latent step sees the same prompt). The
+    /// logits are bit-identical to recomputing it (certificate
+    /// `prepare_prompt_and_attractor_norms_preserves_logits`).
+    fn forward_level_prepared<C: SoftConceptCodec<B>>(
+        &self,
+        codec: &C,
+        level: usize,
+        zhat_coarser: Tensor<B, 3>,
+        prompt: Option<&Tensor<B, 2, Int>>,
+        prepared: Option<&PromptContext<B>>,
+        relax: &RelaxOptions,
+    ) -> Result<LevelForward<B>> {
+        relax.validate()?;
+        let inputs = self.level_inputs_with(codec, level, zhat_coarser, prompt, prepared, 1)?;
+        let mut forward = self.relax(inputs, level, 0, relax)?;
+        self.apply_adapter(&mut forward);
+        Ok(forward)
+    }
+
     /// [`Self::forward_level`] for a call that jumps `jump ∈ {1, 2}` levels
     /// (alien idea 05). `jump = 2` adds the jump embedding to `U_0`; the
     /// caller passes the reconstruction of levels `0..level−1` (it skips
@@ -1652,6 +1676,20 @@ impl<B: Backend<FloatElem = f32>> NcmGenerator<B> {
         prompt: Option<&Tensor<B, 2, Int>>,
         jump: usize,
     ) -> Result<LevelInputs<B>> {
+        self.level_inputs_with(codec, level, zhat_coarser, prompt, None, jump)
+    }
+
+    /// [`Self::level_inputs`], reusing a prepared prompt context when one is
+    /// given instead of embedding `prompt` again.
+    fn level_inputs_with<C: SoftConceptCodec<B>>(
+        &self,
+        codec: &C,
+        level: usize,
+        zhat_coarser: Tensor<B, 3>,
+        prompt: Option<&Tensor<B, 2, Int>>,
+        prepared: Option<&PromptContext<B>>,
+        jump: usize,
+    ) -> Result<LevelInputs<B>> {
         self.check_codec(codec)?;
         let schedule = codec.schedule();
         let len = schedule
@@ -1678,7 +1716,17 @@ impl<B: Backend<FloatElem = f32>> NcmGenerator<B> {
             }
             other => bail!("a level call jumps 1 or 2 levels, got {other}"),
         }
-        let context = prompt.map(|p| self.prompt_context(p, batch)).transpose()?;
+        let context = match prepared {
+            Some(prepared) => {
+                let rows = prepared.embedded.dims()[0];
+                ensure!(
+                    rows == batch,
+                    "prompt has {rows} rows, the level input has {batch}"
+                );
+                Some(prepared.clone())
+            }
+            None => prompt.map(|p| self.prompt_context(p, batch)).transpose()?,
+        };
         let frame = self.local_at(level).is_none().then(|| {
             self.frame(
                 batch,
@@ -1783,8 +1831,15 @@ impl<B: Backend<FloatElem = f32>> NcmGenerator<B> {
         } else {
             None
         };
-        let norms = relax
-            .cache_attractor_norms
+        let device = u0.device();
+        let need_logits = relax.attractor || relax.adaptive.is_some() || relax.record_step_logits;
+        // The attractors and metric are fixed for this level. Their norms are
+        // reused when training asks for it, and on every non-autodiff call
+        // (inference), which keeps the autodiff graph and its gradient
+        // reduction order untouched; the reuse is bit-identical on CPU
+        // (certificate `prepare_prompt_and_attractor_norms_preserves_logits`).
+        let norms = (relax.cache_attractor_norms
+            || (!B::ad_enabled(&device) && need_logits && relax.max_rounds() > 0))
             .then(|| attractor_metric_norms(&attractors, &metric));
         let h = hidden as f64;
         let codes = self.codebook_size as f64;
@@ -1799,7 +1854,6 @@ impl<B: Backend<FloatElem = f32>> NcmGenerator<B> {
             metric_sq_dist_with_norms(state, &attractors, &metric, norms.as_ref())
                 .div_scalar(-2.0 * self.temperature)
         };
-        let device = u0.device();
         let (budget_per_row, cap) = match &relax.adaptive {
             Some(adaptive) => (
                 adaptive.budget(len, relax.steps),
@@ -1817,15 +1871,14 @@ impl<B: Backend<FloatElem = f32>> NcmGenerator<B> {
         let mut states = Vec::new();
         let mut active_record = Vec::new();
         let mut prompt_states = Vec::new();
-        let mut frozen = vec![false; batch * len];
-        let mut steps_taken = vec![0usize; batch * len];
+        let adaptive_positions = relax.adaptive.map_or(0, |_| batch * len);
+        let mut frozen = vec![false; adaptive_positions];
+        let mut steps_taken = vec![0usize; adaptive_positions];
         let mut state = u0;
         if relax.record_states {
             states.push(state.clone());
         }
         for round in 0..relax.max_rounds() {
-            let need_logits =
-                relax.attractor || relax.adaptive.is_some() || relax.record_step_logits;
             let logits = need_logits.then(|| logits_for(&state));
             if need_logits {
                 work.field_flops += logit_flops;
@@ -2486,6 +2539,7 @@ pub struct ConceptFieldLm<'a, B: Backend, C> {
     model: &'a NcmGenerator<B>,
     codec: &'a C,
     relax: RelaxOptions,
+    prepared_prompt: Option<PromptContext<B>>,
     traces: RefCell<Vec<LevelTrace>>,
 }
 
@@ -2497,6 +2551,7 @@ impl<'a, B: Backend<FloatElem = f32>, C: SoftConceptCodec<B>> ConceptFieldLm<'a,
             model,
             codec,
             relax,
+            prepared_prompt: None,
             traces: RefCell::new(Vec::new()),
         })
     }
@@ -2520,13 +2575,24 @@ impl<B: Backend<FloatElem = f32>, C: SoftConceptCodec<B>> LevelModel<B>
         zhat_coarser: Tensor<B, 3>,
         prompt: Option<Tensor<B, 2, Int>>,
     ) -> Result<Tensor<B, 3>> {
-        let forward = self.model.forward_level(
-            self.codec,
-            level,
-            zhat_coarser,
-            prompt.as_ref(),
-            &self.relax,
-        )?;
+        let forward = if let Some(prepared) = &self.prepared_prompt {
+            self.model.forward_level_prepared(
+                self.codec,
+                level,
+                zhat_coarser,
+                None,
+                Some(prepared),
+                &self.relax,
+            )
+        } else {
+            self.model.forward_level(
+                self.codec,
+                level,
+                zhat_coarser,
+                prompt.as_ref(),
+                &self.relax,
+            )
+        }?;
         let mut state_codes = Vec::new();
         if self.relax.record_step_logits {
             let classes = self.model.codebook_size();
@@ -2883,7 +2949,7 @@ pub fn sample_rows<R: Rng>(
     rng: &mut R,
 ) -> Result<Vec<i64>> {
     ensure!(
-        classes >= 1 && logits.len() % classes == 0,
+        classes >= 1 && logits.len().is_multiple_of(classes),
         "logits are not whole rows of {classes}"
     );
     ensure!(
@@ -3200,12 +3266,20 @@ pub fn generate<B: Backend<FloatElem = f32>, C: SoftConceptCodec<B>>(
 ) -> Result<Generation> {
     ensure!(batch >= 1, "generate needs at least one sequence");
     ensure!(options.mbr_samples >= 1, "mbr_samples must be at least 1");
+    ensure!(
+        options.relax.steps > 0,
+        "target generation needs at least one latent step"
+    );
     let mut relax = options.relax;
     relax.record_step_logits = options.record_thoughts && options.mbr_samples == 1;
     relax.record_states = false;
     relax.record_prompt = false;
     let counting_codec = CountingCodec::new(codec);
-    let field = ConceptFieldLm::new(model, &counting_codec, relax)?;
+    let mut field = ConceptFieldLm::new(model, &counting_codec, relax)?;
+    // Every level and every MBR sample receives the same prompt here.
+    if let Some(prompt) = prompt.as_ref().filter(|p| !B::ad_enabled(&p.device())) {
+        field.prepared_prompt = Some(model.prompt_context(prompt, batch)?);
+    }
     let counted = CountingLevelModel::new(&field);
     let mut sample_tokens = Vec::with_capacity(options.mbr_samples);
     let mut sample_codes = Vec::with_capacity(options.mbr_samples);
@@ -3436,6 +3510,9 @@ pub fn prompt_tensor<B: Backend>(
 pub struct NcmTrainConfig {
     pub model: NcmGeneratorConfig,
     pub steps: usize,
+    /// End this invocation after saving the given step of the full schedule.
+    #[serde(skip)]
+    pub stop_at: Option<usize>,
     pub batch_size: usize,
     /// Independent batches prepared in parallel and reduced in one update.
     #[serde(default = "one_batch", skip_serializing_if = "single_batch")]
@@ -3446,10 +3523,21 @@ pub struct NcmTrainConfig {
     pub peak_lr: f64,
     pub min_lr: f64,
     pub warmup_steps: usize,
+    /// The learning-rate shape. The default is warmup + cosine, which is
+    /// omitted from checkpoint state so the record of a cosine run is the
+    /// same as before the shape existed.
+    #[serde(skip_serializing_if = "LrShape::is_cosine")]
+    pub lr_shape: LrShape,
     pub weight_decay: f64,
     pub grad_clip: f64,
     pub seed: u64,
     pub estimator: LossEstimator,
+    /// Input is prearranged in prompt + target records of a fixed width.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub aligned_windows: bool,
+    /// Traverse the prepared corpus order for complete training passes.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ordered_records: bool,
     /// Validate every this many steps (0: only at start and end).
     pub val_every: usize,
     /// Fixed validation windows (evenly spaced over the validation corpus).
@@ -3464,8 +3552,6 @@ pub struct NcmTrainConfig {
     /// the switch is at step `round((1 − f) · steps)`. 0 keeps one-step
     /// throughout.
     pub exact_fraction: f64,
-    /// The learning-rate shape. The default is warmup + cosine.
-    pub lr_shape: LrShape,
     /// Soft code targets (alien idea 08); `None` trains on one-hot targets.
     pub soft_targets: Option<SoftTargets>,
     /// Relative weight of concept windows covering only target padding.
@@ -3644,6 +3730,12 @@ pub enum LrShape {
     WarmupStableDecay { decay_start: usize },
 }
 
+impl LrShape {
+    fn is_cosine(&self) -> bool {
+        *self == Self::WarmupCosine
+    }
+}
+
 /// Which soft target replaces part of the one-hot code target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SoftTargetKind {
@@ -3682,23 +3774,26 @@ impl Default for NcmTrainConfig {
         Self {
             model: NcmGeneratorConfig::tiny(),
             steps: 200,
+            stop_at: None,
             batch_size: 8,
             step_batches: 1,
             verified_updates: None,
             peak_lr: 3e-4,
             min_lr: 3e-5,
             warmup_steps: 20,
+            lr_shape: LrShape::WarmupCosine,
             weight_decay: 0.01,
             grad_clip: 1.0,
             seed: 0,
             estimator: LossEstimator::SampledLevel,
+            aligned_windows: false,
+            ordered_records: false,
             val_every: 0,
             val_windows: 16,
             checkpoint_every: 0,
             out_dir: None,
             relax_grad: RelaxGrad::Full,
             exact_fraction: 0.0,
-            lr_shape: LrShape::WarmupCosine,
             soft_targets: None,
             target_pad_weight: None,
             target_pad_budget: None,
@@ -3719,6 +3814,12 @@ impl NcmTrainConfig {
         ensure!(
             self.steps >= 1 && self.batch_size >= 1,
             "steps and batch_size must be positive"
+        );
+        super::check_stop_step(self.steps, self.stop_at, self.out_dir.is_some())?;
+        let aligned_records = self.compute_schedule.is_some_and(|c| c.aligned_records);
+        ensure!(
+            !self.ordered_records || self.aligned_windows || aligned_records,
+            "ordered records require aligned windows (--aligned-windows or --aligned-records)"
         );
         ensure!(
             (1..=32).contains(&self.step_batches),
@@ -4006,18 +4107,27 @@ fn quantiles(mut values: Vec<f64>) -> [f64; 5] {
 
 /// Evenly spaced windows of `span` tokens over a corpus.
 pub fn fixed_windows(corpus: &mut TokenCorpus, count: usize, span: usize) -> Result<Vec<Vec<u16>>> {
+    spaced_windows(corpus, count, span, 1)
+}
+
+fn spaced_windows(
+    corpus: &mut TokenCorpus,
+    count: usize,
+    span: usize,
+    stride: usize,
+) -> Result<Vec<Vec<u16>>> {
     ensure!(
         corpus.len() >= span,
         "{} tokens cannot hold a window of {span}",
         corpus.len()
     );
-    let room = corpus.len() - span;
+    let room = (corpus.len() - span) / stride;
     (0..count)
         .map(|i| {
             let start = if count <= 1 {
                 0
             } else {
-                i * room / (count - 1)
+                (i * room / (count - 1)) * stride
             };
             corpus.window(start, span)
         })
@@ -4189,7 +4299,7 @@ fn rows_of(level_codes: &[i64], len: usize, rows: &[usize]) -> Vec<i64> {
 
 fn record_count(corpus: &TokenCorpus, span: usize) -> Result<usize> {
     ensure!(
-        corpus.len() >= span && corpus.len() % span == 0,
+        corpus.len() >= span && corpus.len().is_multiple_of(span),
         "{} has {} tokens, expected a positive multiple of the record width {span}",
         corpus.path().display(),
         corpus.len()
@@ -4719,7 +4829,18 @@ where
         model = model.no_grad();
         model.adapter = Some(adapter);
     }
-    let record_total = if compute_schedule.aligned_records {
+    // `--aligned-records` (compute schedule) and `--aligned-windows` sample
+    // whole fixed-width records the same way: one uniform record draw per
+    // row from the same stream, with the record's own (left-padded) prompt.
+    let record_total = if compute_schedule.aligned_records || config.aligned_windows {
+        if config.aligned_windows {
+            ensure!(
+                validation
+                    .as_ref()
+                    .is_none_or(|corpus| corpus.len().is_multiple_of(span)),
+                "aligned train and validation corpora must contain whole records of {span} tokens"
+            );
+        }
         Some(record_count(train, span)?)
     } else {
         ensure!(
@@ -4847,7 +4968,17 @@ where
         compute_schedule.variance_aware_levels == level_importance.is_some(),
         "no compatible saved state for the variance-aware sampler"
     );
+    let end_step = config.stop_at.unwrap_or(config.steps);
+    ensure!(
+        start_step <= end_step,
+        "checkpoint step {start_step} exceeds this invocation's final step {end_step}"
+    );
     let val_windows = match validation {
+        // `--aligned-windows` keeps its recorded window set: evenly spaced
+        // whole records, never split across a record boundary.
+        Some(corpus) if config.aligned_windows && !compute_schedule.aligned_records => Some(
+            spaced_windows(corpus, config.val_windows.max(1), span, span)?,
+        ),
         Some(corpus) => Some(evaluation_windows(
             corpus,
             config.val_windows.max(1),
@@ -4950,7 +5081,7 @@ where
     let batch = config.batch_size;
     let mut step = start_step;
     let mut rejected_forward = 0;
-    while step < config.steps {
+    while step < end_step {
         // Rejected forwards replay the same rows and host randomness.
         let pre_step = config
             .verified_updates
@@ -4967,10 +5098,18 @@ where
         let mut windows = Vec::with_capacity(batch);
         let mut window_starts = Vec::with_capacity(batch);
         let mut prompt_lens = Vec::with_capacity(batch);
-        for _ in 0..batch {
-            let start = match record_total {
-                Some(count) => batch_rng.random_range(0..count) * span,
-                None => batch_rng.random_range(0..=train.len() - span),
+        let ordered_starts: Option<Vec<usize>> = if config.ordered_records {
+            Some(super::ordered_record_offsets(train.len(), span, batch, step)?.collect())
+        } else {
+            None
+        };
+        for row in 0..batch {
+            let start = match (&ordered_starts, record_total) {
+                (Some(starts), _) => *starts
+                    .get(row)
+                    .context("ordered batch has fewer records than its rows")?,
+                (None, Some(count)) => batch_rng.random_range(0..count) * span,
+                (None, None) => batch_rng.random_range(0..=train.len() - span),
             };
             let window = train.window(start, span)?;
             window_starts.push(start);
@@ -5689,7 +5828,10 @@ where
             elapsed_secs,
             level_mix,
         });
-        if config.checkpoint_every > 0 && (step + 1) % config.checkpoint_every == 0 {
+        if step + 1 < end_step
+            && config.checkpoint_every > 0
+            && (step + 1) % config.checkpoint_every == 0
+        {
             if let Some(dir) = &config.out_dir {
                 save_generator_checkpoint(
                     &model,
@@ -5708,10 +5850,23 @@ where
     report.elapsed_secs = started.elapsed().as_secs_f64();
     report.train_secs = report.elapsed_secs - val_secs;
     report.mean_loss = loss_sum / report.steps_taken.max(1) as f64;
+    // Save before the final evaluation, so a slice that ends at `stop_at`
+    // (or an evaluation failure) still leaves the trained state on disk.
+    if let Some(dir) = &config.out_dir {
+        report.checkpoint = Some(save_generator_checkpoint(
+            &model,
+            &optim,
+            dir,
+            end_step,
+            &rng,
+            &meta,
+            (level_importance.as_ref(), mix.as_ref()),
+        )?);
+    }
     report.val_end = evaluate(&model)?;
     if let Some(val) = &report.val_end {
         report.val_curve.push(ValPoint {
-            step: config.steps,
+            step: end_step,
             elapsed_secs: report.elapsed_secs,
             train_secs: report.train_secs,
             weighted: val.weighted,
@@ -5764,17 +5919,6 @@ where
             !config.detection_eval,
             "the detection test needs a validation corpus"
         );
-    }
-    if let Some(dir) = &config.out_dir {
-        report.checkpoint = Some(save_generator_checkpoint(
-            &model,
-            &optim,
-            dir,
-            config.steps,
-            &rng,
-            &meta,
-            (level_importance.as_ref(), mix.as_ref()),
-        )?);
     }
     Ok((model, report))
 }
@@ -6892,16 +7036,23 @@ where
         shape
     );
     let current = serde_json::to_value(config).context("serialize training config")?;
-    let differences = state.config_differences(&current);
+    let differences = state.canonical_config_differences(config)?;
     ensure!(
         differences.is_empty(),
         "refusing to resume: configuration differs in {differences:?}"
     );
+    if !config.lr_shape.is_cosine() {
+        ensure!(
+            state.config.get("steps") == current.get("steps"),
+            "WSD resume requires the original total steps"
+        );
+    }
+    let end_step = config.stop_at.unwrap_or(config.steps);
     ensure!(
-        state.step <= config.steps,
+        state.step <= end_step,
         "the checkpoint is at step {}, past the requested {} steps",
         state.step,
-        config.steps
+        end_step
     );
     let fresh = NcmGenerator::new(&extras.spec.config, &extras.spec.codec, device)?;
     let model = load_generator_weights(fresh, path, device)?;
@@ -8595,6 +8746,26 @@ fn chunked_metric_residual(with_adapter: bool) -> Result<f64> {
 }
 
 pub fn certificates() -> Result<Vec<Certificate>> {
+    let wsd = NcmTrainConfig {
+        steps: 16,
+        warmup_steps: 4,
+        peak_lr: 0.25,
+        min_lr: 0.0625,
+        lr_shape: LrShape::WarmupStableDecay { decay_start: 8 },
+        ..NcmTrainConfig::default()
+    };
+    wsd.validate()?;
+    let wsd_residual = (0..=17)
+        .map(|step| {
+            let expected = match step {
+                0..=3 => (step + 1) as f64 / 16.0,
+                4..=8 => 0.25,
+                9..=15 => (64 - 6 * (step - 8)) as f64 / 256.0,
+                _ => 0.0625,
+            };
+            (wsd.learning_rate(step) - expected).abs()
+        })
+        .fold(0.0, f64::max);
     let operator_on = RelaxOptions {
         steps: 3,
         adaptive: Some(AdaptiveThinking {
@@ -8617,6 +8788,18 @@ pub fn certificates() -> Result<Vec<Certificate>> {
         .map(|(&actual, expected)| (actual - expected).abs())
         .fold(0.0, f64::max);
     Ok(vec![
+        ncm_cert(
+            "prepare_prompt_and_attractor_norms_preserves_logits",
+            "Reusing the fixed prompt and attractor norms gives bit-identical CPU logits to recomputing them at every level and latent step.",
+            cert_invariant_reuse()?,
+            0.0,
+        ),
+        ncm_cert(
+            "warmup_stable_decay_schedule",
+            "The WSD learning rate follows linear warmup, a stable plateau, and linear decay at every absolute step of a dyadic fixture.",
+            wsd_residual,
+            0.0,
+        ),
         ncm_cert(
             "zero_blocks_ignore_prompt_without_interaction_work",
             "Changing the prompt leaves zero-block level logits identical, with no interaction FLOPs.",
@@ -8792,6 +8975,67 @@ pub fn certificates() -> Result<Vec<Certificate>> {
             0.0,
         ),
     ])
+}
+
+fn cert_invariant_reuse() -> Result<f64> {
+    let config = cert_config();
+    let (codec, model) = cert_fixture(&config)?;
+    let device = Default::default();
+    let prompt = cert_prompt(&device);
+    let batch = prompt.dims()[0];
+    let prepared = model.prompt_context(&prompt, batch)?;
+    let relax = RelaxOptions {
+        steps: 3,
+        record_states: true,
+        record_step_logits: true,
+        ..config.relax()
+    };
+    let input = codec.reconstruct(&[], batch)?;
+    let mut residual = 0;
+    for level in 0..codec.schedule().levels() {
+        let normal = model.forward_level(&codec, level, input.clone(), Some(&prompt), &relax)?;
+        let reused = model.forward_level_prepared(
+            &codec,
+            level,
+            input.clone(),
+            None,
+            Some(&prepared),
+            &relax,
+        )?;
+        let attractors = model.attractors(&codec, level)?;
+        let metric = model.full_metric();
+        ensure!(
+            normal.usage == reused.usage,
+            "cached work changed latent counters"
+        );
+        ensure!(
+            reused.states.len() == reused.step_logits.len() + 1,
+            "cached readout did not record every state"
+        );
+        for (state, (uncached, cached)) in reused.states.iter().zip(
+            normal
+                .step_logits
+                .iter()
+                .chain([&normal.logits])
+                .zip(reused.step_logits.iter().chain([&reused.logits])),
+        ) {
+            let reference = distance_logits(state, &attractors, &metric, model.temperature());
+            let unprepared = host_f32(uncached.clone())?;
+            let cached = host_f32(cached.clone())?;
+            let recomputed = host_f32(reference)?;
+            ensure!(
+                unprepared.len() == cached.len() && cached.len() == recomputed.len(),
+                "cached readouts changed tensor shape"
+            );
+            residual += unprepared
+                .iter()
+                .zip(&cached)
+                .zip(&recomputed)
+                .filter(|((a, b), c)| a.to_bits() != b.to_bits() || b.to_bits() != c.to_bits())
+                .count();
+        }
+    }
+    Ok(residual as f64)
 }
 
 #[cfg(test)]
@@ -8987,6 +9231,21 @@ mod tests {
         TokenCorpus::write(&path, &tokens)?;
         let corpus = TokenCorpus::in_memory(&path)?;
         Ok((dir, corpus))
+    }
+
+    #[test]
+    fn aligned_validation_windows_never_split_fixed_records() -> anyhow::Result<()> {
+        let (dir, mut corpus) = tiny_corpus("aligned")?;
+        let span = corpus.len() / 40;
+        let windows = spaced_windows(&mut corpus, 9, span, span)?;
+        assert!(windows.iter().all(|row| row == &windows[0]));
+        let staggered = fixed_windows(&mut corpus, 9, span)?;
+        assert!(staggered.iter().any(|row| row != &staggered[0]));
+        let config = serde_json::to_value(NcmTrainConfig::default())?;
+        assert!(config.get("aligned_windows").is_none());
+        assert!(config.get("lr_shape").is_none());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]
@@ -9530,7 +9789,7 @@ mod tests {
             .map(|c| format!("{}: residual {} > {}", c.name, c.residual, c.tolerance))
             .collect();
         assert!(failed.is_empty(), "{failed:#?}");
-        assert_eq!(certificates.len(), 31);
+        assert_eq!(certificates.len(), 33);
         Ok(())
     }
 }

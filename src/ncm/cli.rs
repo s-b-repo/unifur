@@ -4,10 +4,10 @@
 //! back: progress lines through the callback, then [`NcmReport::render`].
 //! Nothing here prints.
 //!
-//! Every action runs on the CPU (`NdArray`) backend. The trainers are
-//! generic over the backend, so a GPU run is a different type argument to
-//! [`crate::ncm::tokenizer::train::train_tokenizer`], not a different trainer.
+//! The native trainers and generator share a backend-generic path.
+//! Converted release checkpoints use the CPU runtime.
 
+use crate::ncm::decode::{DecodeBudget, DecodeConfig, DecodeReport};
 use crate::ncm::tokenizer::train::{
     evaluate_checkpoint, field_reference_from_checkpoint, load_student_reader, train_tokenizer,
     EvalReport, FieldCorpus, FieldDroConfig, IntentConfig, IntentLoss, IntentReader, PaddingLoss,
@@ -15,11 +15,12 @@ use crate::ncm::tokenizer::train::{
 };
 use crate::ncm::tokenizer::NcmTokenizerConfig;
 use anyhow::Result;
+use burn::backend::Autodiff;
+use burn::tensor::backend::Backend;
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
 
 type Cpu = burn::backend::NdArray<f32>;
-type CpuTrain = burn::backend::Autodiff<Cpu>;
 
 /// Next-Concept Modeling: each stage is one variant.
 #[derive(Subcommand, Debug, Clone)]
@@ -47,6 +48,10 @@ pub enum NcmAction {
     CalibrateExit(Box<CalibrateExitArgs>),
     /// Compare paired generator runs and export measured latent directions.
     Quality(Box<crate::ncm::quality::QualityArgs>),
+    /// Run a converted NCM release with native MoSME and concept geometry.
+    Released(Box<crate::ncm::released::ReleasedArgs>),
+    /// Fit the released model's final MoSME expert biases.
+    ReleasedTune(Box<crate::ncm::released::TuneArgs>),
 }
 
 /// What `ncm tokenizer` does.
@@ -76,6 +81,9 @@ pub struct TokenizerTrainArgs {
     /// none, the corpus tail (`--val-fraction`, cut at a BOS) is held out.
     #[arg(long = "val-corpus")]
     pub val_corpus: Vec<PathBuf>,
+    /// Read whole pre-shuffled response records in order rather than slicing random windows.
+    #[arg(long)]
+    pub ordered_records: bool,
     /// `tiny` (CPU minutes), `paper-owt`, `nina-4k` (GPU), or a JSON file of
     /// `NcmTokenizerConfig` fields.
     #[arg(long, default_value = "tiny")]
@@ -83,6 +91,9 @@ pub struct TokenizerTrainArgs {
     /// Optimizer steps.
     #[arg(long, default_value_t = 300)]
     pub steps: usize,
+    /// Save and stop at this optimizer step while keeping the full schedule.
+    #[arg(long)]
+    pub stop_at: Option<usize>,
     #[arg(long, default_value_t = 16)]
     pub batch_size: usize,
     /// Micro-batches per optimizer step.
@@ -245,6 +256,7 @@ pub enum NcmReport {
     Schedules(Box<crate::ncm::schedule_probe::SchedulesReport>),
     /// A summary already rendered (its full record is on disk).
     Text(String),
+    Released(String),
 }
 
 impl NcmReport {
@@ -257,6 +269,7 @@ impl NcmReport {
             Self::Generate(report) => report.render(),
             Self::Schedules(report) => report.render(),
             Self::Text(text) => text.clone(),
+            Self::Released(report) => report.clone(),
         }
     }
 }
@@ -310,8 +323,10 @@ fn train_config(args: TokenizerTrainArgs) -> Result<TokenizerTrainConfig> {
     };
     Ok(TokenizerTrainConfig {
         val_corpora: args.val_corpus,
+        ordered_records: args.ordered_records,
         val_fraction: args.val_fraction,
         steps: args.steps,
+        stop_at: args.stop_at,
         batch_size: args.batch_size,
         accumulate: args.accumulate,
         weight_decay: args.weight_decay,
@@ -342,81 +357,39 @@ fn train_config(args: TokenizerTrainArgs) -> Result<TokenizerTrainConfig> {
 pub fn run(action: NcmAction, progress: &mut dyn FnMut(&str)) -> Result<NcmReport> {
     let device = burn::backend::ndarray::NdArrayDevice::Cpu;
     match action {
-        NcmAction::Tokenizer { action } => match action {
-            TokenizerAction::Train(args) => {
-                let reader_path = args.intent_reader.clone();
-                let reader_config = args.intent_reader_config.clone();
-                let report_json = args.report_json.clone();
-                let config = train_config(*args)?;
-                let reader = match (&config.intent, reader_path) {
-                    (Some(intent), Some(path)) if intent.is_active() => {
-                        Some(load_student_reader::<Cpu>(
-                            &path,
-                            reader_config.as_deref(),
-                            config.tokenizer.seq_len(),
-                            &device,
-                        )?)
-                    }
-                    _ => None,
-                };
-                let reader = reader.as_ref().map(|r| r as &dyn IntentReader<Cpu>);
-                let report = train_tokenizer::<CpuTrain>(&config, reader, &device, progress)?;
-                if let Some(path) = report_json {
-                    crate::interop::write_atomic(&path, &serde_json::to_vec_pretty(&report)?)?;
-                }
-                Ok(NcmReport::TokenizerTrain(Box::new(report)))
-            }
-            TokenizerAction::Eval(args) => {
-                let config = args
-                    .config
-                    .as_deref()
-                    .map(NcmTokenizerConfig::resolve)
-                    .transpose()?;
-                let report = evaluate_checkpoint::<Cpu>(
-                    &args.checkpoint,
-                    config,
-                    &args.val_corpus,
-                    args.val_windows,
-                    args.batch_size,
-                    &device,
-                )?;
-                if let Some(path) = &args.report_json {
-                    let json = serde_json::to_vec_pretty(&report)?;
-                    crate::interop::write_atomic(path, &json)?;
-                }
-                Ok(NcmReport::TokenizerEval(report))
-            }
-            TokenizerAction::Reconstruct(args) => {
-                reconstruct_tokenizer(args, &device).map(NcmReport::Text)
-            }
-            TokenizerAction::Lexicalize(args) => {
-                let pack = args
-                    .pack
-                    .as_deref()
-                    .map(super::workflow::Pack::load)
-                    .transpose()?;
-                let fallback = super::instruction::SpecialTokens {
-                    bos: args.bos,
-                    eos: args.eos,
-                    pad: args.pad,
-                };
-                lexicalize_checkpoint(
-                    &args.checkpoint,
-                    &args.out,
-                    fallback,
-                    pack.as_ref(),
-                    &device,
-                )
-                .map(|path| NcmReport::Text(path.display().to_string()))
-            }
-            TokenizerAction::Schedules(args) => crate::ncm::schedule_probe::run_schedules(&args)
-                .map(|r| NcmReport::Schedules(Box::new(r))),
-        },
-        NcmAction::Train(args) => train_generator_cli(*args, &device, progress)
-            .map(|r| NcmReport::GeneratorTrain(Box::new(r))),
-        NcmAction::Generate(args) => {
-            generate_cli(*args, &device).map(|r| NcmReport::Generate(Box::new(r)))
+        NcmAction::Released(args) => super::released::run(*args).map(NcmReport::Released),
+        NcmAction::ReleasedTune(args) => {
+            super::released::tune(*args, progress).map(NcmReport::Released)
         }
+        NcmAction::Tokenizer {
+            action: TokenizerAction::Reconstruct(args),
+        } => reconstruct_tokenizer(args, &device).map(NcmReport::Text),
+        NcmAction::Tokenizer {
+            action: TokenizerAction::Lexicalize(args),
+        } => {
+            let pack = args
+                .pack
+                .as_deref()
+                .map(super::workflow::Pack::load)
+                .transpose()?;
+            let fallback = super::instruction::SpecialTokens {
+                bos: args.bos,
+                eos: args.eos,
+                pad: args.pad,
+            };
+            lexicalize_checkpoint(
+                &args.checkpoint,
+                &args.out,
+                fallback,
+                pack.as_ref(),
+                &device,
+            )
+            .map(|path| NcmReport::Text(path.display().to_string()))
+        }
+        NcmAction::Tokenizer {
+            action: TokenizerAction::Schedules(args),
+        } => crate::ncm::schedule_probe::run_schedules(&args)
+            .map(|r| NcmReport::Schedules(Box::new(r))),
         NcmAction::Evaluate(args) => {
             super::workflow::run_evaluate(&args, &device).map(NcmReport::Text)
         }
@@ -432,6 +405,85 @@ pub fn run(action: NcmAction, progress: &mut dyn FnMut(&str)) -> Result<NcmRepor
             calibrate_exit_cli(*args, &device, progress).map(NcmReport::Text)
         }
         NcmAction::Quality(args) => crate::ncm::quality::run(&args).map(NcmReport::Text),
+        action => run_native::<Cpu>(action, &device, progress),
+    }
+}
+
+/// Run a native NCM tokenizer, trainer, or generator on the selected backend.
+/// The other actions (converted releases, recipes, evaluation and the
+/// research probes) run on the CPU runtime through [`run`].
+pub fn run_native<B: Backend<FloatElem = f32>>(
+    action: NcmAction,
+    device: &B::Device,
+    progress: &mut dyn FnMut(&str),
+) -> Result<NcmReport> {
+    match action {
+        NcmAction::Tokenizer { action } => match action {
+            TokenizerAction::Train(args) => {
+                let reader_path = args.intent_reader.clone();
+                let reader_config = args.intent_reader_config.clone();
+                let report_json = args.report_json.clone();
+                let config = train_config(*args)?;
+                let reader = match (&config.intent, reader_path) {
+                    (Some(intent), Some(path)) if intent.is_active() => {
+                        Some(load_student_reader::<B>(
+                            &path,
+                            reader_config.as_deref(),
+                            config.tokenizer.seq_len(),
+                            device,
+                        )?)
+                    }
+                    _ => None,
+                };
+                let reader = reader.as_ref().map(|r| r as &dyn IntentReader<B>);
+                let report = train_tokenizer::<Autodiff<B>>(&config, reader, device, progress)?;
+                if let Some(path) = report_json {
+                    crate::interop::write_atomic(&path, &serde_json::to_vec_pretty(&report)?)?;
+                }
+                Ok(NcmReport::TokenizerTrain(Box::new(report)))
+            }
+            TokenizerAction::Eval(args) => {
+                let config = args
+                    .config
+                    .as_deref()
+                    .map(NcmTokenizerConfig::resolve)
+                    .transpose()?;
+                let report = evaluate_checkpoint::<B>(
+                    &args.checkpoint,
+                    config,
+                    &args.val_corpus,
+                    args.val_windows,
+                    args.batch_size,
+                    device,
+                )?;
+                if let Some(path) = &args.report_json {
+                    let json = serde_json::to_vec_pretty(&report)?;
+                    crate::interop::write_atomic(path, &json)?;
+                }
+                Ok(NcmReport::TokenizerEval(report))
+            }
+            TokenizerAction::Reconstruct(_)
+            | TokenizerAction::Lexicalize(_)
+            | TokenizerAction::Schedules(_) => {
+                anyhow::bail!("this tokenizer action requires the CPU runtime")
+            }
+        },
+        NcmAction::Train(args) => train_generator_cli::<B>(*args, device, progress)
+            .map(|r| NcmReport::GeneratorTrain(Box::new(r))),
+        NcmAction::Generate(args) => {
+            generate_cli::<B>(*args, device).map(|r| NcmReport::Generate(Box::new(r)))
+        }
+        NcmAction::Released(_) | NcmAction::ReleasedTune(_) => {
+            anyhow::bail!("converted release inference and tuning require the CPU runtime")
+        }
+        NcmAction::Evaluate(_)
+        | NcmAction::Recipe(_)
+        | NcmAction::PolicyTrain(_)
+        | NcmAction::Prompts(_)
+        | NcmAction::CalibrateExit(_)
+        | NcmAction::Quality(_) => {
+            anyhow::bail!("this ncm action requires the CPU runtime")
+        }
     }
 }
 
@@ -487,6 +539,9 @@ pub struct GeneratorTrainArgs {
     pub config: String,
     #[arg(long, default_value_t = 300)]
     pub steps: usize,
+    /// Save and stop at this optimizer step while keeping the full schedule.
+    #[arg(long)]
+    pub stop_at: Option<usize>,
     #[arg(long, default_value_t = 8)]
     pub batch_size: usize,
     /// Peak learning rate (warmup, then cosine to `--min-lr`).
@@ -610,6 +665,15 @@ pub struct GeneratorTrainArgs {
     /// Longest prompt prefix in tokens (0: unconditional).
     #[arg(long)]
     pub prompt_len: Option<usize>,
+    /// Sample complete fixed-width prompt/target records, using the full
+    /// prompt (recorded as `aligned_windows`; the same draws as
+    /// `--aligned-records`, which is recorded in the compute schedule).
+    #[arg(long)]
+    pub aligned_windows: bool,
+    /// Visit each pre-shuffled prompt/target record before starting the next
+    /// pass. Needs `--aligned-windows` or `--aligned-records`.
+    #[arg(long)]
+    pub ordered_records: bool,
     /// Weight of the deep-supervision term on intermediate states.
     #[arg(long)]
     pub deep_supervision: Option<f64>,
@@ -667,7 +731,7 @@ pub struct GeneratorTrainArgs {
     pub exact_fraction: f64,
     /// `cosine` (warmup + cosine) or `wsd` (warmup, peak, then linear decay
     /// from `--wsd-decay-start`).
-    #[arg(long, default_value = "cosine")]
+    #[arg(long, default_value = "cosine", value_parser = ["cosine", "wsd"])]
     pub lr_schedule: String,
     /// First step of the WSD decay (default: the exact-phase switch when
     /// `--exact-fraction` is set, else 80% of the steps).
@@ -750,6 +814,16 @@ pub struct GenerateArgs {
     /// Code sampling temperature (default 0 for packs and lexical codecs, 1 otherwise).
     #[arg(long)]
     pub temperature: Option<f64>,
+    /// Read the complete UTF-8 prompt from stdin (up to the trained prefix
+    /// width for a byte codec, or 1 MiB of text for a `--pack`).
+    #[arg(long, conflicts_with_all = ["prompt", "prompt_token_ids", "template"])]
+    pub prompt_stdin: bool,
+    /// Emit generated text and inference counters as one JSON object.
+    #[arg(long, conflicts_with = "show_thoughts")]
+    pub json: bool,
+    /// Run a budgeted experimental decoder with sampling and strategy settings from JSON.
+    #[arg(long, conflicts_with_all = ["temperature", "top_k", "token_temperature", "seed", "mbr", "show_thoughts", "parallel_thinking"])]
+    pub decode_policy: Option<PathBuf>,
     /// Keep the k most likely codes; 0 keeps all.
     #[arg(long, default_value_t = 0)]
     pub top_k: usize,
@@ -898,11 +972,44 @@ pub struct GenerateSummary {
     /// `(level, step, text)` for every recorded thought.
     pub thoughts: Vec<(usize, usize, String)>,
     pub levels: usize,
+    json: bool,
+    prompt_bytes: usize,
+    experimental: Option<ExperimentalDecodeReport>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DecodePolicy {
+    decode: DecodeConfig,
+    budget: DecodeBudget,
+    /// Same generator weights read out at a shallower depth, including zero.
+    draft_thinking_steps: Option<usize>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct ExperimentalDecodeReport {
+    #[serde(flatten)]
+    counters: DecodeReport,
+    target_trunk_evaluations: usize,
+    draft_trunk_evaluations: usize,
 }
 
 impl GenerateSummary {
     pub fn render(&self) -> String {
         let g = &self.generation;
+        if self.json {
+            let mut report = serde_json::json!({
+                "text": self.text,
+                "prompt_bytes": self.prompt_bytes,
+                "levels": self.levels,
+                "level_calls": g.nfe_total,
+                "trunk_evaluations": g.trunk_evals,
+            });
+            if let Some(experimental) = &self.experimental {
+                report["decode"] = serde_json::json!(experimental);
+            }
+            return format!("{report}\n");
+        }
         let mut out = format!(
             "NFE {} level calls per sample (K = {}), {} total over {} sample(s); trunk evaluations {}; \
              position-steps {} of budget {} ({} crystallised); codec reconstruct {} decode {}\n",
@@ -926,6 +1033,15 @@ impl GenerateSummary {
                 mbr.samples, mbr.chosen, mbr.mean_distance
             ));
         }
+        if let Some(experimental) = &self.experimental {
+            let counters = &experimental.counters;
+            out.push_str(&format!(
+                "decode used {} levels, {} particles, {} drafted calls, {} accepted levels, {} rejected levels, {} probes, budget stopped {}\n",
+                counters.levels_used, counters.particles, counters.draft_calls,
+                counters.accepted_drafts, counters.rejected_drafts, counters.probes,
+                counters.stopped_by_budget
+            ));
+        }
         for (level, step, text) in &self.thoughts {
             out.push_str(&format!("thought level {level} step {step}: {text:?}\n"));
         }
@@ -940,7 +1056,7 @@ impl GenerateSummary {
 
 /// Load a tokenizer checkpoint with the architecture its training state
 /// records, frozen.
-pub(super) fn load_tokenizer<B: burn::tensor::backend::Backend<FloatElem = f32>>(
+pub fn load_tokenizer<B: burn::tensor::backend::Backend<FloatElem = f32>>(
     path: &std::path::Path,
     device: &B::Device,
 ) -> Result<crate::ncm::tokenizer::NcmTokenizer<B>> {
@@ -1121,6 +1237,10 @@ fn generator_config(args: &GeneratorTrainArgs) -> Result<crate::ncm::generator::
         },
         other => anyhow::bail!("unknown learning-rate schedule {other:?} (cosine, wsd)"),
     };
+    anyhow::ensure!(
+        args.wsd_decay_start.is_none() || matches!(lr_shape, LrShape::WarmupStableDecay { .. }),
+        "--wsd-decay-start requires --lr-schedule wsd"
+    );
     let soft_targets = if args.soft_target_lambda > 0.0 {
         let kind = match args.soft_target_kind.as_str() {
             "quantizer" => SoftTargetKind::Quantizer,
@@ -1197,6 +1317,7 @@ fn generator_config(args: &GeneratorTrainArgs) -> Result<crate::ncm::generator::
     let config = NcmTrainConfig {
         model,
         steps: args.steps,
+        stop_at: args.stop_at,
         batch_size: args.batch_size,
         step_batches: args
             .step_batches
@@ -1211,17 +1332,19 @@ fn generator_config(args: &GeneratorTrainArgs) -> Result<crate::ncm::generator::
         peak_lr: args.lr,
         min_lr: args.min_lr,
         warmup_steps: args.warmup,
+        lr_shape,
         weight_decay: args.weight_decay,
         grad_clip: args.grad_clip,
         seed: args.seed,
         estimator,
+        aligned_windows: args.aligned_windows,
+        ordered_records: args.ordered_records,
         val_every: args.val_every,
         val_windows: args.val_windows,
         checkpoint_every: args.checkpoint_every,
         out_dir: Some(args.out.clone()),
         relax_grad,
         exact_fraction: args.exact_fraction,
-        lr_shape,
         soft_targets,
         target_pad_weight: args.target_pad_weight,
         target_pad_budget: args.target_pad_budget,
@@ -1237,9 +1360,9 @@ fn generator_config(args: &GeneratorTrainArgs) -> Result<crate::ncm::generator::
     Ok(config)
 }
 
-fn train_generator_cli(
+fn train_generator_cli<B: Backend<FloatElem = f32>>(
     args: GeneratorTrainArgs,
-    device: &burn::backend::ndarray::NdArrayDevice,
+    device: &B::Device,
     progress: &mut dyn FnMut(&str),
 ) -> Result<GeneratorTrainSummary> {
     use crate::ncm::generator::{
@@ -1248,9 +1371,8 @@ fn train_generator_cli(
     };
     use crate::ncm::ConceptCodec as _;
     use burn::module::Module as _;
-    use burn::tensor::backend::Backend as _;
     let config = generator_config(&args)?;
-    let tokenizer = load_tokenizer::<CpuTrain>(&args.tokenizer, device)?;
+    let tokenizer = load_tokenizer::<Autodiff<B>>(&args.tokenizer, device)?;
     let tokenizer = if config.decoded_token_weight.unwrap_or(0.0) > 0.0 {
         tokenizer.no_grad()
     } else {
@@ -1261,20 +1383,20 @@ fn train_generator_cli(
     let (model, resume) = match &args.resume {
         Some(path) => {
             let (model, point) =
-                resume_point::<CpuTrain>(path, &config, &shape, &tokenizer_sha256, device)?;
+                resume_point::<Autodiff<B>>(path, &config, &shape, &tokenizer_sha256, device)?;
             (model, Some(point))
         }
         None => {
-            CpuTrain::seed(device, args.seed);
+            B::seed(device, args.seed);
             let model = match &args.warm_start {
-                Some(path) => warm_start_generator::<CpuTrain>(
+                Some(path) => warm_start_generator::<Autodiff<B>>(
                     path,
                     &config.model,
                     &shape,
                     &tokenizer_sha256,
                     device,
                 )?,
-                None => NcmGenerator::<CpuTrain>::new(&config.model, &shape, device)?,
+                None => NcmGenerator::<Autodiff<B>>::new(&config.model, &shape, device)?,
             };
             (model, None)
         }
@@ -1348,9 +1470,115 @@ fn train_generator_cli(
     })
 }
 
-fn generate_cli(
+fn decode_with_policy<B: Backend<FloatElem = f32>>(
+    model: &crate::ncm::generator::NcmGenerator<B>,
+    tokenizer: &crate::ncm::tokenizer::NcmTokenizer<B>,
+    prompt: Option<burn::tensor::Tensor<B, 2, burn::tensor::Int>>,
+    relax: crate::ncm::generator::RelaxOptions,
+    policy: DecodePolicy,
+    device: &B::Device,
+) -> Result<(crate::ncm::generator::Generation, ExperimentalDecodeReport)> {
+    use crate::ncm::decode::Decoder;
+    use crate::ncm::generator::{ConceptFieldLm, Generation, LevelTrace};
+    use anyhow::ensure;
+
+    ensure!(
+        relax.steps > 0,
+        "target generation needs at least one latent step"
+    );
+    ensure!(
+        policy.decode.outline_cache.is_none(),
+        "outline caching needs a persistent decoder and is unavailable for a single request"
+    );
+    ensure!(
+        policy.decode.speculation.is_some() == policy.draft_thinking_steps.is_some(),
+        "speculation and draft_thinking_steps must be set together"
+    );
+    let target = ConceptFieldLm::new(model, tokenizer, relax)?;
+    let draft = policy
+        .draft_thinking_steps
+        .map(|depth| {
+            ensure!(
+                depth < relax.steps,
+                "draft depth must be lower than target depth"
+            );
+            ConceptFieldLm::new(
+                model,
+                tokenizer,
+                crate::ncm::generator::RelaxOptions {
+                    steps: depth,
+                    adaptive: None,
+                    ..relax
+                },
+            )
+        })
+        .transpose()?;
+    let mut decoder = Decoder::new(tokenizer, &target, device);
+    if let Some(draft) = &draft {
+        decoder = decoder.with_draft(draft);
+    }
+    let result = decoder.decode(prompt, 1, &policy.decode, &policy.budget, None)?;
+    let target_traces = target.take_traces()?;
+    let draft_traces = match &draft {
+        Some(draft) => draft.take_traces()?,
+        None => Vec::new(),
+    };
+    let trunk_calls =
+        |traces: &[LevelTrace]| traces.iter().map(|trace| trace.usage.rounds).sum::<usize>();
+    let target_trunk_evaluations = trunk_calls(&target_traces);
+    let draft_trunk_evaluations = trunk_calls(&draft_traces);
+    let usages = target_traces
+        .iter()
+        .chain(&draft_traces)
+        .map(|trace| &trace.usage);
+    let tokens = result
+        .tokens
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(u32::try_from)
+                .collect::<std::result::Result<_, _>>()
+        })
+        .collect::<std::result::Result<_, _>>()?;
+    let codes = result
+        .codes
+        .into_iter()
+        .map(|level| {
+            level
+                .into_iter()
+                .flatten()
+                .map(i64::try_from)
+                .collect::<std::result::Result<_, _>>()
+        })
+        .collect::<std::result::Result<_, _>>()?;
+    let report = result.report;
+    Ok((
+        Generation {
+            tokens,
+            codes,
+            nfe_per_sample: report.level_calls,
+            nfe_total: report.level_calls,
+            samples: 1,
+            trunk_evals: target_trunk_evaluations + draft_trunk_evaluations,
+            position_steps: usages.clone().flat_map(|usage| &usage.position_steps).sum(),
+            position_budget: usages.clone().flat_map(|usage| &usage.budget).sum(),
+            crystallised: usages.flat_map(|usage| &usage.crystallised).sum(),
+            reconstruct_calls: report.reconstructs,
+            decode_calls: report.decodes,
+            thoughts: Vec::new(),
+            mbr: None,
+        },
+        ExperimentalDecodeReport {
+            counters: report,
+            target_trunk_evaluations,
+            draft_trunk_evaluations,
+        },
+    ))
+}
+
+fn generate_cli<B: Backend<FloatElem = f32>>(
     args: GenerateArgs,
-    device: &burn::backend::ndarray::NdArrayDevice,
+    device: &B::Device,
 ) -> Result<GenerateSummary> {
     use crate::ncm::generator::{
         generate, generate_parallel, load_generator, thought_readout, CodeSampling,
@@ -1358,9 +1586,13 @@ fn generate_cli(
     };
     use crate::ncm::ConceptCodec as _;
     use anyhow::Context as _;
-    let tokenizer = load_tokenizer::<Cpu>(&args.tokenizer, device)?;
+    use std::io::Read as _;
+    /// Longest `--prompt-stdin` text read for a `--pack`; the token width is
+    /// checked after encoding.
+    const PACK_STDIN_BYTES: usize = 1 << 20;
+    let tokenizer = load_tokenizer::<B>(&args.tokenizer, device)?;
     let tokenizer_sha256 = crate::checkpoint::file_sha256_hex(&args.tokenizer)?;
-    let loaded = load_generator::<Cpu>(&args.generator, device)?;
+    let loaded = load_generator::<B>(&args.generator, device)?;
     anyhow::ensure!(
         loaded.tokenizer_sha256 == tokenizer_sha256,
         "the generator was trained against tokenizer {}, not {}",
@@ -1394,9 +1626,28 @@ fn generate_cli(
                 && special.eos == Special::Eos.id()
                 && special.pad == Special::Pad.id()
         });
+    let stdin_text = if args.prompt_stdin {
+        anyhow::ensure!(config.prompt_len > 0, "this generator has no prompt prefix");
+        let limit = if bpe.is_some() {
+            PACK_STDIN_BYTES
+        } else {
+            config.prompt_len
+        };
+        let mut text = String::new();
+        std::io::stdin()
+            .take(u64::try_from(limit)?.saturating_add(1))
+            .read_to_string(&mut text)?;
+        anyhow::ensure!(
+            text.len() <= limit && !text.is_empty(),
+            "stdin needs 1 to {limit} UTF-8 prompt bytes"
+        );
+        Some(text)
+    } else {
+        None
+    };
     let text = match (&args.catalog, &args.template) {
         (Some(path), Some(name)) => Some(super::prompts::render_text(path, name, &args.variables)?),
-        _ => args.prompt.clone(),
+        _ => stdin_text.or_else(|| args.prompt.clone()),
     };
     anyhow::ensure!(
         byte_vocab
@@ -1442,8 +1693,14 @@ fn generate_cli(
         (None, None) => None,
         (Some(_), Some(_)) => anyhow::bail!("provide text or token IDs for the prompt"),
     };
+    // The prompt width the generator actually sees (a longer prompt keeps its
+    // last `prompt_len` tokens).
+    let prompt_bytes = prompt_ids
+        .as_ref()
+        .map_or(0, |ids| ids.len().min(config.prompt_len));
     let solve_exact = !args.neural_only
         && !args.show_thoughts
+        && args.decode_policy.is_none()
         && args.thinking_steps.is_none()
         && args
             .temperature
@@ -1459,7 +1716,7 @@ fn generate_cli(
         _ => None,
     };
     let prompt = match prompt_ids {
-        Some(ids) if config.prompt_len > 0 => Some(crate::ncm::generator::prompt_tensor::<Cpu>(
+        Some(ids) if config.prompt_len > 0 => Some(crate::ncm::generator::prompt_tensor::<B>(
             &ids,
             config.prompt_len,
             config.pad_id,
@@ -1492,26 +1749,44 @@ fn generate_cli(
         relax,
         record_thoughts: args.show_thoughts,
     };
-    let generation = match solved {
-        Some((_, tokens)) => Generation {
-            tokens: vec![tokens],
-            codes: Vec::new(),
-            nfe_per_sample: 0,
-            nfe_total: 0,
-            samples: 1,
-            trunk_evals: 0,
-            position_steps: 0,
-            position_budget: 0,
-            crystallised: 0,
-            reconstruct_calls: 0,
-            decode_calls: 0,
-            thoughts: Vec::new(),
-            mbr: None,
+    let (generation, experimental) = match solved {
+        Some((_, tokens)) => (
+            Generation {
+                tokens: vec![tokens],
+                codes: Vec::new(),
+                nfe_per_sample: 0,
+                nfe_total: 0,
+                samples: 1,
+                trunk_evals: 0,
+                position_steps: 0,
+                position_budget: 0,
+                crystallised: 0,
+                reconstruct_calls: 0,
+                decode_calls: 0,
+                thoughts: Vec::new(),
+                mbr: None,
+            },
+            None,
+        ),
+        None => match &args.decode_policy {
+            Some(path) => {
+                let policy_bytes =
+                    std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+                let policy = serde_json::from_slice(&policy_bytes)
+                    .with_context(|| format!("parse decode policy {}", path.display()))?;
+                let (generation, report) =
+                    decode_with_policy(&loaded.model, &tokenizer, prompt, relax, policy, device)?;
+                (generation, Some(report))
+            }
+            None if args.parallel_thinking.is_some() => (
+                generate_parallel(&loaded.model, &tokenizer, prompt, 1, &options)?,
+                None,
+            ),
+            None => (
+                generate(&loaded.model, &tokenizer, prompt, 1, &options)?,
+                None,
+            ),
         },
-        None if args.parallel_thinking.is_some() => {
-            generate_parallel(&loaded.model, &tokenizer, prompt, 1, &options)?
-        }
-        None => generate(&loaded.model, &tokenizer, prompt, 1, &options)?,
     };
     if let Some(path) = &args.token_ids_json {
         let json = serde_json::to_vec(&generation.tokens)?;
@@ -1569,6 +1844,9 @@ fn generate_cli(
         text,
         thoughts,
         levels: tokenizer.schedule().levels(),
+        json: args.json,
+        prompt_bytes,
+        experimental,
     })
 }
 

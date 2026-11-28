@@ -108,7 +108,7 @@ pub(super) fn lexical_row(
 ) -> Result<Vec<u32>> {
     special.validate(vocab)?;
     ensure!(
-        !logits.is_empty() && logits.len() % vocab == 0,
+        !logits.is_empty() && logits.len().is_multiple_of(vocab),
         "invalid lexical logit shape"
     );
     let mut first_stop = None;

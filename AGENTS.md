@@ -236,6 +236,19 @@ once).
 - **A release build takes 38–56 min** on this machine when other agents
   are compiling.
 
+Public GitHub Actions completed 40 independent Geometry3K fits, with up to
+20 active jobs and 80 verified checkpoints. The single-device 4B recipe
+needs about 64 GB of FP32 parameter, gradient, and AdamW state before
+activations and codec buffers. A 24 GiB GPU can run smaller pilots.
+Qualify a device for a full replica or verify a sharded backend before
+scheduling the production run.
+
+Use the relevant manifest for the 367 million byte-token archive or the
+145,310-record combined instruction training split. The latter has about
+33 million non-padding target tokens per pass. Measure training throughput
+separately from NCM generation call counts.
+[Training resources and worker dispatch](docs/Training-Guide.md#training-resources)
+
 ## Where things are
 
 | Path | What lives there |
