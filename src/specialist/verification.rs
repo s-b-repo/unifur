@@ -65,6 +65,40 @@ fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
+/// The compiler a `solc-select` shim at `shim` would run, read from `home`.
+///
+/// `solc-select` installs `solc` as a Python script that picks a compiler
+/// from `~/.solc-select` at run time (`SOLC_VERSION`, else `global-version`)
+/// and downloads it when absent. The sandbox gives teacher code a private
+/// `HOME` and no network, so the shim would find nothing and fail every
+/// Solidity compile. Resolving it here hands the sandbox the real binary
+/// (`artifacts/solc-<v>/solc-<v>`). `None` when `shim` is not a
+/// `solc-select` shim or the selected compiler is not installed.
+pub(super) fn solc_select_artifact(
+    home: &Path,
+    shim: &Path,
+    solc_version: Option<&str>,
+) -> Option<PathBuf> {
+    let script = std::fs::read(shim).ok()?;
+    if !script.starts_with(b"#!") || !String::from_utf8_lossy(&script).contains("solc_select") {
+        return None;
+    }
+    let root = home.join(".solc-select");
+    let version = match solc_version.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => v.to_string(),
+        None => std::fs::read_to_string(root.join("global-version"))
+            .ok()?
+            .trim()
+            .to_string(),
+    };
+    if version.is_empty() || version.contains(['/', '\\']) || version.contains("..") {
+        return None;
+    }
+    let name = format!("solc-{version}");
+    let artifact = root.join("artifacts").join(&name).join(&name);
+    artifact.is_file().then_some(artifact)
+}
+
 fn highest_version(dir: &Path) -> Option<String> {
     let mut versions: Vec<(Vec<u64>, String)> = std::fs::read_dir(dir)
         .ok()?
@@ -147,7 +181,28 @@ impl Toolchains {
                 .insert(tool.to_string(), "not on PATH".to_string());
             return;
         };
-        let real = std::fs::canonicalize(&found).unwrap_or(found);
+        let mut real = std::fs::canonicalize(&found).unwrap_or(found);
+        if tool == "solc" {
+            if let Some(home) = home_dir() {
+                let version = std::env::var("SOLC_VERSION").ok();
+                match solc_select_artifact(&home, &real, version.as_deref()) {
+                    Some(artifact) => real = artifact,
+                    None if std::fs::read(&real)
+                        .is_ok_and(|s| String::from_utf8_lossy(&s).contains("solc_select")) =>
+                    {
+                        // A solc-select shim with no installed compiler would try
+                        // to download one inside the network-less sandbox.
+                        self.missing.insert(
+                            tool.to_string(),
+                            "solc-select shim with no installed compiler for the selected version"
+                                .to_string(),
+                        );
+                        return;
+                    }
+                    None => {}
+                }
+            }
+        }
         if let Err(why) = probe_tool(&real, tool) {
             // A wrapper that is on PATH but cannot run (a broken version
             // manager shim) would reject every trace as a failed compile; it

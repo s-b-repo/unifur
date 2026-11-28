@@ -1042,3 +1042,46 @@ fn jsonl_helpers_tolerate_a_torn_final_line() -> anyhow::Result<()> {
     assert_eq!(super::utc_day(NOW), "2026-11-28");
     Ok(())
 }
+
+#[test]
+fn a_solc_select_shim_resolves_to_its_installed_compiler() -> anyhow::Result<()> {
+    let home = tmp_dir("solc-select")?;
+    let bin = home.join("venv/bin");
+    std::fs::create_dir_all(&bin)?;
+    let shim = bin.join("solc");
+    std::fs::write(
+        &shim,
+        "#!/venv/bin/python -E\nimport sys\nfrom solc_select.__main__ import solc\n",
+    )?;
+    let root = home.join(".solc-select");
+    for version in ["0.8.20", "0.8.30"] {
+        let dir = root.join("artifacts").join(format!("solc-{version}"));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(format!("solc-{version}")), b"\x7fELF")?;
+    }
+    std::fs::write(root.join("global-version"), "0.8.20\n")?;
+
+    // The global version picks the compiler; SOLC_VERSION overrides it.
+    let global = verify::solc_select_artifact(&home, &shim, None);
+    assert_eq!(
+        global,
+        Some(root.join("artifacts/solc-0.8.20/solc-0.8.20")),
+        "the global version's compiler"
+    );
+    let pinned = verify::solc_select_artifact(&home, &shim, Some("0.8.30"));
+    assert_eq!(pinned, Some(root.join("artifacts/solc-0.8.30/solc-0.8.30")));
+    // An uninstalled version, a path-like version and a non-shim resolve to nothing.
+    assert_eq!(
+        verify::solc_select_artifact(&home, &shim, Some("0.4.26")),
+        None
+    );
+    assert_eq!(
+        verify::solc_select_artifact(&home, &shim, Some("../../x")),
+        None
+    );
+    let real_solc = bin.join("solc-native");
+    std::fs::write(&real_solc, b"\x7fELF")?;
+    assert_eq!(verify::solc_select_artifact(&home, &real_solc, None), None);
+    std::fs::remove_dir_all(&home)?;
+    Ok(())
+}
