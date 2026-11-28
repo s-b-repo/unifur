@@ -67,6 +67,7 @@ use serde::{Deserialize, Serialize};
 use super::{ConceptCodec, LevelModel};
 
 mod certify;
+pub mod conformal;
 mod doubles;
 
 pub(crate) use certify::certificate_checks;
@@ -176,12 +177,22 @@ impl CodeSampler {
 /// fire (a probability is at most 1), which reproduces plain decoding
 /// exactly; each probe costs one codec decode, drawn from
 /// [`DecodeBudget::max_probes`].
+///
+/// **Calibrated confidence (off by default).** With `temperature: Some(τ)`
+/// a position's confidence is `max_v softmax(logits/τ)_v` instead of the raw
+/// top probability: the temperature-scaled score a risk-controlled
+/// threshold is calibrated on ([`conformal`]). `None` is the raw rule
+/// bit for bit (certificate `early_exit_temperature_off_is_the_raw_rule`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct EarlyExit {
     /// `θ`: the per-position confidence every position must reach.
     pub threshold: f64,
     /// Fewest levels decoded before an exit is allowed, at least 1.
     pub min_levels: usize,
+    /// Softmax temperature of the confidence score; `None` uses the raw
+    /// probabilities. Finite and positive when set.
+    #[serde(default)]
+    pub temperature: Option<f64>,
 }
 
 /// Level speculation ("draft and verify").
@@ -334,6 +345,12 @@ impl DecodeConfig {
                 "early_exit.min_levels must be in 1..={levels}, got {}",
                 exit.min_levels
             );
+            if let Some(tau) = exit.temperature {
+                ensure!(
+                    tau.is_finite() && tau > 0.0,
+                    "early_exit.temperature must be finite and > 0 when set, got {tau}"
+                );
+            }
         }
         if let Some(spec) = &self.speculation {
             ensure!(
@@ -867,6 +884,36 @@ fn argmax(values: &[f32]) -> usize {
     best
 }
 
+/// `max_v softmax(logits/τ)_v = 1 / Σ_v exp((l_v − l_max)/τ)` for one
+/// position: the temperature-scaled confidence of [`EarlyExit::temperature`].
+fn tempered_top_probability(logits: &[f32], temperature: f64) -> f64 {
+    let max = logits
+        .iter()
+        .map(|&l| f64::from(l))
+        .fold(f64::NEG_INFINITY, f64::max);
+    let sum: f64 = logits
+        .iter()
+        .map(|&l| ((f64::from(l) - max) / temperature).exp())
+        .sum();
+    1.0 / sum
+}
+
+/// `ln softmax(logits/τ)_code` for one position.
+fn tempered_log_prob(logits: &[f32], code: usize, temperature: f64) -> f64 {
+    let max = logits
+        .iter()
+        .map(|&l| f64::from(l))
+        .fold(f64::NEG_INFINITY, f64::max);
+    let sum: f64 = logits
+        .iter()
+        .map(|&l| ((f64::from(l) - max) / temperature).exp())
+        .sum();
+    let picked = logits
+        .get(code)
+        .map_or(f64::NEG_INFINITY, |&l| f64::from(l));
+    (picked - max) / temperature - sum.ln()
+}
+
 /// `ln Σ exp(l)` over one position's logits, computed stably.
 fn log_normalizer(logits: &[f32]) -> f64 {
     let max = logits
@@ -1046,7 +1093,10 @@ fn sample_level(
 #[derive(Clone)]
 struct TokenView {
     tokens: Vec<usize>,
-    min_top_probability: f64,
+    /// The early-exit score: the least top probability over every position,
+    /// or, when [`EarlyExit::temperature`] is set, the least
+    /// temperature-scaled top probability.
+    exit_confidence: f64,
 }
 
 /// Everything a decode reads but does not change.
@@ -1281,9 +1331,22 @@ impl<B: Backend> Run<'_, B> {
             tokens.push(best);
             min_top_probability = min_top_probability.min(log_prob(position, best).exp());
         }
+        let temperature = self
+            .ctx
+            .config
+            .early_exit
+            .as_ref()
+            .and_then(|exit| exit.temperature);
+        let exit_confidence = match temperature {
+            None => min_top_probability,
+            Some(tau) => values
+                .chunks_exact(vocab)
+                .map(|position| tempered_top_probability(position, tau))
+                .fold(f64::INFINITY, f64::min),
+        };
         let view = TokenView {
             tokens,
-            min_top_probability,
+            exit_confidence,
         };
         self.view = Some((self.version, view.clone()));
         Ok(view)
@@ -1520,7 +1583,7 @@ impl<B: Backend> Run<'_, B> {
             return Ok(false);
         }
         let view = self.token_view(true)?;
-        if view.min_top_probability >= exit.threshold {
+        if view.exit_confidence >= exit.threshold {
             self.report.early_exit_level = Some(done);
             return Ok(true);
         }
@@ -1844,25 +1907,6 @@ impl<B: Backend> Run<'_, B> {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::doubles::{CountingCodec, CountingModel, ToyCodec, ToyModel};
     use super::*;
@@ -1870,12 +1914,11 @@ mod tests {
 
     type B = NdArray<f32>;
 
-    fn setup(seed: u64) -> (ToyCodec<B>, ToyModel<B>) {
+    fn setup(seed: u64) -> anyhow::Result<(ToyCodec<B>, ToyModel<B>)> {
         let device = Default::default();
-        let codec = ToyCodec::<B>::new(vec![1, 2, 4, 8], 6, 4, 5, 3.0, seed, &device).unwrap();
-        let model =
-            ToyModel::<B>::random(vec![1, 2, 4, 8], 6, 4, 1.0, seed + 100, &device).unwrap();
-        (codec, model)
+        let codec = ToyCodec::<B>::new(vec![1, 2, 4, 8], 6, 4, 5, 3.0, seed, &device)?;
+        let model = ToyModel::<B>::random(vec![1, 2, 4, 8], 6, 4, 1.0, seed + 100, &device)?;
+        Ok((codec, model))
     }
 
     fn sampling(seed: u64) -> DecodeConfig {
@@ -1946,15 +1989,20 @@ mod tests {
     }
 
     #[test]
-    fn test_config_validation_names_the_field() {
+    fn test_config_validation_names_the_field() -> anyhow::Result<()> {
         let bad = DecodeConfig {
             early_exit: Some(EarlyExit {
                 threshold: 0.5,
                 min_levels: 0,
+                temperature: None,
             }),
             ..DecodeConfig::default()
         };
-        let err = bad.validate(4).unwrap_err().to_string();
+        let err = bad
+            .validate(4)
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
         assert!(err.contains("early_exit.min_levels"), "{err}");
         let bad = DecodeConfig {
             speculation: Some(Speculation { draft_levels: 0 }),
@@ -1962,7 +2010,8 @@ mod tests {
         };
         assert!(bad
             .validate(4)
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string()
             .contains("speculation.draft_levels"));
         let bad = DecodeConfig {
@@ -1975,11 +2024,12 @@ mod tests {
         };
         assert!(bad
             .validate(4)
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string()
             .contains("particles.tilt"));
         // Speculation without a draft, cache without a store.
-        let (codec, model) = setup(1);
+        let (codec, model) = setup(1)?;
         let device = Default::default();
         let decoder = Decoder::new(&codec, &model, &device);
         let spec = DecodeConfig {
@@ -1988,7 +2038,8 @@ mod tests {
         };
         let err = decoder
             .decode(None, 1, &spec, &DecodeBudget::unlimited(), None)
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string();
         assert!(err.contains("draft"), "{err}");
         let cached = DecodeConfig {
@@ -2002,49 +2053,45 @@ mod tests {
         assert!(decoder
             .decode(None, 1, &cached, &DecodeBudget::unlimited(), None)
             .is_err());
+        Ok(())
     }
 
     #[test]
-    fn test_plain_decode_makes_k_calls_and_emits_codec_argmax() {
-        let (codec, model) = setup(2);
+    fn test_plain_decode_makes_k_calls_and_emits_codec_argmax() -> anyhow::Result<()> {
+        let (codec, model) = setup(2)?;
         let device = Default::default();
-        let out = Decoder::new(&codec, &model, &device)
-            .decode(
-                None,
-                2,
-                &DecodeConfig::default(),
-                &DecodeBudget::unlimited(),
-                None,
-            )
-            .unwrap();
+        let out = Decoder::new(&codec, &model, &device).decode(
+            None,
+            2,
+            &DecodeConfig::default(),
+            &DecodeBudget::unlimited(),
+            None,
+        )?;
         assert_eq!(out.report.level_calls, 4);
         assert_eq!(out.report.levels_used, 4);
         assert_eq!(out.report.decodes, 1);
         assert_eq!(out.tokens.len(), 2);
         assert_eq!(out.codes.len(), 4);
         // The tokens are the codec's argmax on the emitted codes.
-        let zhat = codec
-            .reconstruct(&out.code_tensors::<B>(&device).unwrap(), 2)
-            .unwrap();
-        let logits = codec.decode_logits(zhat).unwrap().argmax(2).reshape([2, 8]);
+        let zhat = codec.reconstruct(&out.code_tensors::<B>(&device)?, 2)?;
+        let logits = codec.decode_logits(zhat)?.argmax(2).reshape([2, 8]);
         assert_eq!(
             logits.into_data(),
-            out.token_tensor::<B>(&device).unwrap().into_data()
+            out.token_tensor::<B>(&device)?.into_data()
         );
+        Ok(())
     }
 
     #[test]
-    fn test_budget_truncation_emits_a_partial_reconstruction() {
-        let (codec, model) = setup(3);
+    fn test_budget_truncation_emits_a_partial_reconstruction() -> anyhow::Result<()> {
+        let (codec, model) = setup(3)?;
         let device = Default::default();
         let decoder = Decoder::new(&codec, &model, &device);
         let budget = DecodeBudget {
             max_level_calls: 2,
             ..DecodeBudget::unlimited()
         };
-        let out = decoder
-            .decode(None, 1, &DecodeConfig::default(), &budget, None)
-            .unwrap();
+        let out = decoder.decode(None, 1, &DecodeConfig::default(), &budget, None)?;
         assert!(out.report.stopped_by_budget);
         assert_eq!(out.report.levels_used, 2);
         let none = DecodeBudget {
@@ -2053,14 +2100,16 @@ mod tests {
         };
         let err = decoder
             .decode(None, 1, &DecodeConfig::default(), &none, None)
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string();
         assert!(err.contains("max_level_calls"), "{err}");
+        Ok(())
     }
 
     #[test]
-    fn test_batched_speculation_with_an_exact_draft_saves_calls() {
-        let (codec, model) = setup(4);
+    fn test_batched_speculation_with_an_exact_draft_saves_calls() -> anyhow::Result<()> {
+        let (codec, model) = setup(4)?;
         let model = model.batching(true);
         let device = Default::default();
         let config = DecodeConfig {
@@ -2069,47 +2118,52 @@ mod tests {
         };
         let out = Decoder::new(&codec, &model, &device)
             .with_draft(&model)
-            .decode(None, 2, &config, &DecodeBudget::unlimited(), None)
-            .unwrap();
+            .decode(None, 2, &config, &DecodeBudget::unlimited(), None)?;
         assert_eq!(out.report.level_calls, 1, "{:?}", out.report);
         assert_eq!(out.report.level_evaluations, 4);
         assert_eq!(out.report.accepted_drafts, 4);
         assert_eq!(out.report.draft_calls, 4);
+        Ok(())
     }
 
     #[test]
-    fn test_early_exit_emits_the_codec_argmax_of_the_partial_reconstruction() {
-        let (codec, model) = setup(5);
+    fn test_early_exit_emits_the_codec_argmax_of_the_partial_reconstruction() -> anyhow::Result<()>
+    {
+        let (codec, model) = setup(5)?;
         let device = Default::default();
         let config = DecodeConfig {
             early_exit: Some(EarlyExit {
                 threshold: 0.0,
                 min_levels: 2,
+                temperature: None,
             }),
             ..sampling(3)
         };
-        let out = Decoder::new(&codec, &model, &device)
-            .decode(None, 1, &config, &DecodeBudget::unlimited(), None)
-            .unwrap();
+        let out = Decoder::new(&codec, &model, &device).decode(
+            None,
+            1,
+            &config,
+            &DecodeBudget::unlimited(),
+            None,
+        )?;
         assert_eq!(out.report.early_exit_level, Some(2));
         assert_eq!(out.report.levels_used, 2);
         assert_eq!(
             out.report.decodes, 1,
             "the probe's decode is reused for the output"
         );
-        let zhat = codec
-            .reconstruct(&out.code_tensors::<B>(&device).unwrap(), 1)
-            .unwrap();
-        let tokens = codec.decode_logits(zhat).unwrap().argmax(2).reshape([1, 8]);
+        let zhat = codec.reconstruct(&out.code_tensors::<B>(&device)?, 1)?;
+        let tokens = codec.decode_logits(zhat)?.argmax(2).reshape([1, 8]);
         assert_eq!(
             tokens.into_data(),
-            out.token_tensor::<B>(&device).unwrap().into_data()
+            out.token_tensor::<B>(&device)?.into_data()
         );
+        Ok(())
     }
 
     #[test]
-    fn test_outline_cache_hits_skip_calls_and_never_cross_model_ids() {
-        let (codec, model) = setup(6);
+    fn test_outline_cache_hits_skip_calls_and_never_cross_model_ids() -> anyhow::Result<()> {
+        let (codec, model) = setup(6)?;
         let device = Default::default();
         let counting = CountingModel::new(&model);
         let decoder = Decoder::new(&codec, &counting, &device);
@@ -2117,7 +2171,7 @@ mod tests {
             Tensor::<B, 1, Int>::from_ints([3i64, 1, 4, 1, 5, 9].as_slice(), &device)
                 .reshape([2, 3])
         };
-        let mut cache = OutlineCache::new(4).unwrap();
+        let mut cache = OutlineCache::new(4)?;
         let config = |id: &str, bypass: f64| DecodeConfig {
             outline_cache: Some(OutlineCacheUse {
                 levels: 2,
@@ -2127,60 +2181,53 @@ mod tests {
             ..sampling(11)
         };
         let budget = DecodeBudget::unlimited();
-        let first = decoder
-            .decode(
-                Some(prompt()),
-                2,
-                &config("a", 0.0),
-                &budget,
-                Some(&mut cache),
-            )
-            .unwrap();
+        let first = decoder.decode(
+            Some(prompt()),
+            2,
+            &config("a", 0.0),
+            &budget,
+            Some(&mut cache),
+        )?;
         assert_eq!(first.report.cache_misses, 2);
         assert_eq!(first.report.level_calls, 4);
         assert_eq!(cache.len(), 2);
-        let second = decoder
-            .decode(
-                Some(prompt()),
-                2,
-                &config("a", 0.0),
-                &budget,
-                Some(&mut cache),
-            )
-            .unwrap();
+        let second = decoder.decode(
+            Some(prompt()),
+            2,
+            &config("a", 0.0),
+            &budget,
+            Some(&mut cache),
+        )?;
         assert_eq!(second.report.cache_hits, 2);
         assert_eq!(second.report.cached_levels, 2);
         assert_eq!(second.report.level_calls, 2);
         assert_eq!(&second.codes[..2], &first.codes[..2]);
         // A different model id never sees model a's outlines.
-        let other = decoder
-            .decode(
-                Some(prompt()),
-                2,
-                &config("b", 0.0),
-                &budget,
-                Some(&mut cache),
-            )
-            .unwrap();
+        let other = decoder.decode(
+            Some(prompt()),
+            2,
+            &config("b", 0.0),
+            &budget,
+            Some(&mut cache),
+        )?;
         assert_eq!(other.report.cache_hits, 0);
         assert_eq!(other.report.level_calls, 4);
         // Bypass forces fresh generation.
-        let flood = decoder
-            .decode(
-                Some(prompt()),
-                2,
-                &config("a", 1.0),
-                &budget,
-                Some(&mut cache),
-            )
-            .unwrap();
+        let flood = decoder.decode(
+            Some(prompt()),
+            2,
+            &config("a", 1.0),
+            &budget,
+            Some(&mut cache),
+        )?;
         assert!(flood.report.cache_bypassed);
         assert_eq!(flood.report.level_calls, 4);
         assert_eq!(counting.passes(), 4 + 2 + 4 + 4);
+        Ok(())
     }
 
     #[test]
-    fn test_outline_cache_evicts_the_least_recently_used() {
+    fn test_outline_cache_evicts_the_least_recently_used() -> anyhow::Result<()> {
         let key = |p: i64| OutlineKey {
             model_id: "m".into(),
             prompt: vec![p],
@@ -2188,7 +2235,7 @@ mod tests {
             codebook: 2,
             levels: 1,
         };
-        let mut cache = OutlineCache::new(2).unwrap();
+        let mut cache = OutlineCache::new(2)?;
         cache.put(key(1), vec![vec![0]]);
         cache.put(key(2), vec![vec![1]]);
         assert!(cache.get(&key(1)).is_some());
@@ -2196,11 +2243,12 @@ mod tests {
         assert!(cache.get(&key(2)).is_none(), "2 was least recently used");
         assert!(cache.get(&key(1)).is_some() && cache.get(&key(3)).is_some());
         assert!(OutlineCache::new(0).is_err());
+        Ok(())
     }
 
     #[test]
-    fn test_counting_codec_sees_what_the_report_says() {
-        let (codec, model) = setup(7);
+    fn test_counting_codec_sees_what_the_report_says() -> anyhow::Result<()> {
+        let (codec, model) = setup(7)?;
         let device = Default::default();
         let counted = CountingCodec::new(&codec);
         let config = DecodeConfig {
@@ -2211,12 +2259,17 @@ mod tests {
             early_exit: Some(EarlyExit {
                 threshold: 2.0,
                 min_levels: 1,
+                temperature: None,
             }),
             ..sampling(5)
         };
-        let out = Decoder::new(&counted, &model, &device)
-            .decode(None, 2, &config, &DecodeBudget::unlimited(), None)
-            .unwrap();
+        let out = Decoder::new(&counted, &model, &device).decode(
+            None,
+            2,
+            &config,
+            &DecodeBudget::unlimited(),
+            None,
+        )?;
         assert_eq!(
             counted.counts(),
             (
@@ -2226,10 +2279,11 @@ mod tests {
             )
         );
         assert!(out.report.repair_checks > 0);
+        Ok(())
     }
 
     #[test]
-    fn test_real_tokenizer_and_generator_decode_through_the_strategies() {
+    fn test_real_tokenizer_and_generator_decode_through_the_strategies() -> anyhow::Result<()> {
         // The untrained NCM tokenizer and generator (random weights), bound
         // as `ConceptCodec` and `LevelModel`: the strategies' identities hold
         // on the real implementations, not just on the doubles. Nothing here
@@ -2242,11 +2296,11 @@ mod tests {
         let tokenizer_config = NcmTokenizerConfig {
             latent_dim: 8,
             codebook_size: 16,
-            schedule: LevelSchedule::new(vec![1, 2, 4, 8]).unwrap(),
+            schedule: LevelSchedule::new(vec![1, 2, 4, 8])?,
             heads: 2,
-            ..NcmTokenizerConfig::tiny().unwrap()
+            ..NcmTokenizerConfig::tiny()?
         };
-        let tokenizer = NcmTokenizer::<B>::new(&tokenizer_config, &device).unwrap();
+        let tokenizer = NcmTokenizer::<B>::new(&tokenizer_config, &device)?;
         let generator_config = NcmGeneratorConfig {
             blocks: 1,
             hidden: 8,
@@ -2256,13 +2310,11 @@ mod tests {
             thinking_steps: 2,
             ..NcmGeneratorConfig::tiny()
         };
-        let shape = CodecShape::of(&tokenizer).unwrap();
-        let target_model = NcmGenerator::<B>::new(&generator_config, &shape, &device).unwrap();
-        let draft_model = NcmGenerator::<B>::new(&generator_config, &shape, &device).unwrap();
-        let target =
-            ConceptFieldLm::new(&target_model, &tokenizer, generator_config.relax()).unwrap();
-        let draft =
-            ConceptFieldLm::new(&draft_model, &tokenizer, generator_config.relax()).unwrap();
+        let shape = CodecShape::of(&tokenizer)?;
+        let target_model = NcmGenerator::<B>::new(&generator_config, &shape, &device)?;
+        let draft_model = NcmGenerator::<B>::new(&generator_config, &shape, &device)?;
+        let target = ConceptFieldLm::new(&target_model, &tokenizer, generator_config.relax())?;
+        let draft = ConceptFieldLm::new(&draft_model, &tokenizer, generator_config.relax())?;
         let prompt = || {
             Tensor::<B, 1, Int>::from_ints(
                 [72i64, 101, 108, 112, 111, 33, 10, 65].as_slice(),
@@ -2274,15 +2326,13 @@ mod tests {
 
         // Plain greedy: K calls, counted independently.
         let counted = CountingModel::new(&target);
-        let plain = Decoder::new(&tokenizer, &counted, &device)
-            .decode(
-                Some(prompt()),
-                2,
-                &DecodeConfig::default(),
-                &unlimited,
-                None,
-            )
-            .unwrap();
+        let plain = Decoder::new(&tokenizer, &counted, &device).decode(
+            Some(prompt()),
+            2,
+            &DecodeConfig::default(),
+            &unlimited,
+            None,
+        )?;
         assert_eq!(plain.report.level_calls, 4);
         assert_eq!(counted.passes(), 4);
         assert_eq!(plain.tokens.len(), 2);
@@ -2295,8 +2345,7 @@ mod tests {
         };
         let speculated = Decoder::new(&tokenizer, &target, &device)
             .with_draft(&draft)
-            .decode(Some(prompt()), 2, &spec, &unlimited, None)
-            .unwrap();
+            .decode(Some(prompt()), 2, &spec, &unlimited, None)?;
         assert_eq!(speculated.codes, plain.codes);
         assert_eq!(speculated.tokens, plain.tokens);
         // The generator does not batch levels, so speculation saved no calls.
@@ -2311,6 +2360,7 @@ mod tests {
             early_exit: Some(EarlyExit {
                 threshold: 1.5,
                 min_levels: 1,
+                temperature: None,
             }),
             repair: Some(Repair {
                 confidence_guard: 0.0,
@@ -2318,9 +2368,13 @@ mod tests {
             }),
             ..DecodeConfig::default()
         };
-        let out = Decoder::new(&tokenizer, &target, &device)
-            .decode(Some(prompt()), 2, &inert, &unlimited, None)
-            .unwrap();
+        let out = Decoder::new(&tokenizer, &target, &device).decode(
+            Some(prompt()),
+            2,
+            &inert,
+            &unlimited,
+            None,
+        )?;
         assert_eq!(out.codes, plain.codes);
         assert_eq!(out.tokens, plain.tokens);
         assert!(out.report.repair_checks > 0 && out.report.probes > 0);
@@ -2335,6 +2389,7 @@ mod tests {
             early_exit: Some(EarlyExit {
                 threshold: 0.9,
                 min_levels: 2,
+                temperature: None,
             }),
             speculation: Some(Speculation { draft_levels: 2 }),
             repair: Some(Repair {
@@ -2359,21 +2414,91 @@ mod tests {
             max_particles: 2,
             max_probes: 3,
         };
-        let mut cache = OutlineCache::new(4).unwrap();
+        let mut cache = OutlineCache::new(4)?;
         for _ in 0..2 {
             let out = Decoder::new(&tokenizer, &target, &device)
                 .with_draft(&draft)
-                .decode(Some(prompt()), 2, &everything, &budget, Some(&mut cache))
-                .unwrap();
-            budget.admits(&out.report).unwrap();
+                .decode(Some(prompt()), 2, &everything, &budget, Some(&mut cache))?;
+            budget.admits(&out.report)?;
             assert_eq!(out.report.particles, 2);
         }
+        Ok(())
     }
 
     #[test]
-    fn test_certificates_hold() {
-        let certificates = certificate_checks().unwrap();
-        assert_eq!(certificates.len(), 8);
+    fn test_early_exit_without_a_temperature_parses_as_off() -> anyhow::Result<()> {
+        let exit: EarlyExit = serde_json::from_str(r#"{"threshold":0.9,"min_levels":2}"#)?;
+        assert_eq!(exit.temperature, None);
+        let config = DecodeConfig {
+            early_exit: Some(EarlyExit {
+                temperature: Some(0.0),
+                ..exit
+            }),
+            ..DecodeConfig::default()
+        };
+        let err = config
+            .validate(4)
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
+        assert!(err.contains("early_exit.temperature"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_early_exit_off_is_bit_identical_to_the_raw_rule() -> anyhow::Result<()> {
+        // Today's rule, spelled out: exit after the first level k >= min_levels
+        // whose least top probability over every position reaches θ.
+        let device = Default::default();
+        for seed in 0..3u64 {
+            let (codec, model) = setup(seed)?;
+            let decoder = Decoder::new(&codec, &model, &device);
+            let base = DecodeConfig {
+                sampler: CodeSampler::with_temperature(1.0),
+                seed,
+                ..DecodeConfig::default()
+            };
+            let budget = DecodeBudget::unlimited();
+            let plain = decoder.decode(None, 2, &base, &budget, None)?;
+            let tensors = plain.code_tensors::<B>(&device)?;
+            for step in 0..=10u32 {
+                let threshold = f64::from(step) / 10.0;
+                let config = DecodeConfig {
+                    early_exit: Some(EarlyExit {
+                        threshold,
+                        min_levels: 1,
+                        temperature: None,
+                    }),
+                    ..base.clone()
+                };
+                let out = decoder.decode(None, 2, &config, &budget, None)?;
+                let mut expected = tensors.len();
+                for k in 1..tensors.len() {
+                    let logits = codec.decode_logits(codec.reconstruct(&tensors[..k], 2)?)?;
+                    let values: Vec<f32> = logits.into_data().iter::<f32>().collect();
+                    let least = values
+                        .chunks_exact(codec.vocab_size())
+                        .map(|p| log_prob(p, argmax(p)).exp())
+                        .fold(f64::INFINITY, f64::min);
+                    if least >= threshold {
+                        expected = k;
+                        break;
+                    }
+                }
+                assert_eq!(
+                    out.report.levels_used, expected,
+                    "seed {seed} θ {threshold}"
+                );
+                assert_eq!(out.codes[..], plain.codes[..expected]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_certificates_hold() -> anyhow::Result<()> {
+        let certificates = certificate_checks()?;
+        assert_eq!(certificates.len(), 10);
         for c in &certificates {
             eprintln!(
                 "{}::{} residual {:e} tolerance {:e}",
@@ -2390,5 +2515,6 @@ mod tests {
                 c.tolerance
             );
         }
+        Ok(())
     }
 }

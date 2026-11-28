@@ -70,36 +70,18 @@ pub fn open(
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use crate::data::TrainDataset;
+    use anyhow::Context as _;
     use burn::backend::NdArray;
     use rand::{rngs::StdRng, SeedableRng};
     use std::io::Write;
 
     type B = NdArray<f32>;
 
-    fn write_fixture(path: &Path, n: usize) {
-        let mut f = std::fs::File::create(path).unwrap();
+    fn write_fixture(path: &Path, n: usize) -> anyhow::Result<()> {
+        let mut f = std::fs::File::create(path)?;
         for i in 0..n {
             let mut rec = vec![0u8; RECORD_BYTES];
             let label = (i * 37 % NUM_CLASSES) as u16;
@@ -107,9 +89,10 @@ mod tests {
             for b in rec[2..].iter_mut() {
                 *b = (i % 256) as u8;
             }
-            f.write_all(&rec).unwrap();
+            f.write_all(&rec)?;
         }
-        f.flush().unwrap();
+        f.flush()?;
+        Ok(())
     }
 
     #[test]
@@ -123,12 +106,12 @@ mod tests {
     }
 
     #[test]
-    fn test_reads_two_byte_little_endian_labels() {
+    fn test_reads_two_byte_little_endian_labels() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!("tin-fix-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        write_fixture(&dir.join("train.bin"), 8);
+        std::fs::create_dir_all(&dir)?;
+        write_fixture(&dir.join("train.bin"), 8)?;
 
-        let split = read_split(&dir.join("train.bin")).unwrap();
+        let split = read_split(&dir.join("train.bin"))?;
         let expected: Vec<i64> = (0..8).map(|i| (i * 37 % NUM_CLASSES) as i64).collect();
         assert_eq!(split.labels, expected);
 
@@ -138,42 +121,47 @@ mod tests {
         let le = dir.join("le.bin");
         let mut rec = vec![0u8; RECORD_BYTES];
         rec[0..2].copy_from_slice(&1u16.to_le_bytes());
-        std::fs::write(&le, &rec).unwrap();
-        assert_eq!(read_split(&le).unwrap().labels, vec![1]);
+        std::fs::write(&le, &rec)?;
+        assert_eq!(read_split(&le)?.labels, vec![1]);
 
         // ...and the pixel planes really begin after the 2-byte header.
         let mut rec = vec![9u8; RECORD_BYTES];
         rec[0..2].copy_from_slice(&5u16.to_le_bytes());
         let offset = dir.join("offset.bin");
-        std::fs::write(&offset, &rec).unwrap();
-        let split = read_split(&offset).unwrap();
+        std::fs::write(&offset, &rec)?;
+        let split = read_split(&offset)?;
         assert_eq!(split.labels, vec![5]);
         assert!(
             split.record(0).iter().all(|&b| b == 9),
             "header leaked into the pixels"
         );
 
-        let mut ds = open(&dir, true, 4, true).unwrap();
+        let mut ds = open(&dir, true, 4, true)?;
         let batch = <RawImageDataset as TrainDataset<B>>::next_batch(
             &mut ds,
             &mut StdRng::seed_from_u64(2),
             &Default::default(),
         )
-        .expect("batch");
+        .context("batch")?;
         assert_eq!(batch.pixel_values.dims(), [4, 3, 64, 64]);
 
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn test_val_split_name() {
+    fn test_val_split_name() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!("tin-val-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let err = open(&dir, false, 1, false).unwrap_err().to_string();
+        std::fs::create_dir_all(&dir)?;
+        let err = open(&dir, false, 1, false)
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
         assert!(
             err.contains("val.bin"),
             "validation split is val.bin: {err}"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }

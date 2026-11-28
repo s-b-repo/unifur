@@ -91,12 +91,8 @@ opt-level = 2
 # fails the build. `cargo clippy --all-targets -- -D warnings` in CI turns any
 # *other* warning into a failure too, so a new lint cannot be introduced quietly.
 #
-# The rule is about *production* code. `unwrap` in a test is how a test says
-# "this must have worked", and rewriting 1200 of those into `?` would make the
-# tests worse, not better. So the unwrap family is denied here and re-granted
-# inside `#[cfg(test)]` modules -- see the "Testing exemptions" section of
-# `src/lib.rs`, which explains the scoping. Test-only crates (`tests/*.rs`) and
-# the examples carry their own file-level grant for the same reason.
+# The rules apply to all targets. Fallible tests return `anyhow::Result<()>`
+# for setup failures and use assertions to check the behavior under test.
 #
 # `assert!` is deliberately absent from this list. It asserts an invariant the
 # caller already established, and there is no error channel at the point it
@@ -126,8 +122,8 @@ unnecessary_unwrap = "deny"
 # silence. A result that is genuinely not needed has to say so out loud.
 #
 # `let_underscore_must_use` is the part that always fires: any `#[must_use]`
-# value bound to `_`. It is a rustc lint, so it covers `Result`, `Option`,
-# `#[must_use]` functions and `#[must_use]` types alike -- including every
+# value bound to `_`. It covers `Result`, `Option`, `#[must_use]` functions
+# and `#[must_use]` types alike, including every
 # fallible call in the crate, which is the point. (An earlier draft also named
 # `clippy::match_result_ok` here; it is a *style* lint that suggests
 # `unwrap_or_default`, which would be worse than the `if let` it replaces, so it
@@ -152,15 +148,8 @@ exit = "deny"
 dbg_macro = "deny"
 
 # --- suppression -----------------------------------------------------------
-# `clippy::allow_attributes` is deliberately *not* in this table. It would flag
-# the scoped test grants that every `#[cfg(test)]` module legitimately needs, and
-# a rule that forces you to exempt your own exemptions is a rule you turn off.
-#
-# What replaces it is `audit-bad-patterns.sh --section C`, which fails on any
-# `#[allow]` outside a `#[cfg(test)]` module and on the blanket forms
-# (`#[allow(clippy::all)]`, `#[allow(unused)]`, `#![allow(...)]` at file scope).
-# That catches the blanket suppression this lint was aimed at, without making the
-# legitimate case impossible to write.
+# `audit-bad-patterns.sh --strict --section C` checks for blanket suppressions
+# and for attributes that disable the error-handling and source-hygiene lints.
 
 # --- misc hygiene ----------------------------------------------------------
 # Integer remainder checks can rely on `%` panicking on a zero divisor.

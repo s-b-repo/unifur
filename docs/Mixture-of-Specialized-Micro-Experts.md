@@ -253,6 +253,118 @@ model.router_mut().set_enabled(box_idx, new_idx, true)?;      // switch it on
 
 ---
 
+## Expert modules: one base, one plug-in file set per box
+
+> **In this repository.** `src/modules.rs` (format, compose, expert training
+> plan), `examples/expert_modules.rs` (CLI), and the `--train-expert` mode of
+> `examples/nim_distill_low_memory.rs`.
+
+In the coding student (`src/student.rs`) every box is one domain: `coding:rust`,
+`cybersecurity:hardening`, `field:pentest`. A box with everything it owns is one
+**expert module**, named `group/key` (`coding/rust`). Adding, training, swapping
+or removing a module never touches another module's bytes.
+
+### The registry
+
+`CodeLanguage::REGISTRY` is append-only: the frozen ten (`KNOWN`, indices 0-9,
+unchanged) and the thirteen languages of the domain contract
+(`PROMOTED`: `ruby` = 10 ... `haskell` = 22, keys as in `domains-v1.json`).
+`expert_index::CYBERSECURITY_FIELDS` holds the 18 security fields in contract
+order (their positions are their indices). A config names cybersecurity boxes
+in `StudentConfig::cybersecurity_boxes` (`cybersecurity:{key}`, appended after
+the field boxes); empty by default and not serialized when empty, so every
+existing config and recipe is byte-for-byte what it was. The contract spells
+JavaScript/TypeScript `js_ts`; the frozen registry key is `jsts` (it names the
+shipped box `coding:jsts` in every checkpoint), and `CodeLanguage::parse`
+accepts both.
+
+### Switching a whole box off
+
+`HierarchicalRouter` carries an optional `[1, K]` **box mask** next to the
+per-box expert masks: `0.0` for an enabled box, `-inf` for a disabled one,
+added to the box-router logits before the softmax. The argument is the one
+above, one level up: the disabled box's gate is exactly zero, every other gate
+is bit-identical, and its experts contribute `0 * expert(x) = 0` exactly. A
+router built with every box enabled has no mask (`None`), adds nothing, and so
+computes exactly what it always did; a checkpoint saved before the mask existed
+loads with `None` (`test_a_router_saved_before_box_masks_loads_unchanged`).
+The flag lives in the spec (`BoxSpec::enabled`, omitted from JSON when `true`)
+and in the config (`StudentConfig::disabled_boxes`), so every construction
+path builds the mask.
+
+Certified at tolerance **0.0**: `mosme::disabled_box_growth_is_identity`
+(growing a layer by a disabled box, `top_box` 1 and 2) and
+`mosme::disabled_box_gate_is_exactly_zero`.
+
+### What a module owns, and the directory
+
+| Owner | Tensors |
+|---|---|
+| module `g/k` (box index `b`) | at every MoSME site and in the probe: `expert_routers.b.*`, `masks.b`, column `b` of the box router's weight, its bias entry (and selection-bias entry); at every MoSME site: `boxes.b.*.*` (the micro experts) |
+| base | everything else: embedding, time embedder, attention, norms, adaLN, dense feed-forwards, geometric stream, readout |
+| neither | the box mask: composition decides it |
+
+```text
+manifest.json                    sorted index of every file (rewritten by `index`)
+config.json                      the base student config
+base/base.json                   base part: base digest, config, layout, files
+base/{embed,head,norm}.safetensors, base/layer-000.safetensors ...
+experts/<group>/<key>/expert.json             trained_against_base, module digest, files
+experts/<group>/<key>/layer-NNN.safetensors   one per MoSME layer
+experts/<group>/<key>/probe.safetensors       the probe-router slice
+```
+
+Each file is plain safetensors (`F32` little endian, header padded to 8
+bytes, tensors tiling the data section in sorted name order), readable by
+Peregrine's reader and by `import::open_index`. Tensor names follow Peregrine's
+`model.layers.{i}.` convention; expert tensors are box-relative
+(`model.layers.3.mlp.experts.1.fc_in.weight`, `probe.box_router.weight`) and
+record the Burn parameter path with a `{box}` placeholder, so the same files
+compose into any layout. Every file entry carries its sha256, the tensors'
+dtype, shape, parameter path and slice kind, and its trunk layer.
+
+### Compose, and the absent expert
+
+`ModuleStore::compose` builds a student from the base and any subset of the
+stored modules. Under the **full** layout the base's box list is kept (box
+indices match the base) and a box without a selected module is zero-filled and
+disabled; the **minimal** layout builds only the selected boxes. An expert
+whose `trained_against_base` is not the store's base digest is refused, as is a
+second base exported over a store. Certified at tolerance **0.0**:
+`mosme::module_export_import_round_trip` (export, import, `parameter_digest`
+and logits equal), `mosme::absent_module_is_an_exact_identity` (composing
+without one module, full or minimal, gives exactly the logits of the original
+student with that box disabled) and `mosme::module_files_tile_and_reread_exactly`.
+
+### Expert-only training
+
+`ExpertTrainingPlan` names what one expert run may move: the module's own
+expert routers and micro experts (exclusive tensors) and the box routers'
+weight and bias, which every module shares column by column. Their gradient is
+masked to the module's column before the optimizer sees it, and after every
+step the other columns are put back bit for bit (an optimizer with decoupled
+weight decay, or a `-0.0` turned `+0.0`, would otherwise move them). Masks and
+selection biases are never trainable. `test_expert_training_moves_only_its_own_module`
+takes an AdamW step with weight decay and checks the base and every other
+module are bit-identical while the trained one moved.
+
+`nim_distill_low_memory --train-expert <box>/<key> --base-modules <dir>`
+trains the composition of the base with that **one** module (minimal layout;
+grown with seeded fresh weights and a zero router column when the store lacks
+it). That isolation is deliberate: an expert's training does not depend on
+which other experts exist, so jobs can run in any order or in parallel. Its
+cost: with one box enabled, the box router's softmax is constant, so the
+module's box-router column gets no gradient beyond the z-loss (it stays at
+zero from a grown start). Routing *between* independently trained modules
+composed together is therefore not learned by these runs; it is the request
+router's job (compose the module a request needs) or a later router-only pass.
+
+MoSME evaluates every expert of every box densely and gates them, so a forward
+costs every resident box's experts, enabled or not. The minimal layout is what
+keeps an expert run's cost to the base plus one box.
+
+---
+
 ## Usage
 
 ```bash

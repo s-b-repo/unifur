@@ -727,25 +727,6 @@ impl<B: Backend<FloatElem = f32>> QLoraLinear<B> {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use burn::backend::NdArray;
@@ -1099,7 +1080,7 @@ mod tests {
     }
 
     #[test]
-    fn test_quantize_module_touches_only_weight_shaped_params() {
+    fn test_quantize_module_touches_only_weight_shaped_params() -> anyhow::Result<()> {
         use crate::dblock::{DblockClassifier, DblockConfig};
         use crate::vit::ViTDiTConfig;
 
@@ -1115,8 +1096,7 @@ mod tests {
                 ..DblockConfig::default()
             },
             &device,
-        )
-        .unwrap();
+        )?;
 
         // The label table is the diffusion process's data space; quantizing it
         // would move the targets, so it must survive untouched.
@@ -1127,6 +1107,7 @@ mod tests {
         let after = quantized.model().label_embedding_weight();
         let diff = (before - after).abs().max().into_scalar();
         assert_eq!(diff, 0.0, "skipped module must be bit-identical");
+        Ok(())
     }
 
     #[test]

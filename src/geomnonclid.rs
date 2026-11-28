@@ -2333,32 +2333,14 @@ impl SphericalModel {
 // -------------------------------------------------------------------- tests --
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use crate::geomkernel::{graph_from_points, KPoint};
+    use anyhow::Context as _;
 
     /// An exact rational, for the values a test asserts against.
-    fn q(num: i128, den: i128) -> Q {
-        Q::new(num, den).unwrap()
+    fn q(num: i128, den: i128) -> anyhow::Result<Q> {
+        Q::new(num, den)
     }
 
     /// A lattice point, which is what the planar figures below are made of.
@@ -2393,36 +2375,36 @@ mod tests {
     /// The refusal a call produced, read as the typed error this module says
     /// it produces. A refusal that arrives as a string would mean the type is
     /// not doing the work the prose claims.
-    fn refusal<T>(result: anyhow::Result<T>) -> NonEuclideanError {
+    fn refusal<T>(result: anyhow::Result<T>) -> anyhow::Result<NonEuclideanError> {
         result
             .err()
             .and_then(|why| why.downcast::<NonEuclideanError>().ok())
-            .expect("a typed NonEuclideanError")
+            .context("a typed NonEuclideanError")
     }
 
     /// The message a refusal produced, whichever typed error carried it. Used
     /// where the refusal is the *kernel's* -- a degenerate segment, a zero
     /// radius -- since those are the kernel's vocabulary and this module
     /// deliberately reuses it rather than growing a second hierarchy.
-    fn message<T>(result: anyhow::Result<T>) -> String {
-        match result.err() {
+    fn message<T>(result: anyhow::Result<T>) -> anyhow::Result<String> {
+        Ok(match result.err() {
             Some(why) => {
                 // the typed error's own Display, which is what a caller reads
                 let text = why.to_string();
                 assert!(!text.is_empty(), "a refusal with no message");
                 text
             }
-            None => panic!("expected a refusal, got Ok"),
-        }
+            None => anyhow::bail!("expected a refusal, got Ok"),
+        })
     }
 
     // ---------------------------------------------------- the environment --
 
     #[test]
-    fn test_every_geometry_kind_round_trips_through_serde() {
+    fn test_every_geometry_kind_round_trips_through_serde() -> anyhow::Result<()> {
         for kind in GeometryKind::all() {
-            let json = serde_json::to_string(kind).unwrap();
-            let back: GeometryKind = serde_json::from_str(&json).unwrap();
+            let json = serde_json::to_string(kind)?;
+            let back: GeometryKind = serde_json::from_str(&json)?;
             assert_eq!(back, *kind, "{kind} did not survive a serde round trip");
             // and the wire name is the name the scene carries
             assert!(
@@ -2430,48 +2412,44 @@ mod tests {
                 "{json} does not name {kind}"
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_every_axiom_round_trips_through_serde() {
+    fn test_every_axiom_round_trips_through_serde() -> anyhow::Result<()> {
         for axiom in Axiom::all() {
-            let json = serde_json::to_string(axiom).unwrap();
-            let back: Axiom = serde_json::from_str(&json).unwrap();
+            let json = serde_json::to_string(axiom)?;
+            let back: Axiom = serde_json::from_str(&json)?;
             assert_eq!(back, *axiom);
             assert!(
                 json.contains(&format!("\"{}\"", axiom.as_str())),
                 "{json} does not carry the wire name of {axiom}"
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_geometry_names_parse_and_unknown_names_are_refused() {
+    fn test_geometry_names_parse_and_unknown_names_are_refused() -> anyhow::Result<()> {
         assert_eq!(
-            "euclidean".parse::<GeometryKind>().unwrap(),
+            "euclidean".parse::<GeometryKind>()?,
             GeometryKind::Euclidean
         );
         assert_eq!(
-            "  Projective ".parse::<GeometryKind>().unwrap(),
+            "  Projective ".parse::<GeometryKind>()?,
             GeometryKind::Projective
         );
         // the classical synonyms are accepted, because the literature uses them
+        assert_eq!("elliptic".parse::<GeometryKind>()?, GeometryKind::Spherical);
         assert_eq!(
-            "elliptic".parse::<GeometryKind>().unwrap(),
-            GeometryKind::Spherical
-        );
-        assert_eq!(
-            "Lobachevsky".parse::<GeometryKind>().unwrap(),
+            "Lobachevsky".parse::<GeometryKind>()?,
             GeometryKind::Hyperbolic
         );
-        assert_eq!(
-            "bolyai".parse::<GeometryKind>().unwrap(),
-            GeometryKind::Hyperbolic
-        );
+        assert_eq!("bolyai".parse::<GeometryKind>()?, GeometryKind::Hyperbolic);
         // a physicist's name is not a geometry, and is not read as one
         assert!("Boltzmann".parse::<GeometryKind>().is_err());
         // and anything else is an error carrying the valid list, not a default
-        let why = refusal("hyperbolic-ish".parse::<GeometryKind>());
+        let why = refusal("hyperbolic-ish".parse::<GeometryKind>())?;
         assert_eq!(
             why,
             NonEuclideanError::UnknownGeometry {
@@ -2485,6 +2463,7 @@ mod tests {
                 "the refusal does not offer {name}: {text}"
             );
         }
+        Ok(())
     }
 
     #[test]
@@ -2579,10 +2558,10 @@ mod tests {
     // ------------------------------------------------ the permitted theorems --
 
     #[test]
-    fn test_a_theorem_the_environment_does_not_permit_is_refused() {
+    fn test_a_theorem_the_environment_does_not_permit_is_refused() -> anyhow::Result<()> {
         // The engine's question, asked of a geometry that does not license it.
         assert!(!GeometryKind::Projective.permits("triangle_angle_sum"));
-        let why = refusal(GeometryKind::Projective.require_theorem("triangle_angle_sum"));
+        let why = refusal(GeometryKind::Projective.require_theorem("triangle_angle_sum"))?;
         match &why {
             NonEuclideanError::TheoremNotPermitted {
                 geometry,
@@ -2596,23 +2575,25 @@ mod tests {
                 assert!(permitted.contains(&"cross_ratio_invariant".to_string()));
                 assert!(!permitted.contains(theorem));
             }
-            other => panic!("expected a theorem refusal, got {other:?}"),
+            other => anyhow::bail!("expected a theorem refusal, got {other:?}"),
         }
         assert!(!GeometryKind::Hyperbolic.permits("pythagoras"));
         assert!(!GeometryKind::Spherical.permits("unique_parallel_through_point"));
+        Ok(())
     }
 
     #[test]
-    fn test_a_permitted_theorem_is_licensed_by_name() {
+    fn test_a_permitted_theorem_is_licensed_by_name() -> anyhow::Result<()> {
         for kind in GeometryKind::all() {
             for theorem in kind.valid_theorems() {
                 assert!(
                     kind.permits(theorem),
                     "{kind} lists {theorem} but does not permit it"
                 );
-                assert_eq!(kind.require_theorem(theorem).unwrap(), *theorem);
+                assert_eq!(kind.require_theorem(theorem)?, *theorem);
             }
         }
+        Ok(())
     }
 
     #[test]
@@ -2630,26 +2611,27 @@ mod tests {
     }
 
     #[test]
-    fn test_authorize_reads_the_scene_not_the_caller() {
+    fn test_authorize_reads_the_scene_not_the_caller() -> anyhow::Result<()> {
         let euclidean = scene("euclidean", vec![kp("A", 0, 0)], vec![]);
         assert_eq!(
-            authorize(&euclidean, "pythagoras").unwrap(),
+            authorize(&euclidean, "pythagoras")?,
             GeometryKind::Euclidean
         );
         // the same rule under a different declaration is refused, which is the
         // whole point of declaring the geometry on the scene
         let projective = scene("projective", vec![kp("A", 0, 0)], vec![]);
-        let why = refusal(authorize(&projective, "pythagoras"));
+        let why = refusal(authorize(&projective, "pythagoras"))?;
         assert!(
             matches!(why, NonEuclideanError::TheoremNotPermitted { .. }),
             "{why:?}"
         );
+        Ok(())
     }
 
     // ------------------------------------------------ the projective plane --
 
     #[test]
-    fn test_projective_cross_ratio_is_exact_on_a_known_configuration() {
+    fn test_projective_cross_ratio_is_exact_on_a_known_configuration() -> anyhow::Result<()> {
         // Four lattice points on the x-axis, parameterized so that A = 0 and
         // B = 1: C at 2, D at 3. Then
         //   (A,B;C,D) = (c/d) * ((d-1)/(c-1)) = (2/3) * (2/1) = 4/3.
@@ -2660,25 +2642,17 @@ mod tests {
             PPoint::affine(Q::from_int(2), Q::ZERO),
             PPoint::affine(Q::from_int(3), Q::ZERO),
         );
-        assert_eq!(
-            ProjectivePlane::cross_ratio(&a, &b, &c, &d).unwrap(),
-            q(4, 3)
-        );
+        assert_eq!(ProjectivePlane::cross_ratio(&a, &b, &c, &d)?, q(4, 3)?);
         // (C, D; A, B) is the *same* value -- a cross ratio is invariant under
         // that pairing -- and swapping C with D inverts it. Both exactly, and
         // the second is how a 4/3 is told apart from a 3/4.
-        assert_eq!(
-            ProjectivePlane::cross_ratio(&c, &d, &a, &b).unwrap(),
-            q(4, 3)
-        );
-        assert_eq!(
-            ProjectivePlane::cross_ratio(&a, &b, &d, &c).unwrap(),
-            q(3, 4)
-        );
+        assert_eq!(ProjectivePlane::cross_ratio(&c, &d, &a, &b)?, q(4, 3)?);
+        assert_eq!(ProjectivePlane::cross_ratio(&a, &b, &d, &c)?, q(3, 4)?);
+        Ok(())
     }
 
     #[test]
-    fn test_projective_cross_ratio_of_the_harmonic_quadruple_is_minus_one() {
+    fn test_projective_cross_ratio_of_the_harmonic_quadruple_is_minus_one() -> anyhow::Result<()> {
         // (0, 1, 1/2, infinity) is the harmonic quadruple: the fourth point is
         // the point at infinity of the line, so (A,B;C,D) = (1/2) * (1/(-1/2)) = -1.
         // This is the test that pins the convention down -- the other common
@@ -2686,9 +2660,9 @@ mod tests {
         let (a, b, c) = (
             PPoint::affine(Q::ZERO, Q::ZERO),
             PPoint::affine(Q::ONE, Q::ZERO),
-            PPoint::affine(Q::new(1, 2).unwrap(), Q::ZERO),
+            PPoint::affine(Q::new(1, 2)?, Q::ZERO),
         );
-        let infinity = PPoint::at_infinity(Q::ONE, Q::ZERO).unwrap();
+        let infinity = PPoint::at_infinity(Q::ONE, Q::ZERO)?;
         assert!(infinity.is_at_infinity());
         // The ideal point is decided by the same determinant form as any other
         // quadruple, and gives exactly -1. This is the case a reasoner reading
@@ -2696,136 +2670,144 @@ mod tests {
         // infinite: refusing it would refuse the harmonic range, which is the
         // one configuration projective geometry is for.
         assert_eq!(
-            ProjectivePlane::cross_ratio(&a, &b, &c, &infinity).unwrap(),
-            q(-1, 1)
+            ProjectivePlane::cross_ratio(&a, &b, &c, &infinity)?,
+            q(-1, 1)?
         );
         // And the construction agrees: the harmonic conjugate of the midpoint
         // of AB is the point at *infinity* of the line -- returned as a point,
         // not refused, because "the midpoint's conjugate is at infinity" is
         // precisely what the projective plane is for. Its cross ratio against
         // the same three points is the same -1.
-        let d = ProjectivePlane::harmonic_conjugate(&a, &b, &c).unwrap();
+        let d = ProjectivePlane::harmonic_conjugate(&a, &b, &c)?;
         assert!(d.is_at_infinity());
         assert_eq!(d.describe(), "[1 : 0 : 0]");
-        assert_eq!(
-            ProjectivePlane::cross_ratio(&a, &b, &c, &d).unwrap(),
-            q(-1, 1)
-        );
+        assert_eq!(ProjectivePlane::cross_ratio(&a, &b, &c, &d)?, q(-1, 1)?);
         // A C that is not the midpoint has a *finite* conjugate, and the value
         // is still exactly -1: take C at 1/3, whose conjugate is at -1 under
         // t_D = t_C / (2 t_C - 1).
-        let third = PPoint::affine(Q::new(1, 3).unwrap(), Q::ZERO);
-        let conjugate = ProjectivePlane::harmonic_conjugate(&a, &b, &third).unwrap();
+        let third = PPoint::affine(Q::new(1, 3)?, Q::ZERO);
+        let conjugate = ProjectivePlane::harmonic_conjugate(&a, &b, &third)?;
         assert!(!conjugate.is_at_infinity());
-        assert_eq!(conjugate.to_affine().unwrap().0, q(-1, 1));
+        assert_eq!(conjugate.to_affine()?.0, q(-1, 1)?);
         assert_eq!(
-            ProjectivePlane::cross_ratio(&a, &b, &third, &conjugate).unwrap(),
-            q(-1, 1)
+            ProjectivePlane::cross_ratio(&a, &b, &third, &conjugate)?,
+            q(-1, 1)?
         );
+        Ok(())
     }
 
     #[test]
-    fn test_projective_line_intersection_is_exact() {
+    fn test_projective_line_intersection_is_exact() -> anyhow::Result<()> {
         // y = 0 and x = 0 meet at the origin, exactly, in homogeneous form
         let (horizontal, vertical) = (
             PLine::through(
                 &PPoint::affine(Q::ZERO, Q::ZERO),
                 &PPoint::affine(Q::ONE, Q::ZERO),
-            )
-            .unwrap(),
+            )?,
             PLine::through(
                 &PPoint::affine(Q::ZERO, Q::ZERO),
                 &PPoint::affine(Q::ZERO, Q::ONE),
-            )
-            .unwrap(),
+            )?,
         );
-        let where_ = horizontal.meet(&vertical).unwrap();
-        assert_eq!(where_.to_affine().unwrap(), (Q::ZERO, Q::ZERO));
+        let where_ = horizontal.meet(&vertical)?;
+        assert_eq!(where_.to_affine()?, (Q::ZERO, Q::ZERO));
         // 3y = 4x and 2x = y meet at the origin too, with different coefficients
         let (first, second) = (
-            PLine::new(q(-4, 1), q(3, 1), Q::ZERO).unwrap(),
-            PLine::new(q(2, 1), q(-1, 1), Q::ZERO).unwrap(),
+            PLine::new(q(-4, 1)?, q(3, 1)?, Q::ZERO)?,
+            PLine::new(q(2, 1)?, q(-1, 1)?, Q::ZERO)?,
         );
-        assert_eq!(
-            first.meet(&second).unwrap().to_affine().unwrap(),
-            (Q::ZERO, Q::ZERO)
-        );
+        assert_eq!(first.meet(&second)?.to_affine()?, (Q::ZERO, Q::ZERO));
+        Ok(())
     }
 
     #[test]
-    fn test_every_two_projective_lines_meet_and_coincident_ones_refuse() {
+    fn test_every_two_projective_lines_meet_and_coincident_ones_refuse() -> anyhow::Result<()> {
         // Two distinct lines: a meeting, always. (AllLinesMeet as code.)
         let (one, other) = (
-            PLine::new(Q::ONE, Q::ZERO, q(-1, 1)).unwrap(),
-            PLine::new(Q::ZERO, Q::ONE, q(-1, 1)).unwrap(),
+            PLine::new(Q::ONE, Q::ZERO, q(-1, 1)?)?,
+            PLine::new(Q::ZERO, Q::ONE, q(-1, 1)?)?,
         );
-        let where_ = one.meet(&other).unwrap();
-        assert_eq!(where_.to_affine().unwrap(), (Q::ONE, Q::ONE));
+        let where_ = one.meet(&other)?;
+        assert_eq!(where_.to_affine()?, (Q::ONE, Q::ONE));
         // the same line twice is not a meeting: it is every point
-        let err = one.meet(&one).unwrap_err();
+        let err = one
+            .meet(&one)
+            .err()
+            .context("expected the operation to fail")?;
         assert!(err.to_string().contains("coincident"), "{err}");
+        Ok(())
     }
 
     #[test]
-    fn test_parallel_lines_meet_at_an_exact_point_at_infinity() {
+    fn test_parallel_lines_meet_at_an_exact_point_at_infinity() -> anyhow::Result<()> {
         // y = 0 and y = 1 are parallel in the affine chart and meet at [1:0:0]
         // in the projective plane. The direction of y = 0 is (1, 0).
         let (first, second) = (
-            PLine::new(Q::ZERO, Q::ONE, Q::ZERO).unwrap(),
-            PLine::new(Q::ZERO, Q::ONE, q(-1, 1)).unwrap(),
+            PLine::new(Q::ZERO, Q::ONE, Q::ZERO)?,
+            PLine::new(Q::ZERO, Q::ONE, q(-1, 1)?)?,
         );
-        let where_ = first.meet(&second).unwrap();
+        let where_ = first.meet(&second)?;
         assert!(where_.is_at_infinity());
         assert!(where_
             .to_affine()
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string()
             .contains("point at infinity"));
         assert_eq!(where_.describe(), "[1 : 0 : 0]");
-        assert!(first.meets_at_infinity_of(&second).unwrap());
+        assert!(first.meets_at_infinity_of(&second)?);
         // and a line that is not parallel does not share an ideal point
         let (third, fourth) = (
-            PLine::new(Q::ZERO, Q::ONE, Q::ZERO).unwrap(),
-            PLine::new(Q::ONE, Q::ZERO, Q::ZERO).unwrap(),
+            PLine::new(Q::ZERO, Q::ONE, Q::ZERO)?,
+            PLine::new(Q::ONE, Q::ZERO, Q::ZERO)?,
         );
-        assert!(!third.meets_at_infinity_of(&fourth).unwrap());
+        assert!(!third.meets_at_infinity_of(&fourth)?);
+        Ok(())
     }
 
     #[test]
-    fn test_the_zero_triple_is_not_a_point_and_not_a_line() {
+    fn test_the_zero_triple_is_not_a_point_and_not_a_line() -> anyhow::Result<()> {
         // (0,0,0) is the one homogeneous triple that is neither: not a point
         // at infinity, and not a line either.
-        let err = PPoint::new(Q::ZERO, Q::ZERO, Q::ZERO).unwrap_err();
+        let err = PPoint::new(Q::ZERO, Q::ZERO, Q::ZERO)
+            .err()
+            .context("expected the operation to fail")?;
         assert!(err.to_string().contains("(0, 0, 0)"), "{err}");
-        let err = PLine::new(Q::ZERO, Q::ZERO, Q::ZERO).unwrap_err();
+        let err = PLine::new(Q::ZERO, Q::ZERO, Q::ZERO)
+            .err()
+            .context("expected the operation to fail")?;
         assert!(err.to_string().contains("not a line"), "{err}");
         // and a direction of (0,0) has no point at infinity, because that would
         // be the same non-point
-        let err = AffinePlane::point_at_infinity(Q::ZERO, Q::ZERO).unwrap_err();
+        let err = AffinePlane::point_at_infinity(Q::ZERO, Q::ZERO)
+            .err()
+            .context("expected the operation to fail")?;
         assert!(err.to_string().contains("(0, 0, 0)"), "{err}");
+        Ok(())
     }
 
     // --------------------------------------------------- the affine plane --
 
     #[test]
-    fn test_the_affine_point_at_infinity_of_a_direction_is_exact() {
+    fn test_the_affine_point_at_infinity_of_a_direction_is_exact() -> anyhow::Result<()> {
         // Direction (2, 3) is the point [2 : 3 : 0], and scaling does not make
         // it a different point: [4 : 6 : 0] is the same one.
         let (one, scaled) = (
-            AffinePlane::point_at_infinity(Q::from_int(2), Q::from_int(3)).unwrap(),
-            AffinePlane::point_at_infinity(Q::from_int(4), Q::from_int(6)).unwrap(),
+            AffinePlane::point_at_infinity(Q::from_int(2), Q::from_int(3))?,
+            AffinePlane::point_at_infinity(Q::from_int(4), Q::from_int(6))?,
         );
         assert!(one.is_at_infinity() && scaled.is_at_infinity());
-        assert!(same_point(&one, &scaled).unwrap());
+        assert!(same_point(&one, &scaled)?);
         assert_eq!(one.describe(), scaled.describe());
         assert!(
             one.to_affine().is_err(),
             "an ideal point has no affine coordinates"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_affine_parallel_lines_meet_at_their_shared_point_at_infinity() {
+    fn test_affine_parallel_lines_meet_at_their_shared_point_at_infinity() -> anyhow::Result<()> {
         // Two horizontal segments at different heights: parallel in the affine
         // plane, and the plane says exactly where they meet.
         let graph = scene(
@@ -2833,73 +2815,76 @@ mod tests {
             vec![kp("A", 0, 0), kp("B", 2, 0), kp("C", 0, 1), kp("D", 2, 1)],
             vec![],
         );
-        let ideal =
-            AffinePlane::parallel_lines_meet_at(&graph, &seg("A", "B"), &seg("C", "D")).unwrap();
+        let ideal = AffinePlane::parallel_lines_meet_at(&graph, &seg("A", "B"), &seg("C", "D"))?;
         assert!(ideal.is_at_infinity());
         assert_eq!(ideal.describe(), "[1 : 0 : 0]");
         // and the incidence verdict says "meets at infinity", not "disjoint":
         // in the affine plane a parallel pair is a meeting
-        let verdict = AffinePlane::incidence_of(&graph, &seg("A", "B"), &seg("C", "D")).unwrap();
+        let verdict = AffinePlane::incidence_of(&graph, &seg("A", "B"), &seg("C", "D"))?;
         assert!(
             !verdict.meets(),
             "the two horizontal lines do not meet inside the plane"
         );
         assert!(matches!(verdict, Incidence::MeetAtInfinity(_)));
+        Ok(())
     }
 
     #[test]
-    fn test_affine_ratios_along_a_line_are_exact() {
+    fn test_affine_ratios_along_a_line_are_exact() -> anyhow::Result<()> {
         let (a, b) = (
             PPoint::affine(Q::ZERO, Q::ZERO),
             PPoint::affine(Q::from_int(4), Q::ZERO),
         );
         // the midpoint is the 1:1 case, and the ratio is exactly 1
-        let mid = AffinePlane::point_at_ratio(&a, &b, Q::ONE, Q::ONE).unwrap();
-        assert_eq!(mid.to_affine().unwrap(), (Q::from_int(2), Q::ZERO));
-        assert_eq!(AffinePlane::ratio(&a, &mid, &b).unwrap(), q(1, 1));
+        let mid = AffinePlane::point_at_ratio(&a, &b, Q::ONE, Q::ONE)?;
+        assert_eq!(mid.to_affine()?, (Q::from_int(2), Q::ZERO));
+        assert_eq!(AffinePlane::ratio(&a, &mid, &b)?, q(1, 1)?);
         // a quarter of the way along is 1:3, exactly
-        let quarter = AffinePlane::point_at_ratio(&a, &b, Q::ONE, Q::from_int(3)).unwrap();
-        assert_eq!(AffinePlane::ratio(&a, &quarter, &b).unwrap(), q(1, 3));
-        assert_eq!(quarter.to_affine().unwrap().0, Q::ONE);
+        let quarter = AffinePlane::point_at_ratio(&a, &b, Q::ONE, Q::from_int(3))?;
+        assert_eq!(AffinePlane::ratio(&a, &quarter, &b)?, q(1, 3)?);
+        assert_eq!(quarter.to_affine()?.0, Q::ONE);
         // and the ratio of a non-collinear triple is refused rather than
         // approximated: a ratio is a statement about a line
         let off = PPoint::affine(Q::ONE, Q::ONE);
         assert!(AffinePlane::ratio(&a, &off, &b).is_err());
+        Ok(())
     }
 
     #[test]
-    fn test_the_affine_plane_refuses_to_give_a_length() {
+    fn test_the_affine_plane_refuses_to_give_a_length() -> anyhow::Result<()> {
         // The refusal is the point: an affine map can stretch one direction
         // without limit, so a squared distance is not a quantity of this plane.
         let (a, b) = (
             PPoint::affine(Q::ZERO, Q::ZERO),
             PPoint::affine(Q::ONE, Q::ZERO),
         );
-        let why = refusal(AffinePlane.length_squared(&a, &b));
+        let why = refusal(AffinePlane.length_squared(&a, &b))?;
         match why {
             NonEuclideanError::OutOfScope { detail } => {
                 assert!(detail.contains("no length"), "{detail}");
                 assert!(detail.contains("ratio"), "{detail}");
             }
-            other => panic!("expected an out-of-scope refusal, got {other:?}"),
+            other => anyhow::bail!("expected an out-of-scope refusal, got {other:?}"),
         }
+        Ok(())
     }
 
     // ---------------------------------------- the hyperbolic plane (Klein) --
 
     #[test]
-    fn test_through_a_point_off_a_line_pass_several_lines_that_do_not_meet_it() {
+    fn test_through_a_point_off_a_line_pass_several_lines_that_do_not_meet_it() -> anyhow::Result<()>
+    {
         // The exhibit. The x-axis is a chord of the disk; P is off it, inside.
         // Two exact lines through P are built and each is *checked* by the
         // exact incidence test to share no point with the x-axis, not even an
         // ideal one. In the Euclidean plane exactly one such line exists.
         let disk = klein();
-        let axis = PLine::new(Q::ZERO, Q::ONE, Q::ZERO).unwrap();
-        let off = PPoint::affine(Q::ZERO, Q::new(1, 2).unwrap());
-        assert!(disk.is_inside(&off).unwrap(), "P must be inside the disk");
-        assert!(!axis.contains(&off).unwrap(), "P must be off the line");
+        let axis = PLine::new(Q::ZERO, Q::ONE, Q::ZERO)?;
+        let off = PPoint::affine(Q::ZERO, Q::new(1, 2)?);
+        assert!(disk.is_inside(&off)?, "P must be inside the disk");
+        assert!(!axis.contains(&off)?, "P must be off the line");
 
-        let witnesses = disk.non_merging_lines_through(&off, &axis, 2).unwrap();
+        let witnesses = disk.non_merging_lines_through(&off, &axis, 2)?;
         assert_eq!(
             witnesses.len(),
             2,
@@ -2913,66 +2898,66 @@ mod tests {
         for witness in &witnesses {
             // the exact test, not a picture
             assert!(
-                matches!(
-                    disk.incidence_of(&axis, witness).unwrap(),
-                    Incidence::Disjoint
-                ),
+                matches!(disk.incidence_of(&axis, witness)?, Incidence::Disjoint),
                 "{witness} should not meet the axis at all, but the exact test says it does"
             );
             // and each witness does pass through P
-            assert!(witness.contains(&off).unwrap());
+            assert!(witness.contains(&off)?);
         }
         // so `UniqueParallelThroughPoint` has two counterexamples here, and the
         // hyperbolic axiom is the one that is true
         assert!(!GeometryKind::Hyperbolic.asserts(Axiom::UniqueParallelThroughPoint));
         assert!(GeometryKind::Hyperbolic.asserts(Axiom::InfinitelyManyParallelsThroughPoint));
+        Ok(())
     }
 
     #[test]
-    fn test_a_klein_line_that_is_a_chord_meets_another_inside_the_disk() {
+    fn test_a_klein_line_that_is_a_chord_meets_another_inside_the_disk() -> anyhow::Result<()> {
         // The negative control for the exhibit: two chords of the disk really
         // do meet, inside it, so `Disjoint` is a decision and not a default.
         let disk = klein();
         let (first, second) = (
-            PLine::new(Q::ZERO, Q::ONE, Q::ZERO).unwrap(),
-            PLine::new(Q::ONE, Q::ZERO, Q::ZERO).unwrap(),
+            PLine::new(Q::ZERO, Q::ONE, Q::ZERO)?,
+            PLine::new(Q::ONE, Q::ZERO, Q::ZERO)?,
         );
-        let where_ = disk.incidence_of(&first, &second).unwrap();
+        let where_ = disk.incidence_of(&first, &second)?;
         assert!(where_.meets());
         assert_eq!(
-            where_.at().unwrap().to_affine().unwrap(),
+            where_.at().context("expected at")?.to_affine()?,
             (Q::ZERO, Q::ZERO)
         );
+        Ok(())
     }
 
     #[test]
-    fn test_a_klein_asymptotically_parallel_pair_meets_on_the_absolute() {
+    fn test_a_klein_asymptotically_parallel_pair_meets_on_the_absolute() -> anyhow::Result<()> {
         // The hyperbolic "parallel" of the first kind: two lines sharing an
         // ideal point, which is a point of the absolute conic. The pair is
         // built by hand -- the x-axis chord, and a line through the conic point
         // [1 : 0 : 1] and the interior point [0 : 1 : 2] -- so the meeting is a
         // design decision rather than a hope.
         let disk = klein();
-        let through_centre = PLine::new(Q::ZERO, Q::ONE, Q::ZERO).unwrap();
-        let parallel = PLine::new(Q::ONE, Q::from_int(2), q(-1, 1)).unwrap();
-        let verdict = disk.incidence_of(&through_centre, &parallel).unwrap();
+        let through_centre = PLine::new(Q::ZERO, Q::ONE, Q::ZERO)?;
+        let parallel = PLine::new(Q::ONE, Q::from_int(2), q(-1, 1)?)?;
+        let verdict = disk.incidence_of(&through_centre, &parallel)?;
         assert!(matches!(verdict, Incidence::MeetAtInfinity(_)), "{verdict}");
-        let ideal = verdict.at().unwrap();
+        let ideal = verdict.at().context("expected at")?;
         // the meeting is [1 : 0 : 1], and it is on the absolute exactly:
         // 1^2 + 0^2 - 1^2 = 0, a sign test on exact rationals
         assert!(
-            disk.is_on_absolute(ideal).unwrap(),
+            disk.is_on_absolute(ideal)?,
             "the meeting must be on the absolute"
         );
         assert_eq!(ideal.describe(), "[1 : 0 : 1]");
         // it is a *finite* point of the conic -- the ideal points of the
         // hyperbolic plane are boundary points, not points at projective
         // infinity, which is exactly why they are invisible to a chart
-        assert_eq!(ideal.to_affine().unwrap(), (Q::ONE, Q::ZERO));
+        assert_eq!(ideal.to_affine()?, (Q::ONE, Q::ZERO));
+        Ok(())
     }
 
     #[test]
-    fn test_klein_chords_that_are_euclideanly_parallel_are_ultraparallel() {
+    fn test_klein_chords_that_are_euclideanly_parallel_are_ultraparallel() -> anyhow::Result<()> {
         // The two kinds of non-meeting, told apart by an exact test -- and this
         // is the case a Euclidean reasoner gets wrong in the other direction.
         // Two chords of the disk that are parallel as Euclidean lines share no
@@ -2982,168 +2967,166 @@ mod tests {
         // here, not an asymptotic one, and the model says so by arithmetic.
         let disk = klein();
         let (bottom, top) = (
-            PLine::new(Q::ZERO, Q::ONE, Q::ZERO).unwrap(),
-            PLine::new(Q::ZERO, Q::ONE, q(-1, 2)).unwrap(),
+            PLine::new(Q::ZERO, Q::ONE, Q::ZERO)?,
+            PLine::new(Q::ZERO, Q::ONE, q(-1, 2)?)?,
         );
-        let where_ = bottom.meet(&top).unwrap();
+        let where_ = bottom.meet(&top)?;
         assert_eq!(where_.describe(), "[1 : 0 : 0]");
-        assert!(!disk.is_on_absolute(&where_).unwrap());
+        assert!(!disk.is_on_absolute(&where_)?);
         assert!(matches!(
-            disk.incidence_of(&bottom, &top).unwrap(),
+            disk.incidence_of(&bottom, &top)?,
             Incidence::Disjoint
         ));
         // while a pair through a common conic point does meet at one
-        let asymptotic = PLine::new(Q::ONE, Q::from_int(2), q(-1, 1)).unwrap();
+        let asymptotic = PLine::new(Q::ONE, Q::from_int(2), q(-1, 1)?)?;
         assert!(matches!(
-            disk.incidence_of(&bottom, &asymptotic).unwrap(),
+            disk.incidence_of(&bottom, &asymptotic)?,
             Incidence::MeetAtInfinity(_)
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_the_klein_disk_refuses_degenerate_requests() {
+    fn test_the_klein_disk_refuses_degenerate_requests() -> anyhow::Result<()> {
         let disk = klein();
-        let axis = PLine::new(Q::ZERO, Q::ONE, Q::ZERO).unwrap();
-        let off = PPoint::affine(Q::ZERO, Q::new(1, 2).unwrap());
+        let axis = PLine::new(Q::ZERO, Q::ONE, Q::ZERO)?;
+        let off = PPoint::affine(Q::ZERO, Q::new(1, 2)?);
         // a point on the line has no lines through it missing that line. The
         // point is inside the disk as well as on the line, so the refusal is
         // about the parallelism and not about the point.
-        let on_line = PPoint::affine(Q::new(1, 2).unwrap(), Q::ZERO);
-        assert!(axis.contains(&on_line).unwrap());
-        assert!(disk.is_inside(&on_line).unwrap());
-        let why = message(disk.non_merging_lines_through(&on_line, &axis, 1));
+        let on_line = PPoint::affine(Q::new(1, 2)?, Q::ZERO);
+        assert!(axis.contains(&on_line)?);
+        assert!(disk.is_inside(&on_line)?);
+        let why = message(disk.non_merging_lines_through(&on_line, &axis, 1))?;
         assert!(why.contains("lies on the line"), "{why}");
         // a point outside the disk is not a point of the hyperbolic plane --
         // and to reach *that* refusal it must also be off the line, since a
         // point on the line is the more specific failure and is named first
         let outside = PPoint::affine(Q::from_int(5), Q::ONE);
-        assert!(!disk.is_inside(&outside).unwrap());
-        assert!(!axis.contains(&outside).unwrap());
-        let why = message(disk.non_merging_lines_through(&outside, &axis, 1));
+        assert!(!disk.is_inside(&outside)?);
+        assert!(!axis.contains(&outside)?);
+        let why = message(disk.non_merging_lines_through(&outside, &axis, 1))?;
         assert!(why.contains("Klein disk"), "{why}");
         // and a disk with no interior is refused rather than accepted
-        let why = message(CayleyKleinDisk::with_radius_sq(Q::ZERO));
+        let why = message(CayleyKleinDisk::with_radius_sq(Q::ZERO))?;
         assert!(why.contains("no interior"), "{why}");
         // a witness exhibit of zero lines is a contradiction in terms
         assert!(disk.non_merging_lines_through(&off, &axis, 0).is_err());
+        Ok(())
     }
 
     #[test]
-    fn test_the_absolute_conic_is_decided_exactly() {
+    fn test_the_absolute_conic_is_decided_exactly() -> anyhow::Result<()> {
         // (1, 0, 1) is on the unit disk's absolute: 1 + 0 - 1 = 0. A float
         // test of a conic is a bug waiting for a near-miss; this is a sign.
         let disk = klein();
-        assert!(disk
-            .is_on_absolute(&PPoint::affine(Q::ONE, Q::ZERO))
-            .unwrap());
-        assert!(disk.is_inside(&PPoint::affine(Q::ZERO, Q::ZERO)).unwrap());
+        assert!(disk.is_on_absolute(&PPoint::affine(Q::ONE, Q::ZERO))?);
+        assert!(disk.is_inside(&PPoint::affine(Q::ZERO, Q::ZERO))?);
         // (1, 1) is *outside* the unit disk: 1 + 1 - 1 = 1, positive. The
         // negative arm is a point of the disk, and the test is the sign.
-        assert!(!disk.is_inside(&PPoint::affine(Q::ONE, Q::ONE)).unwrap());
+        assert!(!disk.is_inside(&PPoint::affine(Q::ONE, Q::ONE))?);
         // the conic form is the exact quantity the three-way split reads
-        assert_eq!(
-            disk.conic_form(&PPoint::affine(Q::ONE, Q::ZERO)).unwrap(),
-            Q::ZERO
-        );
+        assert_eq!(disk.conic_form(&PPoint::affine(Q::ONE, Q::ZERO))?, Q::ZERO);
         assert!(disk
-            .conic_form(&PPoint::affine(Q::ZERO, Q::ZERO))
-            .unwrap()
+            .conic_form(&PPoint::affine(Q::ZERO, Q::ZERO))?
             .less(&Q::ZERO));
         assert!(!disk
-            .conic_form(&PPoint::affine(Q::ONE, Q::ONE))
-            .unwrap()
+            .conic_form(&PPoint::affine(Q::ONE, Q::ONE))?
             .less(&Q::ZERO));
         // and (2, 0) is far outside, so a "point" of the disk model may in fact
         // be no point of the hyperbolic plane at all
-        assert!(!disk
-            .is_inside(&PPoint::affine(Q::from_int(2), Q::ZERO))
-            .unwrap());
-        assert!(!disk
-            .is_on_absolute(&PPoint::affine(Q::from_int(2), Q::ZERO))
-            .unwrap());
+        assert!(!disk.is_inside(&PPoint::affine(Q::from_int(2), Q::ZERO))?);
+        assert!(!disk.is_on_absolute(&PPoint::affine(Q::from_int(2), Q::ZERO))?);
+        Ok(())
     }
 
     // ------------------------------------------------ the spherical model --
 
     #[test]
-    fn test_two_great_circles_meet_in_an_exact_direction() {
+    fn test_two_great_circles_meet_in_an_exact_direction() -> anyhow::Result<()> {
         // The exhibit for `AllLinesMeet` on the sphere: the equator (normal
         // (0,0,1)) and the prime meridian through the poles (normal (1,0,0))
         // meet in the direction of their cross product, (0, 1, 0) up to sign --
         // exactly, with no trigonometry anywhere.
         let model = SphericalModel;
         let (equator, meridian) = (
-            PLine::new(Q::ZERO, Q::ZERO, Q::ONE).unwrap(),
-            PLine::new(Q::ONE, Q::ZERO, Q::ZERO).unwrap(),
+            PLine::new(Q::ZERO, Q::ZERO, Q::ONE)?,
+            PLine::new(Q::ONE, Q::ZERO, Q::ZERO)?,
         );
-        let where_ = model.meet(&equator, &meridian).unwrap();
+        let where_ = model.meet(&equator, &meridian)?;
         assert_eq!(where_.describe(), "[0 : 1 : 0]");
-        assert!(model.incidence_of(&equator, &meridian).unwrap().meets());
+        assert!(model.incidence_of(&equator, &meridian)?.meets());
         // the meeting ray lies on both circles, checked by dot product
-        let point = where_.to_point().unwrap();
-        assert!(equator.contains(&point).unwrap());
-        assert!(meridian.contains(&point).unwrap());
+        let point = where_.to_point()?;
+        assert!(equator.contains(&point)?);
+        assert!(meridian.contains(&point)?);
         // and the antipodal ray is the same point of the sphere
-        let antipode = SRay::new(Q::ZERO, q(-1, 1), Q::ZERO).unwrap();
-        assert!(where_.antipodal(&antipode).unwrap());
+        let antipode = SRay::new(Q::ZERO, q(-1, 1)?, Q::ZERO)?;
+        assert!(where_.antipodal(&antipode)?);
+        Ok(())
     }
 
     #[test]
-    fn test_every_two_distinct_great_circles_meet() {
+    fn test_every_two_distinct_great_circles_meet() -> anyhow::Result<()> {
         // Three unrelated great circles, all meeting, each time exactly. The
         // only refusal in this model is a coincident pair.
         let model = SphericalModel;
         let circles = [
-            PLine::new(Q::ONE, Q::from_int(2), Q::from_int(3)).unwrap(),
-            PLine::new(q(-2, 1), Q::ONE, Q::from_int(4)).unwrap(),
-            PLine::new(Q::from_int(5), q(-3, 1), Q::from_int(7)).unwrap(),
+            PLine::new(Q::ONE, Q::from_int(2), Q::from_int(3))?,
+            PLine::new(q(-2, 1)?, Q::ONE, Q::from_int(4))?,
+            PLine::new(Q::from_int(5), q(-3, 1)?, Q::from_int(7))?,
         ];
         for (i, one) in circles.iter().enumerate() {
             for (j, other) in circles.iter().enumerate() {
                 if i == j {
                     continue;
                 }
-                let verdict = model.incidence_of(one, other).unwrap();
+                let verdict = model.incidence_of(one, other)?;
                 assert!(verdict.meets(), "great circles {i} and {j} did not meet");
             }
         }
         // a circle with itself is not a meeting
-        let err = message(model.incidence_of(&circles[0], &circles[0]));
+        let err = message(model.incidence_of(&circles[0], &circles[0]))?;
         assert!(err.contains("coincident"), "{err}");
+        Ok(())
     }
 
     #[test]
-    fn test_a_zero_normal_is_not_a_great_circle_and_antipodal_points_do_not_make_one() {
+    fn test_a_zero_normal_is_not_a_great_circle_and_antipodal_points_do_not_make_one(
+    ) -> anyhow::Result<()> {
         // The two spherical non-degeneracies the planar kernel cannot have.
         // the zero direction is refused where it is built, since it is not a
         // point of the sphere at all
-        let err = SRay::new(Q::ZERO, Q::ZERO, Q::ZERO).unwrap_err();
+        let err = SRay::new(Q::ZERO, Q::ZERO, Q::ZERO)
+            .err()
+            .context("expected the operation to fail")?;
         assert!(err.to_string().contains("not a direction"), "{err}");
         // and a great circle is the set of rays orthogonal to its normal: the
         // constructor maps a ray to its coefficients, so the zero-normal case
         // cannot even be built -- `SRay::new` above refuses it first
-        let pole = SRay::new(Q::ZERO, Q::from_int(1), Q::ZERO).unwrap();
-        let equator = SphericalModel::great_circle(&pole).unwrap();
+        let pole = SRay::new(Q::ZERO, Q::from_int(1), Q::ZERO)?;
+        let equator = SphericalModel::great_circle(&pole)?;
         assert_eq!(
             (equator.a, equator.b, equator.c),
             (Q::ZERO, Q::ONE, Q::ZERO)
         );
         // and a ray on that great circle is exactly orthogonal to the normal
-        let on_it = PPoint::new(Q::ONE, Q::ZERO, Q::ONE).unwrap();
-        assert!(equator.contains(&on_it).unwrap());
+        let on_it = PPoint::new(Q::ONE, Q::ZERO, Q::ONE)?;
+        assert!(equator.contains(&on_it)?);
         // two antipodal rays lie on every great circle through their axis, so
         // they do not determine one
         let (one, antipode) = (
-            SRay::new(Q::ONE, Q::ZERO, Q::ZERO).unwrap(),
-            SRay::new(q(-1, 1), Q::ZERO, Q::ZERO).unwrap(),
+            SRay::new(Q::ONE, Q::ZERO, Q::ZERO)?,
+            SRay::new(q(-1, 1)?, Q::ZERO, Q::ZERO)?,
         );
-        assert!(one.antipodal(&antipode).unwrap());
-        let why = message(SphericalModel.normal_of(&one, &antipode));
+        assert!(one.antipodal(&antipode)?);
+        let why = message(SphericalModel.normal_of(&one, &antipode))?;
         assert!(why.contains("endpoints coincide"), "{why}");
+        Ok(())
     }
 
     #[test]
-    fn test_spherical_incidence_through_a_lifted_planar_scene() {
+    fn test_spherical_incidence_through_a_lifted_planar_scene() -> anyhow::Result<()> {
         // The witness path the axiom report uses: a planar "parallel" pair,
         // lifted to great circles, which then meet -- so the parallel claim is
         // a contradiction in the spherical reading, with an exact witness.
@@ -3155,15 +3138,16 @@ mod tests {
                 second: seg("C", "D"),
             }],
         );
-        let ray = SphericalModel::meet_of_segments(&graph, &seg("A", "B"), &seg("C", "D")).unwrap();
+        let ray = SphericalModel::meet_of_segments(&graph, &seg("A", "B"), &seg("C", "D"))?;
         // the direction exists and is exact; the report quotes it
         assert!(!ray.describe().is_empty());
         assert!(GeometryKind::Spherical.asserts(Axiom::AllLinesMeet));
-        let report = GeometryKind::Spherical.check_axioms(&graph).unwrap();
+        let report = GeometryKind::Spherical.check_axioms(&graph)?;
         assert!(
             !report.is_consistent(),
             "a spherical parallel pair is a contradiction"
         );
+        Ok(())
     }
 
     // -------------------------------------------- checking a scene's axioms --
@@ -3181,13 +3165,13 @@ mod tests {
     }
 
     #[test]
-    fn test_parallel_in_the_projective_plane_is_an_axiom_violation() {
+    fn test_parallel_in_the_projective_plane_is_an_axiom_violation() -> anyhow::Result<()> {
         // The sharpest case in the whole module: a Euclidean figure with a
         // `Parallel` fact, read under a declared projective geometry. There,
         // any two lines meet, so the fact is a contradiction -- and the report
         // names the exact point where the two lines actually meet.
         let graph = parallel_pair("projective");
-        let report = GeometryKind::Projective.check_axioms(&graph).unwrap();
+        let report = GeometryKind::Projective.check_axioms(&graph)?;
         assert!(!report.is_consistent());
         // and it is *complete*: the statement was decided, and decided wrongly
         // for this environment. Completeness and consistency are different
@@ -3196,7 +3180,7 @@ mod tests {
         assert!(report.is_complete(), "{report}");
         let violation = report
             .violation_for("parallel(AB, CD)")
-            .expect("the parallel claim is a violation projectively");
+            .context("the parallel claim is a violation projectively")?;
         assert_eq!(violation.axiom, Axiom::AllLinesMeet);
         assert!(violation.detail.contains("meet at"), "{}", violation.detail);
         assert!(
@@ -3207,32 +3191,32 @@ mod tests {
         // the report says which geometry it read under, and lists its axioms
         assert_eq!(report.geometry, GeometryKind::Projective);
         assert!(report.axioms.contains(&Axiom::AllLinesMeet));
+        Ok(())
     }
 
     #[test]
-    fn test_parallel_in_the_affine_and_euclidean_planes_is_fine() {
+    fn test_parallel_in_the_affine_and_euclidean_planes_is_fine() -> anyhow::Result<()> {
         // The same figure, the same fact, two geometries where it holds. A
         // report that flagged this would be the over-application in its purest
         // form, so the negative case is tested as carefully as the positive.
         for name in ["euclidean", "affine"] {
-            let kind: GeometryKind = name.parse().unwrap();
-            let report = kind.check_axioms(&parallel_pair(name)).unwrap();
+            let kind: GeometryKind = name.parse()?;
+            let report = kind.check_axioms(&parallel_pair(name))?;
             assert!(report.is_consistent(), "{name}: {report}");
             assert!(report.is_complete(), "{name}: {report}");
             assert_eq!(report.violations.len(), 0, "{name}: {report}");
         }
+        Ok(())
     }
 
     #[test]
-    fn test_parallel_in_the_hyperbolic_plane_is_underdetermined_not_false() {
+    fn test_parallel_in_the_hyperbolic_plane_is_underdetermined_not_false() -> anyhow::Result<()> {
         // The distinction the module exists for. In the hyperbolic plane a
         // "parallel" pair is not wrong -- many pairs do not meet -- but the
         // claim does not say which kind, so the report records it as
         // undecided. Reporting it as a violation would train a reasoner to
         // delete true statements of a non-Euclidean figure.
-        let report = GeometryKind::Hyperbolic
-            .check_axioms(&parallel_pair("hyperbolic"))
-            .unwrap();
+        let report = GeometryKind::Hyperbolic.check_axioms(&parallel_pair("hyperbolic"))?;
         assert!(
             report.is_consistent(),
             "a hyperbolic parallel pair is not a contradiction"
@@ -3243,13 +3227,14 @@ mod tests {
         );
         let open = report
             .underdetermination_for("parallel(AB, CD)")
-            .expect("the parallel claim is underdetermined hyperbolically");
+            .context("the parallel claim is underdetermined hyperbolically")?;
         assert_eq!(open.axiom, Axiom::InfinitelyManyParallelsThroughPoint);
         assert!(open.needed.contains("ultraparallel"), "{}", open.needed);
+        Ok(())
     }
 
     #[test]
-    fn test_a_metric_claim_in_a_non_metric_geometry_is_refused() {
+    fn test_a_metric_claim_in_a_non_metric_geometry_is_refused() -> anyhow::Result<()> {
         // An equal-length fact is not a statement of the projective plane, and
         // accepting it would put a Euclidean assumption into a geometry that
         // has no metric to hold it.
@@ -3261,10 +3246,10 @@ mod tests {
                 second: seg("C", "D"),
             }],
         );
-        let report = GeometryKind::Projective.check_axioms(&graph).unwrap();
+        let report = GeometryKind::Projective.check_axioms(&graph)?;
         let violation = report
             .violation_for("len(AB)=len(CD)")
-            .expect("a length claim is a violation projectively");
+            .context("a length claim is a violation projectively")?;
         assert_eq!(violation.axiom, Axiom::MetricDefined);
         assert!(
             violation.detail.contains("no metric"),
@@ -3281,18 +3266,18 @@ mod tests {
             }],
         );
         assert!(GeometryKind::Euclidean
-            .check_axioms(&euclidean)
-            .unwrap()
+            .check_axioms(&euclidean)?
             .is_consistent());
+        Ok(())
     }
 
     #[test]
-    fn test_betweenness_in_a_projective_or_spherical_geometry_is_refused() {
+    fn test_betweenness_in_a_projective_or_spherical_geometry_is_refused() -> anyhow::Result<()> {
         // A projective line is a circle and a great circle is closed, so one of
         // three collinear points is not between the other two: "between" names
         // a relation these geometries do not define.
         for name in ["projective", "spherical"] {
-            let kind: GeometryKind = name.parse().unwrap();
+            let kind: GeometryKind = name.parse()?;
             let graph = scene(
                 name,
                 vec![kp("A", 0, 0), kp("B", 2, 0), kp("M", 1, 0)],
@@ -3302,10 +3287,10 @@ mod tests {
                     b: "B".into(),
                 }],
             );
-            let report = kind.check_axioms(&graph).unwrap();
+            let report = kind.check_axioms(&graph)?;
             let violation = report
                 .violation_for("M lies between A and B")
-                .unwrap_or_else(|| panic!("{name} should refuse betweenness: {report}"));
+                .ok_or_else(|| anyhow::anyhow!("{name} should refuse betweenness: {report}"))?;
             assert_eq!(violation.axiom, Axiom::BetweennessOrdered);
             // and it is fine in the three ordered geometries
             for ordered in ["euclidean", "affine", "hyperbolic"] {
@@ -3318,42 +3303,42 @@ mod tests {
                         b: "B".into(),
                     }],
                 );
-                let ordered_kind: GeometryKind = ordered.parse().unwrap();
+                let ordered_kind: GeometryKind = ordered.parse()?;
                 assert!(
-                    ordered_kind.check_axioms(&graph).unwrap().is_consistent(),
+                    ordered_kind.check_axioms(&graph)?.is_consistent(),
                     "{ordered} does have betweenness"
                 );
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn test_checking_a_scene_under_the_wrong_geometry_is_refused() {
+    fn test_checking_a_scene_under_the_wrong_geometry_is_refused() -> anyhow::Result<()> {
         // The compatibility check: a projective report on a scene that declares
         // itself spherical is not computed at all, because the two readings
         // would answer different questions.
         let graph = parallel_pair("spherical");
-        let why = refusal(GeometryKind::Projective.check_axioms(&graph));
+        let why = refusal(GeometryKind::Projective.check_axioms(&graph))?;
         match why {
             NonEuclideanError::GeometryMismatch { declared, scene } => {
                 assert_eq!(declared, GeometryKind::Projective);
                 assert_eq!(scene, "spherical");
             }
-            other => panic!("expected a geometry mismatch, got {other:?}"),
+            other => anyhow::bail!("expected a geometry mismatch, got {other:?}"),
         }
         // and an unknown declared geometry is an error, never a default
         let odd = scene("non-euclidean-ish", vec![kp("A", 0, 0)], vec![]);
         assert!(GeometryKind::of_scene(&odd).is_err());
+        Ok(())
     }
 
     #[test]
-    fn test_a_report_lists_the_environment_and_its_findings() {
+    fn test_a_report_lists_the_environment_and_its_findings() -> anyhow::Result<()> {
         // The report carries the whole environment, not only the part that was
         // upset: a reader of a violation needs to know which geometry produced
         // it, and which axioms that geometry had.
-        let report = GeometryKind::Projective
-            .check_axioms(&parallel_pair("projective"))
-            .unwrap();
+        let report = GeometryKind::Projective.check_axioms(&parallel_pair("projective"))?;
         assert_eq!(report.axioms, GeometryKind::Projective.axioms());
         assert_eq!(
             report.checked.len(),
@@ -3365,13 +3350,14 @@ mod tests {
         assert!(text.contains("violation"), "{text}");
         // and a report round-trips through serde, so it can be filed next to
         // the scene it came from
-        let json = serde_json::to_string(&report).unwrap();
-        let back: AxiomReport = serde_json::from_str(&json).unwrap();
+        let json = serde_json::to_string(&report)?;
+        let back: AxiomReport = serde_json::from_str(&json)?;
         assert_eq!(back, report);
+        Ok(())
     }
 
     #[test]
-    fn test_an_observed_statement_is_not_a_violation() {
+    fn test_an_observed_statement_is_not_a_violation() -> anyhow::Result<()> {
         // The kernel's confidence rule carries over: a fact below full
         // confidence is a diagram's guess, and this report does not get to call
         // a guess a contradiction.
@@ -3384,18 +3370,19 @@ mod tests {
             "diagram_grader",
             0.83,
         );
-        let report = GeometryKind::Projective.check_axioms(&graph).unwrap();
+        let report = GeometryKind::Projective.check_axioms(&graph)?;
         assert!(report.is_consistent(), "{report}");
         assert!(
             report.checked.is_empty(),
             "an observed statement was checked as a claim"
         );
+        Ok(())
     }
 
     // ------------------------------------------- exactness vs evidence --
 
     #[test]
-    fn test_an_angle_sum_cannot_become_a_fact() {
+    fn test_an_angle_sum_cannot_become_a_fact() -> anyhow::Result<()> {
         // The honesty rule as an API distinction. Three exact cosines of 1/2 --
         // the angles of an equilateral triangle, and exact inputs -- sum to
         // 180 only in a Euclidean plane, and the sum is not a rational number
@@ -3407,24 +3394,25 @@ mod tests {
             Angle3::new("C", "A", "B"),
         ];
         let cosines = vec![
-            QSqrt::rational(Frac::from_q(q(1, 2))),
-            QSqrt::rational(Frac::from_q(q(1, 2))),
-            QSqrt::rational(Frac::from_q(q(1, 2))),
+            QSqrt::rational(Frac::from_q(q(1, 2)?)),
+            QSqrt::rational(Frac::from_q(q(1, 2)?)),
+            QSqrt::rational(Frac::from_q(q(1, 2)?)),
         ];
-        let evidence = NumericEvidence::angle_sum_degrees(&angles, &cosines).unwrap();
+        let evidence = NumericEvidence::angle_sum_degrees(&angles, &cosines)?;
         assert_eq!(evidence.unit, "degrees");
         assert!((evidence.value - 180.0).abs() < 1e-9, "{}", evidence.value);
         // the exact cosines went in and the exact cosines are still exact; it
         // is the sum that is not
-        assert_eq!(cosines[0].rational_value().unwrap(), Some(q(1, 2)));
+        assert_eq!(cosines[0].rational_value()?, Some(q(1, 2)?));
         // and the refusal is the enforcement
-        let why = refusal(evidence.into_fact());
+        let why = refusal(evidence.into_fact())?;
         match why {
             NonEuclideanError::EvidenceIsNotAFact { quantity } => {
                 assert!(quantity.contains("angle sum"), "{quantity}");
             }
-            other => panic!("expected an evidence refusal, got {other:?}"),
+            other => anyhow::bail!("expected an evidence refusal, got {other:?}"),
         }
+        Ok(())
     }
 
     #[test]
@@ -3454,24 +3442,25 @@ mod tests {
     }
 
     #[test]
-    fn test_evidence_round_trips_through_serde_and_keeps_its_unit() {
+    fn test_evidence_round_trips_through_serde_and_keeps_its_unit() -> anyhow::Result<()> {
         let evidence = NumericEvidence::of("arc length", 3.25, "radians");
-        let json = serde_json::to_string(&evidence).unwrap();
-        let back: NumericEvidence = serde_json::from_str(&json).unwrap();
+        let json = serde_json::to_string(&evidence)?;
+        let back: NumericEvidence = serde_json::from_str(&json)?;
         assert_eq!(back, evidence);
         assert_eq!(back.unit, "radians");
         // a non-degree quantity has no angle axiom to be consistent with, and
         // says so rather than comparing radians against degrees
         assert_eq!(evidence.agrees_with(GeometryKind::Euclidean), None);
+        Ok(())
     }
 
     #[test]
-    fn test_hyperbolic_trigonometry_is_refused_rather_than_approximated() {
+    fn test_hyperbolic_trigonometry_is_refused_rather_than_approximated() -> anyhow::Result<()> {
         // The hyperbolic sine and cosine of a rational length are in neither
         // the rationals nor the quadratic field, so there is no exact answer to
         // return here and the module says so instead of producing a float.
         for operation in ["sine", "cosine", "distance"] {
-            let why = refusal(hyperbolic_trig(operation));
+            let why = refusal(hyperbolic_trig(operation))?;
             match why {
                 NonEuclideanError::OutOfScope { detail } => {
                     assert!(detail.contains("hyperbolic"), "{detail}");
@@ -3481,13 +3470,16 @@ mod tests {
                         "the refusal does not name {operation}: {detail}"
                     );
                 }
-                other => panic!("expected an out-of-scope refusal for {operation}, got {other:?}"),
+                other => {
+                    anyhow::bail!("expected an out-of-scope refusal for {operation}, got {other:?}")
+                }
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn test_incidence_is_a_decision_and_its_arms_are_all_exact() {
+    fn test_incidence_is_a_decision_and_its_arms_are_all_exact() -> anyhow::Result<()> {
         // The three arms of the shared verdict type, each reached in the model
         // that produces it, and each naming an exact point or the absence of
         // one. No arm is "probably".
@@ -3497,16 +3489,14 @@ mod tests {
             vec![],
         );
         // crossing lines meet inside, at the exact point (1, 1/2)
-        let crossing =
-            ProjectivePlane::incidence_of(&graph, &seg("A", "D"), &seg("B", "C")).unwrap();
+        let crossing = ProjectivePlane::incidence_of(&graph, &seg("A", "D"), &seg("B", "C"))?;
         assert!(crossing.meets(), "{crossing}");
         assert_eq!(
-            crossing.at().unwrap().to_affine().unwrap(),
-            (Q::ONE, Q::new(1, 2).unwrap())
+            crossing.at().context("expected at")?.to_affine()?,
+            (Q::ONE, Q::new(1, 2)?)
         );
         // parallel ones meet at an ideal point, which is a meeting too
-        let parallel =
-            ProjectivePlane::incidence_of(&graph, &seg("A", "B"), &seg("C", "D")).unwrap();
+        let parallel = ProjectivePlane::incidence_of(&graph, &seg("A", "B"), &seg("C", "D"))?;
         assert!(
             matches!(parallel, Incidence::MeetAtInfinity(_)),
             "{parallel}"
@@ -3521,38 +3511,37 @@ mod tests {
             &graph,
             &seg("A", "B"),
             &seg("A", "B"),
-        ));
+        ))?;
         assert!(coincident.contains("coincident"), "{coincident}");
         // and a hyperbolic ultraparallel pair has no point at all
         let disk = klein();
-        let axis = PLine::new(Q::ZERO, Q::ONE, Q::ZERO).unwrap();
-        let off = PPoint::affine(Q::ZERO, Q::new(1, 2).unwrap());
-        let witness = disk
-            .non_merging_lines_through(&off, &axis, 1)
-            .unwrap()
-            .remove(0);
-        let disjoint = disk.incidence_of(&axis, &witness).unwrap();
+        let axis = PLine::new(Q::ZERO, Q::ONE, Q::ZERO)?;
+        let off = PPoint::affine(Q::ZERO, Q::new(1, 2)?);
+        let witness = disk.non_merging_lines_through(&off, &axis, 1)?.remove(0);
+        let disjoint = disk.incidence_of(&axis, &witness)?;
         assert!(!disjoint.meets());
         assert!(disjoint.at().is_none());
         assert!(disjoint.to_string().contains("no point"), "{disjoint}");
+        Ok(())
     }
 
     #[test]
-    fn test_ray_normalization_keeps_the_ray_when_y_leads_negative() {
+    fn test_ray_normalization_keeps_the_ray_when_y_leads_negative() -> anyhow::Result<()> {
         // (0, -2, 4) is the ray (0, 1, -2) up to scale; (0, 1, 2) is a
         // different point of the sphere. Dividing `z` by `|y|` swapped them.
-        let ray = SRay::new(Q::ZERO, q(-2, 1), Q::from_int(4)).unwrap();
-        let same = SRay::new(Q::ZERO, Q::ONE, q(-2, 1)).unwrap();
-        let other = SRay::new(Q::ZERO, Q::ONE, Q::from_int(2)).unwrap();
-        assert_eq!(ray.normalize().unwrap(), same);
-        assert!(ray.antipodal(&same).unwrap());
-        assert!(!ray.antipodal(&other).unwrap());
+        let ray = SRay::new(Q::ZERO, q(-2, 1)?, Q::from_int(4))?;
+        let same = SRay::new(Q::ZERO, Q::ONE, q(-2, 1)?)?;
+        let other = SRay::new(Q::ZERO, Q::ONE, Q::from_int(2))?;
+        assert_eq!(ray.normalize()?, same);
+        assert!(ray.antipodal(&same)?);
+        assert!(!ray.antipodal(&other)?);
         // and two distinct points do determine a great circle
         assert!(SphericalModel.normal_of(&ray, &other).is_ok());
+        Ok(())
     }
 
     #[test]
-    fn test_harmonic_conjugate_refuses_an_off_line_point() {
+    fn test_harmonic_conjugate_refuses_an_off_line_point() -> anyhow::Result<()> {
         // C = (1, 5) is not on the x-axis through A and B; its x-parameter is
         // that of the midpoint, so the unchecked construction answered "the
         // point at infinity" for a quadruple that does not exist.
@@ -3561,22 +3550,20 @@ mod tests {
             PPoint::affine(Q::from_int(2), Q::ZERO),
         );
         let off = PPoint::affine(Q::ONE, Q::from_int(5));
-        let why = refusal(ProjectivePlane::harmonic_conjugate(&a, &b, &off));
+        let why = refusal(ProjectivePlane::harmonic_conjugate(&a, &b, &off))?;
         assert!(
             matches!(why, NonEuclideanError::DegenerateCrossRatio { .. }),
             "{why:?}"
         );
         // an on-line point still has its conjugate, with cross ratio -1
-        let on = PPoint::affine(q(1, 2), Q::ZERO);
-        let d = ProjectivePlane::harmonic_conjugate(&a, &b, &on).unwrap();
-        assert_eq!(
-            ProjectivePlane::cross_ratio(&a, &b, &on, &d).unwrap(),
-            q(-1, 1)
-        );
+        let on = PPoint::affine(q(1, 2)?, Q::ZERO);
+        let d = ProjectivePlane::harmonic_conjugate(&a, &b, &on)?;
+        assert_eq!(ProjectivePlane::cross_ratio(&a, &b, &on, &d)?, q(-1, 1)?);
+        Ok(())
     }
 
     #[test]
-    fn test_affine_ratio_is_directed_on_both_sides() {
+    fn test_affine_ratio_is_directed_on_both_sides() -> anyhow::Result<()> {
         // External division is a directed ratio on either side of the
         // segment, and `point_at_ratio` builds both; `ratio` must invert it.
         let (a, b) = (
@@ -3585,41 +3572,43 @@ mod tests {
         );
         // beyond B: M = 6, AM / MB = 6 / -2 = -3
         let beyond_b = PPoint::affine(Q::from_int(6), Q::ZERO);
-        assert_eq!(AffinePlane::ratio(&a, &beyond_b, &b).unwrap(), q(-3, 1));
-        let rebuilt = AffinePlane::point_at_ratio(&a, &b, q(-3, 1), Q::ONE).unwrap();
-        assert_eq!(rebuilt.to_affine().unwrap(), (Q::from_int(6), Q::ZERO));
+        assert_eq!(AffinePlane::ratio(&a, &beyond_b, &b)?, q(-3, 1)?);
+        let rebuilt = AffinePlane::point_at_ratio(&a, &b, q(-3, 1)?, Q::ONE)?;
+        assert_eq!(rebuilt.to_affine()?, (Q::from_int(6), Q::ZERO));
         // beyond A: M = -2, AM / MB = -2 / 6 = -1/3
         let beyond_a = PPoint::affine(Q::from_int(-2), Q::ZERO);
-        assert_eq!(AffinePlane::ratio(&a, &beyond_a, &b).unwrap(), q(-1, 3));
+        assert_eq!(AffinePlane::ratio(&a, &beyond_a, &b)?, q(-1, 3)?);
         // and the endpoints themselves still have no ratio
         assert!(AffinePlane::ratio(&a, &a, &b).is_err());
         assert!(AffinePlane::ratio(&a, &b, &b).is_err());
+        Ok(())
     }
 
     #[test]
-    fn test_a_line_outside_the_klein_disk_gets_no_parallels() {
+    fn test_a_line_outside_the_klein_disk_gets_no_parallels() -> anyhow::Result<()> {
         // y = 2 never enters the unit disk: it is not a hyperbolic line, and
         // the exhibit must refuse it rather than produce "witnesses".
         let disk = klein();
-        let outside = PLine::new(Q::ZERO, Q::ONE, q(-2, 1)).unwrap();
+        let outside = PLine::new(Q::ZERO, Q::ONE, q(-2, 1)?)?;
         let centre = PPoint::affine(Q::ZERO, Q::ZERO);
-        let why = message(disk.non_merging_lines_through(&centre, &outside, 1));
+        let why = message(disk.non_merging_lines_through(&centre, &outside, 1))?;
         assert!(why.contains("does not cross the Klein disk"), "{why}");
         // a tangent line touches only an ideal point, and is refused too
-        let tangent = PLine::new(Q::ZERO, Q::ONE, q(-1, 1)).unwrap();
+        let tangent = PLine::new(Q::ZERO, Q::ONE, q(-1, 1)?)?;
         assert!(disk
             .non_merging_lines_through(&centre, &tangent, 1)
             .is_err());
+        Ok(())
     }
 
     #[test]
-    fn test_every_public_geometry_name_round_trips_through_the_scene_field() {
+    fn test_every_public_geometry_name_round_trips_through_the_scene_field() -> anyhow::Result<()> {
         // The end-to-end path a file takes: a scene declares a geometry by
         // name, the engine parses it, and the axioms and the permitted
         // theorems follow from that string alone.
         for kind in GeometryKind::all() {
             let graph = scene(kind.as_str(), vec![kp("A", 0, 0)], vec![]);
-            let parsed = GeometryKind::of_scene(&graph).unwrap();
+            let parsed = GeometryKind::of_scene(&graph)?;
             assert_eq!(parsed, *kind);
             assert!(parsed.matches_scene(&graph));
             assert!(parsed.check_scene(&graph).is_ok());
@@ -3629,15 +3618,13 @@ mod tests {
             // default, and this module reads it as the Euclidean environment
             let default = graph_from_points(vec![kp("A", 0, 0)], vec![]);
             assert_eq!(default.geometry, "euclidean");
-            assert_eq!(
-                GeometryKind::of_scene(&default).unwrap(),
-                GeometryKind::Euclidean
-            );
+            assert_eq!(GeometryKind::of_scene(&default)?, GeometryKind::Euclidean);
         }
+        Ok(())
     }
 
     #[test]
-    fn test_scene_constraints_route_to_the_axioms_that_decide_them() {
+    fn test_scene_constraints_route_to_the_axioms_that_decide_them() -> anyhow::Result<()> {
         // Each constraint family lands on the axiom the environment either has
         // or lacks. The interesting assertions are the *negatives*: the
         // geometry that does have the axiom is not asked to have it, and the
@@ -3681,8 +3668,8 @@ mod tests {
             );
             let mut graph = graph;
             graph.facts.push(Fact::given(constraint.clone()));
-            let kind: GeometryKind = geometry.parse().unwrap();
-            let report = kind.check_axioms(&graph).unwrap();
+            let kind: GeometryKind = geometry.parse()?;
+            let report = kind.check_axioms(&graph)?;
             match needed {
                 Some(axiom) => {
                     assert!(kind.asserts(axiom), "{kind} should hold {axiom}");
@@ -3701,5 +3688,6 @@ mod tests {
                 }
             }
         }
+        Ok(())
     }
 }

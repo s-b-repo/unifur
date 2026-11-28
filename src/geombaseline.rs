@@ -606,32 +606,13 @@ pub fn evaluate_geom_baseline<B: Backend<FloatElem = f32>>(
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use burn::backend::NdArray;
 
     type B = NdArray<f32>;
 
-    fn tiny_baseline() -> (GeomBaseline<B>, GeomBaselineConfig) {
+    fn tiny_baseline() -> anyhow::Result<(GeomBaseline<B>, GeomBaselineConfig)> {
         let device = Default::default();
         let mut geom = GeomConfig::tiny();
         geom.answer_tokens = vec![
@@ -641,7 +622,7 @@ mod tests {
             u16::from(b'y'),
         ];
         let config = GeomBaselineConfig::matched_to(&geom);
-        (GeomBaseline::<B>::new(&config, &device).unwrap(), config)
+        Ok((GeomBaseline::<B>::new(&config, &device)?, config))
     }
 
     #[test]
@@ -658,8 +639,8 @@ mod tests {
     }
 
     #[test]
-    fn test_forward_shapes() {
-        let (model, config) = tiny_baseline();
+    fn test_forward_shapes() -> anyhow::Result<()> {
+        let (model, config) = tiny_baseline()?;
         let device = Default::default();
         let scene: Vec<i64> = (0..2 * (config.scene_len - 1))
             .map(|i| i64::from(b'A' + (i % 4) as u8))
@@ -668,11 +649,12 @@ mod tests {
             .reshape([2, config.scene_len - 1]);
         let logits = model.forward(tokens);
         assert_eq!(logits.dims(), [2, config.vocab_size]);
+        Ok(())
     }
 
     #[test]
-    fn test_answer_tokens_restrict_the_prediction() {
-        let (model, config) = tiny_baseline();
+    fn test_answer_tokens_restrict_the_prediction() -> anyhow::Result<()> {
+        let (model, config) = tiny_baseline()?;
         let device = Default::default();
         let scene: Vec<i64> = (0..3 * (config.scene_len - 1))
             .map(|i| i64::from(b'A' + (i % 4) as u8))
@@ -686,11 +668,12 @@ mod tests {
                 "prediction {pred} is outside the declared answer set"
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_answer_step_shapes_and_metrics() {
-        let (model, config) = tiny_baseline();
+    fn test_answer_step_shapes_and_metrics() -> anyhow::Result<()> {
+        let (model, config) = tiny_baseline()?;
         let device = Default::default();
         let scene: Vec<i64> = (0..2 * config.scene_len)
             .map(|i| i64::from(b'A' + (i % 4) as u8))
@@ -702,15 +685,15 @@ mod tests {
         assert!(value.is_finite() && value > 0.0);
         assert!((0.0..=1.0).contains(&metrics.accuracy));
         assert_eq!(metrics.scenes, 2);
+        Ok(())
     }
 
     #[test]
-    fn test_parameter_count_is_in_the_reasoners_band() {
+    fn test_parameter_count_is_in_the_reasoners_band() -> anyhow::Result<()> {
         let device = Default::default();
         let geom = GeomConfig::default();
-        let reasoner = crate::geometry::GeometricReasoner::<B>::new(&geom, &device).unwrap();
-        let baseline =
-            GeomBaseline::<B>::new(&GeomBaselineConfig::matched_to(&geom), &device).unwrap();
+        let reasoner = crate::geometry::GeometricReasoner::<B>::new(&geom, &device)?;
+        let baseline = GeomBaseline::<B>::new(&GeomBaselineConfig::matched_to(&geom), &device)?;
         let (r, b) = (reasoner.num_params() as f64, baseline.num_params() as f64);
         let skew = (r - b).abs() / r;
         assert!(
@@ -718,5 +701,6 @@ mod tests {
             "parameter counts must sit in a 25% band: reasoner {r}, baseline {b} ({:.1}% apart)",
             skew * 100.0
         );
+        Ok(())
     }
 }

@@ -938,37 +938,18 @@ const BUILTIN: &[CategoryRow] = &[
 ];
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
 
     #[test]
-    fn builtin_validates_and_has_the_s13_shape() {
+    fn builtin_validates_and_has_the_s13_shape() -> anyhow::Result<()> {
         let t = Taxonomy::builtin();
-        t.validate().unwrap();
+        t.validate()?;
         assert_eq!(t.num_categories(), 16, "15 §13 categories + science");
         assert_eq!(t.num_leaves(), 130, "125 §13 leaves + 5 science");
         // Every global leaf id is a valid nina registry name.
         for id in t.leaf_ids() {
-            crate::nina::validate_name(&id).unwrap();
+            crate::nina::validate_name(&id)?;
         }
         // The ids the data side's router traces use all exist.
         for id in [
@@ -985,42 +966,56 @@ mod tests {
         ] {
             assert!(t.category(id).is_some(), "{id}");
         }
+        Ok(())
     }
 
     #[test]
-    fn json_round_trip_is_identical() {
+    fn json_round_trip_is_identical() -> anyhow::Result<()> {
         let t = Taxonomy::builtin();
-        let json = t.to_json().unwrap();
-        let back = Taxonomy::from_json(&json).unwrap();
+        let json = t.to_json()?;
+        let back = Taxonomy::from_json(&json)?;
         assert_eq!(back, t);
-        assert_eq!(back.to_json().unwrap(), json);
+        assert_eq!(back.to_json()?, json);
+        Ok(())
     }
 
     #[test]
-    fn validation_rejects_duplicates_and_empty_categories() {
+    fn validation_rejects_duplicates_and_empty_categories() -> anyhow::Result<()> {
         let mut t = Taxonomy::builtin();
         t.categories[1].id = "coding".into();
         assert!(t
             .validate()
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string()
             .contains("duplicate category"));
 
         let mut t = Taxonomy::builtin();
         t.categories[0].leaves.clear();
-        assert!(t.validate().unwrap_err().to_string().contains("no leaves"));
+        assert!(t
+            .validate()
+            .err()
+            .context("expected the operation to fail")?
+            .to_string()
+            .contains("no leaves"));
 
         let mut t = Taxonomy::builtin();
         t.categories[0].leaves[1].id = "rust".into();
         assert!(t
             .validate()
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string()
             .contains("duplicate leaf"));
 
         let mut t = Taxonomy::builtin();
         t.categories[0].leaves[0].aliases.push("cpp".into());
-        assert!(t.validate().unwrap_err().to_string().contains("collides"));
+        assert!(t
+            .validate()
+            .err()
+            .context("expected the operation to fail")?
+            .to_string()
+            .contains("collides"));
 
         let mut t = Taxonomy::builtin();
         t.categories[0].id = "Coding".into();
@@ -1033,10 +1028,11 @@ mod tests {
         let mut t = Taxonomy::builtin();
         t.schema_version = 99;
         assert!(t.validate().is_err());
+        Ok(())
     }
 
     #[test]
-    fn merge_is_additive_and_refuses_relabels() {
+    fn merge_is_additive_and_refuses_relabels() -> anyhow::Result<()> {
         let base = Taxonomy::builtin();
         let patch = Taxonomy {
             schema_version: TAXONOMY_SCHEMA_VERSION,
@@ -1071,7 +1067,7 @@ mod tests {
                 },
             ],
         };
-        let merged = base.merge(&patch).unwrap();
+        let merged = base.merge(&patch)?;
         assert_eq!(merged.num_categories(), base.num_categories() + 1);
         assert_eq!(merged.num_leaves(), base.num_leaves() + 2);
         assert!(merged.leaf("coding/zig").is_some());
@@ -1094,32 +1090,34 @@ mod tests {
         relabel.categories[0].label = "Programming".into();
         assert!(base
             .merge(&relabel)
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string()
             .contains("relabels"));
         let mut relabel = patch;
         relabel.categories[0].leaves[1].label = "Rust lang".into();
         assert!(base
             .merge(&relabel)
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string()
             .contains("relabels"));
+        Ok(())
     }
 
     #[test]
-    fn dataset_leaf_ids_grow_but_never_invent_categories() {
+    fn dataset_leaf_ids_grow_but_never_invent_categories() -> anyhow::Result<()> {
         let base = Taxonomy::builtin();
-        let grown = base
-            .with_leaf_ids(&["math/category-theory".into(), "coding/rust".into()])
-            .unwrap();
+        let grown = base.with_leaf_ids(&["math/category-theory".into(), "coding/rust".into()])?;
         assert_eq!(grown.num_leaves(), base.num_leaves() + 1);
         assert!(grown.leaf("math/category-theory").is_some());
         assert!(base.with_leaf_ids(&["chemistry/organic".into()]).is_err());
         assert!(base.with_leaf_ids(&["no-slash".into()]).is_err());
+        Ok(())
     }
 
     #[test]
-    fn specialist_mapping_never_guesses() {
+    fn specialist_mapping_never_guesses() -> anyhow::Result<()> {
         let t = Taxonomy::builtin();
         let leaf = |c: &str, l: &str| SpecialistMapping::Leaf {
             category: c.into(),
@@ -1173,9 +1171,10 @@ mod tests {
             );
         }
         let SpecialistMapping::Unmapped { reason } = t.map_specialist("cyber") else {
-            panic!("cyber must be unmapped");
+            anyhow::bail!("cyber must be unmapped");
         };
         assert!(reason.contains("6 categories"), "{reason}");
+        Ok(())
     }
 
     #[test]
@@ -1194,19 +1193,21 @@ mod tests {
     }
 
     #[test]
-    fn check_ids_names_the_missing_id() {
+    fn check_ids_names_the_missing_id() -> anyhow::Result<()> {
         let t = Taxonomy::builtin();
-        t.check_ids("coding", Some("coding/rust")).unwrap();
-        t.check_ids("coding", None).unwrap();
+        t.check_ids("coding", Some("coding/rust"))?;
+        t.check_ids("coding", None)?;
         assert!(t
             .check_ids("nope", None)
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string()
             .contains("nope"));
         assert!(t.check_ids("coding", Some("math/algebra")).is_err());
         assert!(t.check_ids("coding", Some("coding/cobol")).is_err());
-        assert_eq!(parse_leaf_id("math/logic").unwrap(), ("math", "logic"));
+        assert_eq!(parse_leaf_id("math/logic")?, ("math", "logic"));
         assert!(parse_leaf_id("math").is_err());
+        Ok(())
     }
 
     #[test]

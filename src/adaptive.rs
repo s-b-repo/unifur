@@ -109,27 +109,9 @@ pub fn early_exit_step(halting_probs: &[f32], threshold: f32) -> usize {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
     use burn::backend::NdArray;
 
     type B = NdArray<f32>;
@@ -176,22 +158,25 @@ mod tests {
     }
 
     #[test]
-    fn test_expected_depth_falls_as_halting_rises() {
+    fn test_expected_depth_falls_as_halting_rises() -> anyhow::Result<()> {
         // The regularizer is only useful if minimizing it means exiting
         // early: always halting at block 1 is depth 1, never halting is the
         // full depth, and p = 0.5 over three blocks is 1 + 0.5 + 0.25.
         let device = Default::default();
-        let depth = |p: f32| -> f32 {
+        let depth = |p: f32| -> anyhow::Result<f32> {
             let probs: Vec<Tensor<B, 1>> = (0..3)
                 .map(|_| Tensor::<B, 1>::from_floats([p, p].as_slice(), &device))
                 .collect();
-            expected_depth_from_probs(&probs).unwrap().into_scalar()
+            Ok(expected_depth_from_probs(&probs)
+                .context("expected expected depth from probs")?
+                .into_scalar())
         };
-        assert!((depth(1.0) - 1.0).abs() < 1e-6);
-        assert!((depth(0.0) - 3.0).abs() < 1e-6);
-        assert!((depth(0.5) - 1.75).abs() < 1e-6);
-        assert!(depth(0.9) < depth(0.5) && depth(0.5) < depth(0.1));
+        assert!((depth(1.0)? - 1.0).abs() < 1e-6);
+        assert!((depth(0.0)? - 3.0).abs() < 1e-6);
+        assert!((depth(0.5)? - 1.75).abs() < 1e-6);
+        assert!(depth(0.9)? < depth(0.5)? && depth(0.5)? < depth(0.1)?);
         let empty: Vec<Tensor<B, 1>> = Vec::new();
         assert!(expected_depth_from_probs(&empty).is_none());
+        Ok(())
     }
 }

@@ -570,27 +570,9 @@ impl LookaheadDecoder {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
 
     #[test]
     fn test_budget_is_never_exceeded() {
@@ -713,7 +695,7 @@ mod tests {
     }
 
     #[test]
-    fn test_trajectory_planner_descends_toward_sigma_min() {
+    fn test_trajectory_planner_descends_toward_sigma_min() -> anyhow::Result<()> {
         // Every planned step must reduce sigma and never undershoot the floor,
         // or the "trajectory" is not one.
         let planner = TrajectoryPlanner::new(Budget {
@@ -723,7 +705,7 @@ mod tests {
         });
         let plan = planner.plan(80.0, 0.002, |sigma, _width| -sigma);
 
-        let path = plan.best.as_ref().expect("a plan should exist");
+        let path = plan.best.as_ref().context("a plan should exist")?;
         let mut previous = 80.0;
         for step in &path.steps {
             assert!(
@@ -735,6 +717,7 @@ mod tests {
             previous = step.sigma;
         }
         assert!(plan.commit().is_some());
+        Ok(())
     }
 
     #[test]
@@ -1022,7 +1005,13 @@ mod tests {
             if path.depth() > 0 {
                 return Vec::new();
             }
-            vec![(1, f64::NAN), (2, 0.5), (3, f64::NAN), (4, 0.9), (5, f64::NAN)]
+            vec![
+                (1, f64::NAN),
+                (2, 0.5),
+                (3, f64::NAN),
+                (4, 0.9),
+                (5, f64::NAN),
+            ]
         });
         assert_eq!(plan.commit(), Some(&4), "the best real score wins");
         assert!(plan.score().is_finite());

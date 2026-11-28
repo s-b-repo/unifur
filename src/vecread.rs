@@ -1120,25 +1120,6 @@ fn decode_hidden<B: Backend<FloatElem = f32>>(
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use crate::student::StudentConfig;
@@ -1169,10 +1150,10 @@ mod tests {
 
     fn tiny_student(
         device: &<B as burn::tensor::backend::BackendTypes>::Device,
-    ) -> GeometricStudent<B> {
-        let student = GeometricStudent::new(&tiny_config(), device).unwrap();
+    ) -> anyhow::Result<GeometricStudent<B>> {
+        let student = GeometricStudent::new(&tiny_config(), device)?;
         crate::tensor_ext::force_initialization(&student);
-        student
+        Ok(student)
     }
 
     /// A student whose geometric stream actually writes: the zero-init
@@ -1180,11 +1161,11 @@ mod tests {
     /// the causal certificates use, and for the same reason).
     fn writing_student(
         device: &<B as burn::tensor::backend::BackendTypes>::Device,
-    ) -> GeometricStudent<B> {
-        let mut student = tiny_student(device);
+    ) -> anyhow::Result<GeometricStudent<B>> {
+        let mut student = tiny_student(device)?;
         let readout = LinearConfig::new(8, 64).with_bias(true).init(device);
         student.set_geom_readout(readout);
-        deterministic_redraw(student)
+        Ok(deterministic_redraw(student))
     }
 
     /// Redraw every non-constant float parameter from a host-side ChaCha at
@@ -1260,11 +1241,10 @@ mod tests {
     }
 
     #[test]
-    fn test_reader_config_serde_defaults() {
-        let parsed: VecReader = serde_json::from_str("{}").unwrap();
+    fn test_reader_config_serde_defaults() -> anyhow::Result<()> {
+        let parsed: VecReader = serde_json::from_str("{}")?;
         assert_eq!(parsed, VecReader::default());
-        let partial: VecReader =
-            serde_json::from_str(r#"{"positions": {"span": {"start": 2}}}"#).unwrap();
+        let partial: VecReader = serde_json::from_str(r#"{"positions": {"span": {"start": 2}}}"#)?;
         assert_eq!(
             partial.positions,
             PositionSelection::Span {
@@ -1273,9 +1253,9 @@ mod tests {
             }
         );
         assert_eq!(partial.translators, None);
-        let text = serde_json::to_string(&VecReader::default()).unwrap();
+        let text = serde_json::to_string(&VecReader::default())?;
         assert_eq!(
-            serde_json::from_str::<VecReader>(&text).unwrap(),
+            serde_json::from_str::<VecReader>(&text)?,
             VecReader::default()
         );
         let err = VecReader {
@@ -1283,7 +1263,8 @@ mod tests {
             ..VecReader::default()
         }
         .validate()
-        .unwrap_err()
+        .err()
+        .context("expected the operation to fail")?
         .to_string();
         assert!(err.contains("top_k"), "{err}");
         // Duplicate translator depths are rejected.
@@ -1299,27 +1280,27 @@ mod tests {
             ..VecReader::default()
         }
         .validate()
-        .unwrap_err()
+        .err()
+        .context("expected the operation to fail")?
         .to_string();
         assert!(err.contains("depth 1"), "{err}");
+        Ok(())
     }
 
     #[test]
-    fn test_lens_at_output_layer_matches_model_argmax() {
+    fn test_lens_at_output_layer_matches_model_argmax() -> anyhow::Result<()> {
         // The lens at the final state IS the model's readout: top-1 of every
         // decoded position must equal the argmax of the trunk's own logits,
         // exactly (the certificate pins this at tolerance 0.0).
         let device = Default::default();
-        let student = tiny_student(&device);
+        let student = tiny_student(&device)?;
         let tokens = prompt_tokens(&device, "fn main() {}");
         let reader = VecReader {
             positions: PositionSelection::All,
             ..VecReader::default()
         };
-        let trace = reader
-            .read_student_thinking(&student, tokens.clone(), &[2])
-            .unwrap();
-        let out = student.forward_depth(tokens, Some(2)).unwrap();
+        let trace = reader.read_student_thinking(&student, tokens.clone(), &[2])?;
+        let out = student.forward_depth(tokens, Some(2))?;
         let [_, n, vocab] = out.logits.dims();
         let logits: Vec<f32> = out
             .logits
@@ -1337,14 +1318,15 @@ mod tests {
                 .enumerate()
                 .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
                 .map(|(i, _)| i)
-                .unwrap();
+                .context("expected a maximum")?;
             assert_eq!(
-                usize::from(dec.top.first().unwrap().id),
+                usize::from(dec.top.first().context("expected a first item")?.id),
                 argmax,
                 "position {}",
                 dec.position
             );
         }
+        Ok(())
     }
 
     /// The fused lens at the output layer is the fused model's own readout:
@@ -1354,7 +1336,7 @@ mod tests {
     /// is nearly the identity, which is how decoding through
     /// `logits_from_hidden` (norm applied twice) went unnoticed.
     #[test]
-    fn test_fused_lens_at_output_layer_reproduces_the_models_logits() {
+    fn test_fused_lens_at_output_layer_reproduces_the_models_logits() -> anyhow::Result<()> {
         use crate::geomfusion::{FusedQwen, GeomFusionConfig};
         use crate::qwen::QwenArchDims;
         use crate::qwennet::{QwenTrunk, QwenTrunkConfig};
@@ -1384,20 +1366,19 @@ mod tests {
         trunk.final_norm.weight =
             Param::from_tensor(Tensor::<B, 1>::from_floats(gain.as_slice(), &device));
         crate::tensor_ext::force_initialization(&trunk);
-        let model = FusedQwen::<B>::new(trunk, &GeomFusionConfig::tiny(), &device).unwrap();
+        let model = FusedQwen::<B>::new(trunk, &GeomFusionConfig::tiny(), &device)?;
 
         // At least as many tokens as the stream has slots (8 in `tiny`).
         let ids: Vec<i64> = vec![80, 48, 49, 50, 65, 66, 67, 68, 69, 70];
-        let tokens = Tensor::<B, 1, Int>::from_ints(ids.as_slice(), &device).reshape([1, ids.len()]);
+        let tokens =
+            Tensor::<B, 1, Int>::from_ints(ids.as_slice(), &device).reshape([1, ids.len()]);
         let reader = VecReader {
             positions: PositionSelection::All,
             top_k: 3,
             ..VecReader::default()
         };
-        let trace = reader
-            .read_fused_thinking(&model, tokens.clone(), &[1])
-            .unwrap();
-        let out = model.forward_traced(tokens, Some(1)).unwrap();
+        let trace = reader.read_fused_thinking(&model, tokens.clone(), &[1])?;
+        let out = model.forward_traced(tokens, Some(1))?;
         let [_, n, vocab] = out.logits.dims();
         let logits: Vec<f32> = out
             .logits
@@ -1433,8 +1414,13 @@ mod tests {
                 .enumerate()
                 .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
                 .map(|(i, _)| i)
-                .unwrap();
-            assert_eq!(usize::from(dec.top[0].id), argmax, "position {}", dec.position);
+                .context("expected a maximum")?;
+            assert_eq!(
+                usize::from(dec.top[0].id),
+                argmax,
+                "position {}",
+                dec.position
+            );
         }
 
         // A configured tuned lens is refused rather than silently dropped.
@@ -1448,20 +1434,23 @@ mod tests {
             }]),
             ..VecReader::default()
         };
-        let tokens = Tensor::<B, 1, Int>::from_ints(ids.as_slice(), &device).reshape([1, ids.len()]);
+        let tokens =
+            Tensor::<B, 1, Int>::from_ints(ids.as_slice(), &device).reshape([1, ids.len()]);
         let err = tuned
             .read_fused_thinking(&model, tokens, &[1])
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string();
         assert!(err.contains("decodes raw"), "{err}");
+        Ok(())
     }
 
     #[test]
-    fn test_trace_has_one_entry_per_requested_depth() {
+    fn test_trace_has_one_entry_per_requested_depth() -> anyhow::Result<()> {
         let device = Default::default();
-        let student = tiny_student(&device);
+        let student = tiny_student(&device)?;
         let tokens = prompt_tokens(&device, "hello");
-        let trace = read_student_thinking(&student, tokens, &[1, 2, 4]).unwrap();
+        let trace = read_student_thinking(&student, tokens, &[1, 2, 4])?;
         assert_eq!(trace.depths.len(), 3);
         for (entry, want) in trace.depths.iter().zip([1usize, 2, 4]) {
             assert_eq!(entry.depth, want);
@@ -1469,32 +1458,30 @@ mod tests {
             assert_eq!(entry.displacement.len(), want);
             assert_eq!(entry.decodes.len(), 1, "last position only");
         }
+        Ok(())
     }
 
     #[test]
-    fn test_final_only_decodes_the_deepest_depth() {
+    fn test_final_only_decodes_the_deepest_depth() -> anyhow::Result<()> {
         let device = Default::default();
-        let student = tiny_student(&device);
+        let student = tiny_student(&device)?;
         let tokens = prompt_tokens(&device, "hello");
         let reader = VecReader {
             per_step: false,
             ..VecReader::default()
         };
-        let trace = reader
-            .read_student_thinking(&student, tokens, &[1, 4, 2])
-            .unwrap();
+        let trace = reader.read_student_thinking(&student, tokens, &[1, 4, 2])?;
         assert_eq!(trace.depths.len(), 1);
         assert_eq!(trace.depths[0].depth, 4);
+        Ok(())
     }
 
     #[test]
-    fn test_render_carries_the_honesty_header() {
+    fn test_render_carries_the_honesty_header() -> anyhow::Result<()> {
         let device = Default::default();
-        let student = tiny_student(&device);
+        let student = tiny_student(&device)?;
         let tokens = prompt_tokens(&device, "x");
-        let rendered = read_student_thinking(&student, tokens, &[1, 2])
-            .unwrap()
-            .render();
+        let rendered = read_student_thinking(&student, tokens, &[1, 2])?.render();
         assert!(rendered.starts_with("APPROXIMATION"), "{rendered}");
         assert!(rendered.contains("did not think these words"), "{rendered}");
         assert!(rendered.contains("depth 1"), "{rendered}");
@@ -1504,28 +1491,30 @@ mod tests {
             rendered.contains("slot geometry (learned metric G)"),
             "{rendered}"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_read_is_deterministic() {
+    fn test_read_is_deterministic() -> anyhow::Result<()> {
         let device = Default::default();
-        let student = tiny_student(&device);
+        let student = tiny_student(&device)?;
         let tokens = prompt_tokens(&device, "fn f() {}");
-        let a = read_student_thinking(&student, tokens.clone(), &[1, 2]).unwrap();
-        let b = read_student_thinking(&student, tokens, &[1, 2]).unwrap();
+        let a = read_student_thinking(&student, tokens.clone(), &[1, 2])?;
+        let b = read_student_thinking(&student, tokens, &[1, 2])?;
         assert_eq!(a, b);
         assert_eq!(a.render(), b.render());
+        Ok(())
     }
 
     #[test]
-    fn test_decode_probabilities_are_finite_and_sum_to_one() {
+    fn test_decode_probabilities_are_finite_and_sum_to_one() -> anyhow::Result<()> {
         // Fresh weights: the end-to-end think run must still produce a
         // normalized softmax row per decode (the lens decodes, it does not
         // need a trained model to be well-formed).
         let device = Default::default();
-        let student = tiny_student(&device);
+        let student = tiny_student(&device)?;
         let tokens = prompt_tokens(&device, "let x = 1;");
-        let trace = read_student_thinking(&student, tokens, &[1, 2]).unwrap();
+        let trace = read_student_thinking(&student, tokens, &[1, 2])?;
         for depth in &trace.depths {
             for dec in &depth.decodes {
                 assert!(
@@ -1541,19 +1530,22 @@ mod tests {
                 assert!(dec.rms.is_finite() && dec.rms > 0.0);
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn test_bad_inputs_are_loud() {
+    fn test_bad_inputs_are_loud() -> anyhow::Result<()> {
         let device = Default::default();
-        let student = tiny_student(&device);
+        let student = tiny_student(&device)?;
         let tokens = prompt_tokens(&device, "hi");
         let err = read_student_thinking(&student, tokens.clone(), &[])
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string();
         assert!(err.contains("at least one refine depth"), "{err}");
         let err = read_student_thinking(&student, tokens.clone(), &[0])
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string();
         assert!(err.contains("at least 1"), "{err}");
         let reader = VecReader {
@@ -1565,7 +1557,8 @@ mod tests {
         };
         let err = reader
             .read_student_thinking(&student, tokens.clone(), &[1])
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string();
         assert!(err.contains("[100, 200)"), "{err}");
         // A translator shaped for a different hidden size names the depth.
@@ -1582,9 +1575,11 @@ mod tests {
         };
         let err = reader
             .read_student_thinking(&student, tokens, &[1])
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string();
         assert!(err.contains("depth 1"), "{err}");
+        Ok(())
     }
 
     #[test]
@@ -1597,11 +1592,11 @@ mod tests {
     }
 
     #[test]
-    fn test_slot_geometry_is_metric_native_and_ordered() {
+    fn test_slot_geometry_is_metric_native_and_ordered() -> anyhow::Result<()> {
         let device = Default::default();
-        let student = tiny_student(&device);
+        let student = tiny_student(&device)?;
         let tokens = prompt_tokens(&device, "geometry");
-        let trace = read_student_thinking(&student, tokens, &[2]).unwrap();
+        let trace = read_student_thinking(&student, tokens, &[2])?;
         let geometry = &trace.depths[0].geometry;
         assert_eq!(geometry.slot_rms.len(), 4, "one RMS per slot");
         assert!(geometry.slot_rms.iter().all(|r| r.is_finite() && *r >= 0.0));
@@ -1611,9 +1606,7 @@ mod tests {
         // The distances really come from the learned metric, not from the
         // Euclidean default: the metric's G at init is the identity only by
         // construction detail, so cross-check against sq_dist directly.
-        let pass = student
-            .slots_at_depth(prompt_tokens(&device, "geometry"), Some(2))
-            .unwrap();
+        let pass = student.slots_at_depth(prompt_tokens(&device, "geometry"), Some(2))?;
         let d2 = student
             .geom_metric()
             .sq_dist(pass.slots.clone(), pass.slots.clone());
@@ -1634,31 +1627,32 @@ mod tests {
             "dist_max {} must be the metric's own max pairwise distance {off_diag_max}",
             geometry.dist_max
         );
+        Ok(())
     }
 
     #[test]
-    fn test_no_translator_is_bit_identical_to_empty_translators() {
+    fn test_no_translator_is_bit_identical_to_empty_translators() -> anyhow::Result<()> {
         // None and Some([]) are both the raw lens; the existing
         // determinism/exactness tests pin None.
         let device = Default::default();
-        let student = tiny_student(&device);
+        let student = tiny_student(&device)?;
         let tokens = prompt_tokens(&device, "fn f() {}");
-        let raw = read_student_thinking(&student, tokens.clone(), &[1, 2]).unwrap();
+        let raw = read_student_thinking(&student, tokens.clone(), &[1, 2])?;
         let empty = VecReader {
             translators: Some(Vec::new()),
             ..VecReader::default()
         }
-        .read_student_thinking(&student, tokens, &[1, 2])
-        .unwrap();
+        .read_student_thinking(&student, tokens, &[1, 2])?;
         assert_eq!(raw.depths, empty.depths);
         assert!(raw.translators_used.is_empty());
         assert!(empty.translators_used.is_empty());
+        Ok(())
     }
 
     #[test]
-    fn test_applied_translator_changes_the_decode_and_is_recorded() {
+    fn test_applied_translator_changes_the_decode_and_is_recorded() -> anyhow::Result<()> {
         let device = Default::default();
-        let student = tiny_student(&device);
+        let student = tiny_student(&device)?;
         let tokens = prompt_tokens(&device, "translate me");
         // A translator that cannot be a no-op: 1.5x scale plus a fixed bias
         // pattern.
@@ -1681,10 +1675,8 @@ mod tests {
             translators: Some(vec![translator]),
             ..VecReader::default()
         };
-        let raw = read_student_thinking(&student, tokens.clone(), &[2]).unwrap();
-        let tuned = reader
-            .read_student_thinking(&student, tokens, &[2])
-            .unwrap();
+        let raw = read_student_thinking(&student, tokens.clone(), &[2])?;
+        let tuned = reader.read_student_thinking(&student, tokens, &[2])?;
         assert_eq!(tuned.translators_used.len(), 1);
         assert_eq!(tuned.translators_used[0].depth, 2);
         assert_eq!(tuned.translators_used[0].kl_before, 1.0);
@@ -1704,10 +1696,11 @@ mod tests {
             "{rendered}"
         );
         assert!(rendered.contains("KL 1.0000 -> 0.5000"), "{rendered}");
+        Ok(())
     }
 
     #[test]
-    fn test_train_translators_reduces_decode_kl_deterministically() {
+    fn test_train_translators_reduces_decode_kl_deterministically() -> anyhow::Result<()> {
         // On a student whose stream writes, the intermediate-depth lens has
         // real drift (initial KL > 0) and fitting reduces it. Two fits agree
         // bit for bit: identity init, fixed prompt order, and a student whose
@@ -1715,21 +1708,21 @@ mod tests {
         // so the result does not depend on burn's process-global RNG — which
         // the parallel gate's neighbour tests reseed constantly — at all.
         let device = Default::default();
-        let student = writing_student(&device);
+        let student = writing_student(&device)?;
         let prompts = synthetic_prompts(3, 12, 5);
         assert_eq!(prompts, synthetic_prompts(3, 12, 5), "prompts are seeded");
         let fit = TranslatorFit {
             steps: 60,
             lr: 0.05,
         };
-        let first = train_translators(&student, &prompts, &[1], &fit).unwrap();
-        let second = train_translators(&student, &prompts, &[1], &fit).unwrap();
+        let first = train_translators(&student, &prompts, &[1], &fit)?;
+        let second = train_translators(&student, &prompts, &[1], &fit)?;
         assert_eq!(first, second, "the fit is deterministic");
         let translator = &first[0];
         assert_eq!(translator.depth, 1);
         assert_eq!(translator.matrix.len(), 64 * 64);
         assert_eq!(translator.bias.len(), 64);
-        println!(
+        eprintln!(
             "translator depth 1: decode KL {:.6} -> {:.6}",
             translator.initial_kl, translator.final_kl
         );
@@ -1755,19 +1748,20 @@ mod tests {
             &device,
         )
         .reshape([1, prompt.len()]);
-        let pass = student.slots_at_depth(tokens.clone(), Some(1)).unwrap();
-        let target = log_softmax(student.forward(tokens).unwrap().logits, 2);
+        let pass = student.slots_at_depth(tokens.clone(), Some(1))?;
+        let target = log_softmax(student.forward(tokens)?.logits, 2);
         let decode_kl = |hidden: Tensor<B, 3>| -> f32 {
             let logq = log_softmax(student.trunk().logits_from_hidden(hidden), 2);
             let p = target.clone().exp();
             (p * (target.clone() - logq)).sum().into_scalar() / prompt.len() as f32
         };
         let raw_kl = decode_kl(pass.hidden.clone());
-        let tuned_kl = decode_kl(apply_translator(&pass.hidden, translator).unwrap());
-        println!("lens-path KL at depth 1: raw {raw_kl:.6}, tuned {tuned_kl:.6}");
+        let tuned_kl = decode_kl(apply_translator(&pass.hidden, translator)?);
+        eprintln!("lens-path KL at depth 1: raw {raw_kl:.6}, tuned {tuned_kl:.6}");
         assert!(
             tuned_kl < raw_kl,
             "the fitted translator must reduce the lens-path KL: {raw_kl} -> {tuned_kl}"
         );
+        Ok(())
     }
 }

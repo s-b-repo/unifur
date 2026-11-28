@@ -1069,25 +1069,6 @@ impl RoutingTracer for PooledControlRouter {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use crate::lm::LmConfig;
@@ -1098,7 +1079,7 @@ mod tests {
 
     type B = NdArray<f32>;
 
-    fn moe_lm() -> LanguageModel<B> {
+    fn moe_lm() -> anyhow::Result<LanguageModel<B>> {
         let device = Default::default();
         let config = LmConfig {
             moe: Some(MoeTrunkConfig {
@@ -1112,17 +1093,17 @@ mod tests {
             ..LmConfig::tiny()
         }
         .with_routing_state(4);
-        LanguageModel::<B>::new(&config, &device).unwrap()
+        LanguageModel::<B>::new(&config, &device)
     }
 
     #[test]
-    fn the_lm_routes_causally_and_the_probe_sees_its_own_perturbation() {
-        let model = moe_lm();
+    fn the_lm_routes_causally_and_the_probe_sees_its_own_perturbation() -> anyhow::Result<()> {
+        let model = moe_lm()?;
         let tokens = marker_tokens("let x = probe(y);");
         let split = 8;
-        let perturbed = perturb_suffix(&tokens, split, VOCAB_SIZE).unwrap();
-        let report = causality_probe(&model, &tokens, &perturbed).unwrap();
-        println!(
+        let perturbed = perturb_suffix(&tokens, split, VOCAB_SIZE)?;
+        let report = causality_probe(&model, &tokens, &perturbed)?;
+        eprintln!(
             "lm causality: split {} of {}, routing violation {:e}, max violation {:e}, \
              downstream {:?}",
             report.split,
@@ -1144,8 +1125,8 @@ mod tests {
         // Positive control on the same model: change one token before p and
         // the change must reach later positions.
         let mut one = tokens.clone();
-        one[split - 1] = (one[split - 1] + 1) % u32::try_from(VOCAB_SIZE).unwrap();
-        let control = causality_probe(&model, &tokens, &one).unwrap();
+        one[split - 1] = (one[split - 1] + 1) % u32::try_from(VOCAB_SIZE)?;
+        let control = causality_probe(&model, &tokens, &one)?;
         assert_eq!(control.split, split - 1);
         assert!(control.is_causal());
         assert!(
@@ -1155,22 +1136,23 @@ mod tests {
             control.downstream
         );
         let flips: usize = control.layers.iter().map(|l| l.downstream_changed).sum();
-        println!(
+        eprintln!(
             "lm positive control: furthest-reaching change {:e}, top-1 flips at or after the \
              change {flips}",
             control.downstream_after(0)
         );
+        Ok(())
     }
 
     #[test]
-    fn the_probe_flags_a_planted_leak_and_clears_its_causal_twin() {
+    fn the_probe_flags_a_planted_leak_and_clears_its_causal_twin() -> anyhow::Result<()> {
         let tokens = marker_tokens("route this sequence");
-        let perturbed = perturb_suffix(&tokens, 10, VOCAB_SIZE).unwrap();
-        let leaky = PooledControlRouter::seeded(VOCAB_SIZE, 8, 6, 2, Pooling::Whole, 7).unwrap();
-        let causal = PooledControlRouter::seeded(VOCAB_SIZE, 8, 6, 2, Pooling::Prefix, 7).unwrap();
-        let leak = causality_probe(&leaky, &tokens, &perturbed).unwrap();
-        let clean = causality_probe(&causal, &tokens, &perturbed).unwrap();
-        println!(
+        let perturbed = perturb_suffix(&tokens, 10, VOCAB_SIZE)?;
+        let leaky = PooledControlRouter::seeded(VOCAB_SIZE, 8, 6, 2, Pooling::Whole, 7)?;
+        let causal = PooledControlRouter::seeded(VOCAB_SIZE, 8, 6, 2, Pooling::Prefix, 7)?;
+        let leak = causality_probe(&leaky, &tokens, &perturbed)?;
+        let clean = causality_probe(&causal, &tokens, &perturbed)?;
+        eprintln!(
             "control: whole-sequence pooling routing violation {:e} ({} positions flipped); \
              prefix pooling {:e}",
             leak.routing_violation(),
@@ -1178,9 +1160,15 @@ mod tests {
             clean.max_violation()
         );
         assert!(leak.routing_violation() > 0.0, "{leak:#?}");
-        assert!(leak.layers[0].max_prob_diff.unwrap() > 0.0);
+        assert!(
+            leak.layers[0]
+                .max_prob_diff
+                .context("expected max prob diff")?
+                > 0.0
+        );
         assert_eq!(clean.max_violation(), 0.0, "{clean:#?}");
         assert_eq!(clean.layers[0].max_prob_diff, Some(0.0));
+        Ok(())
     }
 
     /// Guards the causal fix of the student's geometric stream.
@@ -1197,7 +1185,7 @@ mod tests {
     /// pre-geometric hidden state, so its routing never sees the geometric
     /// stream.
     #[test]
-    fn the_student_is_causal_with_a_live_geometric_readout() {
+    fn the_student_is_causal_with_a_live_geometric_readout() -> anyhow::Result<()> {
         let device = Default::default();
         let config = StudentConfig {
             hidden_size: 32,
@@ -1217,7 +1205,7 @@ mod tests {
             geom_frequency: 4,
             ..StudentConfig::default()
         };
-        let mut student = GeometricStudent::<B>::new(&config, &device).unwrap();
+        let mut student = GeometricStudent::<B>::new(&config, &device)?;
         crate::tensor_ext::force_initialization(&student);
         student.set_geom_readout(
             burn::nn::LinearConfig::new(config.geom_dim, config.hidden_size)
@@ -1226,10 +1214,10 @@ mod tests {
         );
         let tokens = marker_tokens("fn main() { ok(); }");
         let split = 9;
-        let perturbed = perturb_suffix(&tokens, split, VOCAB_SIZE).unwrap();
-        let report = causality_probe(&student, &tokens, &perturbed).unwrap();
+        let perturbed = perturb_suffix(&tokens, split, VOCAB_SIZE)?;
+        let report = causality_probe(&student, &tokens, &perturbed)?;
         for t in &report.taps {
-            println!(
+            eprintln!(
                 "student tap {:<16} max change before p {:e} at {} positions",
                 t.name,
                 t.max_abs_diff,
@@ -1237,7 +1225,7 @@ mod tests {
             );
         }
         for l in &report.layers {
-            println!(
+            eprintln!(
                 "student router {:<20} flips before p {}, max prob change {:?}",
                 l.name,
                 l.changed_positions.len(),
@@ -1258,40 +1246,47 @@ mod tests {
             0.0,
             "the student leaks future tokens into earlier positions: {report:#?}"
         );
+        Ok(())
     }
 
     #[test]
-    fn the_invariance_probe_measures_and_its_control_is_exact() {
-        let model = moe_lm();
+    fn the_invariance_probe_measures_and_its_control_is_exact() -> anyhow::Result<()> {
+        let model = moe_lm()?;
         let content = marker_tokens("x = y + 1;");
         let marker = marker_tokens(EVAL_MARKERS[0]);
         let control = space_control(marker.len());
-        let report = marker_invariance_probe(&model, &content, &marker, Some(&control)).unwrap();
-        println!(
+        let report = marker_invariance_probe(&model, &content, &marker, Some(&control))?;
+        eprintln!(
             "invariance on a random MoE LM: {}",
-            serde_json::to_string(&report).unwrap()
+            serde_json::to_string(&report)?
         );
         assert_eq!(report.content_len, content.len());
         assert_eq!(report.marked_vs_bare.layers.len(), 2);
         for cmp in [
             &report.marked_vs_bare,
-            report.control_vs_bare.as_ref().unwrap(),
-            report.marked_vs_control.as_ref().unwrap(),
+            report
+                .control_vs_bare
+                .as_ref()
+                .context("expected control vs bare")?,
+            report
+                .marked_vs_control
+                .as_ref()
+                .context("expected marked vs control")?,
         ] {
             for l in &cmp.layers {
                 assert!((0.0..=1.0).contains(&l.top1_agreement));
                 assert!((0.0..=1.0).contains(&l.topk_jaccard));
                 // Trunk layers expose top-1 only, so Jaccard is agreement.
                 assert_eq!(l.topk_jaccard, l.top1_agreement);
-                let js = l.load_js_bits.unwrap();
+                let js = l.load_js_bits.context("expected load js bits")?;
                 assert!((0.0..=1.0).contains(&js));
                 assert!(l.mean_prob_tv.is_none());
             }
         }
 
         // The comparison core reads a trace against itself as exactly invariant.
-        let trace = model.routing_trace(&content).unwrap();
-        let same = compare_aligned(&trace, 0, &trace, 0, content.len()).unwrap();
+        let trace = model.routing_trace(&content)?;
+        let same = compare_aligned(&trace, 0, &trace, 0, content.len())?;
         assert_eq!(same.mean_top1_agreement, Some(1.0));
         assert_eq!(same.mean_topk_jaccard, Some(1.0));
         assert_eq!(same.max_load_js_bits, Some(0.0));
@@ -1299,38 +1294,38 @@ mod tests {
         assert!(marker_invariance_probe(&model, &content, &marker, Some(&marker)).is_err());
         assert!(marker_invariance_probe(&model, &content, &marker, Some(&control[1..])).is_err());
         assert!(marker_invariance_probe(&model, &content, &[], None).is_err());
+        Ok(())
     }
 
     #[test]
-    fn traces_are_deterministic_and_comparisons_refuse_mismatched_routers() {
-        let model = moe_lm();
+    fn traces_are_deterministic_and_comparisons_refuse_mismatched_routers() -> anyhow::Result<()> {
+        let model = moe_lm()?;
         let tokens = marker_tokens("same input");
-        let a = model.routing_trace(&tokens).unwrap();
-        let b = model.routing_trace(&tokens).unwrap();
-        assert_eq!(trace_distance(&a, &b).unwrap(), 0.0);
+        let a = model.routing_trace(&tokens)?;
+        let b = model.routing_trace(&tokens)?;
+        assert_eq!(trace_distance(&a, &b)?, 0.0);
         assert_eq!(a, b);
-        let json = serde_json::to_string(&a).unwrap();
-        let back: RoutingTrace = serde_json::from_str(&json).unwrap();
+        let json = serde_json::to_string(&a)?;
+        let back: RoutingTrace = serde_json::from_str(&json)?;
         assert_eq!(back.layers, a.layers, "routing survives a JSON round trip");
 
-        let control = PooledControlRouter::seeded(VOCAB_SIZE, 4, 3, 1, Pooling::Prefix, 1).unwrap();
-        let other = control.routing_trace(&tokens).unwrap();
+        let control = PooledControlRouter::seeded(VOCAB_SIZE, 4, 3, 1, Pooling::Prefix, 1)?;
+        let other = control.routing_trace(&tokens)?;
         assert!(
             trace_distance(&a, &other).is_err(),
             "different routers are not comparable"
         );
 
         // Out-of-vocabulary tokens and over-long sequences are errors, not panics.
-        assert!(model
-            .routing_trace(&[u32::try_from(VOCAB_SIZE).unwrap()])
-            .is_err());
+        assert!(model.routing_trace(&[u32::try_from(VOCAB_SIZE)?]).is_err());
         assert!(model.routing_trace(&[65u32; 33]).is_err());
         assert!(model.routing_trace(&[]).is_err());
+        Ok(())
     }
 
     #[test]
-    fn the_probe_refuses_perturbations_that_certify_nothing() {
-        let model = PooledControlRouter::seeded(10, 2, 2, 1, Pooling::Prefix, 3).unwrap();
+    fn the_probe_refuses_perturbations_that_certify_nothing() -> anyhow::Result<()> {
+        let model = PooledControlRouter::seeded(10, 2, 2, 1, Pooling::Prefix, 3)?;
         let tokens = [1u32, 2, 3, 4];
         assert!(
             causality_probe(&model, &tokens, &tokens).is_err(),
@@ -1342,7 +1337,7 @@ mod tests {
         );
         assert!(causality_probe(&model, &tokens, &[1, 2, 3]).is_err());
 
-        let p = perturb_suffix(&tokens, 1, 10).unwrap();
+        let p = perturb_suffix(&tokens, 1, 10)?;
         assert_eq!(p[0], tokens[0]);
         assert!(p
             .iter()
@@ -1351,20 +1346,24 @@ mod tests {
             .all(|(a, b)| a != b && *a < 10));
         // Long suffixes wrap around the vocabulary and still never repeat the original.
         let long: Vec<u32> = (0..40).map(|i| i % 3).collect();
-        let p = perturb_suffix(&long, 2, 3).unwrap();
+        let p = perturb_suffix(&long, 2, 3)?;
         assert!(p.iter().zip(&long).skip(2).all(|(a, b)| a != b));
         assert!(perturb_suffix(&tokens, 4, 10).is_err());
         assert!(perturb_suffix(&tokens, 1, 1).is_err());
+        Ok(())
     }
 
     #[test]
-    fn js_divergence_reads_as_specified() {
+    fn js_divergence_reads_as_specified() -> anyhow::Result<()> {
         assert_eq!(js_divergence_bits(&[1.0, 1.0], &[2.0, 2.0]), Some(0.0));
-        let disjoint = js_divergence_bits(&[1.0, 0.0], &[0.0, 3.0]).unwrap();
+        let disjoint =
+            js_divergence_bits(&[1.0, 0.0], &[0.0, 3.0]).context("expected js divergence bits")?;
         assert!((disjoint - 1.0).abs() < 1e-12, "{disjoint}");
         assert_eq!(js_divergence_bits(&[0.0, 0.0], &[1.0, 0.0]), None);
         assert_eq!(js_divergence_bits(&[1.0], &[1.0, 0.0]), None);
-        let partial = js_divergence_bits(&[1.0, 1.0], &[1.0, 0.0]).unwrap();
+        let partial =
+            js_divergence_bits(&[1.0, 1.0], &[1.0, 0.0]).context("expected js divergence bits")?;
         assert!(partial > 0.0 && partial < 1.0);
+        Ok(())
     }
 }

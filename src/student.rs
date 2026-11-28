@@ -147,13 +147,14 @@ use serde::{Deserialize, Serialize};
 use crate::{
     checkpoint::{self, DatasetIdentity, TrainState},
     expert_index::{
-        coding_spec_for, validate_coding_box_names, validate_field_box_names, MosmeSpec,
-        CODING_LANGUAGES,
+        coding_spec_for, validate_coding_box_names, validate_cybersecurity_box_names,
+        validate_field_box_names, MosmeSpec, CODING_LANGUAGES, CYBERSECURITY_BOX,
     },
     geometry::{energy_grad_step, energy_value, GeomBlock, GeomConfig, RefineTrace},
     hybrid::{AttentionSchedule, PositionKind},
     lm::{LanguageModel, LmConfig},
     mosme::{HierarchicalRouter, MosmeConfig, TrainableSet},
+    ncm::tokenizer::{nearest_codes, straight_through},
     tokenizer::{ByteTokenizer, Special, VOCAB_SIZE},
     vit::{MosmeTrunkConfig, NormKind},
 };
@@ -166,11 +167,12 @@ use crate::{
 /// [`StudentConfig::coding_boxes`] and every checkpoint written before the
 /// box set became configurable. `Go`, `Java`, `CSharp` and `Php` are
 /// trainable when a config's `coding_boxes` lists them; they are not in the
-/// default set, so an old sidecar still builds the model it described. The
-/// remaining top-10 languages (`ruby`, `swift`, `kotlin`, `sql`, `dart`,
-/// `scala`) are documented in
-/// [`crate::expert_index::PLANNED_CODING_LANGUAGES`] as later registry
-/// entries.
+/// default set, so an old sidecar still builds the model it described.
+/// Those ten are [`CodeLanguage::KNOWN`], with frozen indices. The thirteen
+/// after them ([`CodeLanguage::PROMOTED`], from `ruby` to `haskell`) are the
+/// specialists-wave domain contract's languages, appended in contract order
+/// with the contract's keys; they too train only when `coding_boxes` names
+/// them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CodeLanguage {
@@ -185,6 +187,21 @@ pub enum CodeLanguage {
     #[serde(rename = "csharp")]
     CSharp,
     Php,
+    Ruby,
+    Swift,
+    Kotlin,
+    Sql,
+    Dart,
+    Scala,
+    Shell,
+    #[serde(rename = "powershell")]
+    PowerShell,
+    #[serde(rename = "assembly_x86_64")]
+    AssemblyX86,
+    Solidity,
+    Lua,
+    R,
+    Haskell,
 }
 
 impl CodeLanguage {
@@ -206,8 +223,11 @@ impl CodeLanguage {
     /// the default box set.
     pub const EXTENDED: [Self; 4] = [Self::Go, Self::Java, Self::CSharp, Self::Php];
 
-    /// Every known language: [`Self::ALL`] then [`Self::EXTENDED`]. This is
-    /// the order [`Self::index`] numbers.
+    /// The frozen first ten registry entries: [`Self::ALL`] then
+    /// [`Self::EXTENDED`]. Their [`Self::index`] values are their positions
+    /// here, and every table sized by this constant (the
+    /// [`crate::langdata::RouterAgreement`] tallies, the pipeline's seed
+    /// banks) keeps its shape.
     pub const KNOWN: [Self; 10] = [
         Self::Rust,
         Self::Python,
@@ -221,7 +241,57 @@ impl CodeLanguage {
         Self::Php,
     ];
 
+    /// The domain contract's languages appended after [`Self::KNOWN`], in
+    /// contract order (`crate::expert_index::PROMOTED_CODING_LANGUAGES`).
+    pub const PROMOTED: [Self; 13] = [
+        Self::Ruby,
+        Self::Swift,
+        Self::Kotlin,
+        Self::Sql,
+        Self::Dart,
+        Self::Scala,
+        Self::Shell,
+        Self::PowerShell,
+        Self::AssemblyX86,
+        Self::Solidity,
+        Self::Lua,
+        Self::R,
+        Self::Haskell,
+    ];
+
+    /// The whole append-only registry: [`Self::KNOWN`] then
+    /// [`Self::PROMOTED`]. This is the order [`Self::index`] numbers.
+    pub const REGISTRY: [Self; 23] = [
+        Self::Rust,
+        Self::Python,
+        Self::C,
+        Self::Cpp,
+        Self::JsTs,
+        Self::Web,
+        Self::Go,
+        Self::Java,
+        Self::CSharp,
+        Self::Php,
+        Self::Ruby,
+        Self::Swift,
+        Self::Kotlin,
+        Self::Sql,
+        Self::Dart,
+        Self::Scala,
+        Self::Shell,
+        Self::PowerShell,
+        Self::AssemblyX86,
+        Self::Solidity,
+        Self::Lua,
+        Self::R,
+        Self::Haskell,
+    ];
+
     /// The registry key: `name` is the `l` in the box id `coding:{l}`.
+    ///
+    /// The domain contract spells JavaScript/TypeScript `js_ts`; this build's
+    /// frozen key is `jsts` (it names the shipped box `coding:jsts` in every
+    /// checkpoint), and [`Self::parse`] accepts both.
     pub fn name(self) -> &'static str {
         match self {
             Self::Rust => "rust",
@@ -234,29 +304,60 @@ impl CodeLanguage {
             Self::Java => "java",
             Self::CSharp => "csharp",
             Self::Php => "php",
+            Self::Ruby => "ruby",
+            Self::Swift => "swift",
+            Self::Kotlin => "kotlin",
+            Self::Sql => "sql",
+            Self::Dart => "dart",
+            Self::Scala => "scala",
+            Self::Shell => "shell",
+            Self::PowerShell => "powershell",
+            Self::AssemblyX86 => "assembly_x86_64",
+            Self::Solidity => "solidity",
+            Self::Lua => "lua",
+            Self::R => "r",
+            Self::Haskell => "haskell",
         }
     }
 
-    /// Parse a language key (`rust`, `python`, `c`, `cpp`, `jsts`, `web`,
-    /// `go`, `java`, `csharp`, `php`). A few obvious aliases are accepted
-    /// (`c++`, `js`, `ts`, `golang`, `c#`); anything else is an error naming
-    /// the expected keys.
+    /// Parse a language key: one of the 23 registry keys ([`Self::name`]),
+    /// or an obvious alias (`c++`, `js`, `ts`, `js_ts`, `golang`, `c#`,
+    /// `rb`, `bash`, `sh`, `pwsh`, `asm`, `sol`, `hs`, ...); anything else is
+    /// an error naming the expected keys.
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         Ok(match text.trim().to_ascii_lowercase().as_str() {
             "rust" | "rs" => Self::Rust,
             "python" | "py" => Self::Python,
             "c" => Self::C,
             "cpp" | "c++" => Self::Cpp,
-            "jsts" | "js" | "ts" | "javascript" | "typescript" => Self::JsTs,
+            "jsts" | "js_ts" | "js" | "ts" | "javascript" | "typescript" => Self::JsTs,
             "web" | "html" => Self::Web,
             "go" | "golang" => Self::Go,
             "java" => Self::Java,
             "csharp" | "c#" | "cs" => Self::CSharp,
             "php" => Self::Php,
+            "ruby" | "rb" => Self::Ruby,
+            "swift" => Self::Swift,
+            "kotlin" | "kt" => Self::Kotlin,
+            "sql" | "sqlite" => Self::Sql,
+            "dart" => Self::Dart,
+            "scala" => Self::Scala,
+            "shell" | "bash" | "sh" => Self::Shell,
+            "powershell" | "pwsh" | "ps1" => Self::PowerShell,
+            "assembly_x86_64" | "asm" | "nasm" | "x86_64" | "x86-64" | "assembly" => {
+                Self::AssemblyX86
+            }
+            "solidity" | "sol" => Self::Solidity,
+            "lua" => Self::Lua,
+            "r" => Self::R,
+            "haskell" | "hs" => Self::Haskell,
             other => anyhow::bail!(
-                "unknown language '{other}' (expected rust|python|c|cpp|jsts|web|go|java|csharp|\
-                 php; the remaining top-10 are later registry entries, see \
-                 expert_index::PLANNED_CODING_LANGUAGES)"
+                "unknown language '{other}' (expected one of {})",
+                Self::REGISTRY
+                    .iter()
+                    .map(|l| l.name())
+                    .collect::<Vec<_>>()
+                    .join("|")
             ),
         })
     }
@@ -266,16 +367,25 @@ impl CodeLanguage {
         format!("coding:{}", self.name())
     }
 
-    /// Index in [`CodeLanguage::KNOWN`], stable across builds: it keys the
+    /// Index in [`CodeLanguage::REGISTRY`], stable across builds: it keys the
     /// pipeline's per-language seeds and the
-    /// [`crate::langdata::RouterAgreement`] tallies. The box-router index of a
+    /// [`crate::langdata::RouterAgreement`] tallies (which cover the frozen
+    /// [`Self::KNOWN`] ten and skip the rest). The first ten values are the
+    /// historical [`Self::KNOWN`] positions. The box-router index of a
     /// language is its position in the *config's* `coding_boxes` instead (see
     /// [`StudentConfig::box_target`]); the two agree on the default config.
     pub fn index(self) -> usize {
-        CodeLanguage::KNOWN
+        CodeLanguage::REGISTRY
             .iter()
             .position(|l| *l == self)
-            .map_or(CodeLanguage::KNOWN.len(), |idx| idx)
+            .map_or(CodeLanguage::REGISTRY.len(), |idx| idx)
+    }
+
+    /// Whether the language is one the domain contract appended
+    /// ([`Self::PROMOTED`]). Before the promotion such a trace's language
+    /// parsed as unknown, which [`StudentConfig::box_target`] preserves.
+    pub fn is_promoted(self) -> bool {
+        self.index() >= Self::KNOWN.len()
     }
 }
 
@@ -291,8 +401,9 @@ pub enum BoxTarget {
     /// A `coding:{lang}` box, at the language's position in the config's
     /// `coding_boxes`.
     Language(usize),
-    /// A `field:{name}` box, at `coding_boxes.len()` + the field's position
-    /// in [`StudentConfig::field_boxes`].
+    /// A non-coding box: `field:{name}` at `coding_boxes.len()` + the field's
+    /// position in [`StudentConfig::field_boxes`], or `cybersecurity:{key}`
+    /// after the field boxes.
     Field(usize),
 }
 
@@ -353,6 +464,10 @@ fn default_mosme_every() -> usize {
 }
 fn default_geom_slots() -> usize {
     16
+}
+
+fn no_concept_codes(codes: &usize) -> bool {
+    *codes == 0
 }
 fn default_geom_dim() -> usize {
     32
@@ -451,6 +566,9 @@ pub struct StudentConfig {
     /// Certified relaxation iterations of the geometric refinement.
     #[serde(default = "default_geom_refine")]
     pub geom_refine_steps: usize,
+    /// Learned residual codes per nested concept level. Zero keeps the continuous stream.
+    #[serde(default, skip_serializing_if = "no_concept_codes")]
+    pub ncm_concept_codes: usize,
     /// Repulsion coefficient the geometric block starts at (keeps the slots
     /// from collapsing onto one point).
     #[serde(default = "default_geom_repulsion")]
@@ -481,6 +599,22 @@ pub struct StudentConfig {
     /// as an unknown language.
     #[serde(default)]
     pub field_boxes: Vec<String>,
+    /// Cybersecurity field experts with their own routing box, appended after
+    /// the field boxes as `cybersecurity:{key}`, keys from
+    /// [`crate::expert_index::CYBERSECURITY_FIELDS`]. Empty by default and
+    /// omitted from the serialized form when empty, so a config (and every
+    /// training recipe that embeds one) written before this field existed
+    /// reads back and serializes byte for byte as it did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cybersecurity_boxes: Vec<String>,
+    /// Box ids (`coding:rust`, `cybersecurity:hardening`, ...) the box router
+    /// may not pick: each gets a `-inf` box logit, so its gate is exactly zero
+    /// and every other gate is untouched. This is how an expert module that
+    /// is absent from a composition is switched off (`crate::modules`).
+    /// Empty by default and omitted when empty, like `cybersecurity_boxes`;
+    /// at least one box must stay enabled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_boxes: Vec<String>,
 }
 
 impl Default for StudentConfig {
@@ -505,12 +639,15 @@ impl Default for StudentConfig {
             geom_slots: default_geom_slots(),
             geom_dim: default_geom_dim(),
             geom_refine_steps: default_geom_refine(),
+            ncm_concept_codes: 0,
             geom_repulsion: default_geom_repulsion(),
             geom_cond_hidden: default_geom_cond(),
             geom_frequency: default_geom_freq(),
             vocab_size: default_vocab(),
             coding_boxes: default_coding_boxes(),
             field_boxes: Vec::new(),
+            cybersecurity_boxes: Vec::new(),
+            disabled_boxes: Vec::new(),
         }
     }
 }
@@ -622,11 +759,18 @@ impl StudentConfig {
             "experts_per_box must be at least 1, got {}",
             self.experts_per_box
         );
-        validate_coding_box_names(&self.coding_boxes)?;
+        // A layout of only non-coding boxes is an expert-module composition
+        // (`crate::modules`, e.g. one cybersecurity expert); any other config
+        // keeps the historical rule that `coding_boxes` names a language.
+        if !self.coding_boxes.is_empty()
+            || (self.field_boxes.is_empty() && self.cybersecurity_boxes.is_empty())
+        {
+            validate_coding_box_names(&self.coding_boxes)?;
+        }
         anyhow::ensure!(
-            (1..=self.coding_boxes.len()).contains(&self.top_box),
+            (1..=self.max_top_box()).contains(&self.top_box),
             "top_box must be in [1, {}], got {}",
-            self.coding_boxes.len(),
+            self.max_top_box(),
             self.top_box
         );
         anyhow::ensure!(
@@ -646,6 +790,18 @@ impl StudentConfig {
             self.geom_slots
         );
         anyhow::ensure!(self.geom_dim >= 1, "geom_dim must be positive");
+        if self.ncm_concept_codes != 0 {
+            anyhow::ensure!(
+                self.geom_slots.is_power_of_two(),
+                "nested concept slots must be a power of two"
+            );
+            let levels = self.geom_slots.ilog2() as usize + 1;
+            anyhow::ensure!(
+                (2..=self.hidden_size / levels).contains(&self.ncm_concept_codes),
+                "ncm_concept_codes must fit {levels} disjoint codebooks in the {} slot projection rows",
+                self.hidden_size
+            );
+        }
         anyhow::ensure!(
             self.geom_refine_steps >= 1,
             "geom_refine_steps must be at least 1, got {}",
@@ -666,27 +822,103 @@ impl StudentConfig {
             self.geom_frequency
         );
         validate_field_box_names(&self.field_boxes)?;
+        validate_cybersecurity_box_names(&self.cybersecurity_boxes)?;
+        let ids = self.box_ids();
+        let mut disabled = std::collections::BTreeSet::new();
+        for id in &self.disabled_boxes {
+            anyhow::ensure!(
+                ids.contains(id),
+                "disabled_boxes names '{id}', which is not a box of this config"
+            );
+            anyhow::ensure!(disabled.insert(id), "disabled_boxes lists '{id}' twice");
+        }
+        anyhow::ensure!(
+            disabled.len() < ids.len(),
+            "disabled_boxes disables every box; at least one must stay enabled"
+        );
         Ok(())
     }
 
     /// The per-language specialist boxes this config builds — one
     /// `coding:{name}` box per [`Self::coding_boxes`] entry, in list order —
-    /// plus one `field:{name}` box per [`Self::field_boxes`] entry, appended
-    /// after the coding boxes so the coding box positions — and the
-    /// checkpoints keyed by them — are undisturbed.
+    /// plus one `field:{name}` box per [`Self::field_boxes`] entry and one
+    /// `cybersecurity:{key}` box per [`Self::cybersecurity_boxes`] entry,
+    /// each appended after the last so the earlier box positions — and the
+    /// checkpoints keyed by them — are undisturbed. [`Self::disabled_boxes`]
+    /// are switched off at the box level.
     pub fn mosme_spec(&self) -> anyhow::Result<MosmeSpec> {
-        coding_spec_for(
-            &self.coding_boxes,
-            self.experts_per_box,
-            self.top_box,
-            self.top_expert,
-        )?
-        .with_field_boxes(&self.field_boxes, self.experts_per_box)
+        let spec = if self.coding_boxes.is_empty() {
+            // Only non-coding boxes (see `validate`): start from no box and
+            // append, validating once at least one box exists.
+            let empty = MosmeSpec {
+                boxes: Vec::new(),
+                top_box: self.top_box,
+                top_expert: self.top_expert,
+                route_on_tokens: true,
+                balance: Default::default(),
+            };
+            if self.field_boxes.is_empty() {
+                empty
+            } else {
+                empty.with_field_boxes(&self.field_boxes, self.experts_per_box)?
+            }
+        } else {
+            coding_spec_for(
+                &self.coding_boxes,
+                self.experts_per_box,
+                self.top_box,
+                self.top_expert,
+            )?
+            .with_field_boxes(&self.field_boxes, self.experts_per_box)?
+        };
+        // Each step only appends or flags, and a config without the newer
+        // fields takes neither, so its spec is the historical one exactly.
+        let spec = if self.cybersecurity_boxes.is_empty() {
+            spec
+        } else {
+            spec.with_cybersecurity_boxes(&self.cybersecurity_boxes, self.experts_per_box)?
+        };
+        if self.disabled_boxes.is_empty() {
+            Ok(spec)
+        } else {
+            spec.with_disabled_boxes(&self.disabled_boxes)
+        }
     }
 
-    /// Total routing boxes: the configured coding boxes plus the field boxes.
+    /// The largest valid `top_box`: the coding box count, as it always was,
+    /// or every box when the layout has no coding box.
+    pub fn max_top_box(&self) -> usize {
+        if self.coding_boxes.is_empty() {
+            self.num_boxes()
+        } else {
+            self.coding_boxes.len()
+        }
+    }
+
+    /// Total routing boxes: the configured coding boxes plus the field and
+    /// cybersecurity boxes.
     pub fn num_boxes(&self) -> usize {
-        self.coding_boxes.len() + self.field_boxes.len()
+        self.coding_boxes.len() + self.field_boxes.len() + self.cybersecurity_boxes.len()
+    }
+
+    /// Every box id in router order: `coding:{l}`, then `field:{f}`, then
+    /// `cybersecurity:{k}`.
+    pub fn box_ids(&self) -> Vec<String> {
+        self.coding_boxes
+            .iter()
+            .map(|l| format!("coding:{l}"))
+            .chain(self.field_boxes.iter().map(|f| format!("field:{f}")))
+            .chain(
+                self.cybersecurity_boxes
+                    .iter()
+                    .map(|k| format!("{CYBERSECURITY_BOX}:{k}")),
+            )
+            .collect()
+    }
+
+    /// The box-router index of a box id, when this config builds that box.
+    pub fn box_index(&self, box_id: &str) -> Option<usize> {
+        self.box_ids().iter().position(|id| id == box_id)
     }
 
     /// The box-router index of `field:{field}`, when the field is configured.
@@ -697,23 +929,47 @@ impl StudentConfig {
             .map(|idx| self.coding_boxes.len() + idx)
     }
 
+    /// The box-router index of `cybersecurity:{key}`, when configured.
+    pub fn cybersecurity_box_index(&self, key: &str) -> Option<usize> {
+        self.cybersecurity_boxes
+            .iter()
+            .position(|k| k == key)
+            .map(|idx| self.coding_boxes.len() + self.field_boxes.len() + idx)
+    }
+
     /// What one training example supervises in the probe router: its language
     /// box when the language names a configured coding box (unchanged whether
-    /// or not a field is also present), else its field box when the field is
-    /// configured. An unconfigured language or an unknown field supervises
-    /// nothing.
+    /// or not a field is also present), else its field box when the field
+    /// names a configured field box, else its cybersecurity box when the
+    /// field names a configured cybersecurity key. An unconfigured language
+    /// or an unknown field supervises nothing — except that a language the
+    /// domain contract promoted ([`CodeLanguage::is_promoted`]) and the config
+    /// does not name falls through to the field, exactly as it did when such
+    /// a language still parsed as unknown.
     pub fn box_target(
         &self,
         language: Option<CodeLanguage>,
         field: Option<&str>,
     ) -> Option<BoxTarget> {
+        let field_target = |field: Option<&str>| {
+            let field = field?;
+            self.field_box_index(field)
+                .or_else(|| self.cybersecurity_box_index(field))
+                .map(BoxTarget::Field)
+        };
         match language {
-            Some(language) => self
-                .coding_boxes
-                .iter()
-                .position(|c| c == language.name())
-                .map(BoxTarget::Language),
-            None => self.field_box_index(field?).map(BoxTarget::Field),
+            Some(language) => {
+                let coding = self
+                    .coding_boxes
+                    .iter()
+                    .position(|c| c == language.name())
+                    .map(BoxTarget::Language);
+                match coding {
+                    None if language.is_promoted() => field_target(field),
+                    other => other,
+                }
+            }
+            None => field_target(field),
         }
     }
 
@@ -837,7 +1093,15 @@ impl StudentConfig {
             + Self::linear(d, h); // the zero-init readout
 
         let probe = Self::linear(router_in, k) + k * Self::linear(router_in, e) + k * e;
-        (trunk, geom, probe, sparse_layers * k * e * expert_mlp)
+        // A config with a disabled box gives every router a `[1, K]` box mask
+        // (a real tensor, like the expert masks); one without has none.
+        let box_mask = if self.disabled_boxes.is_empty() { 0 } else { k };
+        (
+            trunk + sparse_layers * box_mask,
+            geom,
+            probe + box_mask,
+            sparse_layers * k * e * expert_mlp,
+        )
     }
 
     /// Counted cost of one token, from the shapes: active parameters (what a
@@ -1160,6 +1424,40 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
         Ok((prefix.clone().select(1, ends) - prefix.select(1, starts)) / lengths)
     }
 
+    /// Residual nearest-code encoding of each causal prefix's concept slots.
+    /// The levels lift one, two, four, and then finer vectors to the full slot grid.
+    /// The codebooks are tied to disjoint rows of the learned slot projection.
+    fn nested_concepts(&self, slots: Tensor<B, 3>) -> Tensor<B, 3> {
+        let codes = self.config.ncm_concept_codes;
+        if codes == 0 {
+            return slots;
+        }
+        let [batch, positions, dim] = slots.dims();
+        let width = self.config.geom_slots;
+        let frames = batch * (positions / width);
+        let input = slots.clone().reshape([frames, width, dim]);
+        let mut decoded = input.zeros_like();
+        let scale = (self.config.hidden_size as f32 / dim as f32).sqrt();
+        let vectors = self.slot_init.weight.val().mul_scalar(scale);
+        for level in 0..=width.ilog2() as usize {
+            let groups = 1 << level;
+            let span = width / groups;
+            let residual = (input.clone() - decoded.clone())
+                .detach()
+                .reshape([frames, groups, span, dim])
+                .mean_dim(2)
+                .reshape([frames * groups, dim]);
+            let book = vectors.clone().narrow(0, level * codes, codes);
+            let ids = nearest_codes(residual, book.clone().detach());
+            let selected = book.select(0, ids).reshape([frames, groups, 1, dim]);
+            decoded = decoded
+                + selected
+                    .expand([frames, groups, span, dim])
+                    .reshape([frames, width, dim]);
+        }
+        straight_through(slots, decoded.reshape([batch, positions, dim]))
+    }
+
     /// One causal geometric pass over the trunk's hidden states `[b, n,
     /// hidden]`: every position `t` gets its own slot set, pooled from the
     /// prefix `0..=t` ([`Self::init_slots`]), drawn toward a geodesic
@@ -1194,7 +1492,7 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
         let slots = self.config.geom_slots;
         let steps = refine_override.unwrap_or(self.config.geom_refine_steps);
 
-        let z0 = self.init_slots(h)?; // [b, n * K, d]
+        let z0 = self.nested_concepts(self.init_slots(h)?); // [b, n * K, d]
         let [_, _, dim] = z0.dims();
         // The clean path: noise scale zero, as the whole-sequence pass ran it.
         let landscape = self.geom.landscape(h.clone(), 0.0);
@@ -1287,9 +1585,18 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
         // decode goes through the config's box list, because the box order is
         // the config's, not the enum's.
         let coding_boxes = self.config.coding_boxes.len();
+        if coding_boxes == 0 {
+            // A layout without coding boxes (an expert-module composition) has
+            // no language readout.
+            return Ok(LanguageRouting {
+                traffic,
+                top_language: Vec::new(),
+                top_box,
+                trunk_layers: Vec::new(),
+            });
+        }
         let top_idx: Vec<i64> = gates
-            .box_gates
-            .clone()
+            .box_probs
             .narrow(1, 0, coding_boxes)
             .argmax(1)
             .reshape([b * n])
@@ -1625,6 +1932,9 @@ struct TokenizedTrace {
     /// config ([`StudentConfig::box_target`]), not here: the batch is data,
     /// and which fields have boxes is the model's business.
     field: Option<String>,
+    /// 1-based line of the traces file the row came from, so an exposure
+    /// ledger can name the exact source row behind a shuffled index.
+    line: usize,
 }
 
 /// A per-language training set loaded from a traces JSONL.
@@ -1806,6 +2116,7 @@ impl LanguageBatch {
                 mask,
                 language,
                 field,
+                line: line_no,
             });
         }
         let languages_seen: Vec<(String, usize)> = seen.into_iter().collect();
@@ -1911,6 +2222,14 @@ impl LanguageBatch {
     /// training config ([`StudentConfig::box_target`]).
     pub fn field_of(&self, idx: usize) -> Option<&str> {
         self.examples[idx].field.as_deref()
+    }
+
+    /// The 1-based line of the traces file example `idx` was read from
+    /// (blank lines count, as in the loader's error messages). The shuffle
+    /// moves rows, not lines, so this is what ties a sampled index back to
+    /// the bytes it trained on.
+    pub fn line_of(&self, idx: usize) -> usize {
+        self.examples[idx].line
     }
 
     /// What a run trained on, hashed once, for the training state.
@@ -2077,9 +2396,9 @@ struct StudentExtras {
     steps_clipped: usize,
     first_loss: f32,
     first_ce: f32,
-    first_router_aux: f32,
-    first_target_traffic: f32,
-    first_target_top1: f32,
+    first_router_aux: Option<f32>,
+    first_target_traffic: Option<f32>,
+    first_target_top1: Option<f32>,
     tokens_seen: usize,
     loss_sum: f64,
     elapsed_secs: f64,
@@ -2094,11 +2413,25 @@ struct StudentExtras {
 /// from `(seed, step)` at the top of every step, so a resumed run is
 /// bit-identical to the uninterrupted one.
 pub fn train_language_specialist<B: burn::tensor::backend::AutodiffBackend<FloatElem = f32>>(
-    mut model: GeometricStudent<B>,
+    model: GeometricStudent<B>,
     data: &LanguageBatch,
     config: &SpecialistTrainConfig,
     device: &B::Device,
 ) -> anyhow::Result<(GeometricStudent<B>, SpecialistTrainReport)> {
+    train_language_specialist_controlled(model, data, config, device, &|| Ok(()))
+}
+
+/// Train with a host-owned revocation and deadline check between steps.
+pub(crate) fn train_language_specialist_controlled<
+    B: burn::tensor::backend::AutodiffBackend<FloatElem = f32>,
+>(
+    mut model: GeometricStudent<B>,
+    data: &LanguageBatch,
+    config: &SpecialistTrainConfig,
+    device: &B::Device,
+    check_running: &dyn Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<(GeometricStudent<B>, SpecialistTrainReport)> {
+    check_running()?;
     anyhow::ensure!(config.steps > 0, "steps must be positive");
     anyhow::ensure!(config.batch_size > 0, "batch_size must be positive");
     let micro_batch = if config.micro_batch == 0 {
@@ -2218,9 +2551,9 @@ pub fn train_language_specialist<B: burn::tensor::backend::AutodiffBackend<Float
         report.steps_clipped = extras.steps_clipped;
         report.first_loss = extras.first_loss;
         report.first_ce = extras.first_ce;
-        report.first_router_aux = extras.first_router_aux;
-        report.first_target_traffic = extras.first_target_traffic;
-        report.first_target_top1 = extras.first_target_top1;
+        report.first_router_aux = extras.first_router_aux.unwrap_or(f32::NAN);
+        report.first_target_traffic = extras.first_target_traffic.unwrap_or(f32::NAN);
+        report.first_target_top1 = extras.first_target_top1.unwrap_or(f32::NAN);
         report.tokens_seen = extras.tokens_seen;
         loss_sum = extras.loss_sum;
         elapsed_before = extras.elapsed_secs;
@@ -2248,54 +2581,60 @@ pub fn train_language_specialist<B: burn::tensor::backend::AutodiffBackend<Float
         let Some(dir) = &config.out_dir else {
             return Ok(None);
         };
-        let model_path = checkpoint::save_content_addressed(model.clone(), dir, "student")?;
-        let state_dir = TrainState::dir_for(&model_path);
-        if state_dir.exists() {
-            std::fs::remove_dir_all(&state_dir)
-                .with_context(|| format!("clear {}", state_dir.display()))?;
-        }
-        let optimizer = Some(checkpoint::save_record::<B, _>(
-            optim.to_record(),
-            &state_dir,
-            "optimizer",
-        )?);
-        let extras = StudentExtras {
-            steps_taken: report.steps_taken,
-            steps_skipped: report.steps_skipped,
-            steps_clipped: report.steps_clipped,
-            first_loss: report.first_loss,
-            first_ce: report.first_ce,
-            first_router_aux: report.first_router_aux,
-            first_target_traffic: report.first_target_traffic,
-            first_target_top1: report.first_target_top1,
-            tokens_seen: report.tokens_seen,
-            loss_sum,
-            elapsed_secs: elapsed,
-        };
-        let state = TrainState {
-            format_version: checkpoint::STATE_FORMAT_VERSION,
-            kind: "student".into(),
-            step,
-            seed: config.seed,
-            host_rng: serde_json::to_value(rng).context("serialize host RNG")?,
-            config: config_json.clone(),
-            build: checkpoint::BuildInfo::current(),
-            datasets: vec![dataset_identity.clone()],
-            model: checkpoint::model_entry(&model_path)?,
-            optimizer,
-            ema: None,
-            head: None,
-            head_optimizer: None,
-            extras: serde_json::to_value(&extras).context("serialize student training extras")?,
-            saved_unix_secs: checkpoint::unix_now(),
-        };
-        state.write(&state_dir)?;
-        Ok(Some(model_path))
+        checkpoint::save_training_checkpoint(model, dir, "student", |model_file, state_dir| {
+            let optimizer = Some(checkpoint::save_record::<B, _>(
+                optim.to_record(),
+                state_dir,
+                "optimizer",
+            )?);
+            let extras = StudentExtras {
+                steps_taken: report.steps_taken,
+                steps_skipped: report.steps_skipped,
+                steps_clipped: report.steps_clipped,
+                first_loss: report.first_loss,
+                first_ce: report.first_ce,
+                first_router_aux: report
+                    .first_router_aux
+                    .is_finite()
+                    .then_some(report.first_router_aux),
+                first_target_traffic: report
+                    .first_target_traffic
+                    .is_finite()
+                    .then_some(report.first_target_traffic),
+                first_target_top1: report
+                    .first_target_top1
+                    .is_finite()
+                    .then_some(report.first_target_top1),
+                tokens_seen: report.tokens_seen,
+                loss_sum,
+                elapsed_secs: elapsed,
+            };
+            Ok(TrainState {
+                format_version: checkpoint::STATE_FORMAT_VERSION,
+                kind: "student".into(),
+                step,
+                seed: config.seed,
+                host_rng: serde_json::to_value(rng).context("serialize host RNG")?,
+                config: config_json.clone(),
+                build: checkpoint::BuildInfo::current(),
+                datasets: vec![dataset_identity.clone()],
+                model: model_file,
+                optimizer,
+                ema: None,
+                head: None,
+                head_optimizer: None,
+                extras: serde_json::to_value(&extras)
+                    .context("serialize student training extras")?,
+                saved_unix_secs: checkpoint::unix_now(),
+            })
+        })
+        .map(Some)
     };
 
     let trainable = TrainableSet::all();
     let context = data.context();
     for step in start_step..config.steps {
+        check_running()?;
         // The device stream is a pure function of (seed, step): see
         // `crate::train::step_seed`.
         <B as burn::tensor::backend::Backend>::seed(
@@ -2518,6 +2857,7 @@ pub fn train_language_specialist<B: burn::tensor::backend::AutodiffBackend<Float
             && (step + 1) % config.checkpoint_every == 0
             && step + 1 < config.steps
         {
+            check_running()?;
             let elapsed = elapsed_before + started.elapsed().as_secs_f64();
             if let Some(path) =
                 save_state(step + 1, &model, &optim, &rng, &report, loss_sum, elapsed)?
@@ -2534,6 +2874,7 @@ pub fn train_language_specialist<B: burn::tensor::backend::AutodiffBackend<Float
     );
     report.mean_loss = (loss_sum / report.steps_taken as f64) as f32;
     report.elapsed_secs = elapsed_before + started.elapsed().as_secs_f64();
+    check_running()?;
     report.checkpoint = save_state(
         config.steps,
         &model,
@@ -2547,25 +2888,6 @@ pub fn train_language_specialist<B: burn::tensor::backend::AutodiffBackend<Float
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use crate::expert_index::coding_student_spec;
@@ -2610,7 +2932,7 @@ mod tests {
     }
 
     #[test]
-    fn test_coding_boxes_default_matches_the_pre_config_build() {
+    fn test_coding_boxes_default_matches_the_pre_config_build() -> anyhow::Result<()> {
         use sha2::{Digest, Sha256};
         // Back-compat, pinned against numbers captured from the build that
         // predates configurable coding boxes: the default config must build
@@ -2618,12 +2940,14 @@ mod tests {
         // the six coding checkpoints and the in-flight field specialists
         // were trained against it.
         let digest_of = |config: &StudentConfig| {
-            let spec = config.mosme_spec().unwrap();
-            let json = serde_json::to_string(&spec).unwrap();
-            Sha256::digest(json.as_bytes())
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
+            let spec = config.mosme_spec()?;
+            let json = serde_json::to_string(&spec)?;
+            Ok::<_, anyhow::Error>(
+                Sha256::digest(json.as_bytes())
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+            )
         };
         let default = StudentConfig::default();
         assert_eq!(
@@ -2631,32 +2955,35 @@ mod tests {
             vec!["rust", "python", "c", "cpp", "jsts", "web"]
         );
         assert_eq!(
-            digest_of(&default),
+            digest_of(&default)?,
             "c67edb8f6d2ad4b0214e7a588d8bb93baee6c94427e43d2fba45e0ffbfcc67ff",
             "the default MoSME spec drifted from the pre-config build"
         );
-        let cost = default.cost().unwrap();
+        let cost = default.cost()?;
         assert_eq!(cost.total_params, 33_800_768);
         assert_eq!(cost.active_params, 7_990_584);
         assert_eq!(cost.trunk_flops_per_token, 19_812_352.0);
 
         assert_eq!(
-            digest_of(&tiny_config()),
+            digest_of(&tiny_config())?,
             "d98b385290bafce13fb86c49bd869d2b2a3eb68bb6fa3b81228203945979be48",
             "the tiny MoSME spec drifted from the pre-config build"
         );
-        let tiny_cost = tiny_config().cost().unwrap();
+        let tiny_cost = tiny_config().cost()?;
         assert_eq!(tiny_cost.total_params, 217_004);
         assert_eq!(tiny_cost.active_params, 96_800);
 
         // A sidecar from before `coding_boxes` existed recovers the default.
-        let mut old_wire = serde_json::to_value(&default).unwrap();
-        old_wire.as_object_mut().unwrap().remove("coding_boxes");
-        let parsed: StudentConfig = serde_json::from_value(old_wire).unwrap();
+        let mut old_wire = serde_json::to_value(&default)?;
+        old_wire
+            .as_object_mut()
+            .context("expected as object mut")?
+            .remove("coding_boxes");
+        let parsed: StudentConfig = serde_json::from_value(old_wire)?;
         assert_eq!(parsed, default);
 
         // The six shipped languages keep their box-router indices.
-        let spec = default.mosme_spec().unwrap();
+        let spec = default.mosme_spec()?;
         for (idx, language) in CodeLanguage::ALL.iter().enumerate() {
             assert_eq!(spec.boxes[idx].id, language.box_id());
             assert_eq!(
@@ -2675,10 +3002,11 @@ mod tests {
         ] {
             assert_eq!(default.box_target(Some(language), None), None);
         }
+        Ok(())
     }
 
     #[test]
-    fn test_coding_boxes_are_config_driven_and_validated() {
+    fn test_coding_boxes_are_config_driven_and_validated() -> anyhow::Result<()> {
         // Ten boxes: the shipped six plus the four extensions, in PLAN-NINA
         // order. Field boxes move with the coding count.
         let ten: Vec<String> = CodeLanguage::KNOWN
@@ -2690,8 +3018,8 @@ mod tests {
             field_boxes: vec!["pentest".to_string()],
             ..tiny_config()
         };
-        config.validate().unwrap();
-        let spec = config.mosme_spec().unwrap();
+        config.validate()?;
+        let spec = config.mosme_spec()?;
         assert_eq!(spec.boxes.len(), 11);
         assert_eq!(spec.boxes[6].id, "coding:go");
         assert_eq!(spec.boxes[6].label, "Go specialist");
@@ -2725,7 +3053,7 @@ mod tests {
             shuffled.box_target(Some(CodeLanguage::Rust), None),
             Some(BoxTarget::Language(1))
         );
-        let spec = shuffled.mosme_spec().unwrap();
+        let spec = shuffled.mosme_spec()?;
         assert_eq!(spec.boxes[0].id, "coding:go");
         assert_eq!(spec.boxes[1].id, "coding:rust");
 
@@ -2740,7 +3068,11 @@ mod tests {
                 coding_boxes: bad,
                 ..tiny_config()
             };
-            let err = config.validate().unwrap_err().to_string();
+            let err = config
+                .validate()
+                .err()
+                .context("expected the operation to fail")?
+                .to_string();
             assert!(err.contains("coding"), "{err}");
         }
         let err = StudentConfig {
@@ -2748,7 +3080,8 @@ mod tests {
             ..tiny_config()
         }
         .validate()
-        .unwrap_err()
+        .err()
+        .context("expected the operation to fail")?
         .to_string();
         assert!(err.contains("top_box"), "{err}");
         // top_box scales with the configured box count.
@@ -2760,8 +3093,8 @@ mod tests {
             top_box: 7,
             ..tiny_config()
         }
-        .validate()
-        .unwrap();
+        .validate()?;
+        Ok(())
     }
 
     fn tiny_config() -> StudentConfig {
@@ -2786,8 +3119,8 @@ mod tests {
 
     fn tiny_student(
         device: &<B as burn::tensor::backend::BackendTypes>::Device,
-    ) -> GeometricStudent<B> {
-        GeometricStudent::new(&tiny_config(), device).unwrap()
+    ) -> anyhow::Result<GeometricStudent<B>> {
+        GeometricStudent::new(&tiny_config(), device)
     }
 
     fn tokens(
@@ -2807,18 +3140,21 @@ mod tests {
     }
 
     #[test]
-    fn test_language_name_parse_roundtrip() {
+    fn test_language_name_parse_roundtrip() -> anyhow::Result<()> {
         for language in CodeLanguage::KNOWN {
-            assert_eq!(CodeLanguage::parse(language.name()).unwrap(), language);
+            assert_eq!(CodeLanguage::parse(language.name())?, language);
             assert_eq!(language.box_id(), format!("coding:{}", language.name()));
         }
-        assert_eq!(CodeLanguage::parse("c++").unwrap(), CodeLanguage::Cpp);
-        assert_eq!(CodeLanguage::parse("TS").unwrap(), CodeLanguage::JsTs);
-        assert_eq!(CodeLanguage::parse(" web ").unwrap(), CodeLanguage::Web);
-        assert_eq!(CodeLanguage::parse("golang").unwrap(), CodeLanguage::Go);
-        assert_eq!(CodeLanguage::parse("C#").unwrap(), CodeLanguage::CSharp);
-        assert_eq!(CodeLanguage::parse("cs").unwrap(), CodeLanguage::CSharp);
-        let err = CodeLanguage::parse("cobol").unwrap_err().to_string();
+        assert_eq!(CodeLanguage::parse("c++")?, CodeLanguage::Cpp);
+        assert_eq!(CodeLanguage::parse("TS")?, CodeLanguage::JsTs);
+        assert_eq!(CodeLanguage::parse(" web ")?, CodeLanguage::Web);
+        assert_eq!(CodeLanguage::parse("golang")?, CodeLanguage::Go);
+        assert_eq!(CodeLanguage::parse("C#")?, CodeLanguage::CSharp);
+        assert_eq!(CodeLanguage::parse("cs")?, CodeLanguage::CSharp);
+        let err = CodeLanguage::parse("cobol")
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
         assert!(err.contains("cobol"), "{err}");
         // The registry order is stable: index() agrees with KNOWN's position.
         for (idx, language) in CodeLanguage::KNOWN.iter().enumerate() {
@@ -2828,39 +3164,39 @@ mod tests {
         // checkpoint written before the extensions existed.
         assert_eq!(CodeLanguage::KNOWN[..6], CodeLanguage::ALL[..]);
         assert_eq!(CodeLanguage::KNOWN[6..], CodeLanguage::EXTENDED[..]);
+        Ok(())
     }
 
     #[test]
-    fn test_registry_boxes_match_languages() {
-        let spec = coding_student_spec(2, 1, 1).unwrap();
+    fn test_registry_boxes_match_languages() -> anyhow::Result<()> {
+        let spec = coding_student_spec(2, 1, 1)?;
         let boxes: Vec<&str> = spec.boxes.iter().map(|b| b.id.as_str()).collect();
         let expected: Vec<String> = CodeLanguage::ALL.iter().map(|l| l.box_id()).collect();
         assert_eq!(boxes, expected);
+        Ok(())
     }
 
     #[test]
-    fn test_default_config_validates_and_serde_defaults() {
+    fn test_default_config_validates_and_serde_defaults() -> anyhow::Result<()> {
         let config = StudentConfig::default();
-        config.validate().unwrap();
+        config.validate()?;
         // An empty sidecar is the default config: every field has a default.
-        let parsed: StudentConfig = serde_json::from_str("{}").unwrap();
+        let parsed: StudentConfig = serde_json::from_str("{}")?;
         assert_eq!(parsed, config);
         // A partial sidecar from an older build still parses.
-        let partial: StudentConfig = serde_json::from_str(r#"{"hidden_size": 256}"#).unwrap();
+        let partial: StudentConfig = serde_json::from_str(r#"{"hidden_size": 256}"#)?;
         assert_eq!(partial.hidden_size, 256);
         assert_eq!(partial.attention, "3:1");
         assert_eq!(partial.norm_kind, NormKind::Rms);
         assert!((partial.rotary_fraction - 0.25).abs() < f64::EPSILON);
         // Round trip.
-        let text = serde_json::to_string_pretty(&config).unwrap();
-        assert_eq!(
-            serde_json::from_str::<StudentConfig>(&text).unwrap(),
-            config
-        );
+        let text = serde_json::to_string_pretty(&config)?;
+        assert_eq!(serde_json::from_str::<StudentConfig>(&text)?, config);
+        Ok(())
     }
 
     #[test]
-    fn test_invalid_config_names_the_field() {
+    fn test_invalid_config_names_the_field() -> anyhow::Result<()> {
         let cases: [(StudentConfig, &str); 8] = [
             (
                 StudentConfig {
@@ -2920,16 +3256,21 @@ mod tests {
             ),
         ];
         for (config, field) in cases {
-            let err = config.validate().unwrap_err().to_string();
+            let err = config
+                .validate()
+                .err()
+                .context("expected the operation to fail")?
+                .to_string();
             assert!(err.contains(field), "expected '{field}' named in: {err}");
         }
+        Ok(())
     }
 
     #[test]
-    fn test_forward_is_finite_and_shaped() {
+    fn test_forward_is_finite_and_shaped() -> anyhow::Result<()> {
         let device = Default::default();
-        let student = tiny_student(&device);
-        let out = student.forward(tokens(&device, 2, 8)).unwrap();
+        let student = tiny_student(&device)?;
+        let out = student.forward(tokens(&device, 2, 8))?;
         assert_eq!(out.logits.dims(), [2, 8, VOCAB_SIZE]);
         assert_eq!(out.hidden.dims(), [2, 8, 64]);
         let logits = to_vec(out.logits);
@@ -2937,33 +3278,35 @@ mod tests {
         assert_eq!(out.refine.energy.len(), 2);
         assert_eq!(out.refine.displacement.len(), 2);
         assert!(out.refine.energy.iter().all(|v| v.is_finite()));
+        Ok(())
     }
 
     #[test]
-    fn test_fresh_student_is_exactly_the_plain_trunk() {
+    fn test_fresh_student_is_exactly_the_plain_trunk() -> anyhow::Result<()> {
         // The zero-initialized readout makes the geometric stream an exact
         // no-op at init: same hidden states in, same tied readout, so the
         // student's logits are the trunk's, bit for bit (tolerance 0.0).
         let device = Default::default();
-        let student = tiny_student(&device);
+        let student = tiny_student(&device)?;
         crate::tensor_ext::force_initialization(&student);
         let input = tokens(&device, 2, 8);
-        let student_logits = to_vec(student.forward(input.clone()).unwrap().logits);
+        let student_logits = to_vec(student.forward(input.clone())?.logits);
         let trunk_logits = to_vec(student.trunk().forward(input).logits);
         assert_eq!(student_logits, trunk_logits);
+        Ok(())
     }
 
     #[test]
-    fn test_refine_depth_changes_hidden_and_energy_falls() {
+    fn test_refine_depth_changes_hidden_and_energy_falls() -> anyhow::Result<()> {
         let device = Default::default();
-        let mut student = tiny_student(&device);
+        let mut student = tiny_student(&device)?;
         // Swap the zero-init readout for a random one so the stream's write
         // is visible; the init identity is covered by its own test.
         student.readout = LinearConfig::new(8, 64).with_bias(true).init(&device);
         let input = tokens(&device, 2, 8);
 
-        let shallow = student.forward_depth(input.clone(), Some(1)).unwrap();
-        let deep = student.forward_depth(input, Some(4)).unwrap();
+        let shallow = student.forward_depth(input.clone(), Some(1))?;
+        let deep = student.forward_depth(input, Some(4))?;
         assert_eq!(shallow.refine.energy.len(), 1);
         assert_eq!(deep.refine.energy.len(), 4);
 
@@ -2983,6 +3326,7 @@ mod tests {
         // The depth actually reaches the hidden states (and so the logits).
         assert_ne!(to_vec(shallow.hidden), to_vec(deep.hidden));
         assert_ne!(to_vec(shallow.logits), to_vec(deep.logits));
+        Ok(())
     }
 
     // --------------------------------------------------- causal stream --
@@ -3001,11 +3345,11 @@ mod tests {
     /// has its own test), weights forced so every pass reads the same values.
     fn writing_student(
         device: &<B as burn::tensor::backend::BackendTypes>::Device,
-    ) -> GeometricStudent<B> {
-        let mut student = tiny_student(device);
+    ) -> anyhow::Result<GeometricStudent<B>> {
+        let mut student = tiny_student(device)?;
         student.readout = LinearConfig::new(8, 64).with_bias(true).init(device);
         crate::tensor_ext::force_initialization(&student);
-        student
+        Ok(student)
     }
 
     fn row_tokens(
@@ -3044,12 +3388,12 @@ mod tests {
         student: &GeometricStudent<B>,
         tokens: Tensor<B, 2, Int>,
         depth: Option<usize>,
-    ) -> (Tensor<B, 3>, Tensor<B, 3>, RefineTrace) {
+    ) -> anyhow::Result<(Tensor<B, 3>, Tensor<B, 3>, RefineTrace)> {
         let (_, states) =
             student
                 .trunk
                 .forward_span_states(tokens, 0..student.trunk.num_layers(), None);
-        let h = states.last().cloned().unwrap();
+        let h = states.last().cloned().context("expected a last item")?;
         let [_, n, _] = h.dims();
         let slots = student.config.geom_slots;
         let mut pooled = Vec::with_capacity(slots);
@@ -3061,14 +3405,14 @@ mod tests {
         let z0 = student.slot_init.forward(Tensor::cat(pooled, 1));
         let (_, z, trace) = student.geom.refine(h.clone(), z0, 0.0, depth);
         let delta = student.readout.forward(z.clone().mean_dim(1));
-        (student.trunk.logits_from_hidden(h + delta), z, trace)
+        Ok((student.trunk.logits_from_hidden(h + delta), z, trace))
     }
 
     #[test]
-    fn test_prefix_chunks_tile_each_prefix_like_the_whole_sequence_rule() {
+    fn test_prefix_chunks_tile_each_prefix_like_the_whole_sequence_rule() -> anyhow::Result<()> {
         for slots in 2..=5 {
             for n in 1..=20 {
-                let chunks = PrefixChunks::new(n, slots).unwrap();
+                let chunks = PrefixChunks::new(n, slots)?;
                 assert_eq!(chunks.starts.len(), n * slots);
                 for t in 0..n {
                     for j in 0..slots {
@@ -3089,25 +3433,26 @@ mod tests {
                 }
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn test_future_tokens_never_reach_earlier_logits_or_routing() {
+    fn test_future_tokens_never_reach_earlier_logits_or_routing() -> anyhow::Result<()> {
         // The leak this guards against: the stream used to pool the whole
         // row, so position t read every later token -- its own next-token
         // target included. Perturb everything after p; logits and per-token
         // routing at 0..=p must not move by a single bit.
         let device = Default::default();
-        let student = writing_student(&device);
+        let student = writing_student(&device)?;
         let base = causal_ids();
         let n = base.len();
-        let base_out = student.forward(row_tokens(&device, &base)).unwrap();
+        let base_out = student.forward(row_tokens(&device, &base))?;
         let base_logits = to_vec(base_out.logits.clone());
 
         // The stream is live: the logits are not the plain trunk's.
         let trunk_logits = to_vec(student.trunk().forward(row_tokens(&device, &base)).logits);
         assert_ne!(base_logits, trunk_logits, "the readout must write");
-        let old_base = to_vec(whole_sequence_pass(&student, row_tokens(&device, &base), None).0);
+        let old_base = to_vec(whole_sequence_pass(&student, row_tokens(&device, &base), None)?.0);
 
         for p in [0usize, 2, 3, 4, 7, 8, 10] {
             let mut perturbed = base.clone();
@@ -3118,7 +3463,7 @@ mod tests {
                 .iter()
                 .zip(&base[p + 1..])
                 .all(|(a, b)| a != b));
-            let out = student.forward(row_tokens(&device, &perturbed)).unwrap();
+            let out = student.forward(row_tokens(&device, &perturbed))?;
             let logits = to_vec(out.logits);
             for t in 0..=p {
                 assert_eq!(
@@ -3137,7 +3482,7 @@ mod tests {
             // ...and the pre-fix whole-sequence stream DID leak it backwards
             // to position p: this test fails on the old code.
             let old_perturbed =
-                to_vec(whole_sequence_pass(&student, row_tokens(&device, &perturbed), None).0);
+                to_vec(whole_sequence_pass(&student, row_tokens(&device, &perturbed), None)?.0);
             assert_ne!(
                 logit_row(&old_perturbed, p),
                 logit_row(&old_base, p),
@@ -3145,30 +3490,26 @@ mod tests {
             );
         }
         assert!(n > 10);
+        Ok(())
     }
 
     #[test]
-    fn test_teacher_forced_logits_are_the_generation_logits() {
+    fn test_teacher_forced_logits_are_the_generation_logits() -> anyhow::Result<()> {
         // Train/generation match: the logits a full teacher-forced forward
         // puts at position t are the logits generation computes from
         // tokens[..=t] alone (its last position). Checked across the tiny
         // config's chunk boundaries (prefix lengths 4, 8, 12 are exact
         // multiples of the 4 slots; shorter-than-K prefixes repeat chunks).
         let device = Default::default();
-        let student = writing_student(&device);
+        let student = writing_student(&device)?;
         let ids = causal_ids();
         let n = ids.len();
-        let full = to_vec(student.forward(row_tokens(&device, &ids)).unwrap().logits);
-        let old_full = to_vec(whole_sequence_pass(&student, row_tokens(&device, &ids), None).0);
+        let full = to_vec(student.forward(row_tokens(&device, &ids))?.logits);
+        let old_full = to_vec(whole_sequence_pass(&student, row_tokens(&device, &ids), None)?.0);
         let mut worst = 0.0f32;
         let mut old_worst = 0.0f32;
         for t in [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11] {
-            let prefix = to_vec(
-                student
-                    .forward(row_tokens(&device, &ids[..=t]))
-                    .unwrap()
-                    .logits,
-            );
+            let prefix = to_vec(student.forward(row_tokens(&device, &ids[..=t]))?.logits);
             let diff = relative_diff(logit_row(&full, t), logit_row(&prefix, t));
             assert!(
                 diff <= LENGTH_CHANGE_TOLERANCE,
@@ -3177,29 +3518,30 @@ mod tests {
             worst = worst.max(diff);
             if t + 1 < n {
                 let old_prefix =
-                    to_vec(whole_sequence_pass(&student, row_tokens(&device, &ids[..=t]), None).0);
+                    to_vec(whole_sequence_pass(&student, row_tokens(&device, &ids[..=t]), None)?.0);
                 old_worst = old_worst.max(relative_diff(
                     logit_row(&old_full, t),
                     logit_row(&old_prefix, t),
                 ));
             }
         }
-        println!("causal stream: worst prefix/full diff {worst:.3e}; old stream: {old_worst:.3e}");
+        eprintln!("causal stream: worst prefix/full diff {worst:.3e}; old stream: {old_worst:.3e}");
         // Control: the pre-fix stream computed a different function in
         // training than in generation -- this test fails on the old code.
         assert!(
             old_worst > 100.0 * LENGTH_CHANGE_TOLERANCE,
             "control: the whole-sequence stream should disagree with its own prefixes, got {old_worst:.3e}"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_right_padding_never_reaches_a_real_position() {
+    fn test_right_padding_never_reaches_a_real_position() -> anyhow::Result<()> {
         // Batched training rows are right-padded to the context. A padded row
         // must produce, at its real positions, the logits and routing of the
         // same row unpadded -- also next to a longer row in the same batch.
         let device = Default::default();
-        let student = writing_student(&device);
+        let student = writing_student(&device)?;
         let long = causal_ids();
         let short: Vec<i64> = long[..5].iter().map(|id| (id + 17) % 250 + 4).collect();
         let pad = i64::from(Special::Pad.id());
@@ -3209,10 +3551,10 @@ mod tests {
         batch_ids.extend(&long);
         let batch =
             Tensor::<B, 1, Int>::from_ints(batch_ids.as_slice(), &device).reshape([2, width]);
-        let padded = student.forward(batch).unwrap();
+        let padded = student.forward(batch)?;
         let padded_logits = to_vec(padded.logits);
-        let alone_short = student.forward(row_tokens(&device, &short)).unwrap();
-        let alone_long = student.forward(row_tokens(&device, &long)).unwrap();
+        let alone_short = student.forward(row_tokens(&device, &short))?;
+        let alone_long = student.forward(row_tokens(&device, &long))?;
         let short_logits = to_vec(alone_short.logits);
         let long_logits = to_vec(alone_long.logits);
         for t in 0..short.len() {
@@ -3245,12 +3587,7 @@ mod tests {
         // positions either.
         let mut appended = short.clone();
         appended.extend(std::iter::repeat_n(pad, 9));
-        let appended_logits = to_vec(
-            student
-                .forward(row_tokens(&device, &appended))
-                .unwrap()
-                .logits,
-        );
+        let appended_logits = to_vec(student.forward(row_tokens(&device, &appended))?.logits);
         for t in 0..short.len() {
             let diff = relative_diff(logit_row(&appended_logits, t), logit_row(&short_logits, t));
             assert!(
@@ -3261,39 +3598,37 @@ mod tests {
 
         // Control: the whole-sequence stream pooled the pads into every
         // position -- this test fails on the old code.
-        let old_short = to_vec(whole_sequence_pass(&student, row_tokens(&device, &short), None).0);
+        let old_short = to_vec(whole_sequence_pass(&student, row_tokens(&device, &short), None)?.0);
         let old_appended =
-            to_vec(whole_sequence_pass(&student, row_tokens(&device, &appended), None).0);
+            to_vec(whole_sequence_pass(&student, row_tokens(&device, &appended), None)?.0);
         let old_diff = relative_diff(logit_row(&old_appended, 0), logit_row(&old_short, 0));
         assert!(
             old_diff > 100.0 * LENGTH_CHANGE_TOLERANCE,
             "control: pads should move the whole-sequence stream's first position, got {old_diff:.3e}"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_final_position_is_the_whole_sequence_stream() {
+    fn test_final_position_is_the_whole_sequence_stream() -> anyhow::Result<()> {
         // What makes the fix safe for checkpoints trained before it: the
         // final position's prefix is the whole input, so its slot set, trace
         // and logits are what the old whole-sequence stream computed. That is
         // the position greedy generation reads, so generation from an
         // existing checkpoint is unchanged (up to summation order).
         let device = Default::default();
-        let student = writing_student(&device);
+        let student = writing_student(&device)?;
         let ids = causal_ids();
         let n = ids.len();
         for depth in [1usize, 3] {
-            let pass = student
-                .slots_at_depth(row_tokens(&device, &ids), Some(depth))
-                .unwrap();
+            let pass = student.slots_at_depth(row_tokens(&device, &ids), Some(depth))?;
             let new_logits = to_vec(
                 student
-                    .forward_depth(row_tokens(&device, &ids), Some(depth))
-                    .unwrap()
+                    .forward_depth(row_tokens(&device, &ids), Some(depth))?
                     .logits,
             );
             let (old_logits, old_slots, old_trace) =
-                whole_sequence_pass(&student, row_tokens(&device, &ids), Some(depth));
+                whole_sequence_pass(&student, row_tokens(&device, &ids), Some(depth))?;
             let old_logits = to_vec(old_logits);
             let slot_diff = relative_diff(&to_vec(pass.slots), &to_vec(old_slots));
             assert!(
@@ -3321,22 +3656,23 @@ mod tests {
                 );
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn test_forward_routing_reads_the_trunk_hidden_like_route_languages() {
+    fn test_forward_routing_reads_the_trunk_hidden_like_route_languages() -> anyhow::Result<()> {
         // The probe is trained on the trunk's hidden states, so the routing a
         // forward pass reports must be the routing `route_languages` reports
         // for the same tokens -- also once the geometric readout is non-zero
         // and the post-geometric hidden states differ from the trunk's.
         let device = Default::default();
-        let mut student = tiny_student(&device);
+        let mut student = tiny_student(&device)?;
         student.readout = LinearConfig::new(8, 64).with_bias(true).init(&device);
         crate::tensor_ext::force_initialization(&student);
         let input = tokens(&device, 2, 8);
 
-        let out = student.forward(input.clone()).unwrap();
-        let direct = student.route_languages(input).unwrap();
+        let out = student.forward(input.clone())?;
+        let direct = student.route_languages(input)?;
         // The readout really moved the hidden states...
         let trunk_logits = to_vec(student.trunk().forward(tokens(&device, 2, 8)).logits);
         assert_ne!(to_vec(out.logits), trunk_logits);
@@ -3344,13 +3680,14 @@ mod tests {
         assert_eq!(out.routing.traffic, direct.traffic);
         assert_eq!(out.routing.top_box, direct.top_box);
         assert_eq!(out.routing.top_language, direct.top_language);
+        Ok(())
     }
 
     #[test]
-    fn test_language_traffic_is_a_distribution() {
+    fn test_language_traffic_is_a_distribution() -> anyhow::Result<()> {
         let device = Default::default();
-        let student = tiny_student(&device);
-        let routing = student.route_languages(tokens(&device, 2, 8)).unwrap();
+        let student = tiny_student(&device)?;
+        let routing = student.route_languages(tokens(&device, 2, 8))?;
         assert_eq!(routing.traffic.len(), tiny_config().num_boxes());
         assert!(routing.traffic.iter().all(|v| *v >= 0.0 && v.is_finite()));
         let sum: f32 = routing.traffic.iter().sum();
@@ -3366,21 +3703,21 @@ mod tests {
             assert!((load_sum - 1.0).abs() < 1e-4, "expert loads sum to 1");
             assert_eq!(stats.load.len(), 2 * CODING_LANGUAGES.len());
         }
+        Ok(())
     }
 
     #[test]
-    fn test_checkpoint_roundtrip_is_bit_identical() {
+    fn test_checkpoint_roundtrip_is_bit_identical() -> anyhow::Result<()> {
         let device = Default::default();
         let config = tiny_config();
-        let student = GeometricStudent::<B>::new(&config, &device).unwrap();
+        let student = GeometricStudent::<B>::new(&config, &device)?;
         crate::tensor_ext::force_initialization(&student);
         let dir = unique_tmp("ckpt");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path =
-            crate::checkpoint::save_content_addressed(student.clone(), &dir, "student").unwrap();
+        std::fs::create_dir_all(&dir)?;
+        let path = crate::checkpoint::save_content_addressed(student.clone(), &dir, "student")?;
 
-        let fresh = GeometricStudent::<B>::new(&config, &device).unwrap();
-        let restored = crate::checkpoint::load(fresh, &path, &device).unwrap();
+        let fresh = GeometricStudent::<B>::new(&config, &device)?;
+        let restored = crate::checkpoint::load(fresh, &path, &device)?;
         assert_eq!(
             crate::checkpoint::canonical_hash_hex(&student),
             crate::checkpoint::canonical_hash_hex(&restored),
@@ -3388,20 +3725,21 @@ mod tests {
         );
         let input = tokens(&device, 1, 6);
         assert_eq!(
-            to_vec(student.forward(input.clone()).unwrap().logits),
-            to_vec(restored.forward(input).unwrap().logits),
+            to_vec(student.forward(input.clone())?.logits),
+            to_vec(restored.forward(input)?.logits),
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn test_cost_matches_the_built_model() {
+    fn test_cost_matches_the_built_model() -> anyhow::Result<()> {
         // The accounting is honest only if it counts what Burn counts: the
         // shape-derived total must equal the built module's parameter count.
         let device = Default::default();
         let config = StudentConfig::default();
-        let student = GeometricStudent::<B>::new(&config, &device).unwrap();
-        let cost = config.cost().unwrap();
+        let student = GeometricStudent::<B>::new(&config, &device)?;
+        let cost = config.cost()?;
         assert_eq!(
             cost.total_params,
             student.num_params(),
@@ -3414,19 +3752,20 @@ mod tests {
             cost.resident_expert_params + cost.geom_stream_params + cost.probe_router_params
                 <= cost.total_params
         );
-        println!(
+        eprintln!(
             "local student: {:.2}M active / {:.2}M total params, {:.2} MFLOPs per token",
             cost.active_params as f64 / 1e6,
             cost.total_params as f64 / 1e6,
             cost.trunk_flops_per_token / 1e6,
         );
+        Ok(())
     }
 
     #[test]
-    fn test_few_billion_active_validates_and_reports() {
+    fn test_few_billion_active_validates_and_reports() -> anyhow::Result<()> {
         let config = StudentConfig::few_billion_active();
-        config.validate().unwrap();
-        let cost = config.cost().unwrap();
+        config.validate()?;
+        let cost = config.cost()?;
         assert!(
             cost.active_params > 1_000_000_000,
             "expected a few billion active, got {}",
@@ -3438,7 +3777,7 @@ mod tests {
             cost.active_params
         );
         assert!(cost.total_params > 4 * cost.active_params);
-        println!(
+        eprintln!(
             "few-billion student: {:.3}B active / {:.2}B total ({:.1}% resident experts), \
              {:.1} GFLOPs per token",
             cost.active_params as f64 / 1e9,
@@ -3446,6 +3785,7 @@ mod tests {
             100.0 * cost.resident_expert_params as f64 / cost.total_params as f64,
             cost.trunk_flops_per_token / 1e9,
         );
+        Ok(())
     }
 
     #[test]
@@ -3474,11 +3814,15 @@ mod tests {
         .to_string()
     }
 
-    fn write_lines(dir: &std::path::Path, name: &str, lines: &[String]) -> std::path::PathBuf {
-        std::fs::create_dir_all(dir).unwrap();
+    fn write_lines(
+        dir: &std::path::Path,
+        name: &str,
+        lines: &[String],
+    ) -> anyhow::Result<std::path::PathBuf> {
+        std::fs::create_dir_all(dir)?;
         let path = dir.join(name);
-        std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
-        path
+        std::fs::write(&path, format!("{}\n", lines.join("\n")))?;
+        Ok(path)
     }
 
     /// The toy-scale per-language signal: language `i`'s completions are
@@ -3505,7 +3849,10 @@ mod tests {
             .collect()
     }
 
-    fn synthetic_trace_fixture(dir: &std::path::Path, per_language: usize) -> std::path::PathBuf {
+    fn synthetic_trace_fixture(
+        dir: &std::path::Path,
+        per_language: usize,
+    ) -> anyhow::Result<std::path::PathBuf> {
         let mut lines = Vec::new();
         // The shipped six: the default config's box set, which is what the
         // toy model below trains and routes.
@@ -3525,7 +3872,7 @@ mod tests {
     /// training path that never heard of it still gets it. This is the test
     /// that would fail if someone made the gate opt-in.
     #[test]
-    fn test_language_batch_drops_a_planted_cheat_without_being_asked_to() {
+    fn test_language_batch_drops_a_planted_cheat_without_being_asked_to() -> anyhow::Result<()> {
         let dir = unique_tmp("gate");
         let lines = vec![
             trace_line(
@@ -3540,9 +3887,9 @@ mod tests {
             ),
             trace_line("python", "quiet ", "def f(x):\n    return x\n"),
         ];
-        let path = write_lines(&dir, "train.jsonl", &lines);
+        let path = write_lines(&dir, "train.jsonl", &lines)?;
 
-        let batch = LanguageBatch::load(&path, None, 64, 7).unwrap();
+        let batch = LanguageBatch::load(&path, None, 64, 7)?;
         let scan = batch.cheat_scan();
         assert_eq!(scan.scanned, 3, "every row is gated, none skipped silently");
         assert_eq!(scan.dropped, 1);
@@ -3557,44 +3904,49 @@ mod tests {
         // Nothing gated, but the claim is still made: a zero on a summary that
         // exists is "checked and clean", which a missing summary is not.
         assert!(scan.learned.is_none(), "no learned layer was configured");
+        Ok(())
     }
 
     #[test]
-    fn test_language_batch_refuses_a_file_the_gate_empties() {
+    fn test_language_batch_refuses_a_file_the_gate_empties() -> anyhow::Result<()> {
         let dir = unique_tmp("gate-empty");
         let lines = vec![trace_line(
             "rust",
             "stub ",
             "fn add() -> i32 {\n    todo!()\n}\n",
         )];
-        let path = write_lines(&dir, "train.jsonl", &lines);
-        let err = LanguageBatch::load(&path, None, 64, 7).expect_err("emptied by the gate");
+        let path = write_lines(&dir, "train.jsonl", &lines)?;
+        let err = LanguageBatch::load(&path, None, 64, 7)
+            .err()
+            .context("emptied by the gate")?;
         let message = format!("{err:#}");
         assert!(message.contains("cheat gate"), "{message}");
         assert!(message.contains("data-stub"), "names the reason: {message}");
+        Ok(())
     }
 
     /// A completion that is only balanced behind its prompt is a suffix
     /// fragment, not corruption — the loader trains prompt + completion as one
     /// unit, so it gates the unit.
     #[test]
-    fn test_language_batch_keeps_a_fragment_balanced_by_its_prompt() {
+    fn test_language_batch_keeps_a_fragment_balanced_by_its_prompt() -> anyhow::Result<()> {
         let dir = unique_tmp("gate-fragment");
         let prompt = "fn compute(x: i32) -> i32 {\n    if x > 0 {\n";
         let completion = "        x * 2\n    }\n    0\n}";
         let lines = vec![trace_line("rust", prompt, completion)];
-        let path = write_lines(&dir, "train.jsonl", &lines);
-        let batch = LanguageBatch::load(&path, None, 96, 7).unwrap();
+        let path = write_lines(&dir, "train.jsonl", &lines)?;
+        let batch = LanguageBatch::load(&path, None, 96, 7)?;
         assert_eq!(
             batch.cheat_scan().dropped,
             0,
             "a balanced fragment was read as broken: {:?}",
             batch.cheat_scan().dropped_by_class
         );
+        Ok(())
     }
 
     #[test]
-    fn test_language_batch_filters_masks_truncates_and_is_deterministic() {
+    fn test_language_batch_filters_masks_truncates_and_is_deterministic() -> anyhow::Result<()> {
         let dir = unique_tmp("batch");
         let long_prompt = "p".repeat(64);
         let lines = vec![
@@ -3605,9 +3957,9 @@ mod tests {
             trace_line("rust", &long_prompt, "never seen"),
             trace_line("rust", "use ", "www"),
         ];
-        let path = write_lines(&dir, "train.jsonl", &lines);
+        let path = write_lines(&dir, "train.jsonl", &lines)?;
 
-        let batch = LanguageBatch::load(&path, Some(CodeLanguage::Rust), 32, 7).unwrap();
+        let batch = LanguageBatch::load(&path, Some(CodeLanguage::Rust), 32, 7)?;
         // Three rust lines survive; the over-long prompt fills the context
         // alone and is skipped rather than supervising nothing.
         assert_eq!(batch.len(), 3);
@@ -3626,7 +3978,7 @@ mod tests {
         // <eos>: find the untruncated two-token completion line and check.
         let pos = (0..batch.len())
             .find(|idx| batch.tokens(*idx)[1] == b'f' as u16)
-            .unwrap();
+            .context("expected a matching item")?;
         let expected_tokens: Vec<u16> = [Special::Bos.id(), b'f' as u16, b'n' as u16, b' ' as u16]
             .into_iter()
             .chain([b'x' as u16, Special::Eos.id()])
@@ -3642,10 +3994,16 @@ mod tests {
         assert_eq!(batch.mask(pos), expected_mask.as_slice());
         // A pad position is never a target.
         assert!(batch.mask(pos)[6..].iter().all(|m| *m == 0.0));
+        // The shuffled row still names its source line ("fn " is line 1),
+        // and the three kept rows are exactly the rust lines that fit.
+        assert_eq!(batch.line_of(pos), 1);
+        let mut kept: Vec<usize> = (0..batch.len()).map(|i| batch.line_of(i)).collect();
+        kept.sort_unstable();
+        assert_eq!(kept, [1, 3, 6]);
 
         // The seeded shuffle is the order contract: same seed, same order;
         // a different seed (almost surely) reorders a large enough set.
-        let again = LanguageBatch::load(&path, Some(CodeLanguage::Rust), 32, 7).unwrap();
+        let again = LanguageBatch::load(&path, Some(CodeLanguage::Rust), 32, 7)?;
         let order = |b: &LanguageBatch| {
             (0..b.len())
                 .map(|i| b.tokens(i).to_vec())
@@ -3656,39 +4014,45 @@ mod tests {
         let many: Vec<String> = (0..12)
             .map(|k| trace_line("rust", "code: ", &format!("line {k}")))
             .collect();
-        let many_path = write_lines(&dir, "many.jsonl", &many);
+        let many_path = write_lines(&dir, "many.jsonl", &many)?;
         let order_of = |seed: u64| {
-            let b = LanguageBatch::load(&many_path, None, 32, seed).unwrap();
-            (0..b.len())
-                .map(|i| b.tokens(i).to_vec())
-                .collect::<Vec<_>>()
+            let b = LanguageBatch::load(&many_path, None, 32, seed)?;
+            Ok::<_, anyhow::Error>(
+                (0..b.len())
+                    .map(|i| b.tokens(i).to_vec())
+                    .collect::<Vec<_>>(),
+            )
         };
-        assert_eq!(order_of(3), order_of(3));
-        assert_ne!(order_of(3), order_of(4), "the seed must choose the order");
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(order_of(3)?, order_of(3)?);
+        assert_ne!(order_of(3)?, order_of(4)?, "the seed must choose the order");
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn test_language_batch_missing_file_and_empty_filter_are_loud() {
+    fn test_language_batch_missing_file_and_empty_filter_are_loud() -> anyhow::Result<()> {
         let dir = unique_tmp("batch-errors");
         let missing = dir.join("absent.jsonl");
         let err = LanguageBatch::load(&missing, None, 32, 0)
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string();
         assert!(err.contains("absent.jsonl"), "{err}");
 
-        let path = write_lines(&dir, "train.jsonl", &[trace_line("rust", "a", "b")]);
+        let path = write_lines(&dir, "train.jsonl", &[trace_line("rust", "a", "b")])?;
         let err = LanguageBatch::load(&path, Some(CodeLanguage::Cpp), 32, 0)
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string();
         assert!(err.contains("train.jsonl"), "{err}");
         assert!(err.contains("cpp"), "{err}");
         assert!(err.contains("rust:1"), "{err}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn test_language_batch_reads_the_sft_fallback_schema() {
+    fn test_language_batch_reads_the_sft_fallback_schema() -> anyhow::Result<()> {
         // /srv/m-sdd/unifur/datasets/sft-12k.jsonl's shape: instruction +
         // response, `lang` frequently empty. Those lines load with
         // language = unknown: they can train the trunk but cannot supervise
@@ -3698,24 +4062,26 @@ mod tests {
             serde_json::json!({"source": "magicoder", "lang": "", "instruction": "write", "response": "code"}).to_string(),
             serde_json::json!({"lang": "python", "instruction": "def f", "response": "pass"}).to_string(),
         ];
-        let path = write_lines(&dir, "sft.jsonl", &lines);
-        let batch = LanguageBatch::load(&path, None, 32, 0).unwrap();
+        let path = write_lines(&dir, "sft.jsonl", &lines)?;
+        let batch = LanguageBatch::load(&path, None, 32, 0)?;
         assert_eq!(batch.len(), 2);
         // The shuffle reorders; compare the multiset of languages.
         let mut languages: Vec<Option<CodeLanguage>> =
             (0..batch.len()).map(|i| batch.language_of(i)).collect();
         languages.sort_by_key(|l| l.map_or(99, |l| l.index() as i64));
         assert_eq!(languages, vec![Some(CodeLanguage::Python), None]);
-        let only_python = LanguageBatch::load(&path, Some(CodeLanguage::Python), 32, 0).unwrap();
+        let only_python = LanguageBatch::load(&path, Some(CodeLanguage::Python), 32, 0)?;
         assert_eq!(only_python.len(), 1);
         assert_eq!(only_python.language_of(0), Some(CodeLanguage::Python));
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn test_specialist_step_supervises_completion_only_and_reports_the_router() {
+    fn test_specialist_step_supervises_completion_only_and_reports_the_router() -> anyhow::Result<()>
+    {
         let device = Default::default();
-        let student = tiny_student(&device);
+        let student = tiny_student(&device)?;
         crate::tensor_ext::force_initialization(&student);
         // One row: <bos> "ab" "cd" <eos> <pad>..., completion mask on "cd"+<eos>.
         let context = 8;
@@ -3742,14 +4108,12 @@ mod tests {
         .reshape([1, context]);
         let mask_t = Tensor::<B, 1>::from_floats(mask.as_slice(), &device).reshape([1, context]);
 
-        let step = student
-            .specialist_step(
-                tokens.clone(),
-                mask_t.clone(),
-                &[Some(CodeLanguage::Rust)],
-                0.5,
-            )
-            .unwrap();
+        let step = student.specialist_step(
+            tokens.clone(),
+            mask_t.clone(),
+            &[Some(CodeLanguage::Rust)],
+            0.5,
+        )?;
         assert_eq!(step.tokens_counted, 3, "only the completion targets count");
         assert!(step.completion_ce.is_finite());
         assert!(step.router_aux.is_finite());
@@ -3762,14 +4126,12 @@ mod tests {
             assert!(pair[1] <= pair[0] + 1e-6, "non-descent: {pair:?}");
         }
         let loss_with_aux: f32 = step.loss.into_scalar();
-        let plain = student
-            .specialist_step(
-                tokens.clone(),
-                mask_t.clone(),
-                &[Some(CodeLanguage::Rust)],
-                0.0,
-            )
-            .unwrap();
+        let plain = student.specialist_step(
+            tokens.clone(),
+            mask_t.clone(),
+            &[Some(CodeLanguage::Rust)],
+            0.0,
+        )?;
         let loss_without_aux: f32 = plain.loss.into_scalar();
         assert!(
             (loss_with_aux - loss_without_aux - 0.5 * step.router_aux).abs() < 1e-5,
@@ -3779,25 +4141,24 @@ mod tests {
 
         // An unknown-language row switches the aux off: no supervision, and
         // the readouts say so rather than reporting a zero someone trusts.
-        let unknown = student
-            .specialist_step(tokens, mask_t, &[None], 0.5)
-            .unwrap();
+        let unknown = student.specialist_step(tokens, mask_t, &[None], 0.5)?;
         assert!(unknown.router_aux.is_nan());
         assert!(unknown.target_top1.is_nan());
         assert_eq!(unknown.tokens_counted, 3);
+        Ok(())
     }
 
     #[test]
-    fn test_specialist_training_falls_and_teaches_the_router() {
+    fn test_specialist_training_falls_and_teaches_the_router() -> anyhow::Result<()> {
         type AB = burn::backend::Autodiff<B>;
         let device = Default::default();
         let dir = unique_tmp("specialist");
-        let fixture = synthetic_trace_fixture(&dir, 8);
-        let data = LanguageBatch::load(&fixture, None, 32, 5).unwrap();
+        let fixture = synthetic_trace_fixture(&dir, 8)?;
+        let data = LanguageBatch::load(&fixture, None, 32, 5)?;
         assert_eq!(data.len(), 48);
 
         <AB as burn::tensor::backend::Backend>::seed(&device, 3);
-        let student = GeometricStudent::<AB>::new(&tiny_config(), &device).unwrap();
+        let student = GeometricStudent::<AB>::new(&tiny_config(), &device)?;
         crate::tensor_ext::force_initialization(&student);
         let config = SpecialistTrainConfig {
             steps: 40,
@@ -3808,10 +4169,9 @@ mod tests {
             seed: 11,
             ..SpecialistTrainConfig::default()
         };
-        let (student, report) =
-            train_language_specialist(student, &data, &config, &device).unwrap();
+        let (student, report) = train_language_specialist(student, &data, &config, &device)?;
         assert_eq!(report.steps_taken, 40);
-        println!(
+        eprintln!(
             "toy specialist run: loss {:.4} -> {:.4}, ce {:.4} -> {:.4}, router aux {:.4} -> \
              {:.4}, p(lang) {:.3} -> {:.3}, top1 {:.3} -> {:.3}",
             report.first_loss,
@@ -3858,16 +4218,16 @@ mod tests {
                 &device,
             )
             .reshape([1, n]);
-            let routing = student.route_languages(tokens).unwrap();
+            let routing = student.route_languages(tokens)?;
             let agreement =
-                crate::langdata::router_agreement(&routing.top_language, &[language], n).unwrap();
+                crate::langdata::router_agreement(&routing.top_language, &[language], n)?;
             held_out.correct[language.index()] += agreement.correct[language.index()];
             held_out.total[language.index()] += agreement.total[language.index()];
         }
-        print!("{}", held_out.render());
+        eprint!("{}", held_out.render());
         let chance = 1.0 / CodeLanguage::ALL.len() as f32;
         for language in CodeLanguage::ALL {
-            let accuracy = held_out.accuracy(language).unwrap();
+            let accuracy = held_out.accuracy(language)?;
             assert!(
                 accuracy > chance,
                 "{} held-out routing accuracy {accuracy:.3} is not above chance {chance:.3}",
@@ -3875,15 +4235,16 @@ mod tests {
             );
         }
         assert!(
-            held_out.overall().unwrap() > 0.5,
+            held_out.overall()? > 0.5,
             "the toy proof should be decisive, got {:.3}",
-            held_out.overall().unwrap()
+            held_out.overall()?
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn test_specialist_resume_restores_the_exact_state() {
+    fn test_specialist_resume_restores_the_exact_state() -> anyhow::Result<()> {
         // Mirrors tests/resume.rs's LM case, in-file. What this pins, and
         // why it is proof against the parallel gate:
         //
@@ -3919,11 +4280,11 @@ mod tests {
         type AB = burn::backend::Autodiff<B>;
         let device = Default::default();
         let dir = unique_tmp("specialist-resume");
-        let fixture = synthetic_trace_fixture(&dir, 4);
-        let data = LanguageBatch::load(&fixture, None, 32, 9).unwrap();
+        let fixture = synthetic_trace_fixture(&dir, 4)?;
+        let data = LanguageBatch::load(&fixture, None, 32, 9)?;
 
         <AB as burn::tensor::backend::Backend>::seed(&device, 3);
-        let init = GeometricStudent::<AB>::new(&tiny_config(), &device).unwrap();
+        let init = GeometricStudent::<AB>::new(&tiny_config(), &device)?;
         crate::tensor_ext::force_initialization(&init);
 
         let base = SpecialistTrainConfig {
@@ -3938,8 +4299,7 @@ mod tests {
             checkpoint_every: 2,
             ..base.clone()
         };
-        let (model_a, report_a) =
-            train_language_specialist(init.clone(), &data, &full, &device).unwrap();
+        let (model_a, report_a) = train_language_specialist(init.clone(), &data, &full, &device)?;
         assert_eq!(report_a.periodic_checkpoints.len(), 1);
         let (at, halfway) = report_a.periodic_checkpoints[0].clone();
         assert_eq!(at, 2);
@@ -3947,21 +4307,21 @@ mod tests {
         // The checkpoint round trip is exact: the weights on disk are the
         // weights the uninterrupted run held at step 2, to the bit.
         let loaded = crate::checkpoint::load::<AB, _>(
-            GeometricStudent::<AB>::new(&tiny_config(), &device).unwrap(),
+            GeometricStudent::<AB>::new(&tiny_config(), &device)?,
             &halfway,
             &device,
-        )
-        .unwrap();
+        )?;
         let expected = halfway
             .file_stem()
             .and_then(|s| s.to_str())
-            .map_or(String::new(), |s| {
-                s.trim_start_matches("student-").to_string()
-            });
+            .and_then(|stem| stem.strip_prefix("student-"))
+            .and_then(|stem| stem.split('-').next())
+            .filter(|hash| !hash.is_empty())
+            .context("checkpoint filename contains a weight hash")?;
         let hash = crate::checkpoint::canonical_hash_hex(&loaded);
         assert!(
-            hash.starts_with(&expected),
-            "the content-addressed name embeds a prefix of the weights hash: {hash} vs {expected}"
+            hash.starts_with(expected),
+            "checkpoint filename weight hash: {hash} vs {expected}"
         );
 
         // The run-to-run noise floor, measured rather than assumed: an
@@ -3973,7 +4333,7 @@ mod tests {
             ..base.clone()
         };
         let (model_a2, report_a2) =
-            train_language_specialist(init.clone(), &data, &rerun, &device).unwrap();
+            train_language_specialist(init.clone(), &data, &rerun, &device)?;
         let loss_noise = (report_a.last_loss - report_a2.last_loss).abs();
         let weight_noise = worst_diff(
             &param_values::<_, AB>(&model_a),
@@ -3983,14 +4343,13 @@ mod tests {
         // Resume into a *fresh* model: the weights come from the file, the
         // optimizer moments and host RNG from the state beside it.
         <AB as burn::tensor::backend::Backend>::seed(&device, 99);
-        let fresh = GeometricStudent::<AB>::new(&tiny_config(), &device).unwrap();
+        let fresh = GeometricStudent::<AB>::new(&tiny_config(), &device)?;
         let resumed = SpecialistTrainConfig {
             out_dir: Some(dir.join("b")),
             resume: Some(halfway.clone()),
             ..base.clone()
         };
-        let (model_b, report_b) =
-            train_language_specialist(fresh, &data, &resumed, &device).unwrap();
+        let (model_b, report_b) = train_language_specialist(fresh, &data, &resumed, &device)?;
         assert_eq!(report_b.resumed_from_step, 2);
         assert_eq!(report_a.steps_taken, report_b.steps_taken);
         // The restored report state is the uninterrupted run's, bit for
@@ -4010,7 +4369,7 @@ mod tests {
         // separates that scheduling sliver from a restore defect.
         let loss_divergence = (report_a.last_loss - report_b.last_loss).abs();
         let loss_bound = (loss_noise * 10.0).max(2e-5);
-        println!(
+        eprintln!(
             "specialist resume: measured rerun noise {loss_noise:e}, resumed divergence {loss_divergence:e}, bound {loss_bound:e}"
         );
         assert!(
@@ -4042,10 +4401,9 @@ mod tests {
         );
         // The resumed run wrote its final state at the same step.
         let state_b = crate::checkpoint::TrainState::for_model(
-            &report_b.checkpoint.clone().expect("final checkpoint"),
-        )
-        .unwrap()
-        .expect("training state beside the model");
+            &report_b.checkpoint.clone().context("final checkpoint")?,
+        )?
+        .context("training state beside the model")?;
         assert_eq!(state_b.step, 4);
 
         // A different specialist may not continue the run.
@@ -4056,55 +4414,58 @@ mod tests {
             ..base
         };
         let err = train_language_specialist(init, &data, &wrong_language, &device)
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string();
         assert!(err.contains("language"), "{err}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     // -- field boxes: non-coding specialist routing -------------------------
 
     #[test]
-    fn test_field_boxes_default_empty_and_old_sidecars_parse() {
+    fn test_field_boxes_default_empty_and_old_sidecars_parse() -> anyhow::Result<()> {
         // The six coding checkpoints were written before `field_boxes`
         // existed: their sidecars are the default config's JSON minus the
         // key, and they must parse back to exactly the default config.
         let default = StudentConfig::default();
         assert!(default.field_boxes.is_empty());
-        let mut old_wire = serde_json::to_value(&default).unwrap();
-        old_wire.as_object_mut().unwrap().remove("field_boxes");
-        let parsed: StudentConfig = serde_json::from_value(old_wire).unwrap();
+        let mut old_wire = serde_json::to_value(&default)?;
+        old_wire
+            .as_object_mut()
+            .context("expected as object mut")?
+            .remove("field_boxes");
+        let parsed: StudentConfig = serde_json::from_value(old_wire)?;
         assert_eq!(parsed, default);
         // A minimal hand-written config gets the same default.
-        let minimal: StudentConfig = serde_json::from_str("{}").unwrap();
+        let minimal: StudentConfig = serde_json::from_str("{}")?;
         assert_eq!(minimal, default);
         // And the field round-trips when set.
         let with_fields = StudentConfig {
             field_boxes: vec!["pentest".to_string()],
             ..StudentConfig::default()
         };
-        let text = serde_json::to_string(&with_fields).unwrap();
-        assert_eq!(
-            serde_json::from_str::<StudentConfig>(&text).unwrap(),
-            with_fields
-        );
+        let text = serde_json::to_string(&with_fields)?;
+        assert_eq!(serde_json::from_str::<StudentConfig>(&text)?, with_fields);
+        Ok(())
     }
 
     #[test]
-    fn test_field_boxes_extend_the_spec_and_the_cost_accounts_for_them() {
+    fn test_field_boxes_extend_the_spec_and_the_cost_accounts_for_them() -> anyhow::Result<()> {
         let device = Default::default();
         let config = StudentConfig {
             field_boxes: vec!["pentest".to_string(), "dfir".to_string()],
             ..tiny_config()
         };
-        config.validate().unwrap();
+        config.validate()?;
         assert_eq!(config.num_boxes(), CODING_LANGUAGES.len() + 2);
         assert_eq!(config.field_box_index("pentest"), Some(6));
         assert_eq!(config.field_box_index("dfir"), Some(7));
         assert_eq!(config.field_box_index("alchemy"), None);
 
         // The MoSME keeps the coding prefix and appends one box per field.
-        let spec = config.mosme_spec().unwrap();
+        let spec = config.mosme_spec()?;
         assert_eq!(spec.boxes.len(), 8);
         assert_eq!(spec.boxes[6].id, "field:pentest");
         assert_eq!(spec.boxes[7].id, "field:dfir");
@@ -4112,8 +4473,8 @@ mod tests {
 
         // The model builds with the extra boxes, the shape accounting counts
         // them honestly, and the routing readout reports all eight boxes.
-        let student = GeometricStudent::<B>::new(&config, &device).unwrap();
-        let cost = config.cost().unwrap();
+        let student = GeometricStudent::<B>::new(&config, &device)?;
+        let cost = config.cost()?;
         assert_eq!(
             cost.total_params,
             student.num_params(),
@@ -4121,7 +4482,7 @@ mod tests {
             cost.total_params,
             student.num_params()
         );
-        let routing = student.route_languages(tokens(&device, 2, 8)).unwrap();
+        let routing = student.route_languages(tokens(&device, 2, 8))?;
         assert_eq!(routing.traffic.len(), 8);
         let sum: f32 = routing.traffic.iter().sum();
         assert!((sum - 1.0).abs() < 1e-5, "traffic sums to {sum}");
@@ -4140,10 +4501,11 @@ mod tests {
             ..tiny_config()
         };
         assert!(dup.validate().is_err());
+        Ok(())
     }
 
     #[test]
-    fn test_box_target_resolution_rules() {
+    fn test_box_target_resolution_rules() -> anyhow::Result<()> {
         let config = StudentConfig {
             field_boxes: vec!["pentest".to_string()],
             ..tiny_config()
@@ -4175,24 +4537,27 @@ mod tests {
 
         // ...and "supervises nothing" is spelled as the aux being off.
         let device = Default::default();
-        let student = GeometricStudent::<B>::new(&config, &device).unwrap();
+        let student = GeometricStudent::<B>::new(&config, &device)?;
         crate::tensor_ext::force_initialization(&student);
-        let step = student
-            .specialist_step_boxes(
-                tokens(&device, 1, 8),
-                Tensor::ones([1, 8], &device),
-                &[None],
-                0.5,
-            )
-            .unwrap();
+        let step = student.specialist_step_boxes(
+            tokens(&device, 1, 8),
+            Tensor::ones([1, 8], &device),
+            &[None],
+            0.5,
+        )?;
         assert!(step.router_aux.is_nan());
         assert!(step.target_top1.is_nan());
+        Ok(())
     }
 
     /// Traces for a non-coding field: the pair-file contract
     /// (`prompt`/`completion`/`field`), with every completion carrying the
     /// field's marker bytes so the routing signal is learnable at toy scale.
-    fn field_trace_fixture(dir: &std::path::Path, field: &str, lines: usize) -> std::path::PathBuf {
+    fn field_trace_fixture(
+        dir: &std::path::Path,
+        field: &str,
+        lines: usize,
+    ) -> anyhow::Result<std::path::PathBuf> {
         let path = dir.join(format!("{field}-traces.jsonl"));
         let mut out = Vec::new();
         for k in 0..lines {
@@ -4203,18 +4568,18 @@ mod tests {
                 "{{\"prompt\":\"scan the host:\",\"completion\":\"{marker}\",\"field\":\"{field}\"}}"
             ));
         }
-        std::fs::write(&path, format!("{}\n", out.join("\n"))).unwrap();
-        path
+        std::fs::write(&path, format!("{}\n", out.join("\n")))?;
+        Ok(path)
     }
 
     #[test]
-    fn test_field_supervision_trains_the_field_box() {
+    fn test_field_supervision_trains_the_field_box() -> anyhow::Result<()> {
         type AB = burn::backend::Autodiff<B>;
         let device = Default::default();
         let dir = unique_tmp("fieldbox");
-        std::fs::create_dir_all(&dir).unwrap();
-        let fixture = field_trace_fixture(&dir, "pentest", 8);
-        let data = LanguageBatch::load(&fixture, None, 32, 5).unwrap();
+        std::fs::create_dir_all(&dir)?;
+        let fixture = field_trace_fixture(&dir, "pentest", 8)?;
+        let data = LanguageBatch::load(&fixture, None, 32, 5)?;
         assert_eq!(data.len(), 8);
         // The loader kept the field key on every line.
         for i in 0..data.len() {
@@ -4225,7 +4590,7 @@ mod tests {
         let mut field_config = tiny_config();
         field_config.field_boxes = vec!["pentest".to_string()];
         <AB as burn::tensor::backend::Backend>::seed(&device, 3);
-        let student = GeometricStudent::<AB>::new(&field_config, &device).unwrap();
+        let student = GeometricStudent::<AB>::new(&field_config, &device)?;
         crate::tensor_ext::force_initialization(&student);
         let config = SpecialistTrainConfig {
             steps: 40,
@@ -4236,10 +4601,9 @@ mod tests {
             seed: 11,
             ..SpecialistTrainConfig::default()
         };
-        let (student, report) =
-            train_language_specialist(student, &data, &config, &device).unwrap();
+        let (student, report) = train_language_specialist(student, &data, &config, &device)?;
         assert_eq!(report.steps_taken, 40);
-        println!(
+        eprintln!(
             "toy field run: loss {:.4} -> {:.4}, router aux {:.4} -> {:.4}, top1 {:.3} -> {:.3}",
             report.first_loss,
             report.last_loss,
@@ -4274,30 +4638,33 @@ mod tests {
             &device,
         )
         .reshape([1, n]);
-        let routing = student.route_languages(tokens).unwrap();
-        let field_idx = field_config.field_box_index("pentest").unwrap();
+        let routing = student.route_languages(tokens)?;
+        let field_idx = field_config
+            .field_box_index("pentest")
+            .context("expected field box index")?;
         let hits = routing.top_box.iter().filter(|&&t| t == field_idx).count();
         assert!(
             hits as f32 > 0.5 * n as f32,
             "held-out field routing: {hits}/{n} tokens on field:pentest"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     /// The Phase-2 proof for the extended languages: a config that lists all
     /// ten languages trains a go slice whose router supervision lands on
     /// `coding:go` (box 6) exactly as it does for a shipped language.
     #[test]
-    fn test_extended_language_supervision_trains_the_go_box() {
+    fn test_extended_language_supervision_trains_the_go_box() -> anyhow::Result<()> {
         type AB = burn::backend::Autodiff<B>;
         let device = Default::default();
         let dir = unique_tmp("gobox");
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir)?;
         let lines: Vec<String> = (0..8)
             .map(|k| trace_line("go", "code: ", &marker_completion(CodeLanguage::Go, 24, k)))
             .collect();
-        let fixture = write_lines(&dir, "train.jsonl", &lines);
-        let data = LanguageBatch::load(&fixture, Some(CodeLanguage::Go), 32, 5).unwrap();
+        let fixture = write_lines(&dir, "train.jsonl", &lines)?;
+        let data = LanguageBatch::load(&fixture, Some(CodeLanguage::Go), 32, 5)?;
         assert_eq!(data.len(), 8);
         for i in 0..data.len() {
             assert_eq!(data.language_of(i), Some(CodeLanguage::Go));
@@ -4312,11 +4679,11 @@ mod tests {
         };
         let go_box = config
             .box_target(Some(CodeLanguage::Go), None)
-            .unwrap()
+            .context("expected a value")?
             .box_index();
         assert_eq!(go_box, 6);
         <AB as burn::tensor::backend::Backend>::seed(&device, 3);
-        let student = GeometricStudent::<AB>::new(&config, &device).unwrap();
+        let student = GeometricStudent::<AB>::new(&config, &device)?;
         crate::tensor_ext::force_initialization(&student);
         let train = SpecialistTrainConfig {
             steps: 40,
@@ -4327,7 +4694,7 @@ mod tests {
             seed: 11,
             ..SpecialistTrainConfig::default()
         };
-        let (student, report) = train_language_specialist(student, &data, &train, &device).unwrap();
+        let (student, report) = train_language_specialist(student, &data, &train, &device)?;
         assert_eq!(report.steps_taken, 40);
         // The aux fired and moved the probe onto coding:go, decisively above
         // chance (1/10 with ten coding boxes).
@@ -4352,7 +4719,7 @@ mod tests {
             &device,
         )
         .reshape([1, n]);
-        let routing = student.route_languages(tokens).unwrap();
+        let routing = student.route_languages(tokens)?;
         assert_eq!(routing.traffic.len(), 10);
         let box_hits = routing.top_box.iter().filter(|&&t| t == go_box).count();
         assert!(
@@ -4368,15 +4735,16 @@ mod tests {
             lang_hits as f32 > 0.5 * n as f32,
             "held-out go readout: {lang_hits}/{n} tokens decoded as go"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn test_field_batch_unknown_field_supervises_nothing() {
+    fn test_field_batch_unknown_field_supervises_nothing() -> anyhow::Result<()> {
         let dir = unique_tmp("fieldunknown");
-        std::fs::create_dir_all(&dir).unwrap();
-        let fixture = field_trace_fixture(&dir, "alchemy", 4);
-        let data = LanguageBatch::load(&fixture, None, 32, 5).unwrap();
+        std::fs::create_dir_all(&dir)?;
+        let fixture = field_trace_fixture(&dir, "alchemy", 4)?;
+        let data = LanguageBatch::load(&fixture, None, 32, 5)?;
         // The raw field survives the load; resolution is the config's call,
         // and "alchemy" names no configured box.
         let config = StudentConfig {
@@ -4392,12 +4760,13 @@ mod tests {
         }
         // Without the field key at all, field_of is None.
         let dir2 = unique_tmp("fieldabsent");
-        std::fs::create_dir_all(&dir2).unwrap();
-        let plain = synthetic_trace_fixture(&dir2, 1);
-        let data = LanguageBatch::load(&plain, None, 32, 5).unwrap();
+        std::fs::create_dir_all(&dir2)?;
+        let plain = synthetic_trace_fixture(&dir2, 1)?;
+        let data = LanguageBatch::load(&plain, None, 32, 5)?;
         assert!(data.field_of(0).is_none());
-        std::fs::remove_dir_all(&dir).unwrap();
-        std::fs::remove_dir_all(&dir2).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        std::fs::remove_dir_all(&dir2)?;
+        Ok(())
     }
 
     /// Micro-batch accumulation: batch 4 as 2x2 must reproduce the direct
@@ -4406,15 +4775,15 @@ mod tests {
     /// 1/2 and the CE gradient is the full batch's), and a `micro_batch`
     /// that does not divide `batch_size` is a config error naming the field.
     #[test]
-    fn test_micro_batch_accumulation_matches_the_direct_batch() {
+    fn test_micro_batch_accumulation_matches_the_direct_batch() -> anyhow::Result<()> {
         type AB = burn::backend::Autodiff<B>;
         let device = Default::default();
         let dir = unique_tmp("accum");
-        let fixture = synthetic_trace_fixture(&dir, 8);
-        let data = LanguageBatch::load(&fixture, None, 32, 5).unwrap();
+        let fixture = synthetic_trace_fixture(&dir, 8)?;
+        let data = LanguageBatch::load(&fixture, None, 32, 5)?;
 
         <AB as burn::tensor::backend::Backend>::seed(&device, 3);
-        let init = GeometricStudent::<AB>::new(&tiny_config(), &device).unwrap();
+        let init = GeometricStudent::<AB>::new(&tiny_config(), &device)?;
         crate::tensor_ext::force_initialization(&init);
         let base = SpecialistTrainConfig {
             steps: 6,
@@ -4426,13 +4795,13 @@ mod tests {
             ..SpecialistTrainConfig::default()
         };
         let (direct_model, direct) =
-            train_language_specialist(init.clone(), &data, &base, &device).unwrap();
+            train_language_specialist(init.clone(), &data, &base, &device)?;
         let accumulated_cfg = SpecialistTrainConfig {
             micro_batch: 2,
             ..base.clone()
         };
         let (accum_model, accumulated) =
-            train_language_specialist(init, &data, &accumulated_cfg, &device).unwrap();
+            train_language_specialist(init, &data, &accumulated_cfg, &device)?;
 
         assert_eq!(direct.steps_taken, accumulated.steps_taken);
         assert_eq!(direct.tokens_seen, accumulated.tokens_seen);
@@ -4456,7 +4825,7 @@ mod tests {
             accumulated.last_loss
         );
         let worst = worst_diff(&param_values(&direct_model), &param_values(&accum_model));
-        println!("accumulated vs direct after 6 steps: worst param diff {worst:.3e}");
+        eprintln!("accumulated vs direct after 6 steps: worst param diff {worst:.3e}");
         assert!(
             worst < 5e-3,
             "accumulated and direct runs drifted by {worst} after 6 steps"
@@ -4467,7 +4836,7 @@ mod tests {
             micro_batch: 3,
             ..base.clone()
         };
-        let student = GeometricStudent::<AB>::new(&tiny_config(), &device).unwrap();
+        let student = GeometricStudent::<AB>::new(&tiny_config(), &device)?;
         let err = train_language_specialist(student, &data, &bad, &device)
             .err()
             .map(|e| format!("{e:#}"))
@@ -4475,14 +4844,132 @@ mod tests {
         assert!(err.contains("micro_batch"), "{err}");
 
         // A config written before the field existed parses to the direct path.
-        let parsed: SpecialistTrainConfig = serde_json::from_str(
-            &serde_json::to_string(&serde_json::json!({
+        let parsed: SpecialistTrainConfig =
+            serde_json::from_str(&serde_json::to_string(&serde_json::json!({
                 "steps": 1, "batch_size": 2, "lr": 0.001, "seed": 1, "log_every": 0
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+            }))?)?;
         assert_eq!(parsed.micro_batch, 0);
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_promoted_languages_keep_the_frozen_indices() -> anyhow::Result<()> {
+        assert_eq!(CodeLanguage::REGISTRY.len(), 23);
+        assert_eq!(CodeLanguage::REGISTRY[..10], CodeLanguage::KNOWN);
+        assert_eq!(CodeLanguage::REGISTRY[10..], CodeLanguage::PROMOTED);
+        for (idx, lang) in CodeLanguage::REGISTRY.iter().enumerate() {
+            assert_eq!(lang.index(), idx);
+            assert_eq!(CodeLanguage::parse(lang.name())?, *lang);
+            assert_eq!(lang.is_promoted(), idx >= 10);
+            // serde and the registry key agree, except for the historical
+            // `JsTs`, whose serde form has always been the contract's `js_ts`.
+            let serde_name = if *lang == CodeLanguage::JsTs {
+                "js_ts"
+            } else {
+                lang.name()
+            };
+            assert_eq!(serde_json::to_value(lang)?, serde_json::json!(serde_name));
+        }
+        for (lang, (key, _)) in CodeLanguage::PROMOTED
+            .iter()
+            .zip(crate::expert_index::PROMOTED_CODING_LANGUAGES.iter())
+        {
+            assert_eq!(lang.name(), *key);
+        }
+        assert_eq!(CodeLanguage::parse("js_ts")?, CodeLanguage::JsTs);
+        assert_eq!(CodeLanguage::parse("bash")?, CodeLanguage::Shell);
+        assert_eq!(CodeLanguage::Haskell.index(), 22);
+        assert!(CodeLanguage::parse("cobol").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_cybersecurity_and_disabled_boxes_are_opt_in() -> anyhow::Result<()> {
+        // The default config serializes exactly as before: no new keys.
+        let text = serde_json::to_string(&StudentConfig::default())?;
+        assert!(!text.contains("cybersecurity_boxes") && !text.contains("disabled_boxes"));
+        let old: StudentConfig = serde_json::from_str("{}")?;
+        assert!(old.cybersecurity_boxes.is_empty() && old.disabled_boxes.is_empty());
+        assert_eq!(old.mosme_spec()?, StudentConfig::default().mosme_spec()?);
+
+        let config = StudentConfig {
+            field_boxes: vec!["pentest".into()],
+            cybersecurity_boxes: vec!["hardening".into(), "ctf_web".into()],
+            ..tiny_config()
+        };
+        config.validate()?;
+        assert_eq!(config.num_boxes(), 9);
+        let ids = config.box_ids();
+        assert_eq!(
+            &ids[6..],
+            [
+                "field:pentest",
+                "cybersecurity:hardening",
+                "cybersecurity:ctf_web"
+            ]
+        );
+        assert_eq!(config.mosme_spec()?.boxes.len(), 9);
+        assert_eq!(
+            config.box_target(None, Some("hardening")),
+            Some(BoxTarget::Field(7))
+        );
+        assert_eq!(
+            config.box_target(None, Some("pentest")),
+            Some(BoxTarget::Field(6))
+        );
+        // A promoted language with no box falls through to the field, as it
+        // did while it parsed as unknown; an older known language does not.
+        assert_eq!(
+            config.box_target(Some(CodeLanguage::Ruby), Some("pentest")),
+            Some(BoxTarget::Field(6))
+        );
+        assert_eq!(
+            config.box_target(Some(CodeLanguage::Go), Some("pentest")),
+            None
+        );
+
+        for bad in [
+            StudentConfig {
+                cybersecurity_boxes: vec!["pentest".into()],
+                ..tiny_config()
+            },
+            StudentConfig {
+                disabled_boxes: vec!["coding:go".into()],
+                ..tiny_config()
+            },
+            StudentConfig {
+                disabled_boxes: tiny_config().box_ids(),
+                ..tiny_config()
+            },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+        // A disabled box costs one box-mask entry per router.
+        let off = StudentConfig {
+            disabled_boxes: vec!["coding:web".into()],
+            ..tiny_config()
+        };
+        let device = Default::default();
+        let model = GeometricStudent::<B>::new(&off, &device)?;
+        assert_eq!(off.cost()?.total_params, model.num_params());
+        assert_eq!(
+            model.probe_router().box_enabled(),
+            [true, true, true, true, true, false]
+        );
+        // Only non-coding boxes is a valid module layout; no boxes at all is not.
+        let cyber_only = StudentConfig {
+            coding_boxes: Vec::new(),
+            cybersecurity_boxes: vec!["hardening".into()],
+            ..tiny_config()
+        };
+        cyber_only.validate()?;
+        assert!(StudentConfig {
+            coding_boxes: Vec::new(),
+            ..tiny_config()
+        }
+        .validate()
+        .is_err());
+        Ok(())
     }
 }

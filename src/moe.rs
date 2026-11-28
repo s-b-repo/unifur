@@ -988,27 +988,9 @@ impl<B: Backend> MoELayer<B> {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
     use burn::backend::NdArray;
     use burn::tensor::Distribution;
 
@@ -1050,7 +1032,7 @@ mod tests {
     }
 
     #[test]
-    fn test_selection_bias_survives_growth_and_starts_at_zero() {
+    fn test_selection_bias_survives_growth_and_starts_at_zero() -> anyhow::Result<()> {
         let device = Default::default();
         let mut router = TopKRouter::<B>::new(3, 2, &device);
         assert!(!router.has_balance_bias());
@@ -1062,7 +1044,7 @@ mod tests {
         router.ensure_balance_bias();
         let zeros: Vec<f32> = router
             .balance_bias()
-            .unwrap()
+            .context("expected balance bias")?
             .into_data()
             .convert::<f32>()
             .iter::<f32>()
@@ -1072,7 +1054,7 @@ mod tests {
         router.nudge_balance_bias(&[0.9, 0.1], 0.5);
         let moved: Vec<f32> = router
             .balance_bias()
-            .unwrap()
+            .context("expected balance bias")?
             .into_data()
             .convert::<f32>()
             .iter::<f32>()
@@ -1095,12 +1077,13 @@ mod tests {
         );
         let grown: Vec<f32> = wider
             .balance_bias()
-            .unwrap()
+            .context("expected balance bias")?
             .into_data()
             .convert::<f32>()
             .iter::<f32>()
             .collect();
         assert_eq!(grown, vec![-0.5, 0.5, 0.0]);
+        Ok(())
     }
 
     fn row(values: &[f32]) -> Tensor<B, 2> {
@@ -1400,7 +1383,10 @@ mod tests {
         let spread = top1(&[0, 1, 2, 3, 0, 1, 2, 3]);
         let aux_uniform: f32 =
             weighted_switch_loss(&probs_uniform, &spread, &ones, e_count).into_scalar();
-        assert!((aux_uniform - 1.0).abs() < 1e-6, "uniform gave {aux_uniform}");
+        assert!(
+            (aux_uniform - 1.0).abs() < 1e-6,
+            "uniform gave {aux_uniform}"
+        );
 
         // Collapsed: every token's mass and top-1 on expert 0 => exactly E.
         let mut collapsed = vec![0.0f32; t * e_count];
@@ -1426,8 +1412,9 @@ mod tests {
         assert!((aux_hard - 1.0).abs() < 1e-6, "got {aux_hard}");
 
         // Token weights: a token with weight zero contributes to neither half.
-        let weights = Tensor::<B, 1>::from_floats([1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0], &device)
-            .reshape([t, 1]);
+        let weights =
+            Tensor::<B, 1>::from_floats([1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0], &device)
+                .reshape([t, 1]);
         let half_collapsed = top1(&[0, 0, 0, 0, 1, 1, 1, 1]);
         let aux_weighted: f32 =
             weighted_switch_loss(&probs_collapsed, &half_collapsed, &weights, e_count)

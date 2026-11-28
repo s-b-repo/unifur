@@ -203,6 +203,11 @@ pub fn interpret(
     let status = response.status;
     let said = short(&response.body, 240);
     if response.is_success() {
+        if provider_status(&response.body) {
+            return Outcome::Failed(
+                "provider returned an error envelope instead of a completion".into(),
+            );
+        }
         return match crate::nim::parse_chat_body(&response.body) {
             Ok(parsed) => Outcome::Reply(TeacherReply {
                 content: parsed.content,
@@ -247,6 +252,107 @@ fn short(text: &str, max: usize) -> String {
         out.push('…');
     }
     out
+}
+
+fn provider_status(completion: &str) -> bool {
+    let text = completion.trim();
+    let text = text
+        .strip_prefix("```")
+        .and_then(|fence| fence.split_once('\n'))
+        .and_then(|(_, body)| body.strip_suffix("```"))
+        .map_or(text, str::trim);
+    if text.starts_with('{') {
+        if let Ok(payload) = serde_json::from_str::<serde_json::Value>(text) {
+            let error = payload.get("error").is_some_and(|error| !error.is_null());
+            let status = payload.get("status").and_then(|value| {
+                value
+                    .as_u64()
+                    .or_else(|| value.as_str()?.parse::<u64>().ok())
+            });
+            if error
+                || (status.is_some_and(|code| (400..600).contains(&code))
+                    && ["message", "detail", "title"]
+                        .iter()
+                        .any(|key| payload.get(key).is_some()))
+            {
+                return true;
+            }
+        }
+    }
+    // Strip a nested chain of error prefixes ("Error: api error: ..."), not just
+    // one, so the marker test sees the text that actually follows them.
+    let mut lower = text.trim_matches(['\'', '"']).to_ascii_lowercase();
+    for _ in 0..4 {
+        let stripped = [
+            "nvidia nim error:",
+            "transport error:",
+            "api error:",
+            "nim error:",
+            "error:",
+        ]
+        .iter()
+        .find_map(|prefix| lower.strip_prefix(*prefix).map(str::trim_start))
+        .map(str::to_owned);
+        match stripped {
+            Some(next) if next.len() < lower.len() => lower = next,
+            _ => break,
+        }
+    }
+    let first = lower.split_ascii_whitespace().next().unwrap_or_default();
+    let code = if first == "http" || first.starts_with("http/") {
+        lower.split_ascii_whitespace().nth(1).unwrap_or_default()
+    } else {
+        first
+    };
+    if matches!(
+        code.trim_end_matches([':', '.', ',']),
+        "408" | "429" | "500" | "502" | "503" | "504" | "529"
+    ) {
+        return true;
+    }
+    // The bare "timeout" marker is deliberately absent: every provider phrasing that
+    // reaches a completion says which side timed out, and the word alone collides with
+    // a legitimate answer such as the 'timeout' security-review label.
+    [
+        "rate limit exceeded",
+        "rate-limit exceeded",
+        "rate limit reached",
+        "too many requests",
+        "quota exceeded",
+        "rate limited",
+        "service overloaded",
+        "deadline exceeded",
+        "service unavailable",
+        "temporarily unavailable",
+        "bad gateway",
+        "internal server error",
+        "no healthy upstream",
+        "upstream connect error",
+        "upstream request timeout",
+        "connection reset by peer",
+        "empty reply from server",
+        "curl: (",
+        "request timed out",
+        "gateway timeout",
+        "gateway time-out",
+        "connection timed out",
+        "read timed out",
+        "operation timed out",
+        "connection timeout",
+        "server timeout",
+        "request timeout",
+        "read timeout",
+        "api timeout",
+        "timed out",
+    ]
+    .into_iter()
+    .any(|marker| {
+        lower.strip_prefix(marker).is_some_and(|suffix| {
+            suffix.is_empty()
+                || suffix.starts_with([' ', '\n', '\r', ':', ',', '.', '!'])
+                || marker == "curl: ("
+        })
+    })
 }
 
 /// True when a signal is OpenRouter's account-wide free-tier limit, which
@@ -336,7 +442,10 @@ impl ModelPool {
         let mut slots = Vec::with_capacity(models.len());
         for id in models {
             let id = id.trim();
-            ensure!(!id.is_empty(), "the teacher model pool holds a blank model id");
+            ensure!(
+                !id.is_empty(),
+                "the teacher model pool holds a blank model id"
+            );
             ensure!(
                 seen.insert(id.to_string()),
                 "model `{id}` appears twice in the teacher model pool"
@@ -411,7 +520,7 @@ impl ModelPool {
     /// 1. The highest-priority model at or above the current one that is
     ///    usable now — which is how a benched model is returned to once its
     ///    reset passes.
-    /// 2. If the current model is paused with a *wait* verdict, sleep for it.
+    /// 2. If the current model is paused with a *wait* verdict within the idle bound, sleep for it.
     /// 3. Otherwise rotate to the first usable model in priority order.
     /// 4. Nothing usable now: sleep until the earliest reset if that is within
     ///    `max_idle_ms`, else stop.
@@ -424,6 +533,7 @@ impl ModelPool {
             if self.usable(self.current)
                 && slot.verdict == Some(PauseVerdict::Wait)
                 && slot.paused_until_unix_ms > now_unix_ms
+                && slot.paused_until_unix_ms - now_unix_ms <= max_idle_ms
             {
                 return Pick::Sleep {
                     index: self.current,
@@ -558,6 +668,17 @@ impl ModelPool {
             .get(index)
             .map_or(0, |slot| slot.consecutive_failures)
     }
+
+    /// The earliest time any usable (not disabled, not excluded by a lock)
+    /// model is free again; `None` when no model is usable at all. This is
+    /// the time a stopped run can make progress, which a durable queue reads
+    /// as "paused until".
+    pub fn earliest_resume_unix_ms(&self) -> Option<u64> {
+        (0..self.slots.len())
+            .filter(|&i| self.usable(i))
+            .filter_map(|i| self.slots.get(i).map(|s| s.paused_until_unix_ms))
+            .min()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -605,8 +726,23 @@ pub trait RequestObserver {
         Ok(())
     }
 
+    /// A successful reply advertised a nearly spent request quota.
+    fn on_pace(
+        &mut self,
+        _model: &str,
+        _until_unix_ms: u64,
+        _now_unix_ms: u64,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// `model` was taken out of the run.
-    fn on_disabled(&mut self, _model: &str, _reason: &str, _now_unix_ms: u64) -> anyhow::Result<()> {
+    fn on_disabled(
+        &mut self,
+        _model: &str,
+        _reason: &str,
+        _now_unix_ms: u64,
+    ) -> anyhow::Result<()> {
         Ok(())
     }
 }
@@ -781,6 +917,7 @@ impl<'a> Requester<'a> {
                     {
                         let until = after.saturating_add(duration_ms(delay));
                         self.pool.pace(index, until);
+                        observer.on_pace(&model, until, after)?;
                         eprintln!(
                             "[teacher] `{model}`: quota nearly spent ({} left); spacing the next \
                              request by {}",
@@ -820,8 +957,10 @@ impl<'a> Requester<'a> {
                     for &i in &affected {
                         self.pool.apply(i, &plan);
                     }
-                    let affected_ids: Vec<String> =
-                        affected.iter().map(|&i| self.pool.id(i).to_string()).collect();
+                    let affected_ids: Vec<String> = affected
+                        .iter()
+                        .map(|&i| self.pool.id(i).to_string())
+                        .collect();
                     let when = if plan.verdict == PauseVerdict::Disable {
                         "for the rest of the run".to_string()
                     } else {
@@ -986,6 +1125,9 @@ pub struct RunJournal {
     /// each send). This is what the budget is enforced against.
     #[serde(default)]
     pub requests_spent: usize,
+    /// Last request reservation, so a resume also honors the minimum interval.
+    #[serde(default)]
+    pub last_request_unix_ms: Option<u64>,
     /// Rate-limit, credit and overload responses met across every run.
     #[serde(default)]
     pub rate_limit_events: usize,
@@ -1058,11 +1200,22 @@ struct JournalSync<'j> {
 impl RequestObserver for JournalSync<'_> {
     fn before_send(&mut self, model: &str, now_unix_ms: u64) -> anyhow::Result<()> {
         self.journal.requests_spent += 1;
+        self.journal.last_request_unix_ms = Some(now_unix_ms);
         self.journal
             .models
             .entry(model.to_string())
             .or_default()
             .provider = self.provider.to_string();
+        self.journal.save(self.path, now_unix_ms)
+    }
+
+    fn on_pace(&mut self, model: &str, until_unix_ms: u64, now_unix_ms: u64) -> anyhow::Result<()> {
+        let state = self.journal.models.entry(model.to_string()).or_default();
+        state.paused_until_unix_ms = Some(until_unix_ms);
+        state.paused_until = Some(ratelimit::format_unix_ms(until_unix_ms));
+        state.pause_kind = None;
+        state.pause_verdict = Some(PauseVerdict::Wait);
+        state.pause_reason = Some("pacing a low remaining quota".to_string());
         self.journal.save(self.path, now_unix_ms)
     }
 
@@ -1268,6 +1421,137 @@ pub struct GenerationSettings<'a> {
     pub backoff_base_ms: u64,
 }
 
+/// What [`GenerationHooks::admit`] decides about the next prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Admission {
+    /// Attempt it.
+    Proceed,
+    /// Stop the run here (a daily budget is spent): every remaining prompt is
+    /// counted as `skipped_budget`, [`TraceReport::stopped`] carries `reason`
+    /// and [`TraceReport::resume_at_unix_ms`] the reset.
+    Stop {
+        /// Why, for the log and the report.
+        reason: String,
+        /// When a rerun can make progress (e.g. the next UTC midnight).
+        resume_at_unix_ms: Option<u64>,
+    },
+}
+
+/// Caller-side control over [`generate_resumable_with`]: the request each
+/// prompt becomes, a budget gate before each prompt and each request, and
+/// a record of every outcome. Every method has a default, and
+/// [`NoHooks`] (all defaults) is exactly [`generate_resumable`].
+pub trait GenerationHooks {
+    /// The request `prompt` becomes for `model` (default: the code-only
+    /// trace request). Called once per prompt; the model field is replaced
+    /// per attempt.
+    fn build_request(&self, model: &str, prompt: &TracePrompt) -> ChatRequest {
+        crate::nim::trace_request(model, prompt)
+    }
+
+    /// The scanner family the data-side gate reads the reply with (default:
+    /// the registry language, or `Other` for a language it does not know).
+    fn snippet_language(&self, prompt: &TracePrompt) -> SnippetLanguage {
+        CodeLanguage::parse(&prompt.language)
+            .map_or(SnippetLanguage::Other, crate::langdata::snippet_language)
+    }
+
+    /// An extra cap on the requests this run may send (a daily budget's
+    /// remainder); the smaller of it and the file's own budget applies.
+    fn request_allowance(&self) -> Option<usize> {
+        None
+    }
+
+    /// Before a prompt is attempted: proceed, or stop the run.
+    fn admit(&mut self, _prompt: &TracePrompt, _now_unix_ms: u64) -> anyhow::Result<Admission> {
+        Ok(Admission::Proceed)
+    }
+
+    /// Just before each request is sent (after the journal reserved it).
+    fn on_request(
+        &mut self,
+        _prompt: &TracePrompt,
+        _model: &str,
+        _now_unix_ms: u64,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// A reply arrived (its tokens are spent whatever happens to it).
+    fn on_reply(
+        &mut self,
+        _prompt: &TracePrompt,
+        _usage: &Usage,
+        _now_unix_ms: u64,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// The prompt failed (retries spent, a 4xx, no visible content).
+    fn on_failed(
+        &mut self,
+        _prompt: &TracePrompt,
+        _reason: &str,
+        _now_unix_ms: u64,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// The reply was refused before it was written (provider status text,
+    /// the data-side gate); `reasons` are the gate's classes.
+    fn on_rejected(
+        &mut self,
+        _prompt: &TracePrompt,
+        _reasons: &[String],
+        _now_unix_ms: u64,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// A trace reached the file.
+    fn on_written(&mut self, _record: &TraceRecord, _now_unix_ms: u64) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// Hooks that change nothing.
+pub struct NoHooks;
+
+impl GenerationHooks for NoHooks {}
+
+/// Forwards the request loop's reservations to the journal, then to the
+/// caller's hooks.
+struct HookedSync<'j, 'h> {
+    sync: JournalSync<'j>,
+    hooks: &'h mut dyn GenerationHooks,
+    prompt: &'j TracePrompt,
+}
+
+impl RequestObserver for HookedSync<'_, '_> {
+    fn before_send(&mut self, model: &str, now_unix_ms: u64) -> anyhow::Result<()> {
+        self.sync.before_send(model, now_unix_ms)?;
+        self.hooks.on_request(self.prompt, model, now_unix_ms)
+    }
+
+    fn on_pause(
+        &mut self,
+        signal: Option<&RateLimitSignal>,
+        plan: &PausePlan,
+        affected: &[String],
+        now_unix_ms: u64,
+    ) -> anyhow::Result<()> {
+        self.sync.on_pause(signal, plan, affected, now_unix_ms)
+    }
+
+    fn on_pace(&mut self, model: &str, until_unix_ms: u64, now_unix_ms: u64) -> anyhow::Result<()> {
+        self.sync.on_pace(model, until_unix_ms, now_unix_ms)
+    }
+
+    fn on_disabled(&mut self, model: &str, reason: &str, now_unix_ms: u64) -> anyhow::Result<()> {
+        self.sync.on_disabled(model, reason, now_unix_ms)
+    }
+}
+
 /// Generate traces for `prompts` into the JSONL file `out_path`, durably and
 /// resumably (see the module docs). Rate limits pause, rotate and resume;
 /// when every model is paused past `max_idle_secs` the run stops with
@@ -1279,6 +1563,21 @@ pub fn generate_resumable(
     prompts: &[TracePrompt],
     out_path: &Path,
     settings: &GenerationSettings<'_>,
+) -> anyhow::Result<TraceReport> {
+    generate_resumable_with(backend, env, prompts, out_path, settings, &mut NoHooks)
+}
+
+/// [`generate_resumable`] under caller [`GenerationHooks`]: a per-prompt
+/// request builder (system prompt), budget gates that stop the run with a
+/// resume time, and a callback per outcome. Durability, resume, pausing and
+/// rotation are exactly [`generate_resumable`]'s.
+pub fn generate_resumable_with(
+    backend: &dyn ChatBackend,
+    env: &dyn RunEnv,
+    prompts: &[TracePrompt],
+    out_path: &Path,
+    settings: &GenerationSettings<'_>,
+    hooks: &mut dyn GenerationHooks,
 ) -> anyhow::Result<TraceReport> {
     if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
@@ -1347,7 +1646,10 @@ pub fn generate_resumable(
     }
 
     let spent_before = journal.requests_spent;
-    let allowance = settings.budget.max_requests.saturating_sub(spent_before);
+    let file_allowance = settings.budget.max_requests.saturating_sub(spent_before);
+    let allowance = hooks
+        .request_allowance()
+        .map_or(file_allowance, |cap| cap.min(file_allowance));
     if spent_before > 0 {
         eprintln!(
             "[teacher] {}: {spent_before} of {} requests already spent by earlier runs; {allowance} left",
@@ -1364,12 +1666,14 @@ pub fn generate_resumable(
         settings.backoff_base_ms,
         allowance,
     );
+    requester.last_request_unix_ms = journal.last_request_unix_ms;
     let mut report = TraceReport {
         out_path: out_path.to_path_buf(),
         journal_path: jpath.clone(),
         ..TraceReport::default()
     };
     let mut stopped: Option<String> = None;
+    let mut budget_stopped = false;
     for prompt in prompts {
         let id = prompt.id();
         if journal.completed.contains(&id) {
@@ -1377,29 +1681,57 @@ pub fn generate_resumable(
             continue;
         }
         if stopped.is_some() {
-            report.skipped_paused += 1;
+            if budget_stopped {
+                report.skipped_budget += 1;
+            } else {
+                report.skipped_paused += 1;
+            }
             continue;
         }
-        let build = |model: &str| crate::nim::trace_request(model, prompt);
+        if let Admission::Stop {
+            reason,
+            resume_at_unix_ms,
+        } = hooks.admit(prompt, env.now_unix_ms())?
+        {
+            eprintln!("[teacher] stopping before prompt id {id}: {reason}");
+            report.skipped_budget += 1;
+            report.resume_at_unix_ms = resume_at_unix_ms;
+            budget_stopped = true;
+            stopped = Some(reason);
+            continue;
+        }
+        let template = hooks.build_request("", prompt);
+        let build = |model: &str| {
+            let mut request = template.clone();
+            request.model = model.to_string();
+            request
+        };
         let end = requester.request(
             &build,
-            &mut JournalSync {
-                journal: &mut journal,
-                path: &jpath,
-                provider,
+            &mut HookedSync {
+                sync: JournalSync {
+                    journal: &mut journal,
+                    path: &jpath,
+                    provider,
+                },
+                hooks: &mut *hooks,
+                prompt,
             },
         )?;
         match end {
             RequestEnd::OutOfBudget => report.skipped_budget += 1,
             RequestEnd::Stopped(reason) => {
                 report.skipped_paused += 1;
+                report.resume_at_unix_ms = requester.pool().earliest_resume_unix_ms();
                 stopped = Some(reason);
             }
             RequestEnd::Failed(message) => {
                 eprintln!("[teacher] trace request for prompt id {id} failed: {message}");
                 report.failed += 1;
+                hooks.on_failed(prompt, &message, env.now_unix_ms())?;
             }
             RequestEnd::Reply { reply, model, .. } => {
+                hooks.on_reply(prompt, &reply.usage, env.now_unix_ms())?;
                 let Some(content) = reply.content else {
                     eprintln!(
                         "[teacher] trace request for prompt id {id} failed: `{model}` returned no \
@@ -1409,13 +1741,29 @@ pub fn generate_resumable(
                         prompt.max_tokens
                     );
                     report.failed += 1;
+                    hooks.on_failed(
+                        prompt,
+                        "the model returned no visible content",
+                        env.now_unix_ms(),
+                    )?;
                     continue;
                 };
+                if provider_status(&content) {
+                    report.cheat_scan.observe(&["provider-status".to_string()]);
+                    eprintln!(
+                        "[teacher] trace {id} rejected: the visible answer is provider status text"
+                    );
+                    hooks.on_rejected(
+                        prompt,
+                        &["provider-status".to_string()],
+                        env.now_unix_ms(),
+                    )?;
+                    continue;
+                }
                 // A language the registry does not know still gets every
                 // language-independent class (secrets, encoding, blobs,
                 // brokenness); it just cannot get a language-mixing verdict.
-                let snippet_lang = CodeLanguage::parse(&prompt.language)
-                    .map_or(SnippetLanguage::Other, crate::langdata::snippet_language);
+                let snippet_lang = hooks.snippet_language(prompt);
                 let offending =
                     settings
                         .gate
@@ -1426,6 +1774,7 @@ pub fn generate_resumable(
                         "[teacher] trace {id} rejected by the cheat gate: {}",
                         offending.join(", ")
                     );
+                    hooks.on_rejected(prompt, &offending, env.now_unix_ms())?;
                     continue;
                 }
                 let record = TraceRecord {
@@ -1441,6 +1790,7 @@ pub fn generate_resumable(
                     requested_model: model.clone(),
                 };
                 trace_file.append(&record)?;
+                hooks.on_written(&record, env.now_unix_ms())?;
                 journal.completed.insert(id);
                 journal.models.entry(model.clone()).or_default().served += 1;
                 if settings.pool.forbid_mixing && journal.locked_model.is_none() {
@@ -1595,7 +1945,11 @@ pub fn parse_model_listing(json: &str) -> anyhow::Result<Vec<ListedModel>> {
 
 /// Keep the models that are free (when `free_only`) and whose id or name
 /// contains any of `needles` (case-insensitive; no needles keeps all).
-pub fn filter_models(models: &[ListedModel], free_only: bool, needles: &[String]) -> Vec<ListedModel> {
+pub fn filter_models(
+    models: &[ListedModel],
+    free_only: bool,
+    needles: &[String],
+) -> Vec<ListedModel> {
     let needles: Vec<String> = needles
         .iter()
         .map(|n| n.trim().to_lowercase())
@@ -1717,7 +2071,11 @@ pub fn resolve_models(
     }
     let discovered = if let Some(path) = &selection.models_from {
         let cache = ModelCache::read(path)?;
-        Some(filter_models(&cache.models, selection.free, &selection.matches))
+        Some(filter_models(
+            &cache.models,
+            selection.free,
+            &selection.matches,
+        ))
     } else if selection.free || !selection.matches.is_empty() {
         let listed = fetch_models(config, api_key)?;
         Some(filter_models(&listed, selection.free, &selection.matches))
@@ -1743,25 +2101,6 @@ pub fn resolve_models(
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
 
@@ -1887,15 +2226,13 @@ mod tests {
             .collect()
     }
 
-    fn unique_tmp_dir(tag: &str) -> PathBuf {
+    fn unique_tmp_dir(tag: &str) -> anyhow::Result<PathBuf> {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "dblocks-teacher-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        let dir =
+            std::env::temp_dir().join(format!("dblocks-teacher-{tag}-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 
     fn generate(
@@ -1935,15 +2272,28 @@ mod tests {
     #[test]
     fn interpret_reads_each_shape() {
         let o = interpret(ok("hi"), "m", "K", NOW);
-        assert!(matches!(o, Outcome::Reply(ref r) if r.content.as_deref() == Some("hi") && r.served_model == "m"));
-        assert!(matches!(interpret(per_minute(5), "m", "K", NOW), Outcome::Limited(_)));
+        assert!(
+            matches!(o, Outcome::Reply(ref r) if r.content.as_deref() == Some("hi") && r.served_model == "m")
+        );
+        assert!(matches!(
+            interpret(per_minute(5), "m", "K", NOW),
+            Outcome::Limited(_)
+        ));
         let in_200 = Ok(HttpResponse::new(
             200,
             vec![],
             r#"{"error":{"code":429,"message":"Rate limit exceeded: free-models-per-min."}}"#,
         ));
-        assert!(matches!(interpret(in_200, "m", "K", NOW), Outcome::Limited(_)));
-        let auth = interpret(Ok(HttpResponse::new(401, vec![], "{}")), "m", "MY_KEY_VAR", NOW);
+        assert!(matches!(
+            interpret(in_200, "m", "K", NOW),
+            Outcome::Limited(_)
+        ));
+        let auth = interpret(
+            Ok(HttpResponse::new(401, vec![], "{}")),
+            "m",
+            "MY_KEY_VAR",
+            NOW,
+        );
         assert!(matches!(auth, Outcome::Fatal(ref m) if m.contains("MY_KEY_VAR")));
         assert!(matches!(
             interpret(Ok(HttpResponse::new(404, vec![], "")), "m", "K", NOW),
@@ -1951,7 +2301,11 @@ mod tests {
         ));
         assert!(matches!(
             interpret(
-                Ok(HttpResponse::new(400, vec![], r#"{"error":{"message":"x is not a valid model ID"}}"#)),
+                Ok(HttpResponse::new(
+                    400,
+                    vec![],
+                    r#"{"error":{"message":"x is not a valid model ID"}}"#
+                )),
                 "m",
                 "K",
                 NOW
@@ -1963,22 +2317,73 @@ mod tests {
             Outcome::Retryable(_)
         ));
         assert!(matches!(
-            interpret(Ok(HttpResponse::new(400, vec![], "too long")), "m", "K", NOW),
+            interpret(
+                Ok(HttpResponse::new(400, vec![], "too long")),
+                "m",
+                "K",
+                NOW
+            ),
             Outcome::Failed(_)
         ));
-        assert!(matches!(interpret(Err("refused".into()), "m", "K", NOW), Outcome::Retryable(_)));
+        assert!(matches!(
+            interpret(Err("refused".into()), "m", "K", NOW),
+            Outcome::Retryable(_)
+        ));
         // Null content is a reply with no content, not a parse failure.
         let null = Ok(HttpResponse::new(
             200,
             vec![],
             r#"{"choices":[{"message":{"content":null},"finish_reason":"length"}]}"#,
         ));
-        assert!(matches!(interpret(null, "m", "K", NOW), Outcome::Reply(ref r) if r.content.is_none() && r.finish_reason.as_deref() == Some("length")));
+        assert!(
+            matches!(interpret(null, "m", "K", NOW), Outcome::Reply(ref r) if r.content.is_none() && r.finish_reason.as_deref() == Some("length"))
+        );
     }
 
     #[test]
-    fn rotation_follows_priority_and_returns_after_the_reset() {
-        let mut pool = ModelPool::new(&["a".into(), "b".into(), "c".into()]).unwrap();
+    fn provider_status_text_never_reaches_the_corpus() {
+        // A provider's rate-limit, timeout or overload text, quoted, fenced or
+        // wrapped in an error envelope, is never a teacher answer.
+        for status in [
+            "429 Too Many Requests",
+            "HTTP/1.1 503 Service Unavailable",
+            "rate limit exceeded: retry in 3s",
+            "deadline exceeded",
+            "service unavailable",
+            "no healthy upstream",
+            "curl: (28) Operation timed out after 5000 milliseconds",
+            "Error: api error: connection timed out",
+            "```\n503 Service Unavailable\n```",
+            "\"too many requests\"",
+            r#"{"error":{"code":429,"message":"Rate limit exceeded"}}"#,
+            r#"{"status":502,"title":"Bad Gateway"}"#,
+        ] {
+            assert!(
+                provider_status(status),
+                "{status} must be read as provider status"
+            );
+        }
+        // Ordinary answers, including ones that merely mention a timeout, stay.
+        for answer in [
+            "response = requests.get(url, timeout=5)",
+            "assert service_port('https') == 443",
+            "payload = bytes([byte ^ 0x5a for byte in b'cafef00d'])",
+            "def solve_8(a, b):\n    return a + b",
+            r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+            "",
+            // The security-review expert answers with one of these quoted labels,
+            // so the bare word must never read as a provider timeout.
+            "'timeout'",
+            "'secret'",
+            "'ok'",
+        ] {
+            assert!(!provider_status(answer), "{answer} must stay in the corpus");
+        }
+    }
+
+    #[test]
+    fn rotation_follows_priority_and_returns_after_the_reset() -> anyhow::Result<()> {
+        let mut pool = ModelPool::new(&["a".into(), "b".into(), "c".into()])?;
         let p = quiet_policy();
         assert_eq!(pool.pick(NOW, p.max_idle_ms()), Pick::Use(0));
         // a: daily cap far away -> benched; the pool rotates to b, not c.
@@ -2015,9 +2420,12 @@ mod tests {
             }
         );
         // After a's reset passes, the pool comes back to a.
-        assert_eq!(pool.pick(NOW + 6 * 3_600_000, p.max_idle_ms()), Pick::Use(0));
+        assert_eq!(
+            pool.pick(NOW + 6 * 3_600_000, p.max_idle_ms()),
+            Pick::Use(0)
+        );
         // With everything paused past the idle bound, the run stops and says when to resume.
-        let mut lone = ModelPool::new(&["x".into()]).unwrap();
+        let mut lone = ModelPool::new(&["x".into()])?;
         lone.apply(0, &ratelimit::plan_pause(&daily, NOW, 0, &p, 0.0));
         match lone.pick(NOW, 3_600_000) {
             Pick::Exhausted {
@@ -2027,17 +2435,21 @@ mod tests {
                 assert_eq!(earliest_resume_unix_ms, Some(NOW + 6 * 3_600_000));
                 assert!(reason.contains("2026-11-20T18:00:00Z"), "{reason}");
             }
-            other => panic!("expected exhaustion, got {other:?}"),
+            other => anyhow::bail!("expected exhaustion, got {other:?}"),
         }
         assert!(ModelPool::new(&[]).is_err());
         assert!(ModelPool::new(&["a".into(), "a".into()]).is_err());
+        Ok(())
     }
 
     #[test]
-    fn a_per_minute_limit_pauses_and_resumes_on_the_same_model() {
+    fn a_per_minute_limit_pauses_and_resumes_on_the_same_model() -> anyhow::Result<()> {
         let env = MockEnv::at(NOW);
-        let backend = MockBackend::new(&env, |_, n, _| if n == 1 { per_minute(20) } else { ok(CODE) });
-        let dir = unique_tmp_dir("minute");
+        let backend = MockBackend::new(
+            &env,
+            |_, n, _| if n == 1 { per_minute(20) } else { ok(CODE) },
+        );
+        let dir = unique_tmp_dir("minute")?;
         let out = dir.join("traces.jsonl");
         let report = generate(
             &backend,
@@ -2046,18 +2458,28 @@ mod tests {
             &out,
             &pool_of(&["a:free", "b:free"], quiet_policy()),
             10,
-        )
-        .unwrap();
+        )?;
         assert_eq!(report.served, 2);
         assert_eq!(report.rate_limit_events, 1);
-        assert_eq!(backend.calls(), vec!["a:free", "a:free", "a:free"], "no rotation on a per-minute limit");
-        assert_eq!(*env.sleeps.borrow(), vec![20_000], "slept exactly the Retry-After");
-        let records = crate::nim::read_traces(&out).unwrap();
-        assert!(records.iter().all(|r| r.provider == "openrouter" && r.requested_model == "a:free"));
+        assert_eq!(
+            backend.calls(),
+            vec!["a:free", "a:free", "a:free"],
+            "no rotation on a per-minute limit"
+        );
+        assert_eq!(
+            *env.sleeps.borrow(),
+            vec![20_000],
+            "slept exactly the Retry-After"
+        );
+        let records = crate::nim::read_traces(&out)?;
+        assert!(records
+            .iter()
+            .all(|r| r.provider == "openrouter" && r.requested_model == "a:free"));
+        Ok(())
     }
 
     #[test]
-    fn a_daily_cap_rotates_and_the_pool_comes_back_after_the_reset() {
+    fn a_daily_cap_rotates_and_the_pool_comes_back_after_the_reset() -> anyhow::Result<()> {
         let env = MockEnv::at(NOW);
         let reset = NOW + 5 * 3_600_000;
         let backend = MockBackend::new(&env, move |model, _, now| {
@@ -2067,32 +2489,36 @@ mod tests {
                 ok(CODE)
             }
         });
-        let dir = unique_tmp_dir("daily");
+        let dir = unique_tmp_dir("daily")?;
         let out = dir.join("traces.jsonl");
         let pool = pool_of(&["primary", "backup"], quiet_policy());
-        let first = generate(&backend, &env, &prompts(2), &out, &pool, 20).unwrap();
+        let first = generate(&backend, &env, &prompts(2), &out, &pool, 20)?;
         assert_eq!(first.served_by_model.get("backup"), Some(&2));
         assert_eq!(backend.calls(), vec!["primary", "backup", "backup"]);
         // The journal remembers the bench; after the reset the next run uses primary again.
-        let journal = RunJournal::load(&journal_path(&out)).unwrap().unwrap();
-        let state = journal.models.get("primary").unwrap();
+        let journal = RunJournal::load(&journal_path(&out))?.context("expected a value")?;
+        let state = journal
+            .models
+            .get("primary")
+            .context("expected the requested entry")?;
         assert_eq!(state.paused_until_unix_ms, Some(reset));
         assert_eq!(state.pause_verdict, Some(PauseVerdict::Rotate));
         env.now.set(reset + 1);
         let more = prompts(4);
-        let second = generate(&backend, &env, &more, &out, &pool, 20).unwrap();
+        let second = generate(&backend, &env, &more, &out, &pool, 20)?;
         assert_eq!(second.skipped_existing, 2);
         assert_eq!(second.served_by_model.get("primary"), Some(&2));
         // Every trace says which model wrote it.
-        let records = crate::nim::read_traces(&out).unwrap();
+        let records = crate::nim::read_traces(&out)?;
         let models: Vec<&str> = records.iter().map(|r| r.requested_model.as_str()).collect();
         assert_eq!(models, vec!["backup", "backup", "primary", "primary"]);
+        Ok(())
     }
 
     #[test]
-    fn a_crash_loses_nothing_written_and_the_budget_carries_over() {
+    fn a_crash_loses_nothing_written_and_the_budget_carries_over() -> anyhow::Result<()> {
         let env = MockEnv::at(NOW);
-        let dir = unique_tmp_dir("crash");
+        let dir = unique_tmp_dir("crash")?;
         let out = dir.join("traces.jsonl");
         let pool = pool_of(&["m"], quiet_policy());
         // Three answers, then the key "expires": the run dies like a crash.
@@ -2103,35 +2529,44 @@ mod tests {
                 Ok(HttpResponse::new(401, vec![], "{}"))
             }
         });
-        let err = generate(&dying, &env, &prompts(6), &out, &pool, 10).unwrap_err();
+        let err = generate(&dying, &env, &prompts(6), &out, &pool, 10)
+            .err()
+            .context("expected the operation to fail")?;
         assert!(format!("{err:#}").contains("TEACHER_TEST_UNUSED_KEY"));
         // An interrupted write leaves a torn line behind as well.
         {
-            let mut f = std::fs::OpenOptions::new().append(true).open(&out).unwrap();
-            f.write_all(b"{\"id\":\"torn").unwrap();
+            let mut f = std::fs::OpenOptions::new().append(true).open(&out)?;
+            f.write_all(b"{\"id\":\"torn")?;
         }
-        let journal = RunJournal::load(&journal_path(&out)).unwrap().unwrap();
+        let journal = RunJournal::load(&journal_path(&out))?.context("expected a value")?;
         assert_eq!(journal.completed.len(), 3);
-        assert_eq!(journal.requests_spent, 4, "the fatal request was reserved before it was sent");
+        assert_eq!(
+            journal.requests_spent, 4,
+            "the fatal request was reserved before it was sent"
+        );
 
         // Resume with a healthy backend and the same cap: 6 left of 10.
         let healthy = MockBackend::new(&env, |_, _, _| ok(CODE));
-        let resumed = generate(&healthy, &env, &prompts(6), &out, &pool, 6).unwrap();
+        let resumed = generate(&healthy, &env, &prompts(6), &out, &pool, 6)?;
         assert_eq!(resumed.skipped_existing, 3);
-        assert_eq!(resumed.served, 2, "the cap counts across runs: 6 - 4 spent = 2");
+        assert_eq!(
+            resumed.served, 2,
+            "the cap counts across runs: 6 - 4 spent = 2"
+        );
         assert_eq!(resumed.skipped_budget, 1);
         assert_eq!(resumed.requests_spent_total, 6);
         assert_eq!(healthy.calls().len(), 2);
         // No duplicate ids (read_traces rejects them) and the torn line is gone.
-        let records = crate::nim::read_traces(&out).unwrap();
+        let records = crate::nim::read_traces(&out)?;
         assert_eq!(records.len(), 5);
         let expected: Vec<String> = prompts(5).iter().map(TracePrompt::id).collect();
         let got: Vec<String> = records.iter().map(|r| r.id.clone()).collect();
         assert_eq!(got, expected);
+        Ok(())
     }
 
     #[test]
-    fn a_recorded_pause_is_honoured_by_the_next_run() {
+    fn a_recorded_pause_is_honoured_by_the_next_run() -> anyhow::Result<()> {
         let env = MockEnv::at(NOW);
         let reset = NOW + 8 * 3_600_000;
         let backend = MockBackend::new(&env, move |_, _, now| {
@@ -2141,7 +2576,7 @@ mod tests {
                 ok(CODE)
             }
         });
-        let dir = unique_tmp_dir("honour");
+        let dir = unique_tmp_dir("honour")?;
         let out = dir.join("traces.jsonl");
         // max_idle 0: stop instead of sleeping eight hours.
         let pool = pool_of(
@@ -2151,19 +2586,23 @@ mod tests {
                 ..quiet_policy()
             },
         );
-        let first = generate(&backend, &env, &prompts(3), &out, &pool, 10).unwrap();
+        let first = generate(&backend, &env, &prompts(3), &out, &pool, 10)?;
         assert_eq!(first.served, 0);
         assert_eq!(first.skipped_paused, 3);
-        let stopped = first.stopped.clone().unwrap();
+        let stopped = first.stopped.clone().context("expected stopped")?;
         assert!(stopped.contains("2026-11-20T20:00:00Z"), "{stopped}");
         assert_eq!(backend.calls().len(), 1);
         // Same time, rerun: the pause is honoured without a request.
-        let again = generate(&backend, &env, &prompts(3), &out, &pool, 10).unwrap();
+        let again = generate(&backend, &env, &prompts(3), &out, &pool, 10)?;
         assert!(again.stopped.is_some());
-        assert_eq!(backend.calls().len(), 1, "a paused model is not asked again");
+        assert_eq!(
+            backend.calls().len(),
+            1,
+            "a paused model is not asked again"
+        );
         // After the reset the run completes.
         env.now.set(reset);
-        let done = generate(&backend, &env, &prompts(3), &out, &pool, 10).unwrap();
+        let done = generate(&backend, &env, &prompts(3), &out, &pool, 10)?;
         assert_eq!(done.served, 3);
         assert!(done.stopped.is_none());
         // With the default idle bound the same run would sleep through the cap instead.
@@ -2175,14 +2614,22 @@ mod tests {
                 ok(CODE)
             }
         });
-        let out2 = unique_tmp_dir("honour-sleep").join("traces.jsonl");
-        let slept = generate(&backend2, &env2, &prompts(2), &out2, &pool_of(&["m"], quiet_policy()), 10).unwrap();
+        let out2 = unique_tmp_dir("honour-sleep")?.join("traces.jsonl");
+        let slept = generate(
+            &backend2,
+            &env2,
+            &prompts(2),
+            &out2,
+            &pool_of(&["m"], quiet_policy()),
+            10,
+        )?;
         assert_eq!(slept.served, 2);
         assert_eq!(*env2.sleeps.borrow(), vec![8 * 3_600_000]);
+        Ok(())
     }
 
     #[test]
-    fn forbid_mixing_never_rotates_and_refuses_a_foreign_file() {
+    fn forbid_mixing_never_rotates_and_refuses_a_foreign_file() -> anyhow::Result<()> {
         let env = MockEnv::at(NOW);
         let reset = NOW + 2 * 3_600_000;
         let backend = MockBackend::new(&env, move |model, n, now| {
@@ -2192,11 +2639,11 @@ mod tests {
                 ok(CODE)
             }
         });
-        let dir = unique_tmp_dir("nomix");
+        let dir = unique_tmp_dir("nomix")?;
         let out = dir.join("traces.jsonl");
         let mut pool = pool_of(&["a", "b"], quiet_policy());
         pool.forbid_mixing = true;
-        let report = generate(&backend, &env, &prompts(3), &out, &pool, 10).unwrap();
+        let report = generate(&backend, &env, &prompts(3), &out, &pool, 10)?;
         assert_eq!(report.served_by_model.get("a"), Some(&3));
         assert!(!backend.calls().contains(&"b".to_string()), "never rotated");
         // A pool without the file's model is refused.
@@ -2204,12 +2651,15 @@ mod tests {
             models: vec!["b".into()],
             ..pool.clone()
         };
-        let err = generate(&backend, &env, &prompts(3), &out, &foreign, 10).unwrap_err();
+        let err = generate(&backend, &env, &prompts(3), &out, &foreign, 10)
+            .err()
+            .context("expected the operation to fail")?;
         assert!(format!("{err:#}").contains("forbid-mixing"));
+        Ok(())
     }
 
     #[test]
-    fn a_free_tier_account_limit_pauses_every_free_model() {
+    fn a_free_tier_account_limit_pauses_every_free_model() -> anyhow::Result<()> {
         let env = MockEnv::at(NOW);
         let backend = MockBackend::new(&env, |model, _, _| {
             if model.ends_with(":free") {
@@ -2225,7 +2675,7 @@ mod tests {
                 ok(CODE)
             }
         });
-        let out = unique_tmp_dir("account").join("traces.jsonl");
+        let out = unique_tmp_dir("account")?.join("traces.jsonl");
         let report = generate(
             &backend,
             &env,
@@ -2233,14 +2683,18 @@ mod tests {
             &out,
             &pool_of(&["x:free", "y:free", "paid"], quiet_policy()),
             10,
-        )
-        .unwrap();
+        )?;
         assert_eq!(report.served_by_model.get("paid"), Some(&1));
-        assert_eq!(backend.calls(), vec!["x:free", "paid"], "y:free was not tried in vain");
+        assert_eq!(
+            backend.calls(),
+            vec!["x:free", "paid"],
+            "y:free was not tried in vain"
+        );
+        Ok(())
     }
 
     #[test]
-    fn a_model_the_endpoint_lacks_is_disabled_and_skipped() {
+    fn a_model_the_endpoint_lacks_is_disabled_and_skipped() -> anyhow::Result<()> {
         let env = MockEnv::at(NOW);
         let backend = MockBackend::new(&env, |model, _, _| {
             if model == "gone" {
@@ -2249,17 +2703,25 @@ mod tests {
                 ok(CODE)
             }
         });
-        let out = unique_tmp_dir("gone").join("traces.jsonl");
-        let report = generate(&backend, &env, &prompts(2), &out, &pool_of(&["gone", "live"], quiet_policy()), 10).unwrap();
+        let out = unique_tmp_dir("gone")?.join("traces.jsonl");
+        let report = generate(
+            &backend,
+            &env,
+            &prompts(2),
+            &out,
+            &pool_of(&["gone", "live"], quiet_policy()),
+            10,
+        )?;
         assert_eq!(report.served_by_model.get("live"), Some(&2));
         assert_eq!(backend.calls(), vec!["gone", "live", "live"]);
+        Ok(())
     }
 
     #[test]
-    fn low_remaining_quota_spaces_requests() {
+    fn low_remaining_quota_spaces_requests() -> anyhow::Result<()> {
         let env = MockEnv::at(NOW);
         let backend = MockBackend::new(&env, |_, _, now| {
-            let mut r = ok(CODE).unwrap();
+            let mut r = ok(CODE)?;
             r.headers = vec![
                 ("x-ratelimit-limit".into(), "20".into()),
                 ("x-ratelimit-remaining".into(), "1".into()),
@@ -2267,11 +2729,26 @@ mod tests {
             ];
             Ok(r)
         });
-        let out = unique_tmp_dir("pace").join("traces.jsonl");
-        let report = generate(&backend, &env, &prompts(2), &out, &pool_of(&["m"], quiet_policy()), 10).unwrap();
+        let out = unique_tmp_dir("pace")?.join("traces.jsonl");
+        let report = generate(
+            &backend,
+            &env,
+            &prompts(2),
+            &out,
+            &pool_of(&["m"], quiet_policy()),
+            10,
+        )?;
         assert_eq!(report.served, 2);
-        assert_eq!(report.rate_limit_events, 0, "pacing is not a rate-limit event");
-        assert_eq!(env.sleeps.borrow().first(), Some(&15_000), "30 s window / (1 + 1)");
+        assert_eq!(
+            report.rate_limit_events, 0,
+            "pacing is not a rate-limit event"
+        );
+        assert_eq!(
+            env.sleeps.borrow().first(),
+            Some(&15_000),
+            "30 s window / (1 + 1)"
+        );
+        Ok(())
     }
 
     const LISTING: &str = r#"{"data":[
@@ -2284,15 +2761,27 @@ mod tests {
     ]}"#;
 
     #[test]
-    fn discovery_marks_free_models_and_says_which_rule_matched() {
-        let models = parse_model_listing(LISTING).unwrap();
+    fn discovery_marks_free_models_and_says_which_rule_matched() -> anyhow::Result<()> {
+        let models = parse_model_listing(LISTING)?;
         assert_eq!(models.len(), 5, "the entry without an id is skipped");
-        let rule = |id: &str| models.iter().find(|m| m.id == id).unwrap().free;
-        assert_eq!(rule("nvidia/nemotron-super-x:free"), Some(FreeRule::Both));
-        assert_eq!(rule("nvidia/nemotron-nano-y"), Some(FreeRule::ZeroPricing));
-        assert_eq!(rule("vendor/odd-one:free"), Some(FreeRule::FreeSuffix));
-        assert_eq!(rule("vendor/paid"), None);
-        assert_eq!(rule("openrouter/auto"), None, "negative prices are not zero");
+        let rule = |id: &str| {
+            Ok::<_, anyhow::Error>(
+                models
+                    .iter()
+                    .find(|m| m.id == id)
+                    .context("expected a matching item")?
+                    .free,
+            )
+        };
+        assert_eq!(rule("nvidia/nemotron-super-x:free")?, Some(FreeRule::Both));
+        assert_eq!(rule("nvidia/nemotron-nano-y")?, Some(FreeRule::ZeroPricing));
+        assert_eq!(rule("vendor/odd-one:free")?, Some(FreeRule::FreeSuffix));
+        assert_eq!(rule("vendor/paid")?, None);
+        assert_eq!(
+            rule("openrouter/auto")?,
+            None,
+            "negative prices are not zero"
+        );
 
         let free = filter_models(&models, true, &[]);
         assert_eq!(free.len(), 3);
@@ -2303,14 +2792,18 @@ mod tests {
         );
         let super_ = filter_models(&models, true, &["super".to_string(), "  ".to_string()]);
         assert_eq!(super_.len(), 1);
-        assert_eq!(filter_models(&models, false, &["paid".to_string()]).len(), 1);
+        assert_eq!(
+            filter_models(&models, false, &["paid".to_string()]).len(),
+            1
+        );
         assert!(parse_model_listing("{}").is_err());
         assert!(parse_model_listing("nope").is_err());
+        Ok(())
     }
 
     #[test]
-    fn a_saved_listing_resolves_offline() {
-        let dir = unique_tmp_dir("cache");
+    fn a_saved_listing_resolves_offline() -> anyhow::Result<()> {
+        let dir = unique_tmp_dir("cache")?;
         let path = dir.join("models.json");
         let cache = ModelCache {
             version: MODEL_CACHE_VERSION,
@@ -2321,24 +2814,255 @@ mod tests {
             free_only: true,
             matches: vec![],
             total_listed: 5,
-            models: parse_model_listing(LISTING).unwrap(),
+            models: parse_model_listing(LISTING)?,
         };
-        cache.write(&path).unwrap();
-        assert_eq!(ModelCache::read(&path).unwrap(), cache);
+        cache.write(&path)?;
+        assert_eq!(ModelCache::read(&path)?, cache);
         let selection = ModelSelection {
             models: vec!["first/explicit".into(), "nvidia/nemotron-nano-y".into()],
             models_from: Some(path),
             free: true,
             matches: vec!["nemotron".into()],
         };
-        let ids = resolve_models(&selection, &NimConfig::for_provider(Provider::OpenRouter), None).unwrap();
+        let ids = resolve_models(
+            &selection,
+            &NimConfig::for_provider(Provider::OpenRouter),
+            None,
+        )?;
         assert_eq!(
             ids,
-            vec!["first/explicit", "nvidia/nemotron-nano-y", "nvidia/nemotron-super-x:free"],
+            vec![
+                "first/explicit",
+                "nvidia/nemotron-nano-y",
+                "nvidia/nemotron-super-x:free"
+            ],
             "explicit ids first, then the listing, without duplicates"
         );
         let empty = ModelSelection::default();
         assert!(resolve_models(&empty, &NimConfig::default(), None).is_err());
+        Ok(())
+    }
+
+    /// Hooks that record every callback and stop after `stop_after` admits.
+    #[derive(Default)]
+    struct Recording {
+        stop_after: Option<usize>,
+        resume_at: Option<u64>,
+        cap: Option<usize>,
+        admitted: usize,
+        requests: usize,
+        replies: usize,
+        tokens: u64,
+        failed: Vec<String>,
+        rejected: Vec<Vec<String>>,
+        written: Vec<String>,
+    }
+
+    impl GenerationHooks for Recording {
+        fn build_request(&self, model: &str, prompt: &TracePrompt) -> ChatRequest {
+            ChatRequest {
+                model: model.to_string(),
+                messages: vec![
+                    crate::nim::ChatMessage::system("SYSTEM-FROM-HOOK"),
+                    crate::nim::ChatMessage::user(prompt.prompt.clone()),
+                ],
+                temperature: None,
+                max_tokens: prompt.max_tokens,
+            }
+        }
+        fn request_allowance(&self) -> Option<usize> {
+            self.cap
+        }
+        fn admit(&mut self, _prompt: &TracePrompt, _now: u64) -> anyhow::Result<Admission> {
+            if self.stop_after.is_some_and(|n| self.admitted >= n) {
+                return Ok(Admission::Stop {
+                    reason: "daily budget spent".into(),
+                    resume_at_unix_ms: self.resume_at,
+                });
+            }
+            self.admitted += 1;
+            Ok(Admission::Proceed)
+        }
+        fn on_request(&mut self, _p: &TracePrompt, _m: &str, _now: u64) -> anyhow::Result<()> {
+            self.requests += 1;
+            Ok(())
+        }
+        fn on_reply(&mut self, _p: &TracePrompt, usage: &Usage, _now: u64) -> anyhow::Result<()> {
+            self.replies += 1;
+            self.tokens += u64::from(usage.total_tokens);
+            Ok(())
+        }
+        fn on_failed(&mut self, p: &TracePrompt, _r: &str, _now: u64) -> anyhow::Result<()> {
+            self.failed.push(p.id());
+            Ok(())
+        }
+        fn on_rejected(&mut self, _p: &TracePrompt, r: &[String], _now: u64) -> anyhow::Result<()> {
+            self.rejected.push(r.to_vec());
+            Ok(())
+        }
+        fn on_written(&mut self, record: &TraceRecord, _now: u64) -> anyhow::Result<()> {
+            self.written.push(record.id.clone());
+            Ok(())
+        }
+    }
+
+    fn generate_hooked(
+        backend: &dyn ChatBackend,
+        env: &dyn RunEnv,
+        prompts: &[TracePrompt],
+        out: &Path,
+        pool: &PoolConfig,
+        hooks: &mut dyn GenerationHooks,
+    ) -> anyhow::Result<TraceReport> {
+        let gate = CheatGate::patterns_only();
+        generate_resumable_with(
+            backend,
+            env,
+            prompts,
+            out,
+            &GenerationSettings {
+                budget: TraceBudget { max_requests: 100 },
+                gate: &gate,
+                pool,
+                max_retries: 0,
+                backoff_base_ms: 1,
+            },
+            hooks,
+        )
+    }
+
+    #[test]
+    fn hooks_build_each_request_and_see_every_outcome() -> anyhow::Result<()> {
+        let env = MockEnv::at(NOW);
+        let systems: std::rc::Rc<RefCell<Vec<String>>> = std::rc::Rc::default();
+        struct Capture {
+            systems: std::rc::Rc<RefCell<Vec<String>>>,
+        }
+        impl ChatBackend for Capture {
+            fn provider(&self) -> Provider {
+                Provider::Nim
+            }
+            fn key_env(&self) -> &str {
+                "TEACHER_TEST_UNUSED_KEY"
+            }
+            fn send(&self, request: &ChatRequest) -> Result<HttpResponse, String> {
+                let system = request
+                    .messages
+                    .first()
+                    .map(|m| m.content.clone())
+                    .unwrap_or_default();
+                let user = request
+                    .messages
+                    .get(1)
+                    .map(|m| m.content.clone())
+                    .unwrap_or_default();
+                self.systems.borrow_mut().push(system);
+                if user.contains("task 1") {
+                    // A stub: the data-side gate refuses it.
+                    ok("fn add(a: i32, b: i32) -> i32 { todo!() }")
+                } else if user.contains("task 2") {
+                    Ok(HttpResponse::new(
+                        400,
+                        vec![],
+                        "{\"error\":\"bad request\"}",
+                    ))
+                } else {
+                    ok(CODE)
+                }
+            }
+        }
+        let backend = Capture {
+            systems: systems.clone(),
+        };
+        let out = unique_tmp_dir("hooks")?.join("traces.jsonl");
+        let mut hooks = Recording::default();
+        let report = generate_hooked(
+            &backend,
+            &env,
+            &prompts(3),
+            &out,
+            &pool_of(&["m"], quiet_policy()),
+            &mut hooks,
+        )?;
+        assert_eq!(report.served, 1);
+        assert_eq!(report.failed, 1);
+        assert!(systems.borrow().iter().all(|s| s == "SYSTEM-FROM-HOOK"));
+        assert_eq!(hooks.requests, 3, "one request per prompt");
+        assert_eq!(hooks.replies, 2, "the 400 is not a reply");
+        assert_eq!(hooks.tokens, 14);
+        assert_eq!(hooks.written.len(), 1);
+        assert_eq!(hooks.failed.len(), 1);
+        assert_eq!(hooks.rejected.len(), 1);
+        assert!(report.stopped.is_none() && report.resume_at_unix_ms.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_hook_budget_stop_skips_the_rest_and_names_the_reset() -> anyhow::Result<()> {
+        let env = MockEnv::at(NOW);
+        let backend = MockBackend::new(&env, |_, _, _| ok(CODE));
+        let out = unique_tmp_dir("hook-stop")?.join("traces.jsonl");
+        let reset = NOW + 3_600_000;
+        let mut hooks = Recording {
+            stop_after: Some(1),
+            resume_at: Some(reset),
+            ..Recording::default()
+        };
+        let pool = pool_of(&["m"], quiet_policy());
+        let report = generate_hooked(&backend, &env, &prompts(3), &out, &pool, &mut hooks)?;
+        assert_eq!(report.served, 1);
+        assert_eq!(report.skipped_budget, 2);
+        assert_eq!(report.resume_at_unix_ms, Some(reset));
+        assert!(report
+            .stopped
+            .as_deref()
+            .is_some_and(|s| s.contains("daily budget spent")));
+        // A rerun with a fresh budget completes the rest and skips the first.
+        let mut fresh = Recording::default();
+        let rerun = generate_hooked(&backend, &env, &prompts(3), &out, &pool, &mut fresh)?;
+        assert_eq!((rerun.served, rerun.skipped_existing), (2, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn a_hook_allowance_caps_the_requests_of_a_run() -> anyhow::Result<()> {
+        let env = MockEnv::at(NOW);
+        let backend = MockBackend::new(&env, |_, _, _| ok(CODE));
+        let out = unique_tmp_dir("hook-cap")?.join("traces.jsonl");
+        let mut hooks = Recording {
+            cap: Some(2),
+            ..Recording::default()
+        };
+        let pool = pool_of(&["m"], quiet_policy());
+        let report = generate_hooked(&backend, &env, &prompts(4), &out, &pool, &mut hooks)?;
+        assert_eq!((report.served, report.skipped_budget), (2, 2));
+        assert_eq!(backend.calls().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_pool_stop_reports_the_earliest_resume() -> anyhow::Result<()> {
+        let env = MockEnv::at(NOW);
+        let reset = NOW + 8 * 3_600_000;
+        let backend = MockBackend::new(&env, move |_, _, _| daily_until(reset));
+        let out = unique_tmp_dir("pool-resume")?.join("traces.jsonl");
+        let policy = PausePolicy {
+            max_idle_secs: 60,
+            ..quiet_policy()
+        };
+        let report = generate(
+            &backend,
+            &env,
+            &prompts(2),
+            &out,
+            &pool_of(&["m"], policy),
+            10,
+        )?;
+        assert!(report.stopped.is_some());
+        assert_eq!(report.resume_at_unix_ms, Some(reset));
+        let pool = ModelPool::new(&["a".to_string(), "b".to_string()])?;
+        assert_eq!(pool.earliest_resume_unix_ms(), Some(0));
+        Ok(())
     }
 
     #[test]

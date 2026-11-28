@@ -787,25 +787,6 @@ impl<B: Backend> TrainDataset<B> for RawImageDataset {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use crate::data::{CIFAR100_MEAN, CIFAR100_STD};
@@ -815,21 +796,20 @@ mod tests {
 
     type B = NdArray<f32>;
 
-    fn scratch_dir(tag: &str) -> PathBuf {
+    fn scratch_dir(tag: &str) -> anyhow::Result<PathBuf> {
         let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
         let dir =
             std::env::temp_dir().join(format!("dblocks-raw-{}-{tag}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 
     /// `n` records whose every pixel byte equals the record index (mod 256),
     /// so a mis-assembled batch is immediately visible.
-    fn write_fixture(path: &Path, format: RawImageFormat, n: usize) {
-        let mut f = File::create(path).unwrap();
+    fn write_fixture(path: &Path, format: RawImageFormat, n: usize) -> anyhow::Result<()> {
+        let mut f = File::create(path)?;
         for i in 0..n {
             let mut rec = vec![(i % 256) as u8; format.record_bytes()];
             let label = (i % format.num_classes) as u16;
@@ -838,9 +818,10 @@ mod tests {
                 _ => rec[format.label_offset..format.label_offset + 2]
                     .copy_from_slice(&label.to_le_bytes()),
             }
-            f.write_all(&rec).unwrap();
+            f.write_all(&rec)?;
         }
-        f.flush().unwrap();
+        f.flush()?;
+        Ok(())
     }
 
     /// The oracle for the mirrored path: a batch fetched through
@@ -852,19 +833,19 @@ mod tests {
     /// wrong pixels and reports a plausible loss, so the check has to be
     /// explicit rather than assumed.
     #[test]
-    fn mirrored_batches_are_byte_identical_to_the_single_file_reader() {
-        let dir = scratch_dir("mirror-oracle");
+    fn mirrored_batches_are_byte_identical_to_the_single_file_reader() -> anyhow::Result<()> {
+        let dir = scratch_dir("mirror-oracle")?;
         let format = RawImageFormat::CIFAR100;
         let n = 400;
         let paths: Vec<PathBuf> = (0..3)
             .map(|i| dir.join(format!("replica{i}.bin")))
             .collect();
         for path in &paths {
-            write_fixture(path, format, n);
+            write_fixture(path, format, n)?;
         }
 
         let mut streaming =
-            RawImageDataset::streaming(&paths[0], format, 32, CIFAR100_MEAN, CIFAR100_STD).unwrap();
+            RawImageDataset::streaming(&paths[0], format, 32, CIFAR100_MEAN, CIFAR100_STD)?;
         let mut mirrored = RawImageDataset::mirrored(
             &paths,
             format,
@@ -872,8 +853,7 @@ mod tests {
             CIFAR100_MEAN,
             CIFAR100_STD,
             crate::peregrine::Backend::Threaded,
-        )
-        .unwrap();
+        )?;
 
         assert_eq!(streaming.len(), mirrored.len());
         assert_eq!(streaming.len(), n);
@@ -895,22 +875,20 @@ mod tests {
                 &mut streaming,
                 &mut StdRng::seed_from_u64(7),
                 &device,
-            )
-            .unwrap();
+            )?;
             let b = <RawImageDataset as TrainDataset<B>>::next_batch(
                 &mut mirrored,
                 &mut StdRng::seed_from_u64(7),
                 &device,
-            )
-            .unwrap();
-            let left = a.pixel_values.to_data().to_vec::<f32>().unwrap();
-            let right = b.pixel_values.to_data().to_vec::<f32>().unwrap();
+            )?;
+            let left = a.pixel_values.to_data().to_vec::<f32>()?;
+            let right = b.pixel_values.to_data().to_vec::<f32>()?;
             assert_eq!(
                 left, right,
                 "step {step}: mirrored batch differs from single-file"
             );
-            let la = a.labels.to_data().to_vec::<i64>().unwrap();
-            let lb = b.labels.to_data().to_vec::<i64>().unwrap();
+            let la = a.labels.to_data().to_vec::<i64>()?;
+            let lb = b.labels.to_data().to_vec::<i64>()?;
             assert_eq!(
                 la, lb,
                 "step {step}: mirrored labels differ from single-file"
@@ -918,7 +896,7 @@ mod tests {
         }
 
         // The reads really happened, and they were counted as stripe reads.
-        let stats = mirrored.io_stats().expect("mirrored has stats");
+        let stats = mirrored.io_stats().context("mirrored has stats")?;
         assert!(
             stats.batches >= 4,
             "expected at least one batch per step, got {stats:?}"
@@ -928,20 +906,20 @@ mod tests {
             "stripe reads below batch count: {stats:?}"
         );
         assert!(stats.bytes > 0, "no bytes were read: {stats:?}");
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::ignore_missing_test_path(std::fs::remove_dir_all(&dir))?;
+        Ok(())
     }
 
     /// The mirrored dataset reports the same records as the in-memory one, and
     /// a single replica is the degenerate case of the same code path.
     #[test]
-    fn mirrored_with_one_replica_matches_streaming() {
-        let dir = scratch_dir("mirror-single");
+    fn mirrored_with_one_replica_matches_streaming() -> anyhow::Result<()> {
+        let dir = scratch_dir("mirror-single")?;
         let format = RawImageFormat::CIFAR100;
         let path = dir.join("only.bin");
-        write_fixture(&path, format, 64);
+        write_fixture(&path, format, 64)?;
 
-        let streaming =
-            RawImageDataset::streaming(&path, format, 8, CIFAR100_MEAN, CIFAR100_STD).unwrap();
+        let streaming = RawImageDataset::streaming(&path, format, 8, CIFAR100_MEAN, CIFAR100_STD)?;
         let mirrored = RawImageDataset::mirrored(
             std::slice::from_ref(&path),
             format,
@@ -949,24 +927,23 @@ mod tests {
             CIFAR100_MEAN,
             CIFAR100_STD,
             crate::peregrine::Backend::Threaded,
-        )
-        .unwrap();
+        )?;
         assert_eq!(mirrored.replica_count(), 1);
         assert_eq!(streaming.len(), mirrored.len());
 
         let indices = [0usize, 1, 2, 30, 31, 62, 63, 5];
         let mut a = vec![0u8; indices.len() * format.pixel_bytes()];
         let mut b = vec![0u8; indices.len() * format.pixel_bytes()];
-        let mut s = StreamingSplit::open(&path, format).unwrap();
-        s.fetch_into(&indices, &mut a).unwrap();
-        let mut m =
-            MirroredSplit::open(&[path], format, crate::peregrine::Backend::Threaded).unwrap();
-        m.fetch_into(&indices, &mut b).unwrap();
+        let mut s = StreamingSplit::open(&path, format)?;
+        s.fetch_into(&indices, &mut a)?;
+        let mut m = MirroredSplit::open(&[path], format, crate::peregrine::Backend::Threaded)?;
+        m.fetch_into(&indices, &mut b)?;
         assert_eq!(
             a, b,
             "one-replica striping differs from the single-file reader"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::ignore_missing_test_path(std::fs::remove_dir_all(&dir))?;
+        Ok(())
     }
 
     /// A mirror that is *not* a mirror is a real failure mode, and this test
@@ -981,16 +958,16 @@ mod tests {
     /// `mirrored_open_refuses_a_replica_of_a_different_length`). Same length,
     /// different content is the case that gets through.
     #[test]
-    fn a_replica_that_is_not_a_mirror_is_caught() {
-        let dir = scratch_dir("mirror-bad");
+    fn a_replica_that_is_not_a_mirror_is_caught() -> anyhow::Result<()> {
+        let dir = scratch_dir("mirror-bad")?;
         let format = RawImageFormat::CIFAR100;
         let good = dir.join("good.bin");
         let bad = dir.join("bad.bin");
-        write_fixture(&good, format, 64);
+        write_fixture(&good, format, 64)?;
         // Same record count, same labels, every pixel byte different: a replica
         // that would pass a length check and a label check, and only a
         // byte-comparison catches.
-        let mut f = File::create(&bad).unwrap();
+        let mut f = File::create(&bad)?;
         for i in 0..64usize {
             let mut rec = vec![200 + (i % 7) as u8; format.record_bytes()];
             let label = (i % format.num_classes) as u16;
@@ -999,26 +976,25 @@ mod tests {
                 _ => rec[format.label_offset..format.label_offset + 2]
                     .copy_from_slice(&label.to_le_bytes()),
             }
-            f.write_all(&rec).unwrap();
+            f.write_all(&rec)?;
         }
-        f.flush().unwrap();
+        f.flush()?;
         assert_eq!(
-            std::fs::metadata(&good).unwrap().len(),
-            std::fs::metadata(&bad).unwrap().len(),
+            std::fs::metadata(&good)?.len(),
+            std::fs::metadata(&bad)?.len(),
             "the two replicas must be the same length for this test to mean anything"
         );
 
         let mut mirrors = crate::peregrine::MirrorSet::open(
             &[good.clone(), bad],
             crate::peregrine::Backend::Threaded,
-        )
-        .unwrap();
+        )?;
         let region = crate::peregrine::Region::new(0, 64 * format.record_bytes());
         // `read_serial` is replica 0 alone, so it is the ground truth the
         // striped read is compared against -- which is exactly how the
         // divergence surfaces in production rather than in a test helper.
-        let truth = mirrors.read_serial(region.clone()).unwrap();
-        let striped = mirrors.read_striped(region).unwrap();
+        let truth = mirrors.read_serial(region.clone())?;
+        let striped = mirrors.read_striped(region)?;
         assert_ne!(
             truth, striped,
             "a diverging replica should produce different bytes than replica 0 alone"
@@ -1030,86 +1006,98 @@ mod tests {
             truth.len(),
             "the two reads disagree in length"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::ignore_missing_test_path(std::fs::remove_dir_all(&dir))?;
+        Ok(())
     }
 
     /// A read past the end of the mirrored file is an error, not a short batch.
     #[test]
-    fn mirrored_read_past_the_end_is_refused() {
-        let dir = scratch_dir("mirror-short");
+    fn mirrored_read_past_the_end_is_refused() -> anyhow::Result<()> {
+        let dir = scratch_dir("mirror-short")?;
         let format = RawImageFormat::CIFAR100;
         let path = dir.join("small.bin");
-        write_fixture(&path, format, 8);
-        let mut split =
-            MirroredSplit::open(&[path], format, crate::peregrine::Backend::Threaded).unwrap();
+        write_fixture(&path, format, 8)?;
+        let mut split = MirroredSplit::open(&[path], format, crate::peregrine::Backend::Threaded)?;
         let mut out = Vec::new();
         let err = split
             .fetch_into(&[0, 1, 99], &mut out)
-            .expect_err("must refuse");
+            .err()
+            .context("must refuse")?;
         assert!(
             format!("{err:#}").contains("record index 99 is past the end of the 8-record split"),
             "unhelpful error: {err:#}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::ignore_missing_test_path(std::fs::remove_dir_all(&dir))?;
+        Ok(())
     }
 
     /// The single-file reader refuses an out-of-range index by name too. An
     /// index whose byte offset wraps (`index * record_bytes` overflowing) used
     /// to read a different, valid record instead of failing.
     #[test]
-    fn streaming_read_of_an_out_of_range_index_is_refused() {
-        let dir = scratch_dir("stream-oob");
+    fn streaming_read_of_an_out_of_range_index_is_refused() -> anyhow::Result<()> {
+        let dir = scratch_dir("stream-oob")?;
         let format = RawImageFormat::CIFAR100;
         let path = dir.join("small.bin");
-        write_fixture(&path, format, 8);
-        let mut split = StreamingSplit::open(&path, format).unwrap();
+        write_fixture(&path, format, 8)?;
+        let mut split = StreamingSplit::open(&path, format)?;
         let mut out = Vec::new();
         for bad in [8usize, usize::MAX / format.record_bytes() + 1] {
             let err = split
                 .fetch_into(&[0, bad], &mut out)
-                .expect_err("must refuse");
+                .err()
+                .context("must refuse")?;
             assert!(
                 format!("{err:#}").contains(&format!("record index {bad} is past the end")),
                 "unhelpful error: {err:#}"
             );
         }
-        assert_eq!(split.reads_issued(), 0, "no read was issued for a bad batch");
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            split.reads_issued(),
+            0,
+            "no read was issued for a bad batch"
+        );
+        crate::ignore_missing_test_path(std::fs::remove_dir_all(&dir))?;
+        Ok(())
     }
 
     /// A replica whose length differs from the primary's cannot be a mirror,
     /// and that is checked at open, where it costs one `stat`.
     #[test]
-    fn mirrored_open_refuses_a_replica_of_a_different_length() {
-        let dir = scratch_dir("mirror-len");
+    fn mirrored_open_refuses_a_replica_of_a_different_length() -> anyhow::Result<()> {
+        let dir = scratch_dir("mirror-len")?;
         let format = RawImageFormat::CIFAR100;
         let good = dir.join("good.bin");
         let short = dir.join("short.bin");
-        write_fixture(&good, format, 16);
-        write_fixture(&short, format, 15);
+        write_fixture(&good, format, 16)?;
+        write_fixture(&short, format, 15)?;
         let err = MirroredSplit::open(
             &[good.clone(), short],
             format,
             crate::peregrine::Backend::Threaded,
         )
-        .expect_err("a shorter replica must be refused");
+        .err()
+        .context("a shorter replica must be refused")?;
         assert!(format!("{err:#}").contains("not a mirror"), "{err:#}");
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::ignore_missing_test_path(std::fs::remove_dir_all(&dir))?;
+        Ok(())
     }
 
     /// A hand-built format whose label does not fit its header is refused
     /// before a byte is read, instead of reading the label out of the pixels
     /// or indexing past the record.
     #[test]
-    fn a_format_whose_label_leaves_the_header_is_refused() {
-        let dir = scratch_dir("bad-format");
+    fn a_format_whose_label_leaves_the_header_is_refused() -> anyhow::Result<()> {
+        let dir = scratch_dir("bad-format")?;
         let path = dir.join("train.bin");
-        write_fixture(&path, RawImageFormat::CIFAR100, 4);
+        write_fixture(&path, RawImageFormat::CIFAR100, 4)?;
         let outside = RawImageFormat {
             label_offset: 2,
             ..RawImageFormat::CIFAR100
         };
-        let err = RawImageSplit::read_file(&path, outside).expect_err("label outside header");
+        let err = RawImageSplit::read_file(&path, outside)
+            .err()
+            .context("label outside header")?;
         assert!(format!("{err:#}").contains("does not fit"), "{err:#}");
         assert!(StreamingSplit::open(&path, outside).is_err());
         let wide = RawImageFormat {
@@ -1117,22 +1105,25 @@ mod tests {
             ..RawImageFormat::CIFAR100
         };
         assert!(RawImageSplit::read_file(&path, wide).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::ignore_missing_test_path(std::fs::remove_dir_all(&dir))?;
+        Ok(())
     }
 
     /// An empty replica list is refused up front, not at first read.
     #[test]
-    fn mirrored_needs_at_least_one_replica() {
+    fn mirrored_needs_at_least_one_replica() -> anyhow::Result<()> {
         let err = MirroredSplit::open(
             &[],
             RawImageFormat::CIFAR100,
             crate::peregrine::Backend::Threaded,
         )
-        .expect_err("must refuse");
+        .err()
+        .context("must refuse")?;
         assert!(
             format!("{err}").contains("at least one replica"),
             "unhelpful: {err}"
         );
+        Ok(())
     }
 
     #[test]
@@ -1146,35 +1137,34 @@ mod tests {
     }
 
     #[test]
-    fn test_in_memory_parse() {
-        let dir = scratch_dir("mem");
+    fn test_in_memory_parse() -> anyhow::Result<()> {
+        let dir = scratch_dir("mem")?;
         let path = dir.join("train.bin");
         let format = RawImageFormat::CIFAR100;
-        write_fixture(&path, format, 5);
+        write_fixture(&path, format, 5)?;
 
-        let split = RawImageSplit::read_file(&path, format).unwrap();
+        let split = RawImageSplit::read_file(&path, format)?;
         assert_eq!(split.len(), 5);
         assert_eq!(split.labels, vec![0, 1, 2, 3, 4]);
         // Record 3's pixels are all 3 (the header bytes were overwritten with
         // the label, but the pixel planes were not).
         assert!(split.record(3).iter().all(|&b| b == 3));
 
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn test_streaming_matches_in_memory_exactly() {
+    fn test_streaming_matches_in_memory_exactly() -> anyhow::Result<()> {
         // The two paths must be interchangeable; if they are not, a run that
         // switches to streaming for memory reasons silently changes its data.
-        let dir = scratch_dir("equiv");
+        let dir = scratch_dir("equiv")?;
         let path = dir.join("train.bin");
         let format = RawImageFormat::CIFAR100;
-        write_fixture(&path, format, 40);
+        write_fixture(&path, format, 40)?;
 
-        let mut mem =
-            RawImageDataset::in_memory(&path, format, 8, CIFAR100_MEAN, CIFAR100_STD).unwrap();
-        let mut stream =
-            RawImageDataset::streaming(&path, format, 8, CIFAR100_MEAN, CIFAR100_STD).unwrap();
+        let mut mem = RawImageDataset::in_memory(&path, format, 8, CIFAR100_MEAN, CIFAR100_STD)?;
+        let mut stream = RawImageDataset::streaming(&path, format, 8, CIFAR100_MEAN, CIFAR100_STD)?;
 
         let device = Default::default();
         for seed in 0..4u64 {
@@ -1183,13 +1173,13 @@ mod tests {
                 &mut StdRng::seed_from_u64(seed),
                 &device,
             )
-            .expect("batch");
+            .context("batch")?;
             let b = <RawImageDataset as TrainDataset<B>>::next_batch(
                 &mut stream,
                 &mut StdRng::seed_from_u64(seed),
                 &device,
             )
-            .expect("batch");
+            .context("batch")?;
             let diff = (a.pixel_values - b.pixel_values).abs().max().into_scalar();
             assert_eq!(
                 diff, 0.0,
@@ -1200,19 +1190,20 @@ mod tests {
             assert_eq!(la, lb);
         }
 
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn test_label_scan_is_chunked() {
+    fn test_label_scan_is_chunked() -> anyhow::Result<()> {
         // Opening a streaming split must not cost one syscall per record.
-        let dir = scratch_dir("scan");
+        let dir = scratch_dir("scan")?;
         let path = dir.join("train.bin");
         let format = RawImageFormat::CIFAR100;
         let n = 300usize;
-        write_fixture(&path, format, n);
+        write_fixture(&path, format, n)?;
 
-        let split = StreamingSplit::open(&path, format).unwrap();
+        let split = StreamingSplit::open(&path, format)?;
         assert_eq!(split.len(), n);
         // 300 CIFAR records are ~0.9 MB, well under one 4 MiB chunk.
         assert_eq!(
@@ -1225,26 +1216,27 @@ mod tests {
         let expected: Vec<i64> = (0..n).map(|i| (i % format.num_classes) as i64).collect();
         assert_eq!(split.labels, expected);
 
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn test_run_coalescing_reduces_syscalls() {
+    fn test_run_coalescing_reduces_syscalls() -> anyhow::Result<()> {
         // The point of sorting and coalescing: a contiguous span of records
         // must cost one read, not one per record.
-        let dir = scratch_dir("coalesce");
+        let dir = scratch_dir("coalesce")?;
         let path = dir.join("train.bin");
         let format = RawImageFormat::CIFAR100;
-        write_fixture(&path, format, 64);
+        write_fixture(&path, format, 64)?;
 
-        let mut split = StreamingSplit::open(&path, format).unwrap();
+        let mut split = StreamingSplit::open(&path, format)?;
         let baseline = split.reads_issued();
 
         let mut out = Vec::new();
         // 16 contiguous records, deliberately shuffled: sorting must recover
         // the single run.
         let indices: Vec<usize> = vec![10, 3, 7, 1, 14, 6, 2, 12, 0, 9, 5, 15, 11, 4, 13, 8];
-        split.fetch_into(&indices, &mut out).unwrap();
+        split.fetch_into(&indices, &mut out)?;
         assert_eq!(
             split.reads_issued() - baseline,
             1,
@@ -1264,25 +1256,26 @@ mod tests {
 
         // Scattered indices cannot coalesce, so the read count grows.
         let before = split.reads_issued();
-        split.fetch_into(&[0, 10, 20, 30], &mut out).unwrap();
+        split.fetch_into(&[0, 10, 20, 30], &mut out)?;
         assert_eq!(split.reads_issued() - before, 4);
 
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn test_repeated_indices_are_served_correctly() {
+    fn test_repeated_indices_are_served_correctly() -> anyhow::Result<()> {
         // Sampling with replacement produces duplicates; each must still get
         // its own copy of the bytes.
-        let dir = scratch_dir("dupes");
+        let dir = scratch_dir("dupes")?;
         let path = dir.join("train.bin");
         let format = RawImageFormat::CIFAR100;
-        write_fixture(&path, format, 8);
+        write_fixture(&path, format, 8)?;
 
-        let mut split = StreamingSplit::open(&path, format).unwrap();
+        let mut split = StreamingSplit::open(&path, format)?;
         let mut out = Vec::new();
         let indices = [5usize, 5, 5, 2];
-        split.fetch_into(&indices, &mut out).unwrap();
+        split.fetch_into(&indices, &mut out)?;
 
         let pixel_bytes = format.pixel_bytes();
         for (slot, &idx) in indices.iter().enumerate() {
@@ -1294,48 +1287,49 @@ mod tests {
             );
         }
 
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn test_batching_is_allocation_stable() {
+    fn test_batching_is_allocation_stable() -> anyhow::Result<()> {
         // After the first batch the staging buffers must not grow again;
         // that is what "zero-copy" buys in steady state.
-        let dir = scratch_dir("alloc");
+        let dir = scratch_dir("alloc")?;
         let path = dir.join("train.bin");
         let format = RawImageFormat::CIFAR100;
-        write_fixture(&path, format, 32);
+        write_fixture(&path, format, 32)?;
 
-        let mut ds =
-            RawImageDataset::in_memory(&path, format, 4, CIFAR100_MEAN, CIFAR100_STD).unwrap();
+        let mut ds = RawImageDataset::in_memory(&path, format, 4, CIFAR100_MEAN, CIFAR100_STD)?;
         let device = Default::default();
         let mut rng = StdRng::seed_from_u64(0);
         <RawImageDataset as TrainDataset<B>>::next_batch(&mut ds, &mut rng, &device)
-            .expect("batch");
+            .context("batch")?;
         let cap_bytes = ds.bytes.capacity();
         let cap_floats = ds.floats.capacity();
         for _ in 0..5 {
             <RawImageDataset as TrainDataset<B>>::next_batch(&mut ds, &mut rng, &device)
-                .expect("batch");
+                .context("batch")?;
         }
         assert_eq!(ds.bytes.capacity(), cap_bytes, "byte buffer regrew");
         assert_eq!(ds.floats.capacity(), cap_floats, "float buffer regrew");
 
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn test_rejects_bad_files() {
-        let dir = scratch_dir("bad");
+    fn test_rejects_bad_files() -> anyhow::Result<()> {
+        let dir = scratch_dir("bad")?;
         let format = RawImageFormat::CIFAR100;
 
         let truncated = dir.join("truncated.bin");
-        std::fs::write(&truncated, vec![0u8; format.record_bytes() - 1]).unwrap();
+        std::fs::write(&truncated, vec![0u8; format.record_bytes() - 1])?;
         assert!(RawImageSplit::read_file(&truncated, format).is_err());
         assert!(StreamingSplit::open(&truncated, format).is_err());
 
         let empty = dir.join("empty.bin");
-        std::fs::write(&empty, Vec::<u8>::new()).unwrap();
+        std::fs::write(&empty, Vec::<u8>::new())?;
         assert!(RawImageSplit::read_file(&empty, format).is_err());
 
         // A label outside the class range means the format is wrong; failing
@@ -1343,21 +1337,22 @@ mod tests {
         let bad_label = dir.join("bad_label.bin");
         let mut rec = vec![0u8; format.record_bytes()];
         rec[format.label_offset] = 200; // >= 100 classes
-        std::fs::write(&bad_label, &rec).unwrap();
+        std::fs::write(&bad_label, &rec)?;
         assert!(RawImageSplit::read_file(&bad_label, format).is_err());
 
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn test_tiny_imagenet_format_roundtrip() {
+    fn test_tiny_imagenet_format_roundtrip() -> anyhow::Result<()> {
         // Two-byte little-endian labels exercise the wider label path.
-        let dir = scratch_dir("tin");
+        let dir = scratch_dir("tin")?;
         let path = dir.join("train.bin");
         let format = RawImageFormat::TINY_IMAGENET;
-        write_fixture(&path, format, 3);
+        write_fixture(&path, format, 3)?;
 
-        let split = RawImageSplit::read_file(&path, format).unwrap();
+        let split = RawImageSplit::read_file(&path, format)?;
         assert_eq!(split.labels, vec![0, 1, 2]);
         assert_eq!(split.record(0).len(), 12288);
 
@@ -1367,16 +1362,16 @@ mod tests {
             2,
             crate::data::TINY_IMAGENET_MEAN,
             crate::data::TINY_IMAGENET_STD,
-        )
-        .unwrap();
+        )?;
         let batch = <RawImageDataset as TrainDataset<B>>::next_batch(
             &mut ds,
             &mut StdRng::seed_from_u64(1),
             &Default::default(),
         )
-        .expect("batch");
+        .context("batch")?;
         assert_eq!(batch.pixel_values.dims(), [2, 3, 64, 64]);
 
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }

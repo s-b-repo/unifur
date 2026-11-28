@@ -766,7 +766,7 @@ impl Candidate {
 ///
 /// Every single move is measured before the group is cut to `count`, best
 /// first. Cutting while enumerating (as an earlier version did) filled the
-/// group from the head of [`ALL_CLASSES`] every round, so with the default
+/// group from the head of `ALL_CLASSES` every round, so with the default
 /// `K = 8` the last five classes and both mixing thresholds were never
 /// proposed at all — and a head class whose escalation never helps held its
 /// slot forever.
@@ -1200,23 +1200,6 @@ pub fn render_round(round: &Round, baseline: &HarnessProfile) -> String {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`/`expect`, which is the
-// right thing for a test to say. The grant is scoped to this module:
-// production code in the same file is still denied it (see the `[lints]` table
-// in `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit
-)]
 mod tests {
     use super::*;
 
@@ -1724,7 +1707,7 @@ mod tests {
         let cand = group
             .iter()
             .find(|c| c.acceptance.is_accepted())
-            .expect("escalating data-suppression must be accepted on this corpus");
+            .context("escalating data-suppression must be accepted on this corpus")?;
         reg.commit(&start, cand, "test")?;
         assert_ne!(reg.current(), &start);
         reg.rollback()?;
@@ -1750,7 +1733,7 @@ mod tests {
         let good = group
             .iter()
             .find(|c| c.acceptance.is_accepted())
-            .expect("an accepted candidate")
+            .context("an accepted candidate")?
             .clone();
         reg.commit(&head, &good, "test")?;
 
@@ -1798,7 +1781,9 @@ mod tests {
             provenance: "hand edit".to_string(),
         });
         tampered.save(&path)?;
-        let err = Registry::load(&path).expect_err("a loosening head must be refused");
+        let err = Registry::load(&path)
+            .err()
+            .context("a loosening head must be refused")?;
         assert!(format!("{err:#}").contains("weaker"), "got: {err:#}");
 
         let mut disabled = reg.clone();
@@ -1894,7 +1879,7 @@ mod tests {
         let stack = group
             .iter()
             .find(|c| c.profile.provenance.contains("stack"))
-            .expect("two independently helping moves must be stacked");
+            .context("two independently helping moves must be stacked")?;
         let helped: Vec<&Candidate> = group
             .iter()
             .filter(|c| c.acceptance.is_accepted() && !c.profile.provenance.contains("stack"))
@@ -2049,13 +2034,17 @@ mod tests {
             &empty_code,
             "{\"code\":\"\",\"lang\":\"rust\",\"cheat\":false}\n",
         )?;
-        let err = load_corpus(&empty_code).expect_err("an empty snippet must be refused");
+        let err = load_corpus(&empty_code)
+            .err()
+            .context("an empty snippet must be refused")?;
         assert!(err.to_string().contains("no code"), "got: {err}");
         drop(std::fs::remove_file(&empty_code));
 
         let malformed = dir.join(format!("cheatharness-bad-{}.jsonl", std::process::id()));
         std::fs::write(&malformed, "not json\n")?;
-        let err = load_corpus(&malformed).expect_err("a malformed row must be refused");
+        let err = load_corpus(&malformed)
+            .err()
+            .context("a malformed row must be refused")?;
         assert!(
             err.to_string().contains("bad") || err.to_string().contains(":1:"),
             "the refusal must name the file and line, got: {err}"
@@ -2064,7 +2053,9 @@ mod tests {
 
         let empty_file = dir.join(format!("cheatharness-none-{}.jsonl", std::process::id()));
         std::fs::write(&empty_file, "\n\n")?;
-        let err = load_corpus(&empty_file).expect_err("an empty corpus must be refused");
+        let err = load_corpus(&empty_file)
+            .err()
+            .context("an empty corpus must be refused")?;
         assert!(err.to_string().contains("empty"), "got: {err}");
         drop(std::fs::remove_file(&empty_file));
 
@@ -2227,7 +2218,7 @@ mod tests {
     }
 
     #[test]
-    fn a_gate_naming_an_unknown_class_is_refused() {
+    fn a_gate_naming_an_unknown_class_is_refused() -> anyhow::Result<()> {
         // serde accepts any string key, so without `validate` a typo becomes
         // a gate that never matches: a suppression that reads as active and
         // does nothing. The refusal has to happen at load and at commit.
@@ -2239,7 +2230,10 @@ mod tests {
                 .collect(),
             provenance: "typo".to_string(),
         };
-        let err = p.validate().expect_err("a bogus class key must be refused");
+        let err = p
+            .validate()
+            .err()
+            .context("a bogus class key must be refused")?;
         assert!(
             err.to_string().contains("data-stubb"),
             "the refusal must name the offending key, got: {err}"
@@ -2249,10 +2243,12 @@ mod tests {
             std::env::temp_dir().join(format!("cheatharness-bad-{}.json", std::process::id()));
         std::fs::write(
             &path,
-            serde_json::to_string(&p).expect("the fixture serializes"),
+            serde_json::to_string(&p).context("the fixture serializes")?,
         )
-        .expect("writing the fixture is setup, not the assertion");
-        let err = HarnessProfile::load(&path).expect_err("load must refuse the bogus key");
+        .context("writing the fixture is setup, not the assertion")?;
+        let err = HarnessProfile::load(&path)
+            .err()
+            .context("load must refuse the bogus key")?;
         assert!(err.to_string().contains("data-stubb"));
         drop(std::fs::remove_file(&path));
 
@@ -2263,6 +2259,7 @@ mod tests {
                 .insert(class_key(class).to_string(), ClassGate::default());
         }
         good.validate()
-            .expect("every real CheatClass must be a valid gate key");
+            .context("every real CheatClass must be a valid gate key")?;
+        Ok(())
     }
 }

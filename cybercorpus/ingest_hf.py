@@ -32,11 +32,21 @@ Examples::
 
     # No lib / no network: ingest from a local fixture dir of <field>.jsonl files
     python3 -I cybercorpus/ingest_hf.py --fixture ./fixtures --out cybercorpus/raw
+
+    # Pinned, recorded ingest (opt-in, research finding D03): every spec in the
+    # --map must name an upstream "revision" (passed to load_dataset), and the
+    # provenance file records dataset, config, split, revision, the selection
+    # method (first N streamed rows), the limit and a SHA-256 of every written
+    # document (fixture fallbacks record the fixture file's SHA-256). Feed it to
+    # `data_provenance lock --ingest-provenance` to pin the built corpus.
+    python3 -I cybercorpus/ingest_hf.py --map pinned.json --require-revision \\
+        --provenance raw/ingest-provenance.json
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -168,6 +178,9 @@ def iter_hf_rows(spec: dict, limit: int) -> Iterator[dict]:
     load_kwargs = {"split": spec.get("split", "train"), "streaming": True}
     if spec.get("config"):
         load_kwargs["name"] = spec["config"]
+    if spec.get("revision"):
+        # Opt-in pin (D03): only a map that names a revision passes one.
+        load_kwargs["revision"] = spec["revision"]
     # trust_remote_code defaults to False: we refuse to execute dataset scripts.
     ds = datasets.load_dataset(spec["id"], **load_kwargs)
     for i, row in enumerate(ds):
@@ -210,11 +223,14 @@ _NNN_RE = re.compile(r"^\d+\.txt$")
 
 def write_documents(rows: Iterator[dict], field: str, slug: str,
                     out_root: Path, text_fields: Iterable[str] | None,
-                    limit: int) -> int:
+                    limit: int, digests: list | None = None) -> int:
     """Write one `NNN.txt` per non-empty row under `out_root/<field>/<slug>/`.
 
     Idempotent: the target slug directory is cleared of prior `NNN.txt` files
     first, so a rerun (and a smaller --limit) never leaves stale documents.
+    When ``digests`` is a list, the SHA-256 of each written document's UTF-8
+    bytes is appended to it in write order (provenance only; the written
+    files are unchanged).
     """
     dest = out_root / field.replace("/", "__") / slug
     dest.mkdir(parents=True, exist_ok=True)
@@ -229,6 +245,8 @@ def write_documents(rows: Iterator[dict], field: str, slug: str,
         if not text.strip():
             continue
         (dest / f"{written:0{width}d}.txt").write_text(text, encoding="utf-8")
+        if digests is not None:
+            digests.append(hashlib.sha256(text.encode("utf-8")).hexdigest())
         written += 1
     if written == 0:
         # Leave no empty dir behind so the layout reflects reality.
@@ -243,6 +261,40 @@ def write_documents(rows: Iterator[dict], field: str, slug: str,
 # --------------------------------------------------------------------------- #
 # Driver
 # --------------------------------------------------------------------------- #
+
+
+def _provenance_spec(spec: dict, field: str, selection: str, limit: int,
+                     digests: list | None, fixture: Path | None = None,
+                     error: str | None = None) -> dict:
+    """One spec's provenance record: no timestamps, so a rebuild that reads
+    the same upstream rows writes the same record."""
+    digests = digests or []
+    record = {
+        "field": field, "id": spec["id"], "config": spec.get("config"),
+        "split": spec.get("split", "train"), "revision": spec.get("revision"),
+        "selection": selection, "limit": limit, "documents": len(digests),
+        "documents_sha256": hashlib.sha256(
+            "".join(f"{d}\n" for d in digests).encode()).hexdigest(),
+        "document_sha256": digests,
+    }
+    if fixture is not None:
+        record["fixture_path"] = str(fixture)
+        record["fixture_sha256"] = hashlib.sha256(fixture.read_bytes()).hexdigest()
+    if error is not None:
+        record["error"] = error
+    return record
+
+
+def write_provenance(path: Path, mode: str, specs: list[dict]) -> None:
+    """Write the ingest provenance JSON (format ingest-provenance/1)."""
+    value = {
+        "format": "ingest-provenance/1", "mode": mode,
+        "unpinned": [s["id"] for s in specs
+                     if not s.get("revision") and "fixture_sha256" not in s],
+        "specs": specs,
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 def load_map(override: Path | None) -> dict[str, list[dict]]:
@@ -279,6 +331,12 @@ def main() -> int:
                          "network is unavailable (or always, to skip the network)")
     ap.add_argument("--list", action="store_true",
                     help="print the effective field->datasets map and exit")
+    ap.add_argument("--provenance", type=Path,
+                    help="write an ingest provenance JSON (revision, selection, "
+                         "limit and per-document SHA-256 of every spec) here")
+    ap.add_argument("--require-revision", action="store_true",
+                    help="refuse to stream any spec whose map entry names no "
+                         "upstream 'revision' (head-of-branch rows can change)")
     args = ap.parse_args()
 
     here = Path(__file__).resolve().parent
@@ -313,8 +371,17 @@ def main() -> int:
               file=sys.stderr)
         return 1
 
+    if args.require_revision and have_datasets and args.fixture is None:
+        unpinned = [spec["id"] for specs in field_map.values() for spec in specs
+                    if not spec.get("revision")]
+        if unpinned:
+            print("error: --require-revision: no 'revision' pinned for "
+                  f"{', '.join(unpinned)}", file=sys.stderr)
+            return 2
+
     out_root.mkdir(parents=True, exist_ok=True)
     total = 0
+    recorded: list[dict] | None = [] if args.provenance is not None else None
     print(f"ingest -> {out_root}  (limit {args.limit}/dataset, "
           f"{'HF streaming' if have_datasets and args.fixture is None else 'fixture'})")
 
@@ -332,9 +399,14 @@ def main() -> int:
                       f"{args.fixture}/{field.replace('/', '__')}.jsonl; skipped)")
                 continue
             text_fields = specs[0].get("text_fields") if specs else None
+            digests = [] if recorded is not None else None
             total += write_documents(
                 iter_fixture_rows(fixture_file, args.limit),
-                field, "fixture", out_root, text_fields, args.limit)
+                field, "fixture", out_root, text_fields, args.limit, digests)
+            if recorded is not None:
+                recorded.append(_provenance_spec(
+                    {"id": f"fixture:{field}"}, field, "fixture-first-n",
+                    args.limit, digests, fixture=fixture_file))
             continue
 
         # HF streaming mode.
@@ -344,14 +416,26 @@ def main() -> int:
             # (e.g. few rows of a 1MB/row corpus, many of a small-row one);
             # falls back to the global --limit.
             lim = int(spec.get("limit", args.limit))
+            digests = [] if recorded is not None else None
             try:
                 rows = iter_hf_rows(spec, lim)
                 total += write_documents(rows, field, slug, out_root,
-                                         spec.get("text_fields"), lim)
+                                         spec.get("text_fields"), lim, digests)
             except Exception as exc:  # network / missing dataset / schema
                 print(f"  {field:16s} {slug:40s}  SKIPPED "
                       f"({exc.__class__.__name__}: {exc})", file=sys.stderr)
+                if recorded is not None:
+                    recorded.append(_provenance_spec(
+                        spec, field, "stream-first-n", lim, digests,
+                        error=f"{exc.__class__.__name__}: {exc}"))
+                continue
+            if recorded is not None:
+                recorded.append(_provenance_spec(spec, field, "stream-first-n", lim, digests))
 
+    if recorded is not None:
+        mode = "hf-streaming" if have_datasets and args.fixture is None else "fixture"
+        write_provenance(args.provenance, mode, recorded)
+        print(f"provenance -> {args.provenance}")
     print(f"\nTOTAL {total} documents written under {out_root}")
     print("next: python3 -I cybercorpus/build_dataset.py   # normalizes raw/ -> dataset/all.jsonl")
     return 0

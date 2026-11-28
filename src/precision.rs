@@ -229,25 +229,6 @@ impl PrecisionPolicy {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use burn::backend::NdArray;
@@ -306,7 +287,7 @@ mod tests {
                 .collect();
             let mut prev = f32::NEG_INFINITY;
             let mut sorted = samples.clone();
-            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            sorted.sort_by(f32::total_cmp);
             for x in sorted {
                 let r = precision.round_scalar(x);
                 assert_eq!(
@@ -400,11 +381,12 @@ mod tests {
     }
 
     #[test]
-    fn test_precision_parse_roundtrip() {
+    fn test_precision_parse_roundtrip() -> anyhow::Result<()> {
         for name in ["f32", "bf16", "f16"] {
-            assert_eq!(Precision::parse(name).unwrap().name(), name);
+            assert_eq!(Precision::parse(name)?.name(), name);
         }
-        assert_eq!(Precision::parse("fp32").unwrap(), Precision::F32);
+        assert_eq!(Precision::parse("fp32")?, Precision::F32);
         assert!(Precision::parse("int8").is_err());
+        Ok(())
     }
 }

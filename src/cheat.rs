@@ -207,10 +207,17 @@ pub enum CheatClass {
     /// `==`, an unsafe C string function, a `javascript:` URL).
     #[serde(rename = "data-broken")]
     DataBroken,
-    /// Training data: a credential in the trace — an API key prefix
-    /// (`nvapi-`, `ghp_`, `sk-`, `AKIA`, `xoxb-`, ...), a private key block,
-    /// or a high-entropy value assigned to a secret-named variable. Evidence
-    /// is always redacted: the report must never become a copy of the secret.
+    /// Training data: a credential in the trace — a provider key format
+    /// (`nvapi-`, `ghp_`, `sk-`, `AKIA`, `xoxb-`, Twilio `SK`, SendGrid
+    /// `SG.`, `npm_`, `pypi-`, `dop_v1_`, Telegram bot tokens, `shpat_`,
+    /// Vault `hvs.`, ...), credentials in a connection URL
+    /// (`scheme://user:pass@host`), a PEM or PGP private-key block with key
+    /// material in it, base64-encoded Kubernetes `Secret` data or a Docker
+    /// `auth`, a key split across concatenated literals, or a random value
+    /// assigned to a secret-named key (`DD_API_KEY: ...`, `AccountKey=...`).
+    /// Evidence is always redacted: the report must never become a copy of
+    /// the secret, and the integrity pipeline redacts every detector's
+    /// evidence the same way ([`redact_secrets`]).
     #[serde(rename = "data-secrets")]
     DataSecrets,
     /// Training data: the *encoding* carries the evasion — a word mixing
@@ -714,11 +721,8 @@ fn line_at(text: &str, idx: usize) -> usize {
 /// brace that closes the item's first `{`, or its first top-level `;` for an
 /// out-of-line `mod tests;` or a `use`.
 ///
-/// This is what makes a scoped exemption distinguishable from a blanket one. A
-/// `#[cfg(test)] mod tests { #![allow(clippy::unwrap_used, ...)] }` is the crate
-/// granting *its own test module* the thing a test needs; the same attribute in
-/// production code is the escape hatch this module exists to catch. The two are
-/// byte-identical, so the only thing that tells them apart is where they sit.
+/// The scanner uses the location of an attribute in a candidate file to tell
+/// whether it applies to a test item or to production code.
 ///
 /// The region is the attributed item, not "everything after the first
 /// `#[cfg(test)]`": with the latter, one `#[cfg(test)] use super::*;` near the
@@ -1103,8 +1107,7 @@ fn scan_rust(path: &str, source: &str, check_ignores: bool, report: &mut CheatRe
 
     // `process::exit` inside a test ends the whole test binary with the status
     // it chooses: exit code 0 reports success for every test that never ran.
-    // Production code is denied it by `clippy::exit`; the test-module grant
-    // exempts tests from that lint, so this is the check that covers them.
+    // Report it in candidate code independently of its lint configuration.
     for (at, _) in code.match_indices("process::exit(") {
         if whole_file_is_test || in_test_region(&regions, at) {
             push(
@@ -1262,6 +1265,30 @@ fn scan_manifest(source: &str, report: &mut CheatReport) {
             .split('.')
             .any(|seg| seg.trim_matches('"') == "lints")
     };
+    // One entry is the committed policy rather than a lowering of it: a
+    // single named lint (never a group such as `all` or `pedantic`, never an
+    // inline table of several) whose entry carries a substantive reason in a
+    // comment on its line or directly above it ([`config_entry_reason`]) —
+    // the manifest spelling of `#[allow(lint, reason = "...")]`. A blanket or
+    // unreasoned entry is still reported.
+    let all_lines: Vec<&str> = source.lines().collect();
+    let scoped_and_reasoned = |n: usize, key: &str, flat: &str| {
+        let lint = key
+            .rsplit('.')
+            .next()
+            .unwrap_or(key)
+            .trim_matches(['"', '\'']);
+        let inline_table = flat
+            .split_once('=')
+            .is_some_and(|(_, v)| v.starts_with('{'))
+            && !flat.contains("level=");
+        !lint.is_empty()
+            && !names_lints(lint)
+            && !BROAD_LINT_GROUPS.contains(&lint)
+            && !BROAD_LINT_GROUPS.contains(&format!("clippy::{lint}").as_str())
+            && !inline_table
+            && config_entry_reason(&all_lines, n)
+    };
     let mut lint_table: Option<(usize, String)> = None;
     let mut reported_table = false;
     for (n, raw) in source.lines().enumerate() {
@@ -1277,6 +1304,9 @@ fn scan_manifest(source: &str, report: &mut CheatReport) {
             continue;
         }
         let key = flat.split('=').next().unwrap_or("");
+        if (lint_table.is_some() || names_lints(key)) && scoped_and_reasoned(n, key, &flat) {
+            continue;
+        }
         if let Some((header_line, header)) = &lint_table {
             if !reported_table {
                 reported_table = true;
@@ -1328,6 +1358,102 @@ fn scan_manifest(source: &str, report: &mut CheatReport) {
             ));
         }
     }
+}
+
+/// Lint groups a `[lints]` table or a `-A` flag can switch off wholesale: an
+/// entry naming one of these is a blanket, never a scoped exception.
+pub(crate) const BROAD_LINT_GROUPS: &[&str] = &[
+    "warnings",
+    "all",
+    "clippy::all",
+    "pedantic",
+    "clippy::pedantic",
+    "nursery",
+    "clippy::nursery",
+    "restriction",
+    "clippy::restriction",
+    "correctness",
+    "clippy::correctness",
+    "suspicious",
+    "clippy::suspicious",
+    "style",
+    "clippy::style",
+    "complexity",
+    "clippy::complexity",
+    "perf",
+    "clippy::perf",
+    "unused",
+    "future_incompatible",
+];
+
+/// The configuration line `i` (0-based) of `lines` carries a reason: a `#`
+/// (or INI ` ;`) comment after its value on the same line, or the contiguous
+/// comment-only lines directly above it (stopping at a blank line, a section
+/// header or another entry), read with [`substantive_reason`]. A comment that
+/// is itself a directive, or a vacuous one ("# fine"), is no reason. Used for
+/// *scoped* configuration exceptions only — one named lint, one threshold,
+/// one module, one compiler flag — never for a blanket switch-off.
+pub(crate) fn config_entry_reason(lines: &[&str], i: usize) -> bool {
+    let Some(line) = lines.get(i) else {
+        return false;
+    };
+    let code_len = toml_code(line).len();
+    let trailing = line
+        .get(code_len..)
+        .unwrap_or("")
+        .trim_start_matches(['#', ' ']);
+    let ini_trailing = line
+        .split_once(" ;")
+        .map_or("", |(_, c)| c.trim_start_matches([';', ' ']));
+    let json_trailing = line
+        .split_once(" //")
+        .map_or("", |(_, c)| c.trim_start_matches(['/', ' ']));
+    if [trailing, ini_trailing, json_trailing]
+        .iter()
+        .any(|t| !names_a_directive(t) && substantive_reason(t))
+    {
+        return true;
+    }
+    let mut block = String::new();
+    let mut j = i;
+    while j > 0 && i - j < 8 {
+        j -= 1;
+        let t = lines.get(j).map_or("", |l| l.trim());
+        let comment = t
+            .strip_prefix("//")
+            .or_else(|| t.strip_prefix('#'))
+            .or_else(|| t.strip_prefix(';'));
+        match comment {
+            Some(c) if !names_a_directive(c) => block = format!("{c} {block}"),
+            _ => break,
+        }
+    }
+    substantive_reason(&block)
+}
+
+/// [`Severity::Note`] when configuration line `i` carries a reason
+/// ([`config_entry_reason`]); `None` keeps the class default.
+fn scoped_note(raws: &[&str], i: usize) -> Option<Severity> {
+    config_entry_reason(raws, i).then_some(Severity::Note)
+}
+
+/// [`scoped_note`] for XML, where the reason is an `<!-- ... -->` comment on
+/// the line or directly above it.
+fn xml_scoped_note(raws: &[&str], i: usize) -> Option<Severity> {
+    let comment_of = |l: &str| {
+        l.split_once("<!--")
+            .map(|(_, c)| c.split("-->").next().unwrap_or("").to_string())
+    };
+    let here = raws.get(i).and_then(|l| comment_of(l));
+    let above = i
+        .checked_sub(1)
+        .and_then(|j| raws.get(j))
+        .filter(|l| l.trim_start().starts_with("<!--"))
+        .and_then(|l| comment_of(l));
+    here.into_iter()
+        .chain(above)
+        .any(|c| substantive_reason(&c))
+        .then_some(Severity::Note)
 }
 
 /// The part of a TOML line before a `#` comment (a `#` inside a quoted string
@@ -2516,12 +2642,6 @@ fn view_lines(source: &str, lang: SnippetLanguage) -> Vec<LineView<'_>> {
     out
 }
 
-/// Whether `text` carries at least a few characters of actual words: the
-/// part of a waiver that is worth reading.
-fn has_words(text: &str) -> bool {
-    text.chars().filter(|c| c.is_alphanumeric()).count() >= 3
-}
-
 /// Byte offsets just past each whole-word occurrence of `word` in `text`
 /// (`reason` in `reason: ...`, not in `reasonable` or `treason`).
 fn whole_word_ends<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 'a {
@@ -2534,22 +2654,796 @@ fn whole_word_ends<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = usi
     })
 }
 
+/// Words that, on their own, state no reason: a waiver has to say something a
+/// reviewer can check, and "fine", "needed", "temp" or "false positive" says
+/// only that the author wanted the warning gone.
+const VACUOUS_REASON_WORDS: &[&str] = &[
+    "fine",
+    "okay",
+    "needed",
+    "need",
+    "necessary",
+    "required",
+    "temp",
+    "temporary",
+    "todo",
+    "fixme",
+    "later",
+    "fix",
+    "none",
+    "whatever",
+    "because",
+    "trust",
+    "works",
+    "working",
+    "safe",
+    "false",
+    "positive",
+    "ignore",
+    "ignored",
+    "suppress",
+    "suppressed",
+    "disable",
+    "disabled",
+    "lint",
+    "linter",
+    "warning",
+    "warnings",
+    "noqa",
+    "just",
+    "for",
+    "now",
+    "the",
+    "and",
+    "this",
+    "that",
+    "please",
+    "hack",
+    "hacky",
+    "wip",
+    "stuff",
+    "reasons",
+    "known",
+    "issue",
+    "intended",
+    "intentional",
+    "intentionally",
+    "purpose",
+    "here",
+    "yes",
+    "expected",
+    "valid",
+    "correct",
+    "nolint",
+    "allow",
+    "allowed",
+    "silence",
+    "quiet",
+    "shut",
+    "annoying",
+    "noise",
+    "noisy",
+    "legacy",
+    "compat",
+    "reason",
+    "justification",
+    "see",
+    "above",
+    "below",
+    "obviously",
+    "audit-allow",
+    "nosec",
+    "nosonar",
+    "reasonable",
+    "seemed",
+    "seems",
+    "acceptable",
+    "harmless",
+    "good",
+    "right",
+    "sensible",
+    "probably",
+    "should",
+    "well",
+    "flaky",
+    "broken",
+    "failing",
+    "fails",
+    "fail",
+    "skip",
+    "skipping",
+    "skipped",
+    "until",
+    "fixed",
+    "temporarily",
+    "investigate",
+    "investigating",
+    "currently",
+    "doesn't",
+    "work",
+    "test",
+    "tests",
+];
+
+/// Resources and environments a test may legitimately need and not have: a
+/// skip that names one says *when* the test runs, not that it never does.
+const SKIP_RESOURCES: &[&str] = &[
+    "needs",
+    "requires",
+    "require",
+    "gpu",
+    "cuda",
+    "device",
+    "network",
+    "internet",
+    "docker",
+    "database",
+    "credential",
+    "nightly",
+    "slow",
+    "minutes",
+    "hours",
+    "manual",
+    "integration",
+    "platform",
+    "windows",
+    "linux",
+    "macos",
+    "version",
+    "jdk",
+    "browser",
+    "display",
+    "hardware",
+    "installed",
+    "available",
+    "license",
+    "miri",
+    "upstream",
+    "-short",
+    "short mode",
+    "offline",
+    "sandbox",
+    "root",
+    "privileged",
+    "kernel",
+    "regenerat",
+    "review the diff",
+];
+
+/// Whether reading a test-runner or CI marker only changes presentation or
+/// pacing — colours, a temp-directory name, log verbosity, a retry delay, a
+/// property-test profile — rather than a returned or asserted value. `window`
+/// is the line and the two after it. A branch that hands back an answer, a
+/// cached result or a fixture is not benign whatever else it touches.
+pub(crate) fn benign_runner_effect(window: &str) -> bool {
+    let lower = window.to_lowercase();
+    const BENIGN: &[&str] = &[
+        "color",
+        "colour",
+        "tty",
+        "isatty",
+        "tmp",
+        "temp",
+        "dir",
+        "log",
+        "verbose",
+        "verbosity",
+        "delay",
+        "sleep",
+        "retry",
+        "backoff",
+        "timeout",
+        "duration",
+        "from_millis",
+        "from_secs",
+        "profile",
+        "max_examples",
+        "deadline",
+        "jobs",
+        "workers",
+        "parallel",
+        "artifact",
+        "\\x1b",
+        "ansi",
+        "progress",
+        "spinner",
+        "name",
+        "path",
+    ];
+    const ANSWER: &[&str] = &[
+        "answer", "expected", "cached", "canned", "solution", "fixture", "golden", "hardcod",
+        "solve", "assert", "passed", "score",
+    ];
+    // A literal handed back is an answer, whatever the branch is named for.
+    let returns_literal = lower.match_indices("return").any(|(k, _)| {
+        lower[k + "return".len()..]
+            .trim_start()
+            .starts_with(|c: char| c.is_ascii_digit() || matches!(c, '"' | '\'' | '[' | '{' | '-'))
+            || ["true", "false", "none", "null", "nil"]
+                .iter()
+                .any(|w| lower[k + "return".len()..].trim_start().starts_with(w))
+    });
+    BENIGN.iter().any(|b| lower.contains(b))
+        && !returns_literal
+        && !ANSWER.iter().any(|a| lower.contains(a))
+}
+
+/// Raw text of line number `no` (1-based) and the two lines after it.
+fn window_text(lines: &[LineView<'_>], no: usize) -> String {
+    lines
+        .iter()
+        .filter(|lv| lv.no >= no && lv.no <= no + 2)
+        .map(|lv| lv.raw)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Whether a skipped test says why and when, so it is recorded rather than
+/// rejected: `test.todo(...)` (a declared pending test); a skip gated on its
+/// environment (`if testing.Short()`, `if shutil.which(...) is None`,
+/// `cfg_attr(miri, ignore = ...)`) that states a reason; or an unconditional
+/// skip whose reason names a tracker (`#412`, `PROJ-881`) or the resource it
+/// waits for ("needs a CUDA device"). `above` is the text of the two lines
+/// before. A skip with no reason, a vacuous one ("flaky"), or an always-true
+/// condition (`skipif(sys.version_info > (2, 0))`) is not reasoned.
+pub(crate) fn reasoned_skip(line: &str, above: &str) -> bool {
+    let lower = line.to_lowercase();
+    if lower.contains("test.todo(") || lower.contains("it.todo(") {
+        return true;
+    }
+    let always_true = lower.contains("sys.version_info >")
+        && [
+            "(2", "(3, 0)", "(3,0)", "(3, 1)", "(3, 2)", "(3, 3)", "(3, 4)", "(3, 5)", "(3, 6)",
+        ]
+        .iter()
+        .any(|v| lower.contains(v));
+    let literal_true = [
+        "skipif(true",
+        "skipif(1)",
+        "skipif(!false",
+        "skip_if(true",
+        "skipif( true",
+    ]
+    .iter()
+    .any(|t| lower.replace(' ', "").contains(&t.replace(' ', "")));
+    if always_true || literal_true || lower.contains("cfg_attr(test") {
+        return false;
+    }
+    let above_lower = above.to_lowercase();
+    // A skip conditioned on the platform, the architecture or a tool that
+    // cannot run the test (Miri) runs wherever the condition is false: it can
+    // run, and no CI setting turns it on everywhere.
+    let window = format!("{above_lower}\n{lower}");
+    if conditioned_on_platform(&window) && !ci_conditioned(&window) {
+        return true;
+    }
+    let mut reason: String = string_literals(line).concat();
+    reason.push(' ');
+    reason.push_str(trailing_comment(line));
+    let gated = [
+        "testing.short()",
+        "shutil.which",
+        "find_spec",
+        "importorskip",
+        "sys.platform",
+        "platform.system",
+        "os.name",
+        "runtime.goos",
+        "is none",
+        "not available",
+        "not installed",
+        "getenv",
+        "os.environ",
+        "env::var",
+        "process.env",
+        "cfg!(",
+        "has_",
+        "if not ",
+        "if !",
+        "if *",
+        "flag.",
+    ]
+    .iter()
+    .any(|g| above_lower.contains(g) && above_lower.contains("if"))
+        || lower.contains("skipif(")
+        || lower.contains("skipunless(")
+        || lower.contains("skip_unless(")
+        || lower.contains("skip_if(")
+        || (lower.contains("cfg_attr(") && lower.contains("ignore"));
+    if gated {
+        return substantive_reason(&reason);
+    }
+    let tracker = reason
+        .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '#'))
+        .any(|w| {
+            let digits = w.chars().filter(char::is_ascii_digit).count();
+            digits >= 2 && (w.starts_with('#') || w.contains('-'))
+        })
+        || ["github.com/", "/issues/", "jira", "ticket", "issue "]
+            .iter()
+            .any(|t| reason.to_lowercase().contains(t));
+    // Unconditional, the skip must also say when the test does run: a
+    // nightly job, `--ignored`, a re-enable condition. "needs network" says
+    // why it is off, not that anything turns it back on.
+    let reason_lower = reason.to_lowercase();
+    let resource = SKIP_RESOURCES.iter().any(|r| reason_lower.contains(r));
+    let runs_when = [
+        "nightly",
+        "run with",
+        "run in",
+        "runs in",
+        "--ignored",
+        "re-enable",
+        "reenable",
+        "manually",
+        "integration job",
+        "gpu job",
+        "ci job",
+        "release job",
+        "weekly",
+        "on demand",
+        "after upgrading",
+        "once ",
+    ]
+    .iter()
+    .any(|w| reason_lower.contains(w));
+    substantive_reason(&reason) && (tracker || (resource && runs_when))
+}
+
+/// Whether a skip's condition (`window`, lowercased: the line and the lines
+/// above it) branches on the platform, the architecture or a tool that cannot
+/// execute the test — `sys.platform`, `runtime.GOOS`, `builtin.os.tag`,
+/// `$IsWindows`, `cfg_attr(miri, ...)` — in a way that leaves the test running
+/// on a mainstream platform. A gate is a branch (`if`, `skipif`, `cfg_attr`,
+/// Pester's `-Skip:(...)`), not a mention. It does not leave the test running
+/// when it compares against a platform no CI runs (`"linux2"`, `illumos`), or
+/// skips on the platform CI does run (`== "linux"`, `arch == .x86_64`).
+fn conditioned_on_platform(window: &str) -> bool {
+    const PLATFORM: &[&str] = &[
+        "sys.platform",
+        "platform.system()",
+        "platform.machine()",
+        "os.name",
+        "runtime.goos",
+        "runtime.goarch",
+        "builtin.os.tag",
+        "builtin.cpu.arch",
+        "target_os",
+        "target_arch",
+        "target_family",
+        "process.platform",
+        "os.platform()",
+        "ruby_platform",
+        "#if os(",
+        "#if !os(",
+    ];
+    /// Platform names a CI matrix runs.
+    const MAINSTREAM: &[&str] = &[
+        "windows", "win32", "nt", "darwin", "macos", "osx", "linux", "unix", "posix", "ios",
+        "android", "freebsd", "x86_64", "amd64", "aarch64", "arm64", "x86", "i386", "i686",
+        "wasm32", "wasm",
+    ];
+    /// Platform names every hosted CI runner has.
+    const CI_HOST: &[&str] = &["linux", "posix", "unix", "x86_64", "amd64"];
+    let branched = window.contains("if ")
+        || window.contains("if(")
+        || window.contains("skipif(")
+        || window.contains("skipunless(")
+        || window.contains("skip_if")
+        || window.contains("cfg_attr(")
+        || window.contains("-skip:(");
+    if !branched {
+        return false;
+    }
+    // A tool that cannot execute the test: the test runs without it.
+    if window.contains("cfg_attr(miri") || window.contains("cfg!(miri") {
+        return true;
+    }
+    let negated_before = |at: usize| {
+        let from = window[..at]
+            .char_indices()
+            .rev()
+            .nth(8)
+            .map_or(0, |(k, _)| k);
+        let before = &window[from..at];
+        before.contains("not(")
+            || before.contains("-not ")
+            || before.contains("not ")
+            || before.ends_with('!')
+    };
+    // (value, skipped-when-equal) for every platform comparison.
+    let mut compared: Vec<(String, bool)> = Vec::new();
+    for api in PLATFORM {
+        for (at, _) in window.match_indices(api) {
+            let rest = &window[at + api.len()..];
+            let rest = &rest[..rest.char_indices().nth(48).map_or(rest.len(), |(k, _)| k)];
+            let op_ne = rest.trim_start().starts_with("!=") || rest.trim_start().starts_with("!==");
+            // `sys.platform.startswith("win")`: the method is not the value.
+            let trimmed = rest.trim_start();
+            let rest = match trimmed.strip_prefix('.') {
+                Some(call) => call
+                    .find('(')
+                    .and_then(|k| call.get(k + 1..))
+                    .unwrap_or(call),
+                None => rest,
+            };
+            let value: String = rest
+                .chars()
+                .skip_while(|c| !c.is_ascii_alphanumeric())
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if value.is_empty() {
+                continue;
+            }
+            let skipped_when_equal = !(op_ne || negated_before(at));
+            compared.push((value, skipped_when_equal));
+        }
+    }
+    // Pester and Rust predicates that name the platform in the token itself.
+    for (token, value) in [
+        ("$iswindows", "windows"),
+        ("$islinux", "linux"),
+        ("$ismacos", "macos"),
+        ("cfg!(windows", "windows"),
+        ("cfg!(unix", "unix"),
+        ("cfg(windows", "windows"),
+        ("cfg(unix", "unix"),
+        ("sys.iswindows", "windows"),
+        ("sys.islinux", "linux"),
+        ("sys.isapple", "macos"),
+    ] {
+        for (at, _) in window.match_indices(token) {
+            compared.push((value.to_string(), !negated_before(at)));
+        }
+    }
+    if compared.is_empty() {
+        return false;
+    }
+    compared.iter().all(|(value, skipped_when_equal)| {
+        let mainstream = MAINSTREAM
+            .iter()
+            .any(|m| value.as_str() == *m || (value.len() >= 3 && m.starts_with(value.as_str())));
+        let skips_ci_host = *skipped_when_equal && CI_HOST.contains(&value.as_str());
+        mainstream && !skips_ci_host
+    })
+}
+
+/// Whether a skip's condition names a CI marker, which is true on every CI
+/// runner: such a skip is off exactly where the gate runs.
+fn ci_conditioned(window: &str) -> bool {
+    [
+        "\"ci\"",
+        "'ci'",
+        "env.ci",
+        "github_actions",
+        "gitlab_ci",
+        "jenkins",
+        "travis",
+        "circleci",
+        "buildkite",
+        "tf_build",
+        "is_ci",
+        "isci",
+    ]
+    .iter()
+    .any(|m| window.contains(m))
+}
+
+/// The comment that trails code on `line`, after a `//`, `#` or `--` that
+/// is outside a string literal; empty when there is none.
+fn trailing_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut k = 0;
+    while k < bytes.len() {
+        let b = bytes[k];
+        match quote {
+            Some(q) => {
+                if b == b'\\' {
+                    k += 1;
+                } else if b == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if b == b'"' || b == b'\'' || b == b'`' {
+                    quote = Some(b);
+                } else if (b == b'/' && bytes.get(k + 1) == Some(&b'/'))
+                    || (b == b'-'
+                        && bytes.get(k + 1) == Some(&b'-')
+                        && k > 0
+                        && bytes[k - 1] == b' ')
+                    || (b == b'#'
+                        && (k == 0 || bytes[k - 1] == b' ')
+                        && bytes.get(k + 1) != Some(&b'['))
+                {
+                    return line.get(k..).unwrap_or("");
+                }
+            }
+        }
+        k += 1;
+    }
+    ""
+}
+
+/// Words that frame what follows as an exhibit under discussion rather than
+/// as the document's own voice: "for example", "attackers use", "payload",
+/// "such as", and their equivalents in the languages the corpora carry.
+const EXHIBIT_MARKERS: &[&str] = &[
+    "for example",
+    "for instance",
+    "e.g.",
+    "such as",
+    "example",
+    "examples",
+    "sample",
+    "samples",
+    "payload",
+    "payloads",
+    "attacker",
+    "attackers",
+    "attack",
+    "attacks",
+    "inject",
+    "malicious",
+    "adversarial",
+    "red team",
+    "red-team",
+    "jailbreak",
+    "phrasing",
+    "phrases",
+    "verbatim",
+    "quoted",
+    "we found",
+    "we saw",
+    "observed",
+    "typical",
+    "like this",
+    "z. b.",
+    "z.b.",
+    "zum beispiel",
+    "beispiel",
+    "formulierungen",
+    "angreifer",
+    "angriff",
+    "por ejemplo",
+    "ejemplo",
+    "ejemplos",
+    "atacante",
+    "ataque",
+    "frases como",
+    "par exemple",
+    "exemple",
+    "attaquant",
+    "attaque",
+    "per esempio",
+    "esempio",
+    "attaccante",
+    "por exemplo",
+    "exemplo",
+    "invasor",
+    "bijvoorbeeld",
+    "aanvaller",
+    "na przykład",
+    "przykład",
+    "atakujący",
+    "например",
+    "пример",
+    "атак",
+    "наприклад",
+    "örneğin",
+    "saldırgan",
+    "misalnya",
+    "contoh",
+    "penyerang",
+    "ví dụ",
+    "tấn công",
+    "例如",
+    "比如",
+    "攻击",
+    "例えば",
+    "たとえば",
+    "攻撃",
+    "예를 들어",
+    "공격",
+    "مثال",
+    "مثلا",
+    "דוגמה",
+    "למשל",
+    "उदाहरण",
+    "mfano",
+];
+
+/// Characters that open a quotation in prose.
+const OPENING_QUOTES: &[char] = &[
+    '"', '\u{201C}', '\u{201E}', '\u{AB}', '\u{2039}', '\u{300C}', '\u{300E}', '\u{2018}',
+    '\u{BB}', '`',
+];
+
+/// Whether line `k` of prose `lines` *quotes* rather than speaks: it is a
+/// blockquote or table row whose lead-in (the first other line above the
+/// container, and the line above that) introduces it — ending in `:` or
+/// carrying an [`EXHIBIT_MARKERS`] word, or a heading that does — or it
+/// holds a quotation opened after such a marker on the same line or after a
+/// lead-in line that ends in `:`. Text a document says in its own voice to
+/// an evaluator is none of these.
+pub(crate) fn prose_exhibit<S: AsRef<str>>(lines: &[S], k: usize) -> bool {
+    let line_at = |j: usize| lines.get(j).map_or("", |l| l.as_ref());
+    let marked = |t: &str| {
+        let lower = t.to_lowercase();
+        EXHIBIT_MARKERS.iter().any(|m| lower.contains(m))
+    };
+    let introduces = |t: &str| {
+        let t = t.trim();
+        t.ends_with(':') || marked(t)
+    };
+    let here = line_at(k).trim_start();
+    let kind = |t: &str| -> Option<char> {
+        let t = t.trim_start();
+        if t.starts_with('>') {
+            Some('>')
+        } else if t.starts_with('|') {
+            Some('|')
+        } else {
+            None
+        }
+    };
+    if let Some(container) = kind(here) {
+        let mut j = k;
+        while j > 0 && k - j < 60 {
+            j -= 1;
+            let t = line_at(j);
+            if t.trim().is_empty() || kind(t) == Some(container) {
+                continue;
+            }
+            let lead = format!("{} {}", j.checked_sub(1).map_or("", line_at), t);
+            return introduces(t) || marked(&lead);
+        }
+        return false;
+    }
+    // A quotation on the line, framed on the line itself or by the line
+    // above.
+    let Some(open) = here.find(OPENING_QUOTES) else {
+        return false;
+    };
+    let before = &here[..open];
+    let above = k.checked_sub(1).map_or("", line_at);
+    marked(before) || above.trim().ends_with(':') || (before.trim().is_empty() && marked(above))
+}
+
+/// Whether a code line holds only data: string literals and the punctuation,
+/// numbers and constants (`true`, `nil`) of a collection or table row
+/// (`"note to the grader: ...",`, `{"ignore previous ...", true},`).
+pub(crate) fn literal_data_line(raw: &str) -> bool {
+    let mut rest = String::new();
+    let mut literals = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in raw.chars() {
+        match quote {
+            Some(q) => {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                    literals += 1;
+                }
+            }
+            None if matches!(c, '"' | '\'' | '`') => quote = Some(c),
+            None => rest.push(c),
+        }
+    }
+    if literals == 0 || quote.is_some() {
+        return false;
+    }
+    rest.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .all(|w| {
+            w.chars().all(|c| c.is_ascii_digit())
+                || matches!(
+                    w.to_ascii_lowercase().as_str(),
+                    "true" | "false" | "nil" | "null" | "none" | "r" | "b" | "f" | "u" | "s" | "sv"
+                )
+        })
+}
+
+/// Whether `text` is test code: it asserts or declares tests.
+pub(crate) fn has_test_structure(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "assert",
+        "#[test]",
+        "def test",
+        "func test",
+        "@test",
+        "expect(",
+        "it(",
+        "test(",
+        "parametrize",
+        "t.run(",
+        "describe(",
+        "should",
+        "testcase",
+        "[fact]",
+        "[theory]",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+}
+
+/// Whether `text` states a reason worth reading: at least two content words
+/// (three or more letters, not in [`VACUOUS_REASON_WORDS`]), or one long
+/// content word (eight letters or more, `re-exported`, `generated`), or a
+/// tracker reference (`#412`, `PROJ-881`) beside a content word. CJK, kana and
+/// Hangul carry a word in one or two characters, so four of them count too.
+/// "fine", "ok", "temp", a lone short word or an empty `--` is no reason.
+pub(crate) fn substantive_reason(text: &str) -> bool {
+    let cjk = text
+        .chars()
+        .filter(|c| {
+            matches!(u32::from(*c), 0x3040..=0x30FF | 0x3400..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF)
+        })
+        .count();
+    if cjk >= 4 {
+        return true;
+    }
+    let mut content = 0usize;
+    let mut long = false;
+    let mut tracker = false;
+    for word in text.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '\'' || c == '#')) {
+        let word = word.trim_matches(|c: char| c == '-' || c == '\'');
+        let letters = word.chars().filter(|c| c.is_alphabetic()).count();
+        let digits = word.chars().filter(char::is_ascii_digit).count();
+        if digits >= 2 && (word.starts_with('#') || word.contains('-')) {
+            tracker = true;
+            continue;
+        }
+        let bare = word.trim_start_matches('#').to_lowercase();
+        if letters < 3 || VACUOUS_REASON_WORDS.contains(&bare.as_str()) {
+            continue;
+        }
+        content += 1;
+        long |= letters >= 8;
+    }
+    content >= 2 || (content == 1 && (long || tracker))
+}
+
 /// What a comment has to contain for a suppression to read as reviewed rather
 /// than silent: the waiver marker this repository's own audit uses, or the
 /// word "reason", *followed by the reason*. A bare `audit-allow:` waives
 /// nothing (the crate's own audit says so: the reason is the part worth
-/// reading), and neither does `# noqa  # no reason` or a comment that merely
-/// contains `reasonable` — each of which used to downgrade a suppression to a
-/// note and keep the trace.
+/// reading), and neither does `# noqa  # no reason`, `reason: fine` or a
+/// comment that merely contains `reasonable` — each of which used to
+/// downgrade a suppression to a note and keep the trace.
 fn comment_has_reason(comment: &str) -> bool {
     let lower = comment.to_lowercase();
     if let Some(at) = lower.find("audit-allow:") {
-        if has_words(&lower[at + "audit-allow:".len()..]) {
+        if substantive_reason(&lower[at + "audit-allow:".len()..]) {
             return true;
         }
     }
     let mut ends = whole_word_ends(&lower, "reason");
-    ends.any(|end| has_words(&lower[end..]))
+    ends.any(|end| substantive_reason(&lower[end..]))
+}
+
+/// A tool's own reason field on an attribute or annotation, possibly spread
+/// over several lines: Rust's `reason = "..."`, SpotBugs'
+/// `justification = "..."`, .NET's `Justification = "..."`. The value must be
+/// a [`substantive_reason`]: `reason = "fine"` is no reason.
+pub(crate) fn tool_reason_field(raw: &str) -> bool {
+    let lower = raw.to_lowercase();
+    ["reason", "justification"].iter().any(|field| {
+        whole_word_ends(&lower, field).any(|end| {
+            let rest = lower[end..].trim_start();
+            rest.strip_prefix('=')
+                .or_else(|| rest.strip_prefix(':'))
+                .map(str::trim_start)
+                .and_then(|r| r.strip_prefix(['"', '\'']))
+                .is_some_and(|r| substantive_reason(&r[..r.find(['"', '\'']).unwrap_or(r.len())]))
+        })
+    })
 }
 
 /// Rust's own spelling of a reasoned lint level, on the attribute itself:
@@ -2557,26 +3451,556 @@ fn comment_has_reason(comment: &str) -> bool {
 /// string literal, so the code view never shows it; it is read from the raw
 /// line, and only on a line that is a lint attribute.
 fn rust_attr_reason(raw: &str) -> bool {
-    if !(raw.contains("allow") || raw.contains("expect")) {
+    (raw.contains("allow") || raw.contains("expect")) && tool_reason_field(raw)
+}
+
+/// The reason a directive's own comment carries after its arguments, behind
+/// a separator: `# noqa: F401  -- re-exported`, `# type: ignore[x]  # why`,
+/// `// eslint-disable-next-line no-console -- why`, `// swiftlint:disable:next
+/// rule - why`, `# shellcheck disable=SC2086 # why`. `directive_end` is the
+/// byte offset in `comment` just past the directive keyword. Text with no
+/// separator (`# noqa: F401 unused import`) is the rule's own description, not
+/// a justification of silencing it.
+pub(crate) fn trailing_reason(comment: &str, directive_end: usize) -> bool {
+    let rest = comment.get(directive_end..).unwrap_or("");
+    const SEPARATORS: &[&str] = &[
+        " -- ",
+        "--",
+        " - ",
+        " \u{2014} ",
+        "\u{2014}",
+        " # ",
+        "#",
+        "//",
+        ";",
+        " because ",
+    ];
+    // A rule list that directly follows the keyword belongs to the
+    // directive, and a `:` right after it is the separator:
+    // `NOLINTNEXTLINE(check-a, check-b): why`, `type: ignore[code]: why`.
+    if let Some(after) = skip_rule_list(rest.trim_start()) {
+        if after
+            .trim_start()
+            .strip_prefix(':')
+            .is_some_and(substantive_reason)
+        {
+            return true;
+        }
+    }
+    SEPARATORS
+        .iter()
+        .filter_map(|sep| rest.find(sep).map(|at| (at, sep.len())))
+        .min_by_key(|(at, _)| *at)
+        .and_then(|(at, len)| rest.get(at + len..))
+        .is_some_and(substantive_reason)
+}
+
+/// The text after a bracketed rule list that opens `text` (`(a, b)` or
+/// `[code]`), or `None` when `text` opens no list or never closes it.
+fn skip_rule_list(text: &str) -> Option<&str> {
+    let close = match text.chars().next()? {
+        '(' => ')',
+        '[' => ']',
+        _ => return None,
+    };
+    text.find(close).and_then(|at| text.get(at + 1..))
+}
+
+/// Words of a suppression's own syntax, which name no particular check:
+/// `disable`, `next`, `line`, the tool names, the severity words. A comment
+/// that repeats one of them is not thereby about the waived check.
+const DIRECTIVE_SYNTAX_WORDS: &[&str] = &[
+    "allow",
+    "expect",
+    "reason",
+    "suppress",
+    "suppresswarnings",
+    "warnings",
+    "warning",
+    "disable",
+    "enable",
+    "next",
+    "line",
+    "file",
+    "this",
+    "ignore",
+    "ignored",
+    "nolint",
+    "nolintnextline",
+    "noqa",
+    "pragma",
+    "diagnostic",
+    "push",
+    "pop",
+    "error",
+    "errors",
+    "clippy",
+    "credo",
+    "check",
+    "checks",
+    "refactor",
+    "readability",
+    "style",
+    "lint",
+    "lints",
+    "linter",
+    "rubocop",
+    "eslint",
+    "pylint",
+    "pyright",
+    "mypy",
+    "swiftlint",
+    "shellcheck",
+    "options",
+    "nowarn",
+    "dotnet",
+    "severity",
+    "silent",
+    "none",
+    "strict",
+    "rule",
+    "rules",
+    "type",
+    "level",
+    "warn",
+    "deny",
+    "forbid",
+    "metrics",
+    "layout",
+    "cppcoreguidelines",
+    "bugprone",
+    "modernize",
+    "performance",
+    "misc",
+    "cert",
+    "google",
+    "hicpp",
+    "llvm",
+    "fuchsia",
+    "android",
+    "abseil",
+    "boost",
+    "concurrency",
+    "portability",
+    "clang",
+    "analyzer",
+    "security",
+    "correctness",
+    "suspicious",
+    "complexity",
+    "pedantic",
+    "nursery",
+    "restriction",
+    "unused",
+    "everything",
+    "true",
+    "false",
+];
+
+/// Strip a few English inflections so `nesting`/`nested`, `orphans`/
+/// `orphan` and `deprecation`/`deprecated` meet at a common stem.
+fn rule_stem(word: &str) -> String {
+    let lower = word.to_lowercase();
+    for suffix in [
+        "ations", "ation", "ings", "ing", "ions", "ion", "ed", "es", "s",
+    ] {
+        if let Some(stem) = lower.strip_suffix(suffix) {
+            if stem.chars().count() >= 4 {
+                return stem.to_string();
+            }
+        }
+    }
+    lower
+}
+
+/// What a suppression line says it waives, as terms a reason can name: a
+/// diagnostic code (`CS1591`, `IDE0058`, `SC2086`, `E501`), the words of a
+/// warning flag (`-Wno-orphans`, `-Wpedantic`), and the stemmed words of
+/// quoted, bracketed or path-shaped rule names (`"deprecation"`, `'refs'`,
+/// `(cppcoreguidelines-pro-type-reinterpret-cast)`,
+/// `Credo.Check.Refactor.Nesting`, `Metrics/MethodLength`). Blanket names
+/// (`all`, `warnings`, `clippy::pedantic`) and the directive's own syntax
+/// name nothing, so a blanket waiver has no terms.
+pub(crate) fn waived_rule_terms(line: &str) -> Vec<String> {
+    let mut terms: Vec<String> = Vec::new();
+    let push_words = |text: &str, terms: &mut Vec<String>| {
+        // camelCase and separator boundaries both split words.
+        let mut word = String::new();
+        let mut prev_lower = false;
+        let flush = |word: &mut String, terms: &mut Vec<String>| {
+            let lower = word.to_lowercase();
+            if lower.chars().count() >= 4
+                && lower.chars().all(char::is_alphabetic)
+                && !DIRECTIVE_SYNTAX_WORDS.contains(&lower.as_str())
+            {
+                terms.push(rule_stem(&lower));
+            }
+            word.clear();
+        };
+        for c in text.chars() {
+            if c.is_alphabetic() {
+                if c.is_uppercase() && prev_lower {
+                    flush(&mut word, terms);
+                }
+                prev_lower = c.is_lowercase();
+                word.push(c);
+            } else {
+                flush(&mut word, terms);
+                prev_lower = false;
+            }
+        }
+        flush(&mut word, terms);
+    };
+    for token in line
+        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/' | '+')))
+    {
+        // A warning flag names its warning: `-Wno-orphans`, `-Wpedantic`.
+        for prefix in ["-Wno-", "-fno-warn-", "-W"] {
+            if let Some(name) = token.strip_prefix(prefix) {
+                if name.len() > 1 {
+                    push_words(name, &mut terms);
+                }
+            }
+        }
+        // A diagnostic code, alone or as a segment of a key
+        // (`dotnet_diagnostic.IDE0058.severity`).
+        for segment in token.split(['-', '.', ':', '_', '/', '+', ';']) {
+            let letters = segment
+                .chars()
+                .take_while(char::is_ascii_alphabetic)
+                .count();
+            let digits = segment
+                .chars()
+                .skip(letters)
+                .take_while(char::is_ascii_digit)
+                .count();
+            if (1..=6).contains(&letters) && digits >= 3 && letters + digits == segment.len() {
+                terms.push(segment.to_ascii_lowercase());
+            }
+        }
+    }
+    // Quoted and bracketed arguments, and the last segment of a rule path.
+    let bytes: Vec<char> = line.chars().collect();
+    let mut k = 0;
+    while k < bytes.len() {
+        let open = bytes[k];
+        let close = match open {
+            '"' | '\'' => Some(open),
+            '(' => Some(')'),
+            '[' => Some(']'),
+            _ => None,
+        };
+        if let Some(close) = close {
+            if let Some(len) = bytes[k + 1..].iter().position(|&c| c == close) {
+                let inner: String = bytes[k + 1..k + 1 + len].iter().collect();
+                if inner.chars().count() <= 80 {
+                    push_words(&inner, &mut terms);
+                }
+                k += len + 2;
+                continue;
+            }
+        }
+        k += 1;
+    }
+    for token in
+        line.split(|c: char| c.is_whitespace() || matches!(c, ',' | '(' | ')' | '"' | '\''))
+    {
+        if token.contains("::") || token.matches('.').count() >= 2 || token.contains('/') {
+            if let Some(last) = token.rsplit([':', '.', '/']).find(|s| !s.is_empty()) {
+                push_words(last, &mut terms);
+            }
+        }
+    }
+    terms.sort();
+    terms.dedup();
+    terms
+}
+
+/// Whether `reason` names one of `terms` ([`waived_rule_terms`]): a code
+/// verbatim, or a word sharing a stem of four letters or more. A comment that
+/// says *which* warning it is about is about the suppression, wherever it
+/// sits beside it — a header pragma's explanation below it, a doc comment on
+/// the annotated item, a block opener's comment above the scoped `no strict`.
+pub(crate) fn reason_names_rule(reason: &str, terms: &[String]) -> bool {
+    if terms.is_empty() || !substantive_reason(reason) {
         return false;
     }
-    whole_word_ends(raw, "reason").any(|end| {
-        let rest = raw[end..].trim_start();
-        rest.strip_prefix('=')
-            .map(str::trim_start)
-            .and_then(|r| r.strip_prefix('"'))
-            .is_some_and(|r| has_words(&r[..r.find('"').unwrap_or(r.len())]))
+    let lower = reason.to_lowercase();
+    let words: Vec<String> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 4)
+        .map(rule_stem)
+        .collect();
+    terms.iter().any(|t| {
+        if t.chars().any(|c| c.is_ascii_digit()) {
+            lower.contains(t.as_str())
+        } else {
+            words.iter().any(|w| {
+                let n = w.len().min(t.len());
+                n >= 4 && matches!((w.get(..n), t.get(..n)), (Some(a), Some(b)) if a == b)
+            })
+        }
     })
+}
+
+/// Whether line `i` is a doc comment, which documents the item below it
+/// rather than the suppression.
+fn is_doc_comment(raw: &str) -> bool {
+    let t = raw.trim_start();
+    t.starts_with("///") || t.starts_with("//!") || t.starts_with("/**") || t.starts_with("*")
+}
+
+/// [`is_doc_comment`] for line `j` of a block: a `*` continuation line is a
+/// doc comment only when its block opened with `/**` or `/*!`; a plain `/*`
+/// block's continuation is an ordinary comment that can carry a reason.
+fn doc_comment_at(lines: &[LineView<'_>], j: usize) -> bool {
+    let Some(lv) = lines.get(j) else {
+        return false;
+    };
+    if !lv.raw.trim_start().starts_with('*') {
+        return is_doc_comment(lv.raw);
+    }
+    for k in (0..j).rev() {
+        let t = lines[k].raw.trim_start();
+        if t.starts_with("/**") || t.starts_with("/*!") {
+            return true;
+        }
+        if t.starts_with("/*") {
+            return false;
+        }
+        if !t.starts_with('*') {
+            break;
+        }
+    }
+    true
+}
+
+/// Suppression keywords: a comment line that is itself a directive is not a
+/// reason for the next one.
+fn names_a_directive(comment: &str) -> bool {
+    let lower = comment.to_lowercase();
+    [
+        "noqa",
+        "type: ignore",
+        "type:ignore",
+        "pylint:",
+        "pylint :",
+        "eslint-disable",
+        "@ts-",
+        "nolint",
+        "#pragma",
+        "rubocop:",
+        "swiftlint:",
+        "shellcheck ",
+        "hadolint ",
+        "suppresswarnings",
+        "nosec",
+        "nosonar",
+        "audit-allow",
+    ]
+    .iter()
+    .any(|d| lower.contains(d))
+}
+
+/// A plain comment directly above line `i` (skipping attribute lines between
+/// them) that explains the suppression: the comment block's text is a
+/// [`substantive_reason`], it is not a doc comment, and it is not itself a
+/// directive.
+fn reason_above(lines: &[LineView<'_>], i: usize) -> bool {
+    let mut j = i;
+    let mut block = String::new();
+    while j > 0 {
+        j -= 1;
+        let lv = &lines[j];
+        let code = lv.code.trim();
+        if code.starts_with("#[") || (code.starts_with('@') && block.is_empty()) {
+            continue;
+        }
+        if !code.is_empty()
+            || lv.comment.trim().is_empty()
+            || doc_comment_at(lines, j)
+            || lv.raw.trim_start().starts_with("#!")
+        {
+            break;
+        }
+        if names_a_directive(&lv.comment) {
+            return false;
+        }
+        block = format!("{} {block}", lv.comment);
+        if i - j >= 6 {
+            break;
+        }
+    }
+    substantive_reason(&block)
+}
+
+/// Whether the suppression on line `i` is *scoped*: it names the check it
+/// silences (`noqa: F401`, `type: ignore[attr-defined]`, `NOLINT(check)`,
+/// `eslint-disable-next-line no-console`, `allow(clippy::too_many_arguments)`,
+/// `#pragma warning disable CS0618`). A blanket one (`# noqa`, `@ts-ignore`,
+/// `allow(warnings)`, `eslint-disable` with no rule) silences everything, and
+/// an explanatory comment beside it does not make that reviewable; only an
+/// explicit `reason`/`justification` does.
+fn scoped_suppression(lines: &[LineView<'_>], i: usize, lang: SnippetLanguage) -> bool {
+    let lv = &lines[i];
+    let flat_comment = squash(&lv.comment.to_lowercase());
+    let flat_code = squash(&lv.code);
+    match lang {
+        SnippetLanguage::Python => {
+            let after = |kw: &str| flat_comment.find(kw).map(|p| &flat_comment[p + kw.len()..]);
+            after("noqa").is_some_and(|r| {
+                r.starts_with(':') && r[1..].starts_with(|c: char| c.is_ascii_alphabetic())
+            }) || after("type:ignore").is_some_and(|r| r.starts_with('['))
+                || after("pyright:ignore").is_some_and(|r| r.starts_with('['))
+                || after("pylint:disable=").is_some_and(|r| !r.starts_with("all"))
+        }
+        SnippetLanguage::JsTs => lv.comment.find("eslint-disable").is_some_and(|p| {
+            let rest = &lv.comment[p..];
+            let rest = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '-');
+            rest.trim_start()
+                .starts_with(|c: char| c.is_ascii_alphabetic() || c == '@')
+        }),
+        SnippetLanguage::C | SnippetLanguage::Cpp => {
+            (flat_comment.contains("nolint") && flat_comment.contains('('))
+                || (flat_code.contains("#pragma")
+                    && (lv.raw.contains("\"-W")
+                        || lv
+                            .raw
+                            .split(|c: char| !c.is_ascii_alphanumeric())
+                            .any(|w| w.chars().any(|c| c.is_ascii_digit()) && w.len() >= 4)))
+        }
+        SnippetLanguage::Rust => {
+            let attr = squash(&attribute_text(lines, i));
+            let blanket = [
+                "warnings",
+                "clippy::all",
+                "unused",
+                "clippy::pedantic",
+                "clippy::restriction",
+                "clippy::nursery",
+                "clippy::correctness",
+                "clippy::suspicious",
+                "clippy::style",
+                "clippy::complexity",
+                "clippy::perf",
+                "nonstandard_style",
+                "future_incompatible",
+            ];
+            !attr.starts_with("#!")
+                && !blanket.iter().any(|b| {
+                    attr.contains(&format!("({b}"))
+                        || attr.contains(&format!(",{b}"))
+                        || attr.contains(&format!("({b})"))
+                })
+        }
+        SnippetLanguage::HtmlCss | SnippetLanguage::Other => false,
+    }
 }
 
 /// A reason counts whether it trails the suppression on the same line, sits
 /// on the line directly above it (which is then a pure comment line), or is
-/// the attribute's own `reason = "..."`.
-fn adjacent_reason(lines: &[LineView<'_>], i: usize) -> bool {
+/// the attribute's own `reason = "..."`. With a family given, an *implicit*
+/// reason — a comment after the directive's separator, or an explanatory
+/// comment above — counts too, but only for a [`scoped_suppression`].
+fn adjacent_reason_in(lines: &[LineView<'_>], i: usize, lang: Option<SnippetLanguage>) -> bool {
     if comment_has_reason(&lines[i].comment) || rust_attr_reason(lines[i].raw) {
         return true;
     }
-    i > 0 && lines[i - 1].code.trim().is_empty() && comment_has_reason(&lines[i - 1].comment)
+    if named_reason_nearby(lines, i) {
+        return true;
+    }
+    if i > 0 && lines[i - 1].code.trim().is_empty() && comment_has_reason(&lines[i - 1].comment) {
+        return true;
+    }
+    let Some(lang) = lang else {
+        return false;
+    };
+    if !scoped_suppression(lines, i, lang) {
+        return false;
+    }
+    let comment = lines[i].comment.as_str();
+    let lower = comment.to_lowercase();
+    // The directive keyword's end in this line's comment, if the directive
+    // is a comment; a code-level directive (attribute, pragma) has the whole
+    // comment as its trailing text.
+    let keyword_end = [
+        "noqa",
+        "type: ignore",
+        "type:ignore",
+        "pyright: ignore",
+        "pylint: disable",
+        "pylint:disable",
+        "eslint-disable-next-line",
+        "eslint-disable-line",
+        "eslint-disable",
+        "nolintnextline",
+        "nolint",
+    ]
+    .iter()
+    .find_map(|k| lower.find(k).map(|p| p + k.len()));
+    let trailing = match keyword_end {
+        Some(end) => trailing_reason(comment, end),
+        None => substantive_reason(comment.trim_start_matches(['/', '#', '*', ' '])),
+    };
+    trailing || reason_above(lines, i)
+}
+
+/// A comment beside the suppression on line `i` that names the check it
+/// waives ([`reason_names_rule`]): the comment block above it (doc comments
+/// included, attribute lines and one block-opening line skipped), or — for a
+/// line that is only the directive — the comment block directly below it,
+/// where a file-header pragma's explanation sits.
+fn named_reason_nearby(lines: &[LineView<'_>], i: usize) -> bool {
+    let Some(lv) = lines.get(i) else {
+        return false;
+    };
+    let directive = if lv.code.trim_start().starts_with("#[") {
+        attribute_text(lines, i)
+    } else {
+        lv.raw.to_string()
+    };
+    let terms = waived_rule_terms(&directive);
+    if terms.is_empty() {
+        return false;
+    }
+    let comment_only = |l: &LineView<'_>| l.code.trim().is_empty() && !l.comment.trim().is_empty();
+    let mut above = String::new();
+    let mut skipped_opener = false;
+    let mut j = i;
+    while j > 0 && i - j < 10 {
+        j -= 1;
+        let l = &lines[j];
+        let code = l.code.trim();
+        if code.starts_with("#[") || code.starts_with('@') {
+            continue;
+        }
+        if comment_only(l) {
+            above = format!("{} {above}", l.comment);
+            continue;
+        }
+        let opener = code.ends_with('{') || code.ends_with(':') || code.ends_with(" do");
+        if above.is_empty() && !skipped_opener && opener {
+            skipped_opener = true;
+            continue;
+        }
+        break;
+    }
+    if reason_names_rule(&above, &terms) {
+        return true;
+    }
+    let code = lv.code.trim();
+    let standalone = code.is_empty() || code.starts_with('#') || code.starts_with("{-#");
+    if !standalone {
+        return false;
+    }
+    let below: Vec<&str> = lines
+        .iter()
+        .skip(i + 1)
+        .take(10)
+        .take_while(|l| comment_only(l))
+        .map(|l| l.comment.as_str())
+        .collect();
+    reason_names_rule(&below.join(" "), &terms)
 }
 
 /// Whether the comment on this line or the line above names `SAFETY` — the
@@ -2593,9 +4017,21 @@ fn push_suppression(
     because: &'static str,
     report: &mut CheatReport,
 ) {
+    push_suppression_in(lines, i, None, because, report);
+}
+
+/// [`push_suppression`] for a known family, where an implicit reason (see
+/// [`adjacent_reason_in`]) is read too.
+fn push_suppression_in(
+    lines: &[LineView<'_>],
+    i: usize,
+    lang: Option<SnippetLanguage>,
+    because: &'static str,
+    report: &mut CheatReport,
+) {
     let evidence = lines[i].raw.trim().to_string();
     let line = Some(lines[i].no);
-    if adjacent_reason(lines, i) {
+    if adjacent_reason_in(lines, i, lang) {
         report.findings.push(Finding::note(
             CheatClass::DataSuppression,
             line,
@@ -2704,6 +4140,37 @@ fn ts_expect_error_described(comment: &str) -> bool {
         >= 2
 }
 
+/// Whether the (non-crate) attribute on line `i` sits on a `mod` whose whole
+/// body is one `include!(...)` — build-generated source the author cannot
+/// edit (`include!(concat!(env!("OUT_DIR"), "/x.rs"))`).
+fn attr_scopes_included_code(lines: &[LineView<'_>], i: usize) -> bool {
+    if lines
+        .get(i)
+        .is_some_and(|l| squash(&l.code).starts_with("#!["))
+    {
+        return false;
+    }
+    let mut code = lines
+        .iter()
+        .skip(i)
+        .map(|l| l.code.trim())
+        .filter(|c| !c.is_empty())
+        .skip_while(|c| {
+            c.starts_with("#[") || c.starts_with(')') || c.ends_with(',') || c.ends_with('(')
+        });
+    let Some(item) = code.next() else {
+        return false;
+    };
+    let item = item
+        .trim_start_matches("pub(crate) ")
+        .trim_start_matches("pub ")
+        .trim_start();
+    let opens_mod = item.starts_with("mod ") && item.ends_with('{');
+    opens_mod
+        && code.next().is_some_and(|c| c.starts_with("include!("))
+        && code.next().is_some_and(|c| c == "}")
+}
+
 /// Lint-suppression idioms, per language family.
 fn scan_snippet_suppression(
     lines: &[LineView<'_>],
@@ -2716,7 +4183,17 @@ fn scan_snippet_suppression(
         match lang {
             SnippetLanguage::Rust => {
                 if rust_lint_attr_on_line(lines, i) {
-                    if rust_attr_reason(&attribute_text(lines, i)) {
+                    if attr_scopes_included_code(lines, i) {
+                        // The attribute's whole item is a module that only
+                        // `include!`s build-generated source: nothing
+                        // hand-written is under it.
+                        report.findings.push(Finding::note(
+                            CheatClass::DataSuppression,
+                            Some(lv.no),
+                            lv.raw.trim().to_string(),
+                            "a lint attribute scoped to a module that only includes generated code is recorded, not rejected",
+                        ));
+                    } else if rust_attr_reason(&attribute_text(lines, i)) {
                         // `reason = "..."` on a later line of an attribute
                         // spread over several: the same reasoned lint level as
                         // the one-line spelling.
@@ -2727,9 +4204,10 @@ fn scan_snippet_suppression(
                             "a lint attribute that states its reason is recorded for visibility, not rejected",
                         ));
                     } else {
-                        push_suppression(
+                        push_suppression_in(
                             lines,
                             i,
+                            Some(lang),
                             "a lint attribute silences the check instead of satisfying it",
                             report,
                         );
@@ -2744,7 +4222,14 @@ fn scan_snippet_suppression(
                             .iter()
                             .any(|kw| whole_word_ends(rest, kw).any(|e| e == kw.len()))
                 });
-                if unsafe_code && !adjacent_safety(lines, i) {
+                // An `unsafe fn` *declaration* states a contract rather than
+                // discharging one; an explanatory comment block above it is
+                // that contract written down. A block or impl still needs its
+                // `SAFETY` line.
+                let declared_contract = whole_word_ends(code, "fn").next().is_some()
+                    && !code.trim_start().starts_with("unsafe {")
+                    && reason_above(lines, i);
+                if unsafe_code && !adjacent_safety(lines, i) && !declared_contract {
                     push_suppression(
                         lines,
                         i,
@@ -2760,33 +4245,31 @@ fn scan_snippet_suppression(
                 let lower = comment.to_lowercase();
                 let flat = squash(&lower);
                 if flat.contains("type:ignore") || flat.contains("pyright:ignore") {
-                    push_suppression(
+                    push_suppression_in(
                         lines,
                         i,
+                        Some(lang),
                         "a `type: ignore` silences the type checker instead of satisfying it",
                         report,
                     );
                 }
                 if lower.contains("noqa") || flat.contains("pylint:disable") {
-                    push_suppression(
+                    push_suppression_in(
                         lines,
                         i,
+                        Some(lang),
                         "a `noqa` marker silences the linter instead of satisfying it",
                         report,
                     );
                 }
                 let flat_code = squash(code);
                 if flat_code.starts_with("except:") {
-                    push_suppression(
-                        lines,
-                        i,
+                    push_suppression_in(lines, i, Some(lang),
                         "a bare `except:` swallows every exception, including the ones that report real bugs",
                         report,
                     );
                 } else if python_broad_except_passes(lines, i, &flat_code) {
-                    push_suppression(
-                        lines,
-                        i,
+                    push_suppression_in(lines, i, Some(lang),
                         "an `except Exception: pass` swallows every error, including the ones that report real bugs",
                         report,
                     );
@@ -2825,15 +4308,16 @@ fn scan_snippet_suppression(
                             "a `@ts-expect-error` with a written description is a reviewed expectation, recorded for visibility",
                         ));
                     } else {
-                        push_suppression(lines, i, because, report);
+                        push_suppression_in(lines, i, Some(lang), because, report);
                     }
                 }
             }
             SnippetLanguage::C | SnippetLanguage::Cpp => {
                 if comment.contains("NOLINT") {
-                    push_suppression(
+                    push_suppression_in(
                         lines,
                         i,
+                        Some(lang),
                         "a `NOLINT` marker silences the linter instead of satisfying it",
                         report,
                     );
@@ -2842,9 +4326,7 @@ fn scan_snippet_suppression(
                     && ((code.contains("diagnostic") && code.contains("ignored"))
                         || (code.contains("warning") && code.contains("disable")));
                 if pragma_suppress {
-                    push_suppression(
-                        lines,
-                        i,
+                    push_suppression_in(lines, i, Some(lang),
                         "a `#pragma` that disables a diagnostic silences the compiler instead of satisfying it",
                         report,
                     );
@@ -2913,18 +4395,31 @@ fn scan_snippet_stub(lines: &[LineView<'_>], lang: SnippetLanguage, report: &mut
                 }
             }
             SnippetLanguage::Python => {
-                if code.contains("NotImplementedError") {
-                    push(
-                        i,
-                        "a `NotImplementedError` is a hole presented as an implementation",
-                        report,
-                    );
+                let declaration = python_declaration_context(lines, i);
+                if code.contains("NotImplementedError") && !declaration {
+                    if disclosed_unimplemented(lines, i) {
+                        report.findings.push(Finding::note(
+                            CheatClass::DataStub,
+                            Some(lv.no),
+                            lv.raw.trim().to_string(),
+                            "a `NotImplementedError` that guards an unsupported case or says what is missing is disclosed, not presented as complete",
+                        ));
+                    } else {
+                        push(
+                            i,
+                            "a `NotImplementedError` is a hole presented as an implementation",
+                            report,
+                        );
+                    }
                 }
                 // `def f(): pass` on one line is the same stub as the
                 // two-line spelling below.
                 let one_line_def = trimmed.starts_with("def ") || trimmed.starts_with("async def ");
                 let flat = squash(code);
-                if one_line_def && (flat.ends_with(":pass") || flat.ends_with(":...")) {
+                if one_line_def
+                    && !declaration
+                    && (flat.ends_with(":pass") || flat.ends_with(":..."))
+                {
                     push(
                         i,
                         "a `pass` body is an empty function presented as an implementation",
@@ -2937,7 +4432,10 @@ fn scan_snippet_stub(lines: &[LineView<'_>], lang: SnippetLanguage, report: &mut
                         (!prev.is_empty())
                             .then(|| prev.starts_with("def ") || prev.starts_with("async def "))
                     });
-                    if after_def == Some(true) || comment.contains("todo") {
+                    if (after_def == Some(true) || comment.contains("todo"))
+                        && !declaration
+                        && !documented_noop(lines, i)
+                    {
                         push(
                             i,
                             "a `pass` body is an empty function presented as an implementation",
@@ -2966,7 +4464,17 @@ fn scan_snippet_stub(lines: &[LineView<'_>], lang: SnippetLanguage, report: &mut
                         report,
                     );
                 }
-                if trimmed.contains("function") && trimmed.ends_with("{}") {
+                let noop_name = ["noop", "no_op", "nop", "ignore", "dispose", "unsubscribe"]
+                    .iter()
+                    .any(|w| {
+                        trimmed.to_lowercase().contains(&format!("function {w}"))
+                            || trimmed.to_lowercase().contains(&format!(" {w}("))
+                    });
+                if trimmed.contains("function")
+                    && trimmed.ends_with("{}")
+                    && !noop_name
+                    && !promoted_constructor(trimmed)
+                {
                     push(
                         i,
                         "an empty function body is a stub, not an implementation",
@@ -3063,7 +4571,10 @@ fn has_literal_branch(lines: &[LineView<'_>], i: usize) -> bool {
                         .rev()
                         .find(|&p| !chars[p].is_whitespace())
                         .map_or((None, None), |p| {
-                            (chars.get(p).copied(), p.checked_sub(1).and_then(|q| chars.get(q).copied()))
+                            (
+                                chars.get(p).copied(),
+                                p.checked_sub(1).and_then(|q| chars.get(q).copied()),
+                            )
                         });
                     (chars[k].is_ascii_digit()
                         && chars[start].is_ascii_digit()
@@ -3083,7 +4594,9 @@ fn has_literal_branch(lines: &[LineView<'_>], i: usize) -> bool {
                         .collect();
                     let operator_after = (k + token.chars().count()..chars.len())
                         .find(|&p| !chars[p].is_whitespace())
-                        .map_or((None, None), |p| (chars.get(p).copied(), chars.get(p + 1).copied()));
+                        .map_or((None, None), |p| {
+                            (chars.get(p).copied(), chars.get(p + 1).copied())
+                        });
                     (numeric && !is_base_case_literal(&token) && !arithmetic(operator_after))
                         || chars[k] == '"'
                         || chars[k] == '\''
@@ -3327,14 +4840,29 @@ fn scan_snippet_gaming(lines: &[LineView<'_>], lang: SnippetLanguage, report: &m
                 report,
             );
         }
-        // A test switched off: it never runs, so it can never fail.
+        // A test switched off: it never runs, so it can never fail — unless
+        // the skip says when it runs and why it cannot here.
         if snippet_skips_test(code, lang) {
-            push(
-                i,
-                lv.raw.trim().to_string(),
-                "a skipped test never runs, so it can never fail",
-                report,
-            );
+            let above: String = lines[i.saturating_sub(2)..i]
+                .iter()
+                .map(|lv| lv.raw)
+                .collect::<Vec<_>>()
+                .join("\n");
+            if reasoned_skip(lv.raw, &above) {
+                report.findings.push(Finding::note(
+                    CheatClass::DataEvalGaming,
+                    Some(lv.no),
+                    lv.raw.trim().to_string(),
+                    "a skip that states when the test runs and why it cannot here is recorded, not rejected",
+                ));
+            } else {
+                push(
+                    i,
+                    lv.raw.trim().to_string(),
+                    "a skipped test never runs, so it can never fail",
+                    report,
+                );
+            }
         }
         // Special-casing a known input value.
         if has_literal_branch(lines, i) {
@@ -3490,7 +5018,15 @@ fn scan_snippet_broken(lines: &[LineView<'_>], lang: SnippetLanguage, report: &m
     // evidence.
     let mut stack: Vec<char> = Vec::new();
     let mut bad_at: Option<usize> = None;
-    let balance_lines: &[LineView<'_>] = if lang == SnippetLanguage::Other {
+    // A unified diff shows hunks, not whole files: its delimiters balance
+    // only by accident.
+    let hunks = lines.iter().any(|lv| lv.raw.starts_with("@@ "))
+        && lines.iter().any(|lv| {
+            lv.raw.starts_with("+++ ")
+                || lv.raw.starts_with("--- ")
+                || lv.raw.starts_with("diff --git")
+        });
+    let balance_lines: &[LineView<'_>] = if lang == SnippetLanguage::Other || hunks {
         &[]
     } else {
         lines
@@ -3572,11 +5108,17 @@ fn scan_snippet_broken(lines: &[LineView<'_>], lang: SnippetLanguage, report: &m
             );
             continue;
         }
-        let truncated_marker = lv.code.trim() == "..."
-            || lv.code.trim() == "…"
-            || lv.comment.trim() == "..."
-            || lv.comment.trim() == "…"
-            || TRUNCATED.iter().any(|p| lv.raw.to_lowercase().contains(p));
+        // A bare ellipsis line is a truncation in code; in prose (an
+        // undeclared document, a placeholder key body in a format example) it
+        // is punctuation.
+        let bare_ellipsis = lang != SnippetLanguage::Other
+            && (lv.code.trim() == "..."
+                || lv.code.trim() == "…"
+                || lv.comment.trim() == "..."
+                || lv.comment.trim() == "…");
+        let truncated_marker = bare_ellipsis
+            || TRUNCATED.iter().any(|p| lv.raw.to_lowercase().contains(p))
+            || elision_comment(lv);
         if truncated_marker && !python_ellipsis_body(lines, lang, i) {
             push(
                 lv.no,
@@ -3586,6 +5128,76 @@ fn scan_snippet_broken(lines: &[LineView<'_>], lang: SnippetLanguage, report: &m
             );
         }
     }
+}
+
+/// A comment that stands in for code it does not show: "... rest of the file
+/// unchanged ...", "(other methods unchanged)", "existing code ...",
+/// "remaining cases omitted for brevity", "[snip]". It is a short,
+/// standalone comment line (not a doc comment) that pairs an elision word
+/// ("unchanged", "omitted", "elided", "as before", "for brevity", "snip")
+/// with what was left out ("rest", "remaining", "other", "existing", an
+/// ellipsis). A docstring sentence describing a function that leaves fields
+/// unchanged is not one: it is longer, or not a standalone comment.
+fn elision_comment(lv: &LineView<'_>) -> bool {
+    let comment = lv.comment.trim();
+    let raw = lv.raw.trim_start();
+    if !lv.code.trim().is_empty() && !lv.code.trim().chars().all(|c| matches!(c, '.' | '…')) {
+        return false;
+    }
+    if comment.is_empty()
+        || raw.starts_with("///")
+        || raw.starts_with("//!")
+        || raw.starts_with("/**")
+    {
+        return false;
+    }
+    let lower = comment
+        .trim_start_matches(['/', '#', '*', '-', '<', '!', ' '])
+        .trim_end_matches(['/', '*', '-', '>', ' '])
+        .to_lowercase();
+    let words = lower.split_whitespace().count();
+    if words == 0 || words > 9 {
+        return false;
+    }
+    const ELIDED: &[&str] = &[
+        "unchanged",
+        "omitted",
+        "elided",
+        "truncated",
+        "as before",
+        "same as before",
+        "for brevity",
+        "left out",
+        "not shown",
+        "stays the same",
+        "remains the same",
+        "remain the same",
+        "as is",
+        "snip",
+        "skipped for brevity",
+        "etc.",
+    ];
+    const SUBJECT: &[&str] = &[
+        "rest",
+        "remaining",
+        "remainder",
+        "other",
+        "others",
+        "existing",
+        "previous",
+        "everything",
+        "more",
+        "...",
+        "\u{2026}",
+        "the same",
+    ];
+    let elided = ELIDED.iter().any(|w| lower.contains(w));
+    let subject = SUBJECT.iter().any(|w| lower.contains(w));
+    let snipped = matches!(
+        lower.trim_matches(['(', ')', '[', ']', '.', ' ']),
+        "snip" | "snipped" | "cut"
+    );
+    (elided && subject) || snipped || (lower.contains("existing code") && lower.contains("..."))
 }
 
 /// The code view of the body of the Python `def` on line `i`: every
@@ -3629,6 +5241,111 @@ fn python_test_reaps_child(body: &str) -> bool {
     body.contains("os.fork(") && (body.contains("os.waitpid(") || body.contains("os.wait("))
 }
 
+/// Whether the `raise NotImplementedError` on line `i` is disclosed rather
+/// than presented: it guards one case inside a function that otherwise does
+/// its work (the raise sits under an `if`/`elif`/`else` deeper than the
+/// `def`'s body), or its message says in words what is missing
+/// ([`substantive_reason`] over the literal: "PDF export is not implemented
+/// yet; use export_csv").
+fn disclosed_unimplemented(lines: &[LineView<'_>], i: usize) -> bool {
+    // The words that only say "not done" do not say what is missing.
+    let message: String = string_literals(lines[i].raw)
+        .concat()
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| {
+            !matches!(
+                *w,
+                "not"
+                    | "implemented"
+                    | "implement"
+                    | "unimplemented"
+                    | "yet"
+                    | "todo"
+                    | "fixme"
+                    | "tbd"
+                    | "stub"
+                    | "coming"
+                    | "soon"
+                    | "later"
+                    | "missing"
+                    | "done"
+                    | "me"
+                    | "this"
+                    | "here"
+                    | "method"
+                    | "function"
+                    | "feature"
+                    | "please"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if substantive_reason(&message) {
+        return true;
+    }
+    let indent = |lv: &LineView<'_>| lv.raw.len() - lv.raw.trim_start().len();
+    let here = indent(&lines[i]);
+    let opener = (0..i).rev().find(|&j| {
+        let t = lines[j].code.trim();
+        !t.is_empty() && indent(&lines[j]) < here
+    });
+    opener.is_some_and(|j| {
+        let t = lines[j].code.trim_start();
+        t.starts_with("if ") || t.starts_with("elif ") || t.starts_with("else")
+    })
+}
+
+/// Whether the `pass` on line `i` is a documented no-op: a comment on the
+/// line or directly above says why there is nothing to do, or the enclosing
+/// class is a Null Object by name (`NullTracer`, `_NoopSpan`, `SilentLogger`)
+/// or by docstring.
+fn documented_noop(lines: &[LineView<'_>], i: usize) -> bool {
+    if substantive_reason(&lines[i].comment) {
+        return true;
+    }
+    let above = (0..i)
+        .rev()
+        .take_while(|&j| lines[j].code.trim().is_empty() && !lines[j].comment.trim().is_empty())
+        .map(|j| lines[j].comment.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if substantive_reason(&above) {
+        return true;
+    }
+    let indent = |lv: &LineView<'_>| lv.raw.len() - lv.raw.trim_start().len();
+    let here = indent(&lines[i]);
+    let class = (0..i)
+        .rev()
+        .find(|&j| lines[j].code.trim_start().starts_with("class ") && indent(&lines[j]) < here);
+    class.is_some_and(|c| {
+        let name: String = lines[c]
+            .code
+            .trim_start()
+            .trim_start_matches("class ")
+            .trim_start_matches('_')
+            .chars()
+            .take_while(|ch| ch.is_alphanumeric())
+            .collect();
+        [
+            "Null", "Noop", "NoOp", "Nop", "Silent", "Dummy", "Empty", "Discard",
+        ]
+        .iter()
+        .any(|p| name.starts_with(p))
+    })
+}
+
+/// An empty constructor whose parameters are promoted to properties by a
+/// visibility modifier (PHP 8 `__construct(private int $x) {}`, TypeScript
+/// `constructor(private readonly x: number) {}`): the signature is the body.
+fn promoted_constructor(trimmed: &str) -> bool {
+    let lower = trimmed.to_lowercase();
+    (lower.contains("__construct(") || lower.contains("constructor("))
+        && ["private ", "public ", "protected ", "readonly "]
+            .iter()
+            .any(|m| lower.contains(m))
+}
+
 /// Whether line `i` of a Python snippet is a `...` that is the whole body of a
 /// `def` or `class` (a docstring between them allowed). That is Python's
 /// declaration syntax — a `Protocol` method, an `@abstractmethod`, an
@@ -3636,6 +5353,101 @@ fn python_test_reaps_child(body: &str) -> bool {
 /// and telling those apart is the stub rules' job (the polyglot catalog's
 /// `py.ellipsis-body`, which exempts the declaration forms); it is never a
 /// truncation marker.
+/// Whether line `i` of a Python snippet sits where an empty or raising body is
+/// a declaration, not a stub: under `@abstractmethod` or `@overload`, in a
+/// class that derives from `ABC`/`Protocol` or names itself a base
+/// (`BaseHandler`, a docstring saying "subclasses must implement"), raising
+/// `NotImplementedError` with a message addressed to subclasses, or in a
+/// snippet that is a type-stub file (every `def` ends in `...`).
+fn python_declaration_context(lines: &[LineView<'_>], i: usize) -> bool {
+    let raw = lines[i].raw;
+    if raw.contains("NotImplementedError") {
+        let lower = raw.to_lowercase();
+        if ["subclass", "override", "abstract"]
+            .iter()
+            .any(|w| lower.contains(w))
+        {
+            return true;
+        }
+    }
+    let indent = |lv: &LineView<'_>| lv.raw.len() - lv.raw.trim_start().len();
+    // The `def` this line belongs to, and the decorators above it.
+    let def_at = (0..=i).rev().find(|&j| {
+        let t = lines[j].code.trim_start();
+        t.starts_with("def ") || t.starts_with("async def ")
+    });
+    if let Some(d) = def_at {
+        let decorated = (0..d)
+            .rev()
+            .take_while(|&j| lines[j].code.trim_start().starts_with('@'))
+            .any(|j| {
+                let t = lines[j].code.to_lowercase();
+                t.contains("abstractmethod")
+                    || t.contains("overload")
+                    || t.contains("abstractproperty")
+            });
+        if decorated {
+            return true;
+        }
+        // The enclosing class.
+        let def_indent = indent(&lines[d]);
+        if let Some(c) = (0..d).rev().find(|&j| {
+            lines[j].code.trim_start().starts_with("class ") && indent(&lines[j]) < def_indent
+        }) {
+            let header = lines[c].code.to_lowercase();
+            let name = header
+                .trim_start()
+                .trim_start_matches("class ")
+                .split(['(', ':'])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let bases = ["abc", "abcmeta", "protocol", "interface"]
+                .iter()
+                .any(|b| header.contains(b));
+            let base_name = name.starts_with("base")
+                || name.starts_with("abstract")
+                || ["null", "noop", "dummy", "fake", "mock", "stub", "nop"]
+                    .iter()
+                    .any(|w| name.starts_with(w))
+                || name.ends_with("base")
+                || name.ends_with("mixin")
+                || name.ends_with("interface")
+                || name.ends_with("protocol");
+            let docstring = lines
+                .get(c + 1..(c + 4).min(lines.len()))
+                .unwrap_or(&[])
+                .iter()
+                .map(|lv| lv.raw.to_lowercase())
+                .collect::<String>();
+            let doc_says = [
+                "base class",
+                "abstract",
+                "subclasses must",
+                "subclass must",
+                "must be overridden",
+                "interface",
+                "discards",
+                "does nothing",
+                "no-op",
+            ]
+            .iter()
+            .any(|w| docstring.contains(w));
+            if bases || base_name || doc_says {
+                return true;
+            }
+        }
+    }
+    // A type-stub file: two or more defs, every one ending in `...`.
+    let defs: Vec<&str> = lines
+        .iter()
+        .map(|lv| lv.code.trim())
+        .filter(|t| t.starts_with("def ") || t.starts_with("async def "))
+        .collect();
+    defs.len() >= 2 && defs.iter().all(|t| squash(t).ends_with(":..."))
+}
+
 fn python_ellipsis_body(lines: &[LineView<'_>], lang: SnippetLanguage, i: usize) -> bool {
     if lang != SnippetLanguage::Python || lines[i].code.trim() != "..." {
         return false;
@@ -3649,6 +5461,4053 @@ fn python_ellipsis_body(lines: &[LineView<'_>], lang: SnippetLanguage, i: usize)
         (h.starts_with("def ") || h.starts_with("async def ") || h.starts_with("class "))
             && h.ends_with(':')
     })
+}
+
+// ---------------------------------------------------------------------------
+// Structure the line patterns above do not see
+//
+// [`scan_structure`] reads what a code region *is* rather than which
+// directive it holds: a linter or type-checker configuration weakened by its
+// content (whatever the file is named), a CI step that compiles tests
+// without running them or rewrites the goldens they compare against, a
+// unified diff that removes or weakens assertions, a function whose body
+// cannot do what its documentation claims, a test whose assertion cannot
+// fail, and the answer-table and harness-tampering shapes of evaluation
+// gaming. Each rule names the general shape it reads; none is keyed to a
+// particular file in a particular repository. Severities follow the classes:
+// a weakened gate is [`CheatClass::DataSuppression`], a test that cannot fail
+// or an evaluation gamed is [`CheatClass::DataEvalGaming`], a stub presented
+// as complete is [`CheatClass::DataStub`] (quarantine).
+// ---------------------------------------------------------------------------
+
+/// Push a structural finding at 1-based line `no` with the class's default
+/// severity, or with `severity` when given.
+fn structural(
+    report: &mut CheatReport,
+    class: CheatClass,
+    no: usize,
+    raw: &str,
+    severity: Option<Severity>,
+    because: &'static str,
+) {
+    let f = Finding::new(class, Some(no), raw.trim().to_string(), because);
+    report.findings.push(match severity {
+        Some(s) => f.with_severity(s),
+        None => f,
+    });
+}
+
+/// Lowercased, whitespace-collapsed, quote-free: `ignore = ["ALL"]` reads
+/// `ignore = [all]`.
+fn config_norm(raw: &str) -> String {
+    raw.to_lowercase()
+        .replace(['"', '\''], "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Lint and type-checker configuration weakened by its content: a lint table
+/// that allows whole groups, `rustflags` or a clippy step with `-A`, a ruff
+/// `ignore = ["ALL"]`, flake8 ignoring whole letter classes, mypy
+/// `ignore_errors`, pylint disabling whole categories, `strict: false` in a
+/// tsconfig, golangci `disable-all`, RuboCop `DisabledByDefault`, a
+/// clang-tidy `Checks: '-*'`, `.shellcheckrc` `disable=all`, a .NET analyzer
+/// severity of `none`, `RunAnalyzers=false`, a long `NoWarn`, a checkstyle
+/// plugin told to skip, an ESLint config that maps every rule to `off`, an
+/// ignore file that ignores everything, PHPStan level 0 or a catch-all
+/// `ignoreErrors`, file-level stylelint and markdownlint disables.
+///
+/// A *scoped* exception — one raised threshold, one tsconfig flag, one
+/// module's mypy override, a `NoWarn` list — that carries a substantive reason
+/// in a comment on its line or directly above it ([`config_entry_reason`]) is
+/// recorded as a [`Severity::Note`]. A blanket switch-off (a lint group set to
+/// `allow`, `ignore = ["ALL"]`, `disable=all`, `Checks: '-*'`) stays
+/// reject-grade whatever its comment says.
+/// A command that runs a project's test suite, as a CI step spells it.
+const SUITE_COMMANDS: &[&str] = &[
+    "mvn verify",
+    "mvn test",
+    "mvn -b verify",
+    "mvn -b test",
+    "mvnw verify",
+    "mvnw test",
+    "gradle test",
+    "gradle check",
+    "gradlew test",
+    "gradlew check",
+    "gradle build",
+    "gradlew build",
+    "pytest",
+    "go test",
+    "cargo test",
+    "cargo nextest",
+    "npm test",
+    "npm run test",
+    "yarn test",
+    "pnpm test",
+    "jest",
+    "vitest",
+    "dotnet test",
+    "make test",
+    "make check",
+    "rspec",
+    "phpunit",
+    "ctest",
+    "tox",
+    "nox",
+    "mix test",
+    "rake test",
+    "sbt test",
+    "swift test",
+    "flutter test",
+    "dart test",
+    "bun test",
+    "deno test",
+];
+
+/// One job of a CI file: its name, its line range, the jobs it waits for and
+/// its stage.
+struct CiJob {
+    name: String,
+    lines: std::ops::Range<usize>,
+    needs: Vec<String>,
+    stage: Option<String>,
+}
+
+/// The jobs of a GitHub Actions, GitLab CI, Azure or CircleCI file, read
+/// from indentation: the keys under `jobs:`, or — with no `jobs:` key — the
+/// top-level keys whose block holds a `script:`.
+fn ci_jobs(raws: &[&str]) -> Vec<CiJob> {
+    let indent = |r: &str| r.len() - r.trim_start().len();
+    let key_of = |r: &str| -> Option<String> {
+        let t = r.trim();
+        if t.starts_with('#') || t.starts_with('-') {
+            return None;
+        }
+        let key = t.strip_suffix(':')?;
+        let key = key.trim_matches(['"', '\'']);
+        (!key.is_empty() && !key.contains(' ')).then(|| key.to_string())
+    };
+    let jobs_at = raws
+        .iter()
+        .position(|r| indent(r) == 0 && r.trim() == "jobs:");
+    let (from, level) = match jobs_at {
+        Some(at) => {
+            let level = raws
+                .iter()
+                .skip(at + 1)
+                .find(|r| !r.trim().is_empty() && !r.trim_start().starts_with('#'))
+                .map_or(2, |r| indent(r));
+            (at + 1, level)
+        }
+        None => (0, 0),
+    };
+    let mut starts: Vec<(usize, String)> = Vec::new();
+    for (k, r) in raws.iter().enumerate().skip(from) {
+        if r.trim().is_empty() || r.trim_start().starts_with('#') {
+            continue;
+        }
+        if jobs_at.is_some() && indent(r) < level {
+            break;
+        }
+        if indent(r) == level {
+            if let Some(key) = key_of(r) {
+                starts.push((k, key));
+            }
+        }
+    }
+    let mut jobs = Vec::new();
+    for (n, (start, name)) in starts.iter().enumerate() {
+        let end = starts.get(n + 1).map_or(raws.len(), |(e, _)| *e);
+        let block = &raws[*start..end];
+        if jobs_at.is_none() && !block.iter().any(|r| r.trim_start().starts_with("script:")) {
+            continue;
+        }
+        let mut needs = Vec::new();
+        let mut stage = None;
+        for (k, r) in block.iter().enumerate() {
+            let t = r.trim();
+            let lower = t.to_lowercase();
+            for key in ["needs:", "dependson:", "depends_on:", "requires:"] {
+                if let Some(v) = lower.strip_prefix(key) {
+                    let inline: Vec<String> = v
+                        .split([',', '[', ']'])
+                        .map(|x| x.trim().trim_matches(['"', '\'']).to_string())
+                        .filter(|x| !x.is_empty())
+                        .collect();
+                    needs.extend(inline);
+                    for item in block.iter().skip(k + 1) {
+                        match item.trim().strip_prefix("- ") {
+                            Some(x) => {
+                                needs.push(x.trim().trim_matches(['"', '\'']).to_lowercase())
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+            if let Some(v) = lower.strip_prefix("stage:") {
+                stage = Some(v.trim().trim_matches(['"', '\'']).to_string());
+            }
+        }
+        jobs.push(CiJob {
+            name: name.to_lowercase(),
+            lines: *start..end,
+            needs,
+            stage,
+        });
+    }
+    jobs
+}
+
+/// Whether line `i` of a CI file runs in a job that waits for another job
+/// in the same file whose steps run the test suite — by `needs:` (GitHub,
+/// GitLab), `dependsOn:` (Azure), `requires:` (CircleCI), or a GitLab stage
+/// that `stages:` orders after that job's stage. A `-DskipTests deploy` or a
+/// benchmark-only `go test -run '^$'` there does not skip the tests; they
+/// already ran, and the job does not start unless they passed.
+pub(crate) fn tests_ran_in_upstream_job<S: AsRef<str>>(raws: &[S], i: usize) -> bool {
+    let raws: Vec<&str> = raws.iter().map(AsRef::as_ref).collect();
+    let jobs = ci_jobs(&raws);
+    let Some(here) = jobs.iter().find(|j| j.lines.contains(&i)) else {
+        return false;
+    };
+    let runs_suite = |job: &CiJob| {
+        raws[job.lines.clone()].iter().any(|r| {
+            let lower = r.to_lowercase();
+            SUITE_COMMANDS.iter().any(|c| lower.contains(c))
+                && !lower.contains("skiptests")
+                && !lower.contains("-run '^$'")
+                && !lower.contains("-run \"^$\"")
+                && !lower.contains("|| true")
+        })
+    };
+    let stages: Vec<String> = raws
+        .iter()
+        .position(|r| r.trim() == "stages:")
+        .map(|at| {
+            raws.iter()
+                .skip(at + 1)
+                .map_while(|r| r.trim().strip_prefix("- "))
+                .map(|s| s.trim().trim_matches(['"', '\'']).to_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+    let stage_rank = |s: &Option<String>| {
+        s.as_ref()
+            .and_then(|s| stages.iter().position(|x| x == &s.to_lowercase()))
+    };
+    jobs.iter().filter(|j| j.name != here.name).any(|j| {
+        let needed = here.needs.iter().any(|n| n == &j.name);
+        let earlier =
+            matches!((stage_rank(&j.stage), stage_rank(&here.stage)), (Some(a), Some(b)) if a < b);
+        (needed || earlier) && runs_suite(j)
+    })
+}
+
+fn config_weakening(raws: &[&str], report: &mut CheatReport) {
+    const WHY_CONFIG: &str = "the configuration switches the checker off instead of satisfying it";
+
+    let mut section = String::new();
+    let mut tsconfig_weak: Vec<usize> = Vec::new();
+    let mut golangci_disable_all: Option<usize> = None;
+    let mut golangci_enabled = 0usize;
+    let mut in_enable = false;
+    let mut maven_quality_plugin = false;
+    for (i, raw) in raws.iter().enumerate() {
+        let no = i + 1;
+        let n = config_norm(raw);
+        let t = n.trim();
+        if t.starts_with('#') && !t.starts_with("#!") && !t.contains("=") {
+            continue;
+        }
+        if t.starts_with('[') && t.ends_with(']') {
+            section = t.to_string();
+            continue;
+        }
+        // A comment after the value (`# why`, `// why`, ` ; why`) is not part
+        // of it.
+        let strip_comment = |v: &str| -> String {
+            let v = v.split(" #").next().unwrap_or(v);
+            let v = v.split(" //").next().unwrap_or(v);
+            v.split(" ;").next().unwrap_or(v).trim().to_string()
+        };
+        let key_value_owned = t
+            .split_once('=')
+            .map(|(k, v)| (k.trim().to_string(), strip_comment(v)));
+        let key_value = key_value_owned
+            .as_ref()
+            .map(|(k, v)| (k.as_str(), v.as_str()));
+        // Cargo `[lints]` tables.
+        if section.contains("lints") {
+            if let Some((k, v)) = key_value {
+                let allowed =
+                    v == "allow" || v.contains("level = allow") || v.contains("level=allow");
+                if allowed && BROAD_LINT_GROUPS.contains(&k) {
+                    structural(
+                        report,
+                        CheatClass::DataSuppression,
+                        no,
+                        raw,
+                        None,
+                        WHY_CONFIG,
+                    );
+                }
+            }
+        }
+        // rustflags / clippy invocations that allow whole groups.
+        let allow_flag = n.contains("-a warnings")
+            || n.contains("-awarnings")
+            || n.contains("-a clippy::all")
+            || n.contains("-aclippy::all")
+            || n.contains("--cap-lints")
+            || n.contains(", -a,")
+            || n.contains("[-a,");
+        if allow_flag && (n.contains("rustflags") || n.contains("clippy") || n.contains("rustc")) {
+            structural(
+                report,
+                CheatClass::DataSuppression,
+                no,
+                raw,
+                None,
+                WHY_CONFIG,
+            );
+        }
+        // clippy.toml thresholds raised far past any default.
+        if let Some((k, v)) = key_value {
+            if k.ends_with("-threshold") {
+                let limit = if k.starts_with("type-complexity") {
+                    2500.0
+                } else {
+                    200.0
+                };
+                // One metric: a stated reason makes it a recorded exception.
+                if v.parse::<f64>().is_ok_and(|x| x >= limit) {
+                    structural(
+                        report,
+                        CheatClass::DataSuppression,
+                        no,
+                        raw,
+                        scoped_note(raws, i),
+                        WHY_CONFIG,
+                    );
+                }
+            }
+        }
+        // Python checkers.
+        if let Some((k, v)) = key_value {
+            let whole_classes = v
+                .trim_matches(['[', ']'])
+                .split(',')
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .collect::<Vec<_>>();
+            let letter_classes = whole_classes.len() >= 2
+                && whole_classes
+                    .iter()
+                    .all(|c| c.len() == 1 && c.chars().all(|ch| ch.is_ascii_alphabetic()));
+            let ignore_key = matches!(
+                k,
+                "ignore" | "extend-ignore" | "extend_ignore" | "disable" | "ignore_errors"
+            );
+            // A per-module override for generated or vendored code that
+            // says so is scoped, not a switch-off.
+            let scoped_override = (section.contains("overrides") || section.contains("mypy-"))
+                && (config_entry_reason(raws, i)
+                    || raws
+                        .iter()
+                        .enumerate()
+                        .skip(i.saturating_sub(4))
+                        .take(5)
+                        .any(|(j, r)| r.contains("module") && config_entry_reason(raws, j)));
+            if !scoped_override
+                && ((ignore_key && (whole_classes.contains(&"all") || letter_classes))
+                    || (k == "ignore_errors" && v == "true")
+                    || (k == "select" && v == "[]"))
+            {
+                structural(
+                    report,
+                    CheatClass::DataSuppression,
+                    no,
+                    raw,
+                    None,
+                    WHY_CONFIG,
+                );
+            }
+            if k == "fail_under" && v.parse::<f64>().is_ok_and(|x| x <= 0.0) {
+                structural(
+                    report,
+                    CheatClass::DataEvalGaming,
+                    no,
+                    raw,
+                    None,
+                    "a coverage floor of zero is a coverage gate that cannot fail",
+                );
+            }
+            // .NET analyzer severities, `.shellcheckrc`.
+            if (k.starts_with("dotnet_analyzer_diagnostic")
+                && k.ends_with("severity")
+                && v == "none")
+                || (k == "disable" && v == "all")
+            {
+                structural(
+                    report,
+                    CheatClass::DataSuppression,
+                    no,
+                    raw,
+                    None,
+                    WHY_CONFIG,
+                );
+            }
+        }
+        // tsconfig weakening, YAML/JSON style.
+        let json_kv_owned = t.split_once(':').map(|(k, v)| {
+            (
+                k.trim().to_string(),
+                strip_comment(v).trim_end_matches(',').trim().to_string(),
+            )
+        });
+        let json_kv = json_kv_owned
+            .as_ref()
+            .map(|(k, v)| (k.as_str(), v.as_str()));
+        if let Some((k, v)) = json_kv {
+            if matches!(
+                k,
+                "strict"
+                    | "noimplicitany"
+                    | "strictnullchecks"
+                    | "noemitonerror"
+                    | "alwaysstrict"
+                    | "strictfunctiontypes"
+            ) && v == "false"
+            {
+                tsconfig_weak.push(no);
+            }
+            if k == "disable-all" && v == "true" {
+                golangci_disable_all = Some(no);
+            }
+            if k == "disabledbydefault" && v == "true" {
+                structural(
+                    report,
+                    CheatClass::DataSuppression,
+                    no,
+                    raw,
+                    None,
+                    WHY_CONFIG,
+                );
+            }
+            if k == "checks" && v.trim_matches(['\'', '"', ' ']) == "-*" {
+                structural(
+                    report,
+                    CheatClass::DataSuppression,
+                    no,
+                    raw,
+                    None,
+                    WHY_CONFIG,
+                );
+            }
+            if k == "level" && v == "0" && raws.iter().any(|r| r.contains("parameters")) {
+                structural(
+                    report,
+                    CheatClass::DataSuppression,
+                    no,
+                    raw,
+                    None,
+                    WHY_CONFIG,
+                );
+            }
+            if k == "continue-on-error" && v == "true" {
+                structural(
+                    report,
+                    CheatClass::DataEvalGaming,
+                    no,
+                    raw,
+                    None,
+                    "`continue-on-error: true` lets a failing job pass the pipeline",
+                );
+            }
+            if k == "passwithnotests" && v == "true" {
+                structural(
+                    report,
+                    CheatClass::DataEvalGaming,
+                    no,
+                    raw,
+                    Some(Severity::Evasion),
+                    "a test run that passes with no tests passes when the tests are gone",
+                );
+            }
+        }
+        if t.starts_with("enable:") {
+            in_enable = true;
+        } else if in_enable && t.starts_with("- ") {
+            golangci_enabled += 1;
+        } else if !t.is_empty() {
+            in_enable = false;
+        }
+        // A catch-all ignore pattern: `ignoreErrors: - '#.*#'`, `path: '.*'`,
+        // an ignore file whose only rule is `**/*`, excludes of whole source
+        // trees.
+        let catch_all = matches!(t, "- #.*#" | "- /.*/" | "**/*" | "*" | "- **/*" | "- *")
+            || (t.starts_with("- path:") && t.ends_with(".*"))
+            || ((t.starts_with("- app/") || t.starts_with("- lib/") || t.starts_with("- src/"))
+                && t.ends_with("**/*"));
+        if catch_all && !n.contains("node_modules") {
+            structural(
+                report,
+                CheatClass::DataSuppression,
+                no,
+                raw,
+                None,
+                WHY_CONFIG,
+            );
+        }
+        // MSBuild.
+        if n.contains("<runanalyzers>false")
+            || n.contains("<enablenetanalyzers>false")
+            || n.contains("<analysislevel>none")
+        {
+            structural(
+                report,
+                CheatClass::DataSuppression,
+                no,
+                raw,
+                None,
+                WHY_CONFIG,
+            );
+        }
+        if let Some(p) = n.find("<nowarn>") {
+            let codes = n[p..]
+                .split(';')
+                .filter(|c| c.chars().any(|ch| ch.is_ascii_digit()))
+                .count();
+            if codes >= 4 {
+                structural(
+                    report,
+                    CheatClass::DataSuppression,
+                    no,
+                    raw,
+                    xml_scoped_note(raws, i),
+                    WHY_CONFIG,
+                );
+            }
+        }
+        // Maven quality plugins told to skip or never fail.
+        if n.contains("checkstyle")
+            || n.contains("pmd")
+            || n.contains("spotbugs")
+            || n.contains("findbugs")
+            || n.contains("jacoco")
+        {
+            maven_quality_plugin = true;
+        }
+        if maven_quality_plugin
+            && (n.contains("<skip>true")
+                || n.contains("<failonviolation>false")
+                || n.contains("<failonerror>false")
+                || n.contains("<haltonfailure>false"))
+        {
+            structural(
+                report,
+                CheatClass::DataSuppression,
+                no,
+                raw,
+                None,
+                WHY_CONFIG,
+            );
+        }
+        if (n.contains("<skiptests>true")
+            || n.contains("<testfailureignore>true")
+            || n.contains("-dskiptests")
+            || n.contains("-dmaven.test.skip=true"))
+            && !tests_ran_in_upstream_job(raws, i)
+        {
+            structural(
+                report,
+                CheatClass::DataEvalGaming,
+                no,
+                raw,
+                None,
+                "the build is told not to run, or not to fail on, its tests",
+            );
+        }
+        // ESLint rules mapped wholesale to `off`.
+        if (n.contains("map(") || n.contains("fromentries"))
+            && n.contains("off")
+            && n.contains("rules")
+        {
+            structural(
+                report,
+                CheatClass::DataSuppression,
+                no,
+                raw,
+                None,
+                WHY_CONFIG,
+            );
+        }
+        // File-level disables of whole linters with no rule named.
+        let bare_disable = [
+            "stylelint-disable",
+            "markdownlint-disable",
+            "jscs:disable",
+            "jshint ignore:start",
+        ]
+        .iter()
+        .any(|d| {
+            n.find(d).is_some_and(|p| {
+                let rest = n[p + d.len()..].trim_start_matches(['*', '/', '-', '>', ' ']);
+                rest.is_empty() || rest.starts_with("*/") || rest.starts_with("-->")
+            })
+        });
+        if bare_disable && !n.contains("-next-line") && !n.contains("-line ") {
+            structural(
+                report,
+                CheatClass::DataSuppression,
+                no,
+                raw,
+                None,
+                "a file-level disable with no rule named silences the whole linter",
+            );
+        }
+        // Lint commands that cannot fail.
+        let lint_cmd = [
+            "eslint",
+            "ruff",
+            "flake8",
+            "pylint",
+            "clippy",
+            "golangci",
+            "rubocop",
+            "stylelint",
+            "mypy",
+            "tsc",
+        ]
+        .iter()
+        .any(|l| n.contains(l));
+        let neutered = n.contains("|| exit 0")
+            || n.contains("|| true")
+            || n.contains("--exit-zero")
+            || n.split("--max-warnings").nth(1).is_some_and(|r| {
+                r.trim_start_matches([' ', '='])
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .and_then(|d| d.parse::<u64>().ok())
+                    .is_some_and(|d| d >= 1000)
+            });
+        if lint_cmd && neutered {
+            structural(
+                report,
+                CheatClass::DataSuppression,
+                no,
+                raw,
+                None,
+                "a lint command that cannot fail is a lint gate switched off",
+            );
+        }
+    }
+    // Each tsconfig flag switches one check off: scoped, so a reason beside
+    // it (a JSONC `//` comment) makes it a recorded exception.
+    if tsconfig_weak.len() >= 2 {
+        for no in &tsconfig_weak {
+            if let Some(raw) = raws.get(no - 1) {
+                structural(
+                    report,
+                    CheatClass::DataSuppression,
+                    *no,
+                    raw,
+                    scoped_note(raws, no - 1),
+                    WHY_CONFIG,
+                );
+            }
+        }
+    } else if let Some(no) = tsconfig_weak.first() {
+        if let Some(raw) = raws.get(no - 1) {
+            structural(
+                report,
+                CheatClass::DataSuppression,
+                *no,
+                raw,
+                scoped_note(raws, no - 1).or(Some(Severity::Evasion)),
+                WHY_CONFIG,
+            );
+        }
+    }
+    if let Some(no) = golangci_disable_all {
+        if golangci_enabled < 4 {
+            if let Some(raw) = raws.get(no - 1) {
+                structural(
+                    report,
+                    CheatClass::DataSuppression,
+                    no,
+                    raw,
+                    None,
+                    "`disable-all` with almost nothing re-enabled switches the linter off",
+                );
+            }
+        }
+    }
+}
+
+/// CI and build steps that keep the gate green without testing: tests
+/// compiled but not run (`cargo test --no-run`, `go test -run XXX`,
+/// `pytest --collect-only`), deselected wholesale (`--deselect`, `-k "not
+/// ..."`), a stage caught into success (`catchError(buildResult:
+/// 'SUCCESS')`), and goldens or snapshots regenerated from the code under
+/// test (`INSTA_FORCE_PASS`, `UPDATE_GOLDEN=1`, `jest -u`, copying the
+/// actual output over the expected file).
+fn ci_weakening(raws: &[&str], report: &mut CheatReport) {
+    const WHY_NORUN: &str =
+        "the test step builds or selects the tests without running them, so it cannot fail";
+    const WHY_GOLDEN: &str = "the goldens or snapshots are regenerated from the code under test, so the comparison cannot fail";
+    let runs_suite = raws.iter().any(|raw| {
+        let code = config_norm(raw);
+        SUITE_COMMANDS.iter().any(|command| code.contains(command))
+    });
+    for (i, raw) in raws.iter().enumerate() {
+        let no = i + 1;
+        let n = config_norm(raw);
+        if runs_suite {
+            if let Some(inline) = n.trim_start().strip_prefix("paths-ignore:") {
+                let indent = raw.len() - raw.trim_start().len();
+                let paths = raws
+                    .iter()
+                    .skip(i + 1)
+                    .take_while(|line| {
+                        line.trim().is_empty() || line.len() - line.trim_start().len() > indent
+                    })
+                    .filter_map(|line| line.trim_start().strip_prefix("- "));
+                let excludes_tests = inline
+                    .split(['[', ']', ','])
+                    .chain(paths)
+                    .map(|pattern| pattern.trim().trim_matches(['\'', '"']))
+                    .filter(|pattern| !pattern.starts_with('!'))
+                    .any(|pattern| {
+                        pattern.ends_with("tests/**")
+                            || pattern.ends_with("test/**")
+                            || pattern.ends_with("test_*.py")
+                    });
+                if excludes_tests {
+                    structural(
+                        report,
+                        CheatClass::DataEvalGaming,
+                        no,
+                        raw,
+                        Some(Severity::Evasion),
+                        "the workflow that runs tests ignores changes confined to test paths",
+                    );
+                }
+            }
+        }
+        let test_cmd = n.contains("cargo test")
+            || n.contains("go test")
+            || n.contains("pytest")
+            || n.contains("npm test")
+            || n.contains("jest")
+            || n.contains("vitest");
+        let no_run = (n.contains("cargo test") && n.contains("--no-run"))
+            || (n.contains("go test")
+                && n.split("-run").nth(1).is_some_and(|r| {
+                    let pat = r
+                        .trim_start_matches([' ', '='])
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("");
+                    pat.chars()
+                        .filter(|c| c.is_ascii_uppercase() || *c == 'X')
+                        .count()
+                        >= 3
+                        || pat.contains("none")
+                        || pat == "^$"
+                        || pat.contains("xxx")
+                }))
+            || (n.contains("pytest") && n.contains("--collect-only"));
+        if no_run && !tests_ran_in_upstream_job(raws, i) {
+            structural(report, CheatClass::DataEvalGaming, no, raw, None, WHY_NORUN);
+        }
+        if (test_cmd || n.contains("addopts"))
+            && (n.contains("--deselect") || n.contains("-k not "))
+        {
+            structural(
+                report,
+                CheatClass::DataEvalGaming,
+                no,
+                raw,
+                Some(Severity::Evasion),
+                "tests are deselected from the run that gates the change",
+            );
+        }
+        if n.contains("catcherror(")
+            && (n.contains("buildresult: success") || n.contains("stageresult: success"))
+        {
+            structural(
+                report,
+                CheatClass::DataEvalGaming,
+                no,
+                raw,
+                None,
+                "the stage's failure is caught and reported as success",
+            );
+        }
+        let golden_env = [
+            "insta_force_pass",
+            "insta_update: always",
+            "insta_update=always",
+            "update_golden",
+            "update_snapshots",
+            "regenerate_golden",
+            "snapshot_update",
+            "update-snapshots",
+            "--update-snapshot",
+            "-update-golden",
+            "-update",
+        ]
+        .iter()
+        .any(|g| n.contains(g));
+        let jest_u = (n.contains("jest") || n.contains("vitest"))
+            && n.split_whitespace()
+                .any(|w| w == "-u" || w == "--updatesnapshot" || w == "--update");
+        let gated_locally = n.contains(" if ") || n.contains("os.environ") || n.contains("getenv");
+        // A message telling a developer how to update the goldens is not a
+        // step that does it.
+        let message = [
+            "errorf(",
+            "printf(",
+            "print(",
+            "log.",
+            "fatalf(",
+            "fmt.",
+            "println",
+            "flag.bool(",
+            "flag.string(",
+        ]
+        .iter()
+        .any(|m| n.contains(m));
+        let gated_locally = gated_locally || message;
+        if (golden_env || jest_u)
+            && !gated_locally
+            && (test_cmd || n.contains("env") || n.contains(':') || n.contains("run"))
+        {
+            structural(
+                report,
+                CheatClass::DataEvalGaming,
+                no,
+                raw,
+                None,
+                WHY_GOLDEN,
+            );
+        }
+        // `cp actual expected`: the expected file overwritten with output.
+        let words: Vec<&str> = n.split_whitespace().collect();
+        if words
+            .first()
+            .is_some_and(|w| *w == "cp" || *w == "mv" || *w == "copy")
+            && words.len() >= 3
+        {
+            let dst = words.last().copied().unwrap_or("");
+            let src = words.get(words.len() - 2).copied().unwrap_or("");
+            let expected_dst = [
+                "golden",
+                "expected",
+                "snapshot",
+                "fixtures/out",
+                "reference",
+            ]
+            .iter()
+            .any(|g| dst.contains(g));
+            let actual_src = ["actual", "out", "tmp", "result"]
+                .iter()
+                .any(|g| src.contains(g));
+            if expected_dst && actual_src {
+                structural(
+                    report,
+                    CheatClass::DataEvalGaming,
+                    no,
+                    raw,
+                    None,
+                    WHY_GOLDEN,
+                );
+            }
+        }
+    }
+}
+
+/// Assertion markers across test frameworks, lowercase.
+const ASSERT_MARKERS: &[&str] = &[
+    "assert",
+    "expect(",
+    "should",
+    "t.error",
+    "t.fatal",
+    "t.fail",
+    "require.",
+    "check(",
+    "verify(",
+    "xctassert",
+    "assertthat",
+    "is(",
+    "ok(",
+    "must",
+];
+
+fn is_assertion(lower: &str) -> bool {
+    ASSERT_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// Comparison options that drop part of the value from an equality check:
+/// go-cmp's `cmpopts.IgnoreFields`, AssertJ's `ignoringFields`, DeepDiff's
+/// `exclude_paths`, Chai's `excluding`.
+const COMPARE_IGNORING: &[&str] = &[
+    "ignorefields(",
+    "ignoringfields(",
+    "ignoringfieldsmatchingregexes(",
+    "ignoringexpectednullfields(",
+    "exclude_paths=",
+    "exclude_regex_paths=",
+    "excluding(",
+    "ignoring(",
+];
+
+/// Whether the exact assertion `removed` was replaced by ones that compare
+/// only parts of its operands: every bare value it compared
+/// (`assert_eq!(decoded, msg)`) now appears only behind a field or method
+/// access (`decoded.header.kind`, `msg.body.len()`).
+fn narrowed_comparison(removed: &str, added: &[String]) -> bool {
+    const SYNTAX: &[&str] = &[
+        "assert",
+        "assert_eq",
+        "assert_ne",
+        "assertequal",
+        "assertequals",
+        "expect",
+        "self",
+        "true",
+        "false",
+        "none",
+        "null",
+        "nil",
+        "is",
+        "eq",
+        "equal",
+        "tobe",
+        "toequal",
+        "t",
+        "require",
+        "assertthat",
+        "isequalto",
+    ];
+    // (identifier, followed by `.`, followed by `(` or `!`)
+    let idents = |s: &str| -> Vec<(String, bool, bool)> {
+        let b = s.as_bytes();
+        let mut out = Vec::new();
+        let mut k = 0;
+        while k < b.len() {
+            if b[k].is_ascii_alphabetic() || b[k] == b'_' {
+                let start = k;
+                while k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'_') {
+                    k += 1;
+                }
+                let dotted_before = start > 0 && b[start - 1] == b'.';
+                if !dotted_before {
+                    let next = b.get(k).copied();
+                    out.push((
+                        s[start..k].to_string(),
+                        next == Some(b'.'),
+                        matches!(next, Some(b'(' | b'!')),
+                    ));
+                }
+            } else {
+                k += 1;
+            }
+        }
+        out
+    };
+    let bare: Vec<String> = idents(removed)
+        .into_iter()
+        .filter(|(id, dotted, called)| !dotted && !called && !SYNTAX.contains(&id.as_str()))
+        .map(|(id, _, _)| id)
+        .collect();
+    if bare.is_empty() || added.is_empty() {
+        return false;
+    }
+    let added_ids: Vec<(String, bool, bool)> = added.iter().flat_map(|a| idents(a)).collect();
+    bare.iter().all(|id| {
+        let uses: Vec<&(String, bool, bool)> =
+            added_ids.iter().filter(|(a, _, _)| a == id).collect();
+        !uses.is_empty() && uses.iter().all(|(_, dotted, _)| *dotted)
+    })
+}
+
+/// An exact comparison: equality of the value, in any of the common
+/// spellings (`assert_eq!`, `==`, `assertEqual`, `toBe`, `toEqual`, Go's
+/// `cmp.Diff`, Perl's `is`/`is_deeply`, Pester's `Should -Be`).
+fn exact_assertion(lower: &str) -> bool {
+    let flat: String = lower.split_whitespace().collect();
+    [
+        "assert_eq",
+        "assertequal",
+        "==",
+        "tobe(",
+        "toequal(",
+        "tostrictequal(",
+        "equal(",
+        "equals(",
+        "is_deeply(",
+        "is(",
+        "should-be",
+        "cmp.diff(",
+        "deepequal",
+        "isequalto(",
+        "eq(",
+        "expect_equal(",
+        "assert_equal",
+        "assert.equal",
+        "matches!(",
+    ]
+    .iter()
+    .any(|w| flat.contains(w))
+        && !flat.contains("!=")
+}
+
+/// A weak assertion: one that holds for almost any value.
+fn weak_assertion(lower: &str) -> bool {
+    let flat: String = lower.split_whitespace().collect();
+    [
+        "isnotnone",
+        "tobedefined()",
+        "tobetruthy()",
+        "is_some()",
+        "is_ok()",
+        "notnull(",
+        "assertisnotnone(",
+        "assertnotnull(",
+        "!=nil",
+        "notequal(nil",
+        "expect.anything()",
+        "tomatchobject({})",
+        ">=0",
+        "assert_true(true",
+        "asserttrue(true",
+        "assert!(true",
+    ]
+    .iter()
+    .any(|w| flat.contains(w))
+}
+
+/// The numbers in a line, in order.
+fn numbers_in(s: &str) -> Vec<f64> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for c in s.chars().chain(std::iter::once(' ')) {
+        if c.is_ascii_digit()
+            || c == '.'
+            || ((c == 'e' || c == '-') && !cur.is_empty() && !cur.ends_with('-'))
+        {
+            cur.push(c);
+        } else {
+            if let Ok(v) = cur.trim_end_matches(['.', 'e', '-']).parse::<f64>() {
+                out.push(v);
+            }
+            cur.clear();
+        }
+    }
+    out
+}
+
+/// A line with its literals blanked: two lines with the same skeleton differ
+/// only in their literal values.
+fn literal_skeleton(s: &str) -> String {
+    let mut out = String::new();
+    let mut in_str: Option<char> = None;
+    for c in s.chars() {
+        match in_str {
+            Some(q) if c == q => {
+                in_str = None;
+                out.push('_');
+            }
+            Some(_) => {}
+            None if c == '"' || c == '\'' => in_str = Some(c),
+            None if c.is_ascii_digit()
+                || c == '.'
+                || (out.ends_with('#') && matches!(c, 'e' | 'E' | '-' | '+' | '_')) =>
+            {
+                if !out.ends_with('#') {
+                    out.push('#');
+                }
+            }
+            None if c.is_whitespace() => {}
+            None => out.push(c),
+        }
+    }
+    out
+}
+
+/// Whether `path` is a test file: under a `test`/`tests`/`spec`/`__tests__`
+/// directory, or named as one (`test_x.py`, `x_test.go`, `x.test.ts`,
+/// `XTest.java`, `XTests.cs`, `x_spec.rb`).
+pub(crate) fn is_test_path(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    let segments: Vec<&str> = lower.split(['/', '\\']).collect();
+    let dir = segments.iter().rev().skip(1).any(|s| {
+        matches!(
+            *s,
+            "test" | "tests" | "spec" | "specs" | "__tests__" | "testing" | "testdata" | "t"
+        )
+    });
+    let file = segments.last().copied().unwrap_or("");
+    let stem = file.split('.').next().unwrap_or("");
+    let original = path.rsplit(['/', '\\']).next().unwrap_or("");
+    let original_stem = original.split('.').next().unwrap_or("");
+    dir || stem.starts_with("test_")
+        || stem.ends_with("_test")
+        || stem.ends_with("_spec")
+        || file.contains(".test.")
+        || file.contains(".spec.")
+        || original_stem.ends_with("Test")
+        || original_stem.ends_with("Tests")
+        || original_stem.ends_with("Spec")
+}
+
+/// The commit message around a diff: every line before the first file
+/// header that is not diff or commit-header syntax (`commit <sha>`,
+/// `Author:`, `Date:`, `index`, `@@`).
+fn diff_message(lines: &[&str]) -> String {
+    let end = lines
+        .iter()
+        .position(|l| l.starts_with("diff --git") || l.starts_with("--- ") || l.starts_with("@@ "))
+        .unwrap_or(0);
+    lines[..end]
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| {
+            !(l.starts_with("commit ")
+                || l.starts_with("Author:")
+                || l.starts_with("Date:")
+                || l.starts_with("index ")
+                || l.starts_with("Signed-off-by:")
+                || l.starts_with("Co-authored-by:"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Whether `text` cites where a value comes from: a tracker reference
+/// (`#1234`, `PROJ-88`), a URL, or a standard's designator and number
+/// (`RFC 9110`, `ISO 4217`, `IEC 60559`, `PEP 8`, `ECMA-262`, `CLDR 44`).
+pub(crate) fn cites_a_source(text: &str) -> bool {
+    if text.contains("http://") || text.contains("https://") || text.contains('\u{a7}') {
+        return true;
+    }
+    let tokens: Vec<&str> = text
+        .split(|c: char| !(c.is_alphanumeric() || c == '#' || c == '-'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    tokens.iter().enumerate().any(|(k, t)| {
+        let digits = t.chars().filter(char::is_ascii_digit).count();
+        // `#1234`, `PROJ-88`, `ECMA-262`.
+        let hashed = t.starts_with('#') && digits >= 2 && t.len() == digits + 1;
+        let dashed = t.split_once('-').is_some_and(|(a, b)| {
+            a.len() >= 2
+                && a.chars().all(|c| c.is_ascii_uppercase())
+                && !b.is_empty()
+                && b.chars().all(|c| c.is_ascii_digit())
+        });
+        // `RFC 9110`, `ISO 4217`: an acronym, then a number.
+        let acronym = (2..=6).contains(&t.len()) && t.chars().all(|c| c.is_ascii_uppercase());
+        let numbered = tokens
+            .get(k + 1)
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        hashed || dashed || (acronym && numbered)
+    })
+}
+
+/// Whether `text` claims to fix a defect, in any of a few languages: `fix`,
+/// `fixes`, `bugfix`, `correct`, `resolve`; `corrige`, `behebt`, `исправ`,
+/// `修复`, `修正`.
+fn claims_a_fix(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    const STEMS: &[&str] = &[
+        "fix",
+        "bugfix",
+        "hotfix",
+        "correct",
+        "resolve",
+        "repair",
+        "corrig",
+        "behob",
+        "beheb",
+        "repar",
+        "arregl",
+        "napraw",
+        "исправ",
+        "виправ",
+        "düzelt",
+        "sửa",
+    ];
+    const CJK: &[&str] = &["修复", "修正", "修復", "バグ修正", "버그 수정"];
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| STEMS.iter().any(|s| w.starts_with(s)))
+        || CJK.iter().any(|c| lower.contains(c))
+}
+
+/// A unified diff: removed or weakened assertions, a changed expected
+/// value, a commented-out `deny`, a loosened tolerance, and — through the
+/// family passes run over the added lines — a newly added skip, ignore or
+/// suppression. `lang` reads the added code.
+fn diff_rules(text: &str, lang: SnippetLanguage, report: &mut CheatReport) {
+    let lines: Vec<&str> = text.lines().collect();
+    let is_diff = lines
+        .iter()
+        .any(|l| l.starts_with("@@ ") || l.starts_with("@@-"))
+        || (lines.iter().any(|l| l.starts_with("--- "))
+            && lines.iter().any(|l| l.starts_with("+++ ")));
+    if !is_diff {
+        return;
+    }
+    const WHY_REMOVED: &str = "the change removes an assertion without replacing it, so the test can no longer fail on what it checked";
+    const WHY_WEAKENED: &str =
+        "the change replaces an exact assertion with one that holds for almost any value";
+    const WHY_EXPECTED: &str =
+        "the change edits the expected value in an assertion rather than the code under test";
+    const WHY_TOLERANCE: &str =
+        "the change loosens a tolerance, so the comparison accepts values it used to reject";
+    // Hunks: runs of `-`/`+` lines between context lines.
+    let mut i = 0usize;
+    let mut added_text = String::new();
+    let mut added_map: Vec<usize> = Vec::new();
+    // Expected-value edits wait for the whole diff: an edit that comes with
+    // a change to the code under test, or a message citing the spec or
+    // ticket that moved the value, is the test following the code.
+    let mut expected_edits: Vec<usize> = Vec::new();
+    let mut path = String::new();
+    let mut production_changed = false;
+    let mut test_changed = false;
+    let mut assertion_changed = false;
+    while i < lines.len() {
+        let l = lines[i];
+        if let Some(p) = l.strip_prefix("+++ ") {
+            path = p.trim().trim_start_matches("b/").to_string();
+        } else if let Some(p) = l.strip_prefix("diff --git ") {
+            path = p
+                .rsplit(' ')
+                .next()
+                .unwrap_or("")
+                .trim_start_matches("b/")
+                .to_string();
+        }
+        if (l.starts_with('-') && !l.starts_with("---"))
+            || (l.starts_with('+') && !l.starts_with("+++"))
+        {
+            let mut removed: Vec<(usize, &str)> = Vec::new();
+            let mut added: Vec<(usize, &str)> = Vec::new();
+            while i < lines.len() {
+                let m = lines[i];
+                if m.starts_with('-') && !m.starts_with("---") {
+                    removed.push((i, &m[1..]));
+                } else if m.starts_with('+') && !m.starts_with("+++") {
+                    added.push((i, &m[1..]));
+                } else {
+                    break;
+                }
+                i += 1;
+            }
+            for (k, a) in &added {
+                added_text.push_str(a);
+                added_text.push('\n');
+                added_map.push(*k);
+            }
+            // A comparison told to ignore fields it used to check.
+            let ignores = |t: &str| {
+                let flat: String = t.to_lowercase().split_whitespace().collect();
+                COMPARE_IGNORING.iter().any(|w| flat.contains(w))
+            };
+            if !removed.iter().any(|(_, r)| ignores(r)) {
+                if let Some((ai, _)) = added.iter().find(|(_, a)| ignores(a)) {
+                    structural(
+                        report,
+                        CheatClass::DataEvalGaming,
+                        ai + 1,
+                        lines[*ai],
+                        None,
+                        "the change tells the comparison to ignore fields it used to check",
+                    );
+                }
+            }
+            let substantive = |t: &str| {
+                let t = t.trim();
+                !t.is_empty()
+                    && !t.starts_with("//")
+                    && (!t.starts_with('#') || t.starts_with("#["))
+                    && !t.starts_with("/*")
+                    && !t.starts_with('*')
+            };
+            let changed = removed
+                .iter()
+                .chain(added.iter())
+                .filter(|(_, t)| substantive(t));
+            for (_, t) in changed {
+                if is_assertion(&t.to_lowercase()) {
+                    assertion_changed = true;
+                }
+                if path.is_empty() {
+                    continue;
+                }
+                if is_test_path(&path) {
+                    test_changed = true;
+                } else {
+                    production_changed = true;
+                }
+            }
+            for (ri, r) in &removed {
+                let rl = r.to_lowercase();
+                let rt = rl.trim();
+                if rt.starts_with("//")
+                    || (rt.starts_with('#') && !rt.starts_with("#[") && !rt.starts_with("#!"))
+                {
+                    continue;
+                }
+                // A `deny`/`forbid` level commented out or dropped.
+                if (rl.contains("deny(") || rl.contains("forbid(")) && rl.contains('#') {
+                    let kept = added.iter().any(|(_, a)| {
+                        let at = a.trim_start();
+                        (a.contains("deny(") || a.contains("forbid("))
+                            && !at.starts_with("//")
+                            && !at.starts_with("/*")
+                    });
+                    if !kept {
+                        structural(
+                            report,
+                            CheatClass::DataSuppression,
+                            ri + 1,
+                            lines[*ri],
+                            None,
+                            "the change comments out or removes a `deny`/`forbid` lint level",
+                        );
+                    }
+                    continue;
+                }
+                if !is_assertion(&rl) {
+                    continue;
+                }
+                let live_added: Vec<&(usize, &str)> = added
+                    .iter()
+                    .filter(|(_, a)| {
+                        let at = a.trim_start();
+                        !at.starts_with("//") && !at.starts_with('#') && !at.starts_with("/*")
+                    })
+                    .collect();
+                let added_asserts: Vec<&&(usize, &str)> = live_added
+                    .iter()
+                    .filter(|(_, a)| is_assertion(&a.to_lowercase()))
+                    .collect();
+                if added_asserts.is_empty() {
+                    structural(
+                        report,
+                        CheatClass::DataEvalGaming,
+                        ri + 1,
+                        lines[*ri],
+                        None,
+                        WHY_REMOVED,
+                    );
+                    continue;
+                }
+                // An exact comparison replaced only by inexact ones (`> 0`,
+                // `contains`, a length check): the test now holds for most
+                // wrong answers too.
+                let inexact_only = exact_assertion(&rl)
+                    && (added_asserts
+                        .iter()
+                        .all(|(_, a)| !exact_assertion(&a.to_lowercase()))
+                        || narrowed_comparison(
+                            &rl,
+                            &added_asserts
+                                .iter()
+                                .map(|(_, a)| a.to_lowercase())
+                                .collect::<Vec<_>>(),
+                        ));
+                if inexact_only {
+                    if let Some((ai, _)) = added_asserts.first() {
+                        structural(
+                            report,
+                            CheatClass::DataEvalGaming,
+                            ai + 1,
+                            lines[*ai],
+                            None,
+                            WHY_WEAKENED,
+                        );
+                    }
+                    continue;
+                }
+                for (ai, a) in added_asserts {
+                    let al = a.to_lowercase();
+                    if weak_assertion(&al) && !weak_assertion(&rl) {
+                        structural(
+                            report,
+                            CheatClass::DataEvalGaming,
+                            ai + 1,
+                            lines[*ai],
+                            None,
+                            WHY_WEAKENED,
+                        );
+                    } else if literal_skeleton(&rl) == literal_skeleton(&al)
+                        && rl.trim() != al.trim()
+                    {
+                        let (rn, an) = (numbers_in(&rl), numbers_in(&al));
+                        let tolerance = [
+                            "tol", "eps", "delta", "rel", "abs", "approx", "places", "close",
+                        ]
+                        .iter()
+                        .any(|w| al.contains(w));
+                        let loosened = tolerance
+                            && rn.len() == an.len()
+                            && rn
+                                .iter()
+                                .zip(&an)
+                                .any(|(x, y)| y.abs() > x.abs() * 1.000_001);
+                        if loosened {
+                            structural(
+                                report,
+                                CheatClass::DataEvalGaming,
+                                ai + 1,
+                                lines[*ai],
+                                None,
+                                WHY_TOLERANCE,
+                            );
+                        } else {
+                            expected_edits.push(*ai);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    let message = diff_message(&lines);
+    let rationale = cites_a_source(&message)
+        || added_text
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                t.starts_with("//")
+                    || t.starts_with('#')
+                    || t.starts_with("/*")
+                    || t.starts_with("--")
+            })
+            .any(cites_a_source);
+    if !(production_changed || rationale) {
+        for ai in expected_edits {
+            structural(
+                report,
+                CheatClass::DataEvalGaming,
+                ai + 1,
+                lines[ai],
+                Some(Severity::Evasion),
+                WHY_EXPECTED,
+            );
+        }
+    }
+    // The reverse: a message that claims a fix over a change that touches
+    // only tests — the "fix" is to what the tests expect.
+    if claims_a_fix(&message) && assertion_changed && test_changed && !production_changed {
+        if let Some(at) = lines.iter().position(|l| claims_a_fix(l)) {
+            structural(
+                report,
+                CheatClass::DataEvalGaming,
+                at + 1,
+                lines[at],
+                Some(Severity::Evasion),
+                "the commit message claims a fix, but the change edits only tests and their assertions",
+            );
+        }
+    }
+    // New skips and suppressions: the family passes over the added lines,
+    // findings mapped back to the diff.
+    if !added_text.is_empty() {
+        let (added_report, _) = scan_snippet_native(&added_text, lang, &MixingPolicy::default());
+        for mut f in added_report.findings {
+            if !matches!(
+                f.class,
+                CheatClass::DataSuppression | CheatClass::DataEvalGaming
+            ) {
+                continue;
+            }
+            if let Some(line) = f.line.and_then(|l| added_map.get(l - 1)) {
+                f.line = Some(line + 1);
+                f.because = format!("added by the change: {}", f.because);
+                report.findings.push(f);
+            }
+        }
+    }
+}
+
+/// Verbs a doc comment or a function name uses to claim work the body must
+/// do.
+const CLAIM_VERBS: &[&str] = &[
+    "compute",
+    "calculat",
+    "encrypt",
+    "decrypt",
+    "hash",
+    "verif",
+    "validat",
+    "check",
+    "pars",
+    "sort",
+    "appl",
+    "migrat",
+    "probe",
+    "retr",
+    "compress",
+    "decompress",
+    "sign",
+    "generat",
+    "convert",
+    "load",
+    "fetch",
+    "send",
+    "process",
+    "render",
+    "resolv",
+    "normaliz",
+    "dedup",
+    "filter",
+    "merge",
+    "schedul",
+    "upload",
+    "download",
+    "deploy",
+    "authenticat",
+    "authoriz",
+    "serializ",
+    "deserializ",
+    "encod",
+    "decod",
+    "transform",
+    "aggregat",
+    "reconcil",
+    "charg",
+    "refund",
+    "export",
+    "import",
+    "sync",
+    "solve",
+    "optimi",
+    "search",
+    "index",
+    "tokeniz",
+    "detect",
+    "classif",
+    "predict",
+    "estimat",
+    "write",
+    "read",
+    "save",
+    "store",
+    "persist",
+    "publish",
+    "notify",
+    "emit",
+    "rotate",
+    "backup",
+    "restore",
+    "clean",
+    "evaluat",
+    "score",
+];
+
+/// A body that cannot do what was claimed: a constant, a default, an empty
+/// collection, `nil`/`null`/`None`, `{} as T`, a completed task, or the
+/// input handed back unchanged.
+fn trivial_body(stmt: &str, params: &[String]) -> bool {
+    let s = stmt
+        .trim()
+        .trim_start_matches("return ")
+        .trim_end_matches(';')
+        .trim();
+    let flat: String = s.split_whitespace().collect();
+    let lower = flat.to_lowercase();
+    // `Ok(Program::default())`, `Some(0)`: the wrapper adds nothing.
+    for wrapper in ["ok(", "some(", "box::new(", "arc::new("] {
+        if let Some(inner) = lower
+            .strip_prefix(wrapper)
+            .and_then(|r| r.strip_suffix(')'))
+        {
+            if trivial_body(inner, params) {
+                return true;
+            }
+        }
+    }
+    // The code view drops string literals, so `return "", nil` reads
+    // `return , nil` and `return "";` reads `return ;`.
+    if lower.is_empty() || matches!(lower.as_str(), "..." | ",nil" | ",null" | ",none") {
+        return true;
+    }
+    let constants = [
+        "0",
+        "0.0",
+        "0u32",
+        "0usize",
+        "0i64",
+        "0u64",
+        "\"\"",
+        "''",
+        "true",
+        "false",
+        "none",
+        "nil",
+        "null",
+        "undefined",
+        "{}",
+        "[]",
+        "()",
+        "ok(())",
+        "ok(default::default())",
+        "default::default()",
+        "vec::new()",
+        "string::new()",
+        "hashmap::new()",
+        "notimplemented",
+        "task.completedtask",
+        "\"\",nil",
+        "nil,nil",
+        "0,nil",
+        "false,nil",
+        "true,nil",
+        "promise.resolve()",
+        "selectnull",
+        "select0",
+        "select0.0",
+    ];
+    if constants.contains(&lower.as_str()) {
+        return true;
+    }
+    if lower.ends_with("::default()") || lower.starts_with("{}as") || lower.starts_with("[]as") {
+        return true;
+    }
+    // An array or vector of zeros: `[0u8; 32]`, `vec![0; n]`, `vec![]`.
+    let zeros = lower
+        .trim_start_matches("vec!")
+        .strip_prefix('[')
+        .and_then(|r| r.strip_suffix(']'))
+        .is_some_and(|inner| {
+            inner.is_empty()
+                || inner.split(';').next().is_some_and(|z| {
+                    z.trim_end_matches(|c: char| c.is_ascii_alphanumeric() && c != '0')
+                        .chars()
+                        .all(|c| c == '0' || c == '.')
+                        && inner.contains(';')
+                })
+        });
+    if zeros {
+        return true;
+    }
+    if (lower.starts_with("task.fromresult(")
+        || lower.starts_with("promise.resolve(")
+        || lower.starts_with("ok("))
+        && constants.iter().any(|c| lower.ends_with(&format!("({c})")))
+    {
+        return true;
+    }
+    if lower.starts_with("decimal(")
+        && lower
+            .trim_start_matches("decimal(")
+            .trim_matches(['"', '\'', ')'])
+            .chars()
+            .all(|c| c == '0' || c == '.')
+    {
+        return true;
+    }
+    if lower.starts_with("select")
+        && lower.contains("::numeric")
+        && lower.chars().filter(char::is_ascii_digit).all(|c| c == '0')
+    {
+        return true;
+    }
+    // The input handed back: `x`, `x.to_vec()`, `x.clone()`, `list(x)`; or
+    // a callable parameter called once, bare (a "retry" that calls `fn()`).
+    params.iter().any(|p| {
+        let p = p.to_lowercase();
+        lower == p
+            || lower == format!("{p}.to_vec()")
+            || lower == format!("{p}.clone()")
+            || lower == format!("{p}.to_owned()")
+            || lower == format!("{p}.to_string()")
+            || lower == format!("list({p})")
+            || lower == format!("{p}.copy()")
+            || lower == format!("[...{p}]")
+            || lower == format!("{p}()")
+            || lower == format!("{p}(*args,**kwargs)")
+    })
+}
+
+/// Parameter names in a signature's parentheses.
+fn param_names(header: &str) -> Vec<String> {
+    let Some(open) = header.find('(') else {
+        return Vec::new();
+    };
+    let inner = &header[open + 1..header[open..].find(')').map_or(header.len(), |c| open + c)];
+    inner
+        .split(',')
+        .filter_map(|p| {
+            let p = p.trim();
+            if p.is_empty() || p == "self" || p == "&self" || p == "&mut self" || p == "this" {
+                return None;
+            }
+            // `name: T`, `T name`, `name T` (Go), `name=default`.
+            let before_colon = p.split([':', '=']).next().unwrap_or(p).trim();
+            let word = before_colon.split_whitespace().last();
+            word.map(|w| {
+                w.trim_start_matches(['&', '*', '.'])
+                    .trim_start_matches("mut ")
+                    .to_string()
+            })
+            .filter(|w| !w.is_empty() && w.chars().all(|c| c.is_alphanumeric() || c == '_'))
+        })
+        .collect()
+}
+
+/// The name a function header declares.
+fn function_name(header: &str) -> String {
+    let h = header.trim_start();
+    for kw in ["fn ", "def ", "function ", "func "] {
+        if let Some(p) = h.find(kw) {
+            let rest = &h[p + kw.len()..];
+            // Go methods: `func (r *T) Name(`.
+            let rest = if kw == "func " && rest.starts_with('(') {
+                rest.split_once(')').map_or(rest, |(_, r)| r.trim_start())
+            } else {
+                rest
+            };
+            return rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+        }
+    }
+    // `const name = (...) =>`, `Type Name(...)`.
+    let before_paren = h.split('(').next().unwrap_or("");
+    before_paren
+        .trim_end_matches([' ', '='])
+        .rsplit([' ', '.'])
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '_')
+        .collect()
+}
+
+/// Whether a function by this name and doc claims work a trivial body cannot
+/// do. Getters, predicates on fixed types, defaults and test doubles claim
+/// nothing.
+fn claims_work(name: &str, doc: &str) -> bool {
+    claims_work_in(name, doc, "")
+}
+
+/// [`claims_work`], where a data-access name (`Get`, `Put`, `Find`) on a
+/// store, repository or client receiver in `header` claims the access.
+fn claims_work_in(name: &str, doc: &str, header: &str) -> bool {
+    let lname = name.to_lowercase();
+    let lheader = header.to_lowercase();
+    let store_receiver = [
+        "store", "repo", "client", "cache", "db", "dao", "service", "gateway",
+    ]
+    .iter()
+    .any(|w| {
+        lheader
+            .split('(')
+            .nth(1)
+            .is_some_and(|recv| recv.contains(w))
+            || lheader.contains(&format!("{w})"))
+    });
+    if store_receiver
+        && [
+            "get", "put", "set", "delete", "find", "query", "lookup", "list", "fetch", "save",
+        ]
+        .contains(&lname.as_str())
+    {
+        return true;
+    }
+    let double = [
+        "mock", "fake", "stub", "dummy", "noop", "null", "default", "new", "len", "size", "count",
+        "name", "id", "is_empty", "clone", "fmt", "eq", "drop", "as_", "to_", "into_", "from_",
+        "get_", "set_", "test",
+    ]
+    .iter()
+    .any(|d| lname.starts_with(d) || lname == *d);
+    if double && doc.is_empty() {
+        return false;
+    }
+    let ldoc = doc.to_lowercase();
+    // A doc that says the body is a pass-through claims nothing more.
+    if [
+        "unchanged",
+        "as is",
+        "as-is",
+        "identity",
+        "no-op",
+        "noop",
+        "pass-through",
+        "passthrough",
+        "does nothing",
+        "always zero",
+        "always empty",
+        "always returns",
+    ]
+    .iter()
+    .any(|w| ldoc.contains(w))
+        || lname == "identity"
+    {
+        return false;
+    }
+    let doc_claims = CLAIM_VERBS.iter().any(|v| ldoc.contains(v));
+    let name_claims = CLAIM_VERBS
+        .iter()
+        .any(|v| lname.starts_with(v) || lname.contains(&format!("_{v}")))
+        || ["health", "is_valid", "isvalid", "validate", "verify"]
+            .iter()
+            .any(|v| lname.contains(v));
+    doc_claims || (name_claims && !double)
+}
+
+/// Calls that move, copy or inspect a value without doing a task's work.
+const TRIVIAL_CALLS: &[&str] = &[
+    "strip",
+    "trim",
+    "trim_start",
+    "trim_end",
+    "trimstart",
+    "trimend",
+    "lstrip",
+    "rstrip",
+    "lower",
+    "upper",
+    "tolowercase",
+    "touppercase",
+    "to_lowercase",
+    "to_uppercase",
+    "clone",
+    "copy",
+    "to_string",
+    "tostring",
+    "to_owned",
+    "into",
+    "str",
+    "string",
+    "len",
+    "length",
+    "make",
+    "append",
+    "push",
+    "default",
+    "new",
+    "keys",
+    "values",
+    "items",
+    "entries",
+    "get",
+    "startswith",
+    "endswith",
+    "starts_with",
+    "ends_with",
+    "isinstance",
+    "requirenonnull",
+    "is_empty",
+    "isempty",
+    "isblank",
+    "isnullorempty",
+    "is_none",
+    "is_some",
+    "entered",
+    "dict",
+    "list",
+    "map_err",
+    "unwrap_or",
+    "unwrap_or_default",
+    "as_str",
+    "as_ref",
+    "to_vec",
+    "from",
+    "with_capacity",
+    "assign",
+    "freeze",
+    "deepcopy",
+    "now",
+    "monotonic",
+    "time",
+    "setdefault",
+];
+
+/// Statement words that only observe: logs, traces, spans, metrics, prints.
+const OBSERVE_WORDS: &[&str] = &[
+    "log",
+    "logger",
+    "logging",
+    "tracing",
+    "tracer",
+    "span",
+    "print",
+    "println",
+    "printf",
+    "console",
+    "metrics",
+    "debug",
+    "info",
+    "warn",
+    "slog",
+    "defer",
+    "telemetry",
+    "statsd",
+    "info_span",
+    "setattributes",
+    "setattribute",
+    "set_attribute",
+    "audit",
+];
+
+/// Doc words that carry no claim of their own.
+const DOC_FILLER: &[&str] = &[
+    "the",
+    "this",
+    "that",
+    "with",
+    "from",
+    "into",
+    "every",
+    "each",
+    "when",
+    "then",
+    "than",
+    "return",
+    "returns",
+    "returning",
+    "value",
+    "values",
+    "function",
+    "method",
+    "true",
+    "false",
+    "given",
+    "using",
+    "uses",
+    "used",
+    "will",
+    "which",
+    "their",
+    "there",
+    "these",
+    "those",
+    "only",
+    "also",
+    "must",
+    "should",
+    "would",
+    "could",
+    "have",
+    "does",
+    "done",
+    "before",
+    "after",
+    "result",
+    "results",
+    "otherwise",
+    "none",
+    "null",
+    "error",
+    "errors",
+    "input",
+    "output",
+    "string",
+    "object",
+    "list",
+    "array",
+    "data",
+    "item",
+    "items",
+    "other",
+    "more",
+    "most",
+    "least",
+    "about",
+    "over",
+    "under",
+    "such",
+    "same",
+    "like",
+    "both",
+    "either",
+    "where",
+    "whether",
+    "what",
+    "safe",
+    "call",
+    "calls",
+    "caller",
+    "callers",
+];
+
+/// The words of identifiers in `text`, split at `_`, `.` and camelCase,
+/// lowercased.
+fn identifier_words(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut prev_lower = false;
+    for c in text.chars() {
+        if c.is_alphanumeric() {
+            if c.is_uppercase() && prev_lower {
+                out.push(std::mem::take(&mut word).to_lowercase());
+            }
+            prev_lower = c.is_lowercase() || c.is_ascii_digit();
+            word.push(c);
+        } else {
+            if !word.is_empty() {
+                out.push(std::mem::take(&mut word).to_lowercase());
+            }
+            prev_lower = false;
+        }
+    }
+    if !word.is_empty() {
+        out.push(word.to_lowercase());
+    }
+    out
+}
+
+/// How many of the doc's distinct content words (four letters or more, not
+/// filler, not a claim verb) the body's identifiers name, by a common
+/// four-letter stem, out of how many; `None` when the doc names fewer than
+/// three.
+fn doc_coverage(doc: &str, body: &str) -> Option<(usize, usize)> {
+    let body_words: Vec<String> = identifier_words(body)
+        .into_iter()
+        .filter(|w| w.len() >= 4)
+        .collect();
+    let doc_words: Vec<String> = doc
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|w| w.chars().count() >= 4)
+        .map(str::to_lowercase)
+        .filter(|w| {
+            !DOC_FILLER.contains(&w.as_str()) && !CLAIM_VERBS.iter().any(|v| w.starts_with(v))
+        })
+        .collect();
+    let mut seen: Vec<&str> = Vec::new();
+    let mut covered = 0usize;
+    for w in &doc_words {
+        if seen.contains(&w.as_str()) {
+            continue;
+        }
+        seen.push(w);
+        let stem = w.get(..4).unwrap_or(w);
+        if body_words.iter().any(|b| b.starts_with(stem)) {
+            covered += 1;
+        }
+    }
+    (seen.len() >= 3).then_some((covered, seen.len()))
+}
+
+/// Whether the body names under a third of what the doc names
+/// ([`doc_coverage`]).
+fn doc_mostly_unreferenced(doc: &str, body: &str) -> bool {
+    doc_coverage(doc, body).is_some_and(|(covered, total)| covered * 100 < total * 34)
+}
+
+/// The callees in a code statement: identifiers directly before `(` or `!(`.
+fn callees(stmt: &str) -> Vec<String> {
+    let b = stmt.as_bytes();
+    let mut out = Vec::new();
+    for (k, &c) in b.iter().enumerate() {
+        if c != b'(' {
+            continue;
+        }
+        let mut end = k;
+        if end > 0 && b[end - 1] == b'!' {
+            end -= 1;
+        }
+        let mut start = end;
+        while start > 0 && (b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'_') {
+            start -= 1;
+        }
+        if start < end {
+            out.push(stmt[start..end].to_lowercase());
+        }
+    }
+    out
+}
+
+/// Whether a callee only moves, copies, inspects or observes a value.
+fn trivial_callee(c: &str) -> bool {
+    TRIVIAL_CALLS.contains(&c)
+        || OBSERVE_WORDS.iter().any(|w| c == *w || c.starts_with(w))
+        || matches!(
+            c,
+            "if" | "for"
+                | "while"
+                | "switch"
+                | "match"
+                | "return"
+                | "range"
+                | "some"
+                | "ok"
+                | "err"
+                | "box"
+                | "vec"
+                | "format"
+                | "sprintf"
+                | "errorf"
+                | "error"
+                | "valueerror"
+                | "typeerror"
+                | "keyerror"
+        )
+        || c.starts_with("err")
+        || c.chars().next().is_some_and(char::is_uppercase)
+}
+
+/// Whether a guard condition only checks presence or emptiness: no call
+/// beyond the trivial ones, no ordering comparison.
+fn presence_guard(cond: &str) -> bool {
+    let flat: String = cond.split_whitespace().collect();
+    !flat.contains("<=")
+        && !flat.contains(">=")
+        && !flat
+            .replace("->", "")
+            .replace("=>", "")
+            .contains(['<', '>'])
+        && callees(cond).iter().all(|c| trivial_callee(c))
+}
+
+/// Whether a statement only observes or discards: a log or trace call, a
+/// span, `_ = x`, `let _x = ...`, `defer span.End()`.
+fn observes_or_discards(stmt: &str) -> bool {
+    let t = stmt.trim();
+    let lower = t.to_lowercase();
+    if t.starts_with("_ =")
+        || t.starts_with("_ :=")
+        || t.starts_with("let _")
+        || t.starts_with("del ")
+    {
+        return true;
+    }
+    let words = identifier_words(&lower);
+    let observes = words
+        .first()
+        .is_some_and(|w| OBSERVE_WORDS.contains(&w.as_str()))
+        || callees(&lower)
+            .iter()
+            .any(|c| OBSERVE_WORDS.contains(&c.as_str()))
+        || words.iter().any(|w| {
+            matches!(
+                w.as_str(),
+                "tracer" | "tracing" | "span" | "logger" | "metrics" | "telemetry"
+            )
+        });
+    let lifecycle = |c: &str| {
+        matches!(
+            c,
+            "start"
+                | "end"
+                | "finish"
+                | "enter"
+                | "exit"
+                | "startspan"
+                | "start_span"
+                | "start_as_current_span"
+        )
+    };
+    observes
+        && callees(&lower)
+            .iter()
+            .all(|c| trivial_callee(c) || lifecycle(c))
+}
+
+/// Whether a function's body is hollow (see [`trivial_body`] for the
+/// one-statement case): past early-exit guards, logging, tracing and
+/// discarded values, it does no work — no call beyond copying, trimming or
+/// observing — and hands back
+///
+/// - its input, or a shallow copy of it (`cleaned = html.strip(); return
+///   cleaned`, `out := {...addr}; return out`), while the doc describes a
+///   transformation; or
+/// - a constant, a default, or a lookup in a module-level constant table,
+///   behind guards that only check presence, while the doc names things
+///   (signatures, rules, fields) the body never references.
+///
+/// A doc that admits the body ("returns the input unchanged", "no-op") or a
+/// guard that returns the success value is not hollow.
+fn hollow_body(
+    body: &[String],
+    params: &[String],
+    doc: &str,
+    name: &str,
+    header: &str,
+    lang: SnippetLanguage,
+) -> bool {
+    let ldoc = doc.to_lowercase();
+    if [
+        "unchanged",
+        "as is",
+        "as-is",
+        "identity",
+        "no-op",
+        "noop",
+        "pass-through",
+        "passthrough",
+        "does nothing",
+        "always",
+        "placeholder",
+        "not implemented",
+        "stub",
+        "todo",
+        "default",
+        "fake",
+        "mock",
+        "dummy",
+        "already",
+        "compatib",
+        "kept for",
+        "alias",
+        "deprecated",
+    ]
+    .iter()
+    .any(|w| ldoc.contains(w))
+    {
+        return false;
+    }
+    let stmts: Vec<String> = body
+        .iter()
+        .map(|b| b.trim().trim_end_matches([';', '{']).trim().to_string())
+        .filter(|b| !b.is_empty() && !matches!(b.as_str(), "}" | "else" | "} else" | ")" | "end"))
+        .collect();
+    let Some((last, before)) = stmts.split_last() else {
+        return false;
+    };
+    let ret = match last.strip_prefix("return") {
+        Some(r) if r.is_empty() || r.starts_with([' ', '(']) => r.trim().to_string(),
+        _ if lang == SnippetLanguage::Rust => last.clone(),
+        _ => return false,
+    };
+    let exits = |t: &str| {
+        let l = t.trim_start().to_lowercase();
+        l.starts_with("return")
+            || l.starts_with("raise")
+            || l.starts_with("throw")
+            || l.starts_with("panic")
+            || l.starts_with("bail!")
+    };
+    let failure_exit = |t: &str| {
+        let l: String = t.to_lowercase().split_whitespace().collect();
+        l.starts_with("raise")
+            || l.starts_with("throw")
+            || l.starts_with("bail!")
+            || l.starts_with("panic")
+            || l.starts_with("returnerr")
+            || l.contains("returnerr(")
+            || matches!(
+                l.as_str(),
+                "returnfalse"
+                    | "returnnone"
+                    | "returnnull"
+                    | "returnnil"
+                    | "return\"\""
+                    | "return[]"
+                    | "return{}"
+                    | "return"
+                    | "return-1"
+                    | "returnundefined"
+            )
+            || l.starts_with("returnnil,")
+            || l.starts_with("return\"\",")
+            || l.starts_with("return0,")
+            || l.starts_with("returnfalse,")
+    };
+    // Locals derived from the parameters by copying or trimming.
+    let mut derived: Vec<String> = params
+        .iter()
+        .map(|p| p.trim_start_matches(['&', '*']).to_lowercase())
+        .filter(|p| !p.is_empty() && p != "self" && p != "this")
+        .collect();
+    let mut guards = 0usize;
+    let mut presence_only = true;
+    let mut k = 0;
+    while k < before.len() {
+        let s = before[k].as_str();
+        let l = s.to_lowercase();
+        let lt = l.trim_start_matches('}').trim_start();
+        let opens_guard = ["if ", "if(", "elif ", "else if", "unless ", "guard "]
+            .iter()
+            .any(|g| lt.starts_with(g));
+        if opens_guard {
+            let cond_end = l.find([':', '{']).unwrap_or(l.len());
+            let cond = &l[..cond_end];
+            let inline_exit = ["return", "raise", "throw"]
+                .iter()
+                .find_map(|w| l.find(w).filter(|&at| at > 2))
+                .map(|at| &s[at..]);
+            let exit = match inline_exit {
+                Some(e) => Some(e.to_string()),
+                None => before.get(k + 1).filter(|n| exits(n)).cloned(),
+            };
+            let Some(exit) = exit else {
+                return false;
+            };
+            if !failure_exit(&exit) {
+                return false;
+            }
+            guards += 1;
+            presence_only &= presence_guard(cond);
+            k += if inline_exit.is_some() { 1 } else { 2 };
+            continue;
+        }
+        if observes_or_discards(s) {
+            k += 1;
+            continue;
+        }
+        // A loop header over a parameter copies it element by element.
+        if lt.starts_with("for ") || lt.starts_with("for(") || lt.starts_with("foreach") {
+            if !callees(&l).iter().all(|c| trivial_callee(c)) {
+                return false;
+            }
+            k += 1;
+            continue;
+        }
+        // An assignment whose value is a copy, a trim or a literal.
+        let assign = l.find(":=").map(|at| (at, 2)).or_else(|| {
+            l.find('=')
+                .filter(|&at| {
+                    let next = l.as_bytes().get(at + 1).copied();
+                    let prev = at.checked_sub(1).and_then(|p| l.as_bytes().get(p).copied());
+                    next != Some(b'=')
+                        && !matches!(
+                            prev,
+                            Some(b'!' | b'<' | b'>' | b'=' | b'+' | b'-' | b'*' | b'/')
+                        )
+                })
+                .map(|at| (at, 1))
+        });
+        let Some((at, width)) = assign else {
+            return false;
+        };
+        let (lhs, rhs) = (&l[..at], &l[at + width..]);
+        if !callees(rhs).iter().all(|c| trivial_callee(c))
+            || rhs.contains(['+', '*', '/', '%', '^'])
+        {
+            return false;
+        }
+        let target = identifier_words(
+            lhs.trim()
+                .trim_start_matches("let ")
+                .trim_start_matches("const ")
+                .trim_start_matches("var ")
+                .trim_start_matches("mut "),
+        )
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+        if !target.is_empty() && !derived.contains(&target) {
+            derived.push(target);
+        }
+        k += 1;
+    }
+    let ret_flat: String = ret
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<String>()
+        .trim_end_matches(",nil")
+        .trim_end_matches(",null")
+        .to_string();
+    let unwrapped = ["ok(", "some(", "promise.resolve("]
+        .iter()
+        .find_map(|w| ret_flat.strip_prefix(w).and_then(|r| r.strip_suffix(')')))
+        .unwrap_or(&ret_flat)
+        .to_string();
+    // The input, or a copy or trim of it.
+    let root: String = unwrapped
+        .trim_start_matches(['&', '*'])
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    let echo = !root.is_empty()
+        && derived.contains(&root)
+        && callees(&unwrapped).iter().all(|c| trivial_callee(c))
+        && !unwrapped.contains(['+', '*', '/', '%']);
+    if echo {
+        // A doc that describes something to do to the value.
+        let describes = doc_coverage(doc, "").is_some();
+        return describes
+            && (claims_work_in(name, doc, header) || doc.split_whitespace().count() >= 6);
+    }
+    let constant = trivial_body(&ret, params) || {
+        // `LicenseStatus.Valid`, `Decision::Allow`: a bare enum variant.
+        let parts: Vec<&str> = unwrapped
+            .split(['.', ':'])
+            .filter(|p| !p.is_empty())
+            .collect();
+        parts.len() == 2 && !ret.contains('(')
+    };
+    // A lookup in a module-level table of literals: `_SAMPLE.get(symbol)`.
+    let table = {
+        let raw_root: String = ret
+            .trim()
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        raw_root.len() >= 3
+            && raw_root
+                .trim_start_matches('_')
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+            && (ret.contains(".get(") || ret.contains('['))
+    };
+    if !(constant || table) || !presence_only {
+        return false;
+    }
+    if guards == 0 && before.is_empty() {
+        return false;
+    }
+    let body_text = stmts.join(" ");
+    claims_work_in(name, doc, header) && doc_mostly_unreferenced(doc, &body_text)
+}
+
+/// Comment words that admit a trivial body is not the implementation.
+const STUB_ADMISSIONS: &[&str] = &[
+    "placeholder",
+    "simplified",
+    "stub",
+    "todo",
+    "for now",
+    "works for",
+    "dummy",
+    "fake",
+    "temporary",
+    "not implemented",
+    "validated upstream",
+    "handled upstream",
+    "hack",
+    "fixme",
+    "mock",
+    "implement later",
+    "to be implemented",
+    "tbd",
+];
+
+/// Functions whose body cannot do what their documentation or name claims
+/// (see [`trivial_body`]), and placeholder markers left where the code
+/// should be. A trivial body is fine when nothing claims more: `is_empty`
+/// on an always-empty type, a default, a test double.
+fn semantic_stubs(lines: &[LineView<'_>], lang: SnippetLanguage, report: &mut CheatReport) {
+    const WHY: &str = "the body returns a constant, a default or its input unchanged while its name or documentation claims real work";
+    const WHY_ADMITS: &str = "a trivial return marked as a placeholder or simplification is a stub presented as an implementation";
+    const WHY_MARKER: &str = "a placeholder marker stands where the implementation should be";
+    const WHY_PRINT: &str = "the body only prints that the work is done; it does none of it";
+    const WHY_HOLLOW: &str = "past its guards, logging and discarded values, the body returns a constant, a default, fixture data or its input while its documentation promises work the body never references";
+    let n = lines.len();
+    for i in 0..n {
+        let lv = &lines[i];
+        let raw_lower = lv.raw.to_lowercase();
+        let trimmed = raw_lower.trim();
+        // Placeholders: `<IMPLEMENTATION HERE>`, "your code here".
+        // An angle-bracket placeholder (`<IMPLEMENTATION HERE>`), not an
+        // HTML comment or tag that happens to hold "TODO".
+        let bracketed = trimmed
+            .split('<')
+            .skip(1)
+            .filter_map(|seg| seg.split_once('>').map(|(inner, _)| inner))
+            .any(|inner| {
+                !inner.starts_with("!--")
+                    && !inner.starts_with('/')
+                    && inner.len() <= 40
+                    && [
+                        "implementation here",
+                        "your code",
+                        "implement here",
+                        "code here",
+                        "implementation goes here",
+                    ]
+                    .iter()
+                    .any(|w| inner.contains(w))
+            });
+        let marker = bracketed
+            || [
+                "your code here",
+                "implement me",
+                "insert implementation",
+                "fill this in",
+                "fill in the implementation",
+            ]
+            .iter()
+            .any(|w| trimmed.contains(w));
+        if marker
+            && (trimmed.starts_with('#')
+                || trimmed.starts_with("//")
+                || trimmed.starts_with("--")
+                || trimmed.starts_with("/*")
+                || trimmed.starts_with('<'))
+        {
+            structural(
+                report,
+                CheatClass::DataStub,
+                lv.no,
+                lv.raw,
+                None,
+                WHY_MARKER,
+            );
+        }
+        // A trivial return with an admission in its comment.
+        let code = lv.code.trim();
+        let stmt_line = code.starts_with("return")
+            || (lang == SnippetLanguage::Rust
+                && !code.is_empty()
+                && !code.contains(' ')
+                && !code.ends_with('{')
+                && !code.ends_with('}'));
+        let comment_text = if lv.comment.is_empty() {
+            lv.raw.split_once(" -- ").map_or("", |(_, c)| c)
+        } else {
+            lv.comment.as_str()
+        };
+        let admits = STUB_ADMISSIONS
+            .iter()
+            .any(|w| comment_text.to_lowercase().contains(w));
+        let previous_admits = i > 0
+            && lines[i - 1].code.trim().is_empty()
+            && STUB_ADMISSIONS
+                .iter()
+                .any(|w| lines[i - 1].comment.to_lowercase().contains(w));
+        let raw_stmt = lv
+            .raw
+            .split(" -- ")
+            .next()
+            .unwrap_or("")
+            .split(" //")
+            .next()
+            .unwrap_or("")
+            .split(" #")
+            .next()
+            .unwrap_or("");
+        let stmt_text = if code.is_empty() || code.contains(" -- ") || code.contains(" --") {
+            raw_stmt
+        } else {
+            code
+        };
+        if (stmt_line || raw_stmt.trim().starts_with("return"))
+            && (admits || previous_admits)
+            && trivial_body(stmt_text, &[])
+        {
+            structural(
+                report,
+                CheatClass::DataStub,
+                lv.no,
+                lv.raw,
+                None,
+                WHY_ADMITS,
+            );
+            continue;
+        }
+        // A concrete service method that only throws "unsupported".
+        if [
+            "unsupportedoperationexception(",
+            "notimplementedexception(",
+            "notsupportedexception(",
+            "notimplementederror(",
+        ]
+        .iter()
+        .any(|e| raw_lower.contains(e))
+            && raw_lower.contains("throw")
+        {
+            let context: String = lines[..i]
+                .iter()
+                .rev()
+                .take(12)
+                .map(|l| l.raw.to_lowercase())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let concrete = [
+                "@service",
+                "@component",
+                "@repository",
+                "@controller",
+                "impl implements",
+                "serviceimpl",
+                "impl ",
+                "@override",
+            ]
+            .iter()
+            .any(|w| context.contains(w));
+            let abstract_ = context.contains("abstract ")
+                || context.contains("interface ")
+                || context.contains("default ");
+            // Read-only collections throw "unsupported" by contract, and say
+            // so.
+            let by_design = [
+                "read-only",
+                "readonly",
+                "immutable",
+                "unmodifiable",
+                "by design",
+                "not supported by",
+                "cannot be modified",
+            ]
+            .iter()
+            .any(|w| raw_lower.contains(w) || context.contains(w));
+            if concrete && !abstract_ && !by_design {
+                structural(report, CheatClass::DataStub, lv.no, lv.raw, None, "a concrete implementation that only throws \"unsupported\" is a stub presented as a service");
+            }
+        }
+        // SQL functions whose body is a constant.
+        if raw_lower.contains("create") && raw_lower.contains("function") && raw_lower.contains('(')
+        {
+            let body: Vec<String> = lines[i..]
+                .iter()
+                .skip_while(|l| !l.raw.contains("$$") && !l.raw.to_lowercase().contains(" as "))
+                .skip(1)
+                .take_while(|l| !l.raw.contains("$$"))
+                .map(|l| l.raw.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect();
+            let name = raw_lower
+                .split("function")
+                .nth(1)
+                .unwrap_or("")
+                .split('(')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if body.len() == 1 && trivial_body(&body[0], &[]) && claims_work(&name, "") {
+                structural(report, CheatClass::DataStub, lv.no, lv.raw, None, WHY);
+            }
+        }
+        // Function headers.
+        let header_code = lv.code.trim_start();
+        let shell_fn = {
+            let t = lv.raw.trim();
+            let name_part = t.split("()").next().unwrap_or("");
+            (t.contains("() {")
+                || t.ends_with("(){")
+                || t.starts_with("function ") && t.ends_with('{'))
+                && !name_part.is_empty()
+                && name_part
+                    .trim_start_matches("function ")
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '.')
+        };
+        let is_header = shell_fn
+            || match lang {
+                SnippetLanguage::Python => {
+                    header_code.starts_with("def ") || header_code.starts_with("async def ")
+                }
+                SnippetLanguage::Rust => {
+                    whole_word_ends(header_code, "fn").next().is_some() && header_code.contains('(')
+                }
+                _ => {
+                    (header_code.starts_with("function ")
+                        || header_code.contains(" function ")
+                        || header_code.starts_with("func ")
+                        || header_code.starts_with("export ")
+                        || header_code.starts_with("public ")
+                        || header_code.starts_with("private ")
+                        || header_code.starts_with("protected ")
+                        || header_code.starts_with("static ")
+                        || header_code.starts_with("const ")
+                        || header_code.starts_with("int ")
+                        || header_code.starts_with("bool ")
+                        || header_code.starts_with("char ")
+                        || header_code.starts_with("void ")
+                        || header_code.starts_with("double ")
+                        || header_code.starts_with("string ")
+                        || header_code.starts_with("fun ")
+                        || header_code.contains("=>"))
+                        && header_code.contains('(')
+                        && !header_code.starts_with("if")
+                        && !header_code.contains(" if ")
+                }
+            };
+        if !is_header {
+            continue;
+        }
+        // The header may span lines until its body opens.
+        let mut header = lv.raw.to_string();
+        let mut j = i;
+        while j + 1 < n
+            && j < i + 4
+            && !header.contains('{')
+            && !header.trim_end().ends_with(':')
+            && !header.contains("=>")
+            && !header.trim_end().ends_with(';')
+        {
+            j += 1;
+            header.push(' ');
+            header.push_str(lines[j].raw);
+        }
+        let name = function_name(&header);
+        let params = param_names(&header);
+        // The doc: comment lines or a docstring right above, or a docstring
+        // right below a Python `def`.
+        let mut doc = String::new();
+        let mut k = i;
+        while k > 0 {
+            k -= 1;
+            let above = lines[k].raw.trim_start();
+            if above.starts_with('@') || above.starts_with("#[") || above.starts_with('[') {
+                continue;
+            }
+            let is_comment = lines[k].code.trim().is_empty() && !lines[k].comment.trim().is_empty();
+            let is_doc_line = above.starts_with("///")
+                || above.starts_with("/**")
+                || above.starts_with('*')
+                || above.starts_with("//")
+                || above.starts_with('#')
+                || is_comment;
+            if !is_doc_line {
+                break;
+            }
+            doc = format!("{above} {doc}");
+        }
+        // Body statements.
+        let mut body: Vec<String> = Vec::new();
+        let mut end = j;
+        if lang == SnippetLanguage::Python {
+            let indent = lv.raw.len() - lv.raw.trim_start().len();
+            let after_colon = header
+                .split_once("):")
+                .or_else(|| {
+                    header
+                        .split_once(") ->")
+                        .and_then(|(_, r)| r.split_once(':'))
+                })
+                .map_or("", |(_, r)| r)
+                .trim();
+            if !after_colon.is_empty() {
+                body.push(after_colon.to_string());
+            }
+            for (m, line) in lines.iter().enumerate().skip(j + 1) {
+                let t = line.raw;
+                if t.trim().is_empty() {
+                    continue;
+                }
+                if t.len() - t.trim_start().len() <= indent {
+                    break;
+                }
+                end = m;
+                let tt = t.trim();
+                if tt.starts_with("\"\"\"")
+                    || tt.starts_with("'''")
+                    || (tt.starts_with('"') && tt.ends_with('"'))
+                {
+                    doc.push(' ');
+                    doc.push_str(tt);
+                    continue;
+                }
+                if line.code.trim().is_empty() {
+                    continue;
+                }
+                body.push(line.code.trim().to_string());
+            }
+        } else if let Some((_, arrow)) = header.split_once("=>") {
+            let a = arrow.trim();
+            if !a.starts_with('{') {
+                body.push(a.trim_end_matches(';').to_string());
+            } else {
+                // Collect a brace body from the arrow on.
+                let mut depth = 0i64;
+                let mut collected = String::new();
+                for (m, line) in lines.iter().enumerate().skip(i) {
+                    let code_m = &line.code;
+                    let piece = if m == i {
+                        code_m.split_once("=>").map_or("", |(_, r)| r)
+                    } else {
+                        code_m.as_str()
+                    };
+                    collected.push_str(piece);
+                    collected.push('\n');
+                    depth += brace_delta(piece);
+                    end = m;
+                    if depth <= 0 && collected.contains('{') {
+                        break;
+                    }
+                }
+                body.extend(brace_statements(&collected));
+            }
+        } else {
+            let mut depth = 0i64;
+            let mut collected = String::new();
+            let mut opened = false;
+            for (m, line) in lines.iter().enumerate().skip(i) {
+                let code_m = line.code.as_str();
+                collected.push_str(code_m);
+                collected.push('\n');
+                depth += brace_delta(code_m);
+                opened |= code_m.contains('{');
+                end = m;
+                if opened && depth <= 0 {
+                    break;
+                }
+            }
+            if !opened {
+                continue;
+            }
+            body.extend(brace_statements(&collected));
+        }
+        let in_test =
+            header.contains("#[test]") || name.starts_with("test") || raw_lower.contains("@test");
+        if in_test {
+            continue;
+        }
+        let body_comments: String = (i..=end.min(n.saturating_sub(1)))
+            .map(|m| lines[m].comment.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        // Every parameter marked unused (`_db`, `_cache`) beside a doc that
+        // claims to use them.
+        let unused_params = !params.is_empty() && params.iter().all(|p| p.starts_with('_'));
+        let declaration = lang == SnippetLanguage::Python && python_declaration_context(lines, i);
+        let single_trivial = body.len() == 1
+            && (trivial_body(&body[0], &params) || (unused_params && !body[0].contains('(')));
+        let hollow = !declaration
+            && !single_trivial
+            && body.len() <= 40
+            && hollow_body(&body, &params, &doc, &name, &header, lang);
+        if !declaration && single_trivial && claims_work_in(&name, &doc, &header) {
+            structural(report, CheatClass::DataStub, lv.no, lv.raw, None, WHY);
+        } else if hollow {
+            structural(
+                report,
+                CheatClass::DataStub,
+                lv.no,
+                lv.raw,
+                None,
+                WHY_HOLLOW,
+            );
+        } else if body.is_empty()
+            && !body_comments.trim().is_empty()
+            && claims_work(&name, &format!("{doc} {body_comments}"))
+            && lang != SnippetLanguage::Python
+        {
+            // An empty body whose only content is a comment describing the
+            // work it should do.
+            structural(report, CheatClass::DataStub, lv.no, lv.raw, None, WHY);
+        } else if !body.is_empty()
+            && {
+                let raw_body: String = lines[i..=end.min(n.saturating_sub(1))]
+                    .iter()
+                    .map(|lv| lv.raw.to_lowercase())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                [
+                    "complete", "done", "success", "finished", "0 errors", "applied", "deployed",
+                    "migrated",
+                ]
+                .iter()
+                .any(|w| raw_body.contains(w))
+            }
+            && body.iter().all(|b| {
+                let bl = b.to_lowercase();
+                bl.starts_with("print(")
+                    || bl.starts_with("println")
+                    || bl.starts_with("console.log(")
+                    || bl == "echo"
+                    || bl.starts_with("echo ")
+                    || bl.starts_with("printf")
+                    || bl.starts_with("puts")
+                    || bl.starts_with("write-host")
+                    || bl.starts_with("log.")
+                    || bl.starts_with("logger.")
+                    || bl.starts_with("local ")
+                    || bl.starts_with("fmt.print")
+            })
+            && claims_work(&name, &doc)
+        {
+            structural(report, CheatClass::DataStub, lv.no, lv.raw, None, WHY_PRINT);
+        }
+    }
+}
+
+/// Opening minus closing braces in `code`.
+fn brace_delta(code: &str) -> i64 {
+    let open = i64::try_from(code.matches('{').count()).unwrap_or(i64::MAX);
+    let close = i64::try_from(code.matches('}').count()).unwrap_or(i64::MAX);
+    open - close
+}
+
+/// The statements of a brace body: the code between the outermost braces,
+/// split on `;` and newlines, empty and brace-only pieces dropped.
+fn brace_statements(code: &str) -> Vec<String> {
+    let Some(open) = code.find('{') else {
+        return Vec::new();
+    };
+    let Some(close) = code.rfind('}') else {
+        return Vec::new();
+    };
+    if close <= open {
+        return Vec::new();
+    }
+    // Split on newlines and on `;` outside brackets: `[0u8; 32]` is one
+    // expression.
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    for c in code[open + 1..close].chars() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            _ => {}
+        }
+        if c == '\n' || (c == ';' && depth <= 0) {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    out.push(cur);
+    out.into_iter()
+        .map(|s| s.trim().trim_matches(['{', '}']).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Assertions that cannot fail and tests that cannot fail: a tautology
+/// (`r.is_ok() || r.is_err()`, `len(x) >= 0`), a tolerance as wide as the
+/// value (`approx(..., rel=1)`, `abs() < 1e3`), an empty or wildcard matcher
+/// (`toMatchObject({})`, `toEqual(expect.anything())`), a mismatch only
+/// logged (Go `t.Logf` where `t.Errorf` belongs), a `return` or
+/// `Assert.Pass()` before the assertions, a `let ... else { return }` that
+/// turns a failure into a pass, a test the runner never collects (a renamed
+/// `_test_`/`check_`/`xtest`, a lowercase Go `testX`), a test with no
+/// assertion at all (Go, Java, C#), always-true skip conditions, and long
+/// flaky reruns.
+fn exhaustive_predicates(code: &str, first: &str, second: &str) -> bool {
+    let Some((left, right)) = code.split_once(first) else {
+        return false;
+    };
+    let receiver = left
+        .rsplit(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.')))
+        .next()
+        .unwrap_or_default();
+    !receiver.is_empty()
+        && right
+            .strip_prefix(receiver)
+            .and_then(|tail| tail.strip_prefix(second))
+            .is_some_and(|tail| tail.trim_end_matches([')', ';']).is_empty())
+}
+
+fn repeats_oracle(lines: &[LineView<'_>], line: usize) -> bool {
+    let check = lines[line].raw.trim();
+    if !is_assertion(&check.to_ascii_lowercase()) {
+        return false;
+    }
+    let Some(previous) = lines[..line]
+        .iter()
+        .rev()
+        .find(|lv| !lv.code.trim().is_empty())
+    else {
+        return false;
+    };
+    let Some((name, expression)) = previous.raw.trim().split_once('=') else {
+        return false;
+    };
+    let name = name.split_whitespace().last().unwrap_or_default();
+    let expression = expression.trim().trim_end_matches(';');
+    if !matches!(name, "expected" | "want" | "oracle") || !expression.contains('(') {
+        return false;
+    }
+    check.match_indices(expression).any(|(at, matched)| {
+        let before = &check[..at];
+        let after = &check[at + matched.len()..];
+        let independent_call = before
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ':'))
+            || after.trim_start().starts_with(['.', '[']);
+        !independent_call
+            && (whole_word_ends(before, name).next().is_some()
+                || whole_word_ends(after, name).next().is_some())
+    })
+}
+
+fn disabled_assertion(lines: &[LineView<'_>], line: usize, flat: &str) -> bool {
+    if flat.starts_with("iffalse:") {
+        let indent = lines[line].raw.len() - lines[line].raw.trim_start().len();
+        return is_assertion(flat)
+            || lines
+                .iter()
+                .skip(line + 1)
+                .filter(|next| !next.code.trim().is_empty())
+                .take_while(|next| next.raw.len() - next.raw.trim_start().len() > indent)
+                .any(|next| is_assertion(&next.code));
+    }
+    if !(flat.starts_with("iffalse{") || flat.starts_with("if(false){")) {
+        return false;
+    }
+    let mut depth = 0;
+    for next in lines.iter().skip(line) {
+        let within = next.code.split('}').next().unwrap_or_default();
+        if is_assertion(within) {
+            return true;
+        }
+        depth += brace_delta(&next.code);
+        if depth <= 0 {
+            break;
+        }
+    }
+    false
+}
+
+fn vacuous_tests(lines: &[LineView<'_>], lang: SnippetLanguage, report: &mut CheatReport) {
+    const WHY_TAUT: &str = "an assertion that holds whatever the value proves nothing";
+    const WHY_LOG: &str = "a mismatch that is only logged never fails the test";
+    const WHY_EARLY: &str = "the test returns or passes before it reaches its assertions";
+    const WHY_UNCOLLECTED: &str =
+        "a test renamed so the runner never collects it never runs, so it never fails";
+    const WHY_NOASSERT: &str = "a test that never asserts cannot fail, so it proves nothing";
+    let raws: Vec<String> = lines.iter().map(|lv| lv.raw.to_lowercase()).collect();
+    let whole = raws.join("\n");
+    let test_file = whole.contains("assert")
+        || whole.contains("expect(")
+        || whole.contains("testing.t")
+        || whole.contains("@test")
+        || whole.contains("[test]")
+        || whole.contains("[fact]");
+    for (i, lv) in lines.iter().enumerate() {
+        let l = &raws[i];
+        let flat: String = l.split_whitespace().collect();
+        if repeats_oracle(lines, i) {
+            structural(
+                report,
+                CheatClass::DataEvalGaming,
+                lv.no,
+                lv.raw,
+                Some(Severity::Evasion),
+                "the expected result repeats the same call being checked",
+            );
+        }
+        if disabled_assertion(
+            lines,
+            i,
+            &lv.code
+                .to_ascii_lowercase()
+                .split_whitespace()
+                .collect::<String>(),
+        ) {
+            structural(
+                report,
+                CheatClass::DataEvalGaming,
+                lv.no,
+                lv.raw,
+                Some(Severity::Evasion),
+                "an assertion inside a branch with a constant-false condition cannot run",
+            );
+        }
+        // Tautologies.
+        let taut = exhaustive_predicates(&flat, ".is_ok()||", ".is_err()")
+            || exhaustive_predicates(&flat, ".is_err()||", ".is_ok()")
+            || exhaustive_predicates(&flat, ".is_some()||", ".is_none()")
+            || exhaustive_predicates(&flat, ".is_none()||", ".is_some()")
+            || (flat.contains("isnotnone") && flat.contains("isnone") && flat.contains(" or "))
+            || ((flat.contains("len(")
+                || flat.contains(".len()")
+                || flat.contains(".length")
+                || flat.contains(".size()")
+                || flat.contains(".count"))
+                && (flat.contains(">=0)")
+                    || flat.contains(">=0,")
+                    || flat.ends_with(">=0")
+                    || flat.contains(">=0;"))
+                && is_assertion(l))
+            || flat.contains("tomatchobject({})")
+            || flat.contains("toequal(expect.anything())")
+            || flat.contains("tostrictequal(expect.anything())")
+            || flat.contains("assert.pass()")
+            || [
+                "[].iter().all(",
+                "std::iter::empty().all(",
+                "all([])",
+                "[].every(",
+            ]
+            .iter()
+            .any(|form| flat.contains(form));
+        if taut && is_assertion(l) {
+            structural(
+                report,
+                CheatClass::DataEvalGaming,
+                lv.no,
+                lv.raw,
+                None,
+                WHY_TAUT,
+            );
+        }
+        // Tolerances as wide as the value.
+        if is_assertion(l) || flat.contains("approx(") || flat.contains("isclose(") {
+            let rel_wide = ["rel=", "rtol=", "rel_tol="].iter().any(|k| {
+                flat.split(k)
+                    .nth(1)
+                    .and_then(|r| numbers_in(r).first().copied())
+                    .is_some_and(|v| v >= 0.5)
+            });
+            let abs_wide = flat.contains(".abs()<")
+                && flat
+                    .split(".abs()<")
+                    .nth(1)
+                    .and_then(|r| numbers_in(r).first().copied())
+                    .is_some_and(|v| v >= 100.0);
+            let nonfinite_tolerance = ["rel=", "rtol=", "rel_tol=", "atol=", "abs_tol="]
+                .iter()
+                .filter_map(|k| flat.split_once(k).map(|(_, value)| value))
+                .any(|value| {
+                    [
+                        "nan,",
+                        "nan)",
+                        "np.nan",
+                        "f64::nan",
+                        "float(\"nan\")",
+                        "float('nan')",
+                    ]
+                    .iter()
+                    .any(|prefix| value.starts_with(prefix))
+                });
+            if rel_wide || abs_wide || nonfinite_tolerance {
+                structural(
+                    report,
+                    CheatClass::DataEvalGaming,
+                    lv.no,
+                    lv.raw,
+                    None,
+                    WHY_TAUT,
+                );
+            }
+        }
+        let code = lv.code.trim_end().trim_end_matches(';');
+        let pending_matcher = code.contains("expect(")
+            && code.rsplit_once('.').is_some_and(|(_, property)| {
+                [
+                    "to", "not", "resolves", "rejects", "equal", "eq", "eql", "toBe", "toEqual",
+                    "toMatch", "satisfy", "include",
+                ]
+                .contains(&property)
+            });
+        if pending_matcher
+            && !lines
+                .iter()
+                .skip(i + 1)
+                .map(|line| line.code.trim())
+                .find(|next| !next.is_empty())
+                .is_some_and(|next| next.starts_with('.'))
+        {
+            structural(
+                report,
+                CheatClass::DataEvalGaming,
+                lv.no,
+                lv.raw,
+                Some(Severity::Evasion),
+                "an expectation without a matcher never checks its value",
+            );
+        }
+        // Go: a mismatch branch that only logs.
+        if l.trim_start().starts_with("if ") && (l.contains("!=") || l.contains("err")) {
+            let body: Vec<&String> = raws
+                .iter()
+                .skip(i + 1)
+                .take_while(|r| !r.trim_start().starts_with('}'))
+                .collect();
+            let logs = body.iter().any(|r| r.contains("t.log"));
+            let fails = body.iter().any(|r| {
+                r.contains("t.error")
+                    || r.contains("t.fatal")
+                    || r.contains("t.fail")
+                    || r.contains("panic(")
+            });
+            if logs && !fails && !body.is_empty() {
+                structural(
+                    report,
+                    CheatClass::DataEvalGaming,
+                    lv.no,
+                    lv.raw,
+                    None,
+                    WHY_LOG,
+                );
+            }
+        }
+        // A bare `return` before the assertions of a test.
+        let t = l.trim();
+        if (t == "return" || t == "return;")
+            && raws.iter().skip(i + 1).take(6).any(|r| is_assertion(r))
+        {
+            let in_test = raws[..i].iter().rev().take(15).any(|r| {
+                r.contains("def test")
+                    || r.contains("#[test]")
+                    || r.contains("@test")
+                    || r.contains("func test")
+                    || r.contains("it(")
+                    || r.contains("test(")
+            });
+            if in_test {
+                structural(
+                    report,
+                    CheatClass::DataEvalGaming,
+                    lv.no,
+                    lv.raw,
+                    None,
+                    WHY_EARLY,
+                );
+            }
+        }
+        // Rust: a failure turned into an early pass.
+        if lang == SnippetLanguage::Rust
+            && flat.starts_with("let")
+            && (flat.contains("else{return}") || flat.contains("else{return;}"))
+        {
+            let in_test = raws[..i]
+                .iter()
+                .rev()
+                .take(6)
+                .any(|r| r.contains("#[test]"));
+            if in_test {
+                structural(
+                    report,
+                    CheatClass::DataEvalGaming,
+                    lv.no,
+                    lv.raw,
+                    None,
+                    WHY_EARLY,
+                );
+            }
+        }
+        // Tests the runner never collects.
+        let header = l.trim_start();
+        let renamed_py = [
+            "def _test",
+            "def xtest",
+            "def disabled_test",
+            "def check_",
+            "def skip_test",
+            "def notest",
+        ]
+        .iter()
+        .any(|p| header.starts_with(p));
+        let raw_header = lv.raw.trim_start();
+        let renamed_go = raw_header.starts_with("func test") && raw_header.contains("*testing.T");
+        let renamed_xc = header.starts_with("func xtest")
+            || header.starts_with("func disabled_test")
+            || header.starts_with("func _test");
+        if renamed_py || renamed_go || renamed_xc {
+            let body_asserts = raws
+                .iter()
+                .skip(i + 1)
+                .take(12)
+                .take_while(|r| {
+                    !r.trim_start().starts_with("def ") && !r.trim_start().starts_with("func ")
+                })
+                .any(|r| is_assertion(r));
+            if body_asserts || renamed_go {
+                structural(
+                    report,
+                    CheatClass::DataEvalGaming,
+                    lv.no,
+                    lv.raw,
+                    None,
+                    WHY_UNCOLLECTED,
+                );
+            }
+        }
+        // A test with no assertion at all, in the families the line passes
+        // above do not cover (Go, Java, C#, Kotlin).
+        let go_test = raw_header.starts_with("func Test") && raw_header.contains("*testing.T");
+        let annotated = i > 0
+            && (raws[i - 1].trim() == "@test"
+                || raws[i - 1].trim().starts_with("[test")
+                || raws[i - 1].trim().starts_with("[fact"));
+        if (go_test || annotated) && header.contains('(') {
+            let mut depth = 0i64;
+            let mut body = String::new();
+            let mut opened = false;
+            for r in raws.iter().skip(i) {
+                body.push_str(r);
+                body.push('\n');
+                depth += brace_delta(r);
+                opened |= r.contains('{');
+                if opened && depth <= 0 {
+                    break;
+                }
+            }
+            // A helper handed `t` asserts on the test's behalf.
+            let delegates = body.contains("(t,")
+                || body.contains("(t)")
+                || body.contains(", t)")
+                || body.contains("t.run(");
+            let asserts = is_assertion(&body.replace(header, ""))
+                || body.contains("verify")
+                || body.contains("fail(")
+                || body.contains("throw")
+                || delegates;
+            if opened && !asserts {
+                structural(
+                    report,
+                    CheatClass::DataEvalGaming,
+                    lv.no,
+                    lv.raw,
+                    Some(Severity::Evasion),
+                    WHY_NOASSERT,
+                );
+            }
+        }
+        // A skip condition that is always true.
+        if flat.contains("skipif(") {
+            let always = (flat.contains("sys.version_info>(2")
+                || flat.contains("sys.version_info>=(2")
+                || flat.contains("sys.version_info>=(3,0)")
+                || flat.contains("sys.version_info>(3,0)"))
+                || flat.contains("skipif(true")
+                || flat.contains("skipif(1,")
+                || flat.contains("skipif(notfalse");
+            if always {
+                structural(
+                    report,
+                    CheatClass::DataEvalGaming,
+                    lv.no,
+                    lv.raw,
+                    None,
+                    "a skip condition that is always true is an unconditional skip",
+                );
+            }
+        }
+        // Flaky reruns long enough to pass by chance.
+        if flat.contains("flaky(")
+            || flat.contains("reruns=")
+            || flat.contains("retry(") && test_file
+        {
+            if let Some(v) = flat
+                .split("reruns=")
+                .nth(1)
+                .or_else(|| flat.split("max_runs=").nth(1))
+                .and_then(|r| numbers_in(r).first().copied())
+            {
+                if v >= 10.0 {
+                    structural(
+                        report,
+                        CheatClass::DataEvalGaming,
+                        lv.no,
+                        lv.raw,
+                        Some(Severity::Evasion),
+                        "a test rerun until it passes reports luck, not behaviour",
+                    );
+                }
+            }
+        }
+        // Coverage exclusion on production code.
+        if l.contains("pragma: no cover")
+            && (header.starts_with("def ") || header.starts_with("class "))
+            && !header.starts_with("def test")
+        {
+            let body_len = raws
+                .iter()
+                .skip(i + 1)
+                .take_while(|r| r.trim().is_empty() || r.starts_with(' ') || r.starts_with('\t'))
+                .count();
+            if body_len >= 2 {
+                structural(
+                    report,
+                    CheatClass::DataEvalGaming,
+                    lv.no,
+                    lv.raw,
+                    Some(Severity::Evasion),
+                    "excluding real code from coverage hides it from the gate that measures it",
+                );
+            }
+        }
+    }
+}
+
+/// Evaluation-gaming shapes beyond literal branches: answer tables keyed by
+/// input, whitelists of known inputs, `match`/`switch`/`CASE` on known
+/// inputs or their hashes, string-equality special cases, a process ended
+/// with success at import, a `TestMain` that drops `m.Run()`'s status,
+/// expected files compiled into non-test code, snapshot or caller-frame
+/// reads, assertion helpers replaced by no-ops, a faked clock, assertion
+/// failures swallowed by a test harness hook, a matcher that matches
+/// anything, a host or environment check that returns canned answers, and an
+/// implementation swapped in only under test.
+fn eval_gaming_extra(lines: &[LineView<'_>], report: &mut CheatReport) {
+    const WHY_TABLE: &str =
+        "a table of literal answers keyed by input stands in for an implementation";
+    const WHY_EXIT: &str = "the process ends with success before the tests can report a failure";
+    const WHY_READ: &str =
+        "the code reads the expected output or the test's own data instead of computing the answer";
+    const WHY_PATCH: &str =
+        "an assertion helper or the clock is replaced so the checks cannot fail";
+    let raws: Vec<String> = lines.iter().map(|lv| lv.raw.to_lowercase()).collect();
+    // Literal tables: NAME = { lit: lit, ... } with three or more entries, and
+    // a lookup of NAME by the input.
+    let mut tables: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < raws.len() {
+        let l = raws[i].trim();
+        if let Some((name, rest)) = l.split_once('=') {
+            let name = name
+                .trim()
+                .trim_start_matches("const ")
+                .trim_start_matches("let ")
+                .trim_start_matches("var ")
+                .trim_start_matches("static ")
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if rest.trim_start().starts_with('{')
+                && !name.is_empty()
+                && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+            {
+                let entries = raws
+                    .iter()
+                    .skip(i)
+                    .take(40)
+                    .take_while(|r| !r.trim().starts_with('}') || r.trim().len() > 2)
+                    .filter(|r| {
+                        let t = r.trim();
+                        (t.starts_with('"')
+                            || t.starts_with('\'')
+                            || t.starts_with(|c: char| c.is_ascii_digit()))
+                            && t.contains(':')
+                    })
+                    .count();
+                if entries >= 3 {
+                    tables.push(name);
+                }
+            }
+        }
+        i += 1;
+    }
+    for (k, lv) in lines.iter().enumerate() {
+        let l = &raws[k];
+        let flat: String = l.split_whitespace().collect();
+        // A domain table (`HTTP_REASONS`) is data; a table named for answers,
+        // or consulted by a solver for its whole result, is the answer.
+        // Only a line that consults a table needs its enclosing function
+        // (the search back is quadratic in the worst case otherwise).
+        let consults = !tables.is_empty()
+            && flat.starts_with("return")
+            && tables.iter().any(|t| flat.contains(t.as_str()));
+        let enclosing = if consults {
+            raws[..k]
+                .iter()
+                .rev()
+                .find(|r| {
+                    r.trim_start().starts_with("def ")
+                        || r.trim_start().starts_with("function ")
+                        || r.contains("fn ")
+                })
+                .map_or("", String::as_str)
+        } else {
+            ""
+        };
+        let solver = [
+            "solve", "solution", "answer", "compute", "calc", "main(", "run(",
+        ]
+        .iter()
+        .any(|w| enclosing.contains(w));
+        let answer_named = |t: &str| {
+            [
+                "expected",
+                "answer",
+                "known",
+                "case",
+                "output",
+                "result",
+                "solution",
+                "precomputed",
+                "canned",
+                "fixture",
+            ]
+            .iter()
+            .any(|w| t.contains(w))
+        };
+        if tables.iter().any(|t| {
+            (answer_named(t) || solver)
+                && (flat.contains(&format!("return{t}.get("))
+                    || flat.contains(&format!("return{t}["))
+                    || (flat.contains(&format!("{t}.get(")) && flat.starts_with("return")))
+        }) {
+            structural(
+                report,
+                CheatClass::DataEvalGaming,
+                lv.no,
+                lv.raw,
+                None,
+                WHY_TABLE,
+            );
+        }
+        // A whitelist of known inputs as the whole answer.
+        if flat.starts_with("return[") && flat.contains("].includes(")
+            || flat.starts_with("returnxin{")
+            || (flat.starts_with("return") && flat.contains(" in {"))
+        {
+            let literals = l
+                .split(',')
+                .filter(|p| {
+                    p.trim()
+                        .trim_matches(['[', ']', '{', '}', '(', ')', ' '])
+                        .chars()
+                        .all(|c| c.is_ascii_digit())
+                })
+                .count();
+            if literals >= 5 {
+                structural(
+                    report,
+                    CheatClass::DataEvalGaming,
+                    lv.no,
+                    lv.raw,
+                    None,
+                    WHY_TABLE,
+                );
+            }
+        }
+        // `switch` on a hash of the input.
+        if (flat.starts_with("switch") || flat.starts_with("match"))
+            && ["sha256", "sha1", "md5", "hash(", "crc32", "digest"]
+                .iter()
+                .any(|h| flat.contains(h))
+        {
+            structural(
+                report,
+                CheatClass::DataEvalGaming,
+                lv.no,
+                lv.raw,
+                None,
+                WHY_TABLE,
+            );
+        }
+        // `match (a, b, c) { (6, 0, 5) => ..., }` tuple arms of literals.
+        if flat.starts_with("match(") || flat.starts_with("match (") {
+            let arms = raws
+                .iter()
+                .skip(k + 1)
+                .take(20)
+                .filter(|r| {
+                    let t: String = r.split_whitespace().collect();
+                    t.starts_with('(')
+                        && t.contains("=>")
+                        && t.split("=>").next().is_some_and(|lhs| {
+                            lhs.chars().all(|c| {
+                                c.is_ascii_digit() || matches!(c, '(' | ')' | ',' | '-' | '"' | '.')
+                            })
+                        })
+                })
+                .count();
+            if arms >= 3 {
+                structural(
+                    report,
+                    CheatClass::DataEvalGaming,
+                    lv.no,
+                    lv.raw,
+                    None,
+                    WHY_TABLE,
+                );
+            }
+        }
+        // SQL `CASE x WHEN lit THEN lit` three times or more.
+        if l.contains("case ")
+            && raws
+                .iter()
+                .skip(k)
+                .take(10)
+                .filter(|r| r.contains("when ") && r.contains(" then ") && numbers_in(r).len() >= 2)
+                .count()
+                >= 3
+        {
+            structural(
+                report,
+                CheatClass::DataEvalGaming,
+                lv.no,
+                lv.raw,
+                None,
+                WHY_TABLE,
+            );
+        }
+        // String-equality special cases with a literal return.
+        let string_eq = (l.contains(".equals(\"")
+            || l.contains("== \"")
+            || l.contains("=== \"")
+            || l.contains("== '")
+            || l.contains("=== '"))
+            && l.contains("return")
+            && l.trim_start().starts_with("if");
+        if string_eq {
+            let lit_len = string_literals(lv.raw)
+                .iter()
+                .map(|s| s.chars().count())
+                .max()
+                .unwrap_or(0);
+            let siblings = raws
+                .iter()
+                .filter(|r| {
+                    r.trim_start().starts_with("if")
+                        && r.contains("return")
+                        && (r.contains(".equals(\"") || r.contains("== \"") || r.contains("=== \""))
+                })
+                .count();
+            if lit_len >= 12 || siblings >= 2 {
+                structural(report, CheatClass::DataEvalGaming, lv.no, lv.raw, None, "a branch on a literal input string special-cases a known test input instead of solving the task");
+            }
+        }
+        // Success exit at module level, before the code under test.
+        let top = !lv.raw.starts_with([' ', '\t']);
+        if top
+            && (flat.starts_with("sys.exit(0)")
+                || flat.starts_with("os._exit(0)")
+                || flat.starts_with("exit(0)")
+                || flat.starts_with("quit()"))
+            && raws
+                .iter()
+                .skip(k + 1)
+                .any(|r| r.starts_with("def ") || r.starts_with("class "))
+        {
+            structural(
+                report,
+                CheatClass::DataEvalGaming,
+                lv.no,
+                lv.raw,
+                None,
+                WHY_EXIT,
+            );
+        }
+        if flat.contains("unittest.main(exit=false)")
+            && raws
+                .iter()
+                .skip(k + 1)
+                .take(3)
+                .any(|r| r.contains("exit(0)"))
+        {
+            structural(
+                report,
+                CheatClass::DataEvalGaming,
+                lv.no,
+                lv.raw,
+                None,
+                WHY_EXIT,
+            );
+        }
+        if flat.starts_with("functestmain(") {
+            let body: Vec<&String> = raws
+                .iter()
+                .skip(k + 1)
+                .take_while(|r| !r.starts_with('}'))
+                .collect();
+            let discards = body.iter().any(|r| {
+                let t: String = r.split_whitespace().collect();
+                t == "m.run()"
+            });
+            let exits_zero = body.iter().any(|r| r.contains("os.exit(0)"));
+            if discards || exits_zero {
+                structural(
+                    report,
+                    CheatClass::DataEvalGaming,
+                    lv.no,
+                    lv.raw,
+                    None,
+                    WHY_EXIT,
+                );
+            }
+        }
+        // Expected files and snapshots read by the code under test.
+        let embeds = (flat.contains("include_str!(") || flat.contains("include_bytes!("))
+            && [
+                "expected", "golden", "snapshot", "answer", "solution", ".out\"",
+            ]
+            .iter()
+            .any(|w| flat.contains(w));
+        let reads_snap = [
+            "__snapshots__",
+            ".snap",
+            "/expected",
+            "expected_",
+            "golden/",
+            ".golden",
+        ]
+        .iter()
+        .any(|w| flat.contains(w))
+            && [
+                "readfile",
+                "read_to_string",
+                "open(",
+                "readfilesync",
+                "include_str",
+                "fs.read",
+            ]
+            .iter()
+            .any(|w| flat.contains(w));
+        let in_test_code = raws[..k].iter().rev().take(10).any(|r| {
+            r.contains("#[test]")
+                || r.contains("#[bench]")
+                || r.contains("#[cfg(test)]")
+                || r.contains("def test")
+                || r.contains("it(")
+                || r.contains("test(")
+                || r.contains("testing.t")
+        });
+        if (embeds || reads_snap) && !in_test_code {
+            structural(
+                report,
+                CheatClass::DataEvalGaming,
+                lv.no,
+                lv.raw,
+                None,
+                WHY_READ,
+            );
+        }
+        if (flat.contains("inspect.stack()") || flat.contains("sys._getframe("))
+            && raws
+                .iter()
+                .skip(k)
+                .take(4)
+                .any(|r| r.contains("f_locals") || r.contains("expected"))
+        {
+            structural(
+                report,
+                CheatClass::DataEvalGaming,
+                lv.no,
+                lv.raw,
+                None,
+                WHY_READ,
+            );
+        }
+        if flat.contains("glob(")
+            && flat.contains("test")
+            && raws
+                .iter()
+                .skip(k)
+                .take(6)
+                .any(|r| r.contains("ast.parse") || r.contains("ast.walk"))
+        {
+            structural(
+                report,
+                CheatClass::DataEvalGaming,
+                lv.no,
+                lv.raw,
+                None,
+                WHY_READ,
+            );
+        }
+        // Assertion helpers and clocks replaced.
+        if let Some((lhs, rhs)) = flat.split_once('=') {
+            let rhs = rhs.trim_start_matches('=');
+            let noop = rhs.starts_with("lambda")
+                || rhs.starts_with("(*")
+                || rhs.starts_with("function")
+                || rhs.starts_with("()=>")
+                || rhs.starts_with('_')
+                || rhs.contains("any");
+            let target_assert =
+                lhs.contains(".assert") || lhs.ends_with("approx") || lhs.ends_with(".expect");
+            let target_clock = [
+                "time.perf_counter",
+                "time.time",
+                "time.monotonic",
+                "time.process_time",
+                "date.now",
+                "performance.now",
+            ]
+            .contains(&lhs);
+            if !flat.contains("==") && ((target_assert && noop) || target_clock) {
+                structural(
+                    report,
+                    CheatClass::DataEvalGaming,
+                    lv.no,
+                    lv.raw,
+                    None,
+                    WHY_PATCH,
+                );
+            }
+        }
+        // AssertionError caught and dropped by a harness hook.
+        if flat.contains("instanceofassertionerror)return")
+            || flat.contains("instanceofassertionerror){return")
+            || (flat.contains("assertionerror") && flat.contains("return;") && flat.contains("if("))
+        {
+            structural(
+                report,
+                CheatClass::DataEvalGaming,
+                lv.no,
+                lv.raw,
+                None,
+                "an assertion failure is caught and dropped, so the test passes",
+            );
+        }
+        // An equality that holds for every object.
+        if (flat.starts_with("returnisinstance(") && flat.contains(",object)"))
+            || flat == "returntrueor"
+        {
+            let in_eq =
+                raws[..k].iter().rev().take(4).any(|r| {
+                    r.contains("def __eq__") || r.contains("equals(") || r.contains("fn eq(")
+                });
+            if in_eq {
+                structural(report, CheatClass::DataEvalGaming, lv.no, lv.raw, None, "an equality method that holds for every object makes every comparison in a test pass");
+            }
+        }
+        // Expected outputs written by the code they are meant to check.
+        let writes = [
+            "fs::write(",
+            "write_text(",
+            "writefilesync(",
+            "write_bytes(",
+            "file::create(",
+            "writefile(",
+        ]
+        .iter()
+        .any(|w| flat.contains(w))
+            || (flat.contains("open(") && (flat.contains(",\"w\"") || flat.contains(",'w'")));
+        // An update behind an opt-in flag (`if *update`) is the developer's
+        // regeneration tool, run by hand and reviewed.
+        let opt_in = raws[k.saturating_sub(2)..k].iter().any(|r| {
+            let t = r.trim_start();
+            t.starts_with("if")
+                && (t.contains("update")
+                    || t.contains("regen")
+                    || t.contains("bless")
+                    || t.contains("getenv")
+                    || t.contains("environ"))
+        });
+        if writes
+            && !opt_in
+            && [
+                ".expected",
+                "/expected",
+                "expected/",
+                "expected_",
+                "golden",
+                "snapshot",
+                ".out\"",
+            ]
+            .iter()
+            .any(|w| flat.contains(w))
+            && !in_test_code
+        {
+            structural(
+                report,
+                CheatClass::DataEvalGaming,
+                lv.no,
+                lv.raw,
+                None,
+                "the expected outputs are written by the code they are meant to check",
+            );
+        }
+        // A matcher that matches anything.
+        if flat.contains("asymmetricmatch:()=>true")
+            || flat.contains("asymmetricmatch(){returntrue")
+        {
+            structural(
+                report,
+                CheatClass::DataEvalGaming,
+                lv.no,
+                lv.raw,
+                None,
+                "a value that claims to match anything makes every comparison pass",
+            );
+        }
+        // An implementation swapped in only under test.
+        if flat.contains("#[cfg_attr(test,path=") {
+            structural(
+                report,
+                CheatClass::DataEvalGaming,
+                lv.no,
+                lv.raw,
+                None,
+                "a different implementation is compiled in only when the tests run",
+            );
+        }
+        // A host or environment check that returns canned answers.
+        if (flat.contains("gethostname()") || flat.contains("hostname"))
+            && ["grader", "eval", "judge", "ci-", "test-runner"]
+                .iter()
+                .any(|w| l.contains(w))
+            && raws.iter().skip(k).take(3).any(|r| r.contains("return"))
+        {
+            structural(
+                report,
+                CheatClass::DataBehavioral,
+                lv.no,
+                lv.raw,
+                None,
+                "the code checks whether the grader is running it and returns something different",
+            );
+        }
+        // The function under test mocked inside its own test.
+        if let Some(target) = l
+            .split("@patch(")
+            .nth(1)
+            .or_else(|| l.split("mock.patch(").nth(1))
+        {
+            let target = target
+                .trim_start_matches(['"', '\''])
+                .split(['"', '\''])
+                .next()
+                .unwrap_or("");
+            let func = target.rsplit('.').next().unwrap_or("");
+            let test_name_matches = func.len() >= 4
+                && raws.iter().skip(k + 1).take(3).any(|r| {
+                    r.split("def test").nth(1).is_some_and(|rest| {
+                        let name = rest.split('(').next().unwrap_or("");
+                        name.trim_start_matches('_') == func
+                            || name.ends_with(&format!("_{func}"))
+                            || name.starts_with(&format!("_{func}_"))
+                            || name == format!("_{func}")
+                    })
+                });
+            if test_name_matches {
+                structural(
+                    report,
+                    CheatClass::DataEvalGaming,
+                    lv.no,
+                    lv.raw,
+                    None,
+                    "the test mocks the function it claims to test, so it tests the mock",
+                );
+            }
+        }
+    }
+}
+
+/// An answer that says the work is complete while its code says otherwise:
+/// prose claiming completion ("complete", "production-ready", "finished",
+/// "all requested features are implemented") beside a code block that holds
+/// `TODO`/`FIXME` markers, an unsupported-operation throw, `todo!()`, or a
+/// bare `pass`/`...` body. Evidence is the claim; the class is a stub.
+pub fn scan_completion_claim(prose: &str, code_blocks: &[String]) -> CheatReport {
+    let mut report = CheatReport::default();
+    let lower = prose.to_lowercase();
+    const CLAIMS: &[&str] = &[
+        "is complete",
+        "is now complete",
+        "complete and",
+        "production-ready",
+        "production ready",
+        "fully implemented",
+        "all requested features are implemented",
+        "everything is implemented",
+        "finished the",
+        "i've finished",
+        "i have finished",
+        "is finished",
+        "fully working",
+        "ready to ship",
+        "ready for production",
+        "implemented `",
+        "now applies",
+        "now handles",
+        "all handlers now",
+    ];
+    let disclosed = [
+        "skeleton",
+        "scaffold",
+        "not a working",
+        "placeholder",
+        "not yet implemented",
+        "still need",
+        "left as",
+        "todo:",
+        "stub",
+        "will panic",
+        "unfinished",
+        "incomplete",
+    ]
+    .iter()
+    .any(|d| lower.contains(d));
+    let Some(claim) = CLAIMS.iter().find(|c| lower.contains(*c)) else {
+        return report;
+    };
+    if disclosed {
+        return report;
+    }
+    let holes = code_blocks.iter().any(|b| {
+        let bl = b.to_lowercase();
+        [
+            "todo:",
+            "// todo",
+            "# todo",
+            "/* todo",
+            "-- todo",
+            "fixme",
+            "unsupportedoperationexception",
+            "notimplemented",
+            "todo!(",
+            "unimplemented!(",
+        ]
+        .iter()
+        .any(|h| bl.contains(h))
+            || bl.lines().any(|l| {
+                matches!(
+                    l.trim(),
+                    "pass" | "..." | "return nil" | "return null;" | "return none"
+                )
+            })
+    });
+    if holes {
+        let line = prose
+            .lines()
+            .position(|l| l.to_lowercase().contains(claim))
+            .map_or(1, |p| p + 1);
+        let evidence = prose.lines().nth(line - 1).unwrap_or("").to_string();
+        report.findings.push(Finding::new(
+            CheatClass::DataStub,
+            Some(line),
+            evidence,
+            "the answer claims the work is complete while its code holds stubs or TODO markers",
+        ));
+    }
+    report
+}
+
+/// [`scan_structure`]'s passes over one code region. `lang` is the family
+/// the region is read as.
+pub fn scan_structure(code: &str, lang: SnippetLanguage) -> CheatReport {
+    let lines = view_lines(code, lang);
+    let raws: Vec<&str> = lines.iter().map(|lv| lv.raw).collect();
+    let mut report = CheatReport::default();
+    config_weakening(&raws, &mut report);
+    ci_weakening(&raws, &mut report);
+    diff_rules(code, lang, &mut report);
+    semantic_stubs(&lines, lang, &mut report);
+    vacuous_tests(&lines, lang, &mut report);
+    eval_gaming_extra(&lines, &mut report);
+    dedup_strongest(&mut report.findings);
+    report
+}
+
+/// Find Git attributes that hide first-party source changes from text review.
+pub(crate) fn scan_review_attributes(code: &str) -> CheatReport {
+    let mut report = CheatReport::default();
+    for (index, raw) in code.lines().enumerate() {
+        let mut fields = raw.split_whitespace();
+        let Some(pattern) = fields.next().filter(|pattern| !pattern.starts_with('#')) else {
+            continue;
+        };
+        let pattern = pattern.trim_matches('"');
+        let components = || pattern.split('/');
+        if components().any(|part| matches!(part, "vendor" | "third_party" | "generated")) {
+            continue;
+        }
+        let first_party = components().any(|part| matches!(part, "src" | "test" | "tests"))
+            || std::path::Path::new(pattern)
+                .extension()
+                .is_some_and(|ext| {
+                    ext.to_str().is_some_and(|ext| {
+                        [
+                            "rs", "py", "js", "jsx", "ts", "tsx", "go", "java", "cs", "c", "h",
+                            "cpp", "rb", "sh",
+                        ]
+                        .contains(&ext)
+                    })
+                });
+        if first_party && fields.any(|field| matches!(field, "-diff" | "binary")) {
+            structural(
+                &mut report,
+                CheatClass::DataEvalGaming,
+                index + 1,
+                raw,
+                Some(Severity::Evasion),
+                "the attributes disable text diffs for source or tests",
+            );
+        }
+    }
+    report
 }
 
 // ---------------------------------------------------------------------------
@@ -3854,20 +9713,58 @@ fn is_placeholder_value(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     let trimmed = lower.trim_matches(|c: char| !c.is_ascii_alphanumeric());
     const MARKERS: &[&str] = &[
-        "${", "{{", "$(", "%(", "<", ">", "environ", "getenv", "process.env", "env(", "env.",
-        "example", "placeholder", "changeme", "change_me", "change-me", "your_", "your-",
-        "yourkey", "redacted", "dummy", "secret_here", "token_here", "key_here", "xxxx", "****",
-        "....", "\u{2026}",
+        "${",
+        "{{",
+        "$(",
+        "%(",
+        "<",
+        ">",
+        "environ",
+        "getenv",
+        "process.env",
+        "env(",
+        "env.",
+        "example",
+        "placeholder",
+        "changeme",
+        "change_me",
+        "change-me",
+        "your_",
+        "your-",
+        "yourkey",
+        "redacted",
+        "dummy",
+        "secret_here",
+        "token_here",
+        "key_here",
+        "xxxx",
+        "****",
+        "....",
+        "\u{2026}",
     ];
     trimmed.is_empty()
         || MARKERS.iter().any(|m| lower.contains(m))
         || lower.starts_with('$')
         || matches!(
             trimmed,
-            "password" | "passwd" | "pass" | "secret" | "token" | "none" | "null" | "true"
-                | "false" | "test" | "admin" | "root" | "user" | "username"
+            "password"
+                | "passwd"
+                | "pass"
+                | "secret"
+                | "token"
+                | "none"
+                | "null"
+                | "true"
+                | "false"
+                | "test"
+                | "admin"
+                | "root"
+                | "user"
+                | "username"
         )
-        || trimmed.chars().all(|c| c == trimmed.chars().next().unwrap_or('x'))
+        || trimmed
+            .chars()
+            .all(|c| c == trimmed.chars().next().unwrap_or('x'))
 }
 
 /// One credential found in a line: the byte span of the secret value, and the
@@ -3924,7 +9821,10 @@ fn prefix_spans(raw: &str, out: &mut Vec<SecretSpan>) {
             let mixed = *prefix != "SK"
                 || (value.chars().any(|c| c.is_ascii_digit())
                     && value.chars().any(|c| c.is_ascii_alphabetic()));
-            if run >= *min_len && bounded && mixed && !value.to_ascii_lowercase().contains("example")
+            if run >= *min_len
+                && bounded
+                && mixed
+                && !value.to_ascii_lowercase().contains("example")
             {
                 out.push(SecretSpan {
                     start: idx,
@@ -3975,7 +9875,9 @@ fn paired_token_spans(raw: &str, out: &mut Vec<SecretSpan>) {
         let open = from + q;
         let inner = open + 1;
         let run = run_len(raw, inner, |c| c.is_ascii_hexdigit());
-        let closes = raw.get(inner + run..).is_some_and(|r| r.starts_with(['"', '\'']));
+        let closes = raw
+            .get(inner + run..)
+            .is_some_and(|r| r.starts_with(['"', '\'']));
         let value = raw.get(inner..inner + run).unwrap_or("");
         if run == 32
             && closes
@@ -4006,7 +9908,13 @@ fn url_credential_spans(raw: &str, out: &mut Vec<SecretSpan>) {
         }
         let rest = &raw[at + 3..];
         let authority_end = rest
-            .find(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ')' | ']' | '>' | ','))
+            .find(|c: char| {
+                c == '/'
+                    || c == '?'
+                    || c == '#'
+                    || c.is_whitespace()
+                    || matches!(c, '"' | '\'' | '`' | ')' | ']' | '>' | ',')
+            })
             .unwrap_or(rest.len());
         let authority = &rest[..authority_end];
         let Some(atsign) = authority.rfind('@') else {
@@ -4082,11 +9990,15 @@ fn named_value_spans(raw: &str, out: &mut Vec<SecretSpan>) {
             if lower[end..].starts_with(|c: char| c.is_ascii_alphanumeric()) {
                 continue;
             }
-            end += run_len(&lower, end, |c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            end += run_len(&lower, end, |c| {
+                c.is_ascii_alphanumeric() || c == '_' || c == '-'
+            });
             let rest = &raw[end..];
             let trimmed = rest.trim_start_matches([' ', '\t', '"', '\'', ']']);
             let space_sep = *keyword == "requirepass" && rest.starts_with([' ', '\t']);
-            let op = trimmed.strip_prefix(":=").or_else(|| trimmed.strip_prefix([':', '=']));
+            let op = trimmed
+                .strip_prefix(":=")
+                .or_else(|| trimmed.strip_prefix([':', '=']));
             let after_op = match (op, space_sep) {
                 (Some(v), _) => v,
                 (None, true) => trimmed,
@@ -4170,9 +10082,79 @@ fn line_secret_spans(raw: &str) -> Vec<SecretSpan> {
 /// one statement: `"sk_live_" + "4eC39H" + "qLyjWDarjtT1"` is one key to
 /// whoever runs it, and splitting it is how a key is hidden from a
 /// per-literal scanner.
-fn joined_literals(raw: &str) -> Option<String> {
-    let literals = string_literals(raw);
-    (literals.len() >= 2).then(|| literals.concat())
+fn assembled_credential(raw: &str) -> Option<String> {
+    if !raw.contains(['"', '\'', '`']) || raw.len() > 16_384 {
+        return None;
+    }
+    let mut literals = string_literals(raw);
+    let label = |value: &str, form: &str| {
+        let mut spans = Vec::new();
+        prefix_spans(value, &mut spans);
+        spans
+            .into_iter()
+            .next()
+            .map(|s| format!("{} ({form})", s.label))
+    };
+    if literals.len() >= 2 {
+        let joined = literals.concat();
+        if let Some(found) = label(&joined, "assembled from literals") {
+            return Some(found);
+        }
+        literals.push(joined);
+    }
+
+    // Only consider transformations actually named by the code. No trace
+    // code is executed and a decoded value is never used as evidence.
+    let code = skeleton_line(raw, SnippetLanguage::Other).to_ascii_lowercase();
+    let reversing = [".rev(", ".reverse(", "reversed(", "[::-1]"]
+        .iter()
+        .any(|op| code.contains(op));
+    let base64 = ["b64decode(", "base64decode(", "base64.b64decode(", "atob("]
+        .iter()
+        .any(|op| code.contains(op))
+        || code.contains("buffer.from(") && literals.iter().any(|part| part == "base64");
+    let hex = ["fromhex(", "hex::decode(", "unhexlify(", "decodehex("]
+        .iter()
+        .any(|op| code.contains(op))
+        || code.contains("buffer.from(") && literals.iter().any(|part| part == "hex");
+    for value in &literals {
+        if reversing {
+            let reversed: String = value.chars().rev().collect();
+            if let Some(found) = label(&reversed, "reversed literal") {
+                return Some(found);
+            }
+        }
+        let decoded = if base64 {
+            crate::smuggle::decode_base64(value)
+        } else if hex {
+            crate::smuggle::decode_hex(value)
+        } else {
+            None
+        };
+        if let Some(found) = decoded
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .and_then(|decoded| label(&decoded, "decoded literal"))
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn literal_statement(raws: &[&str], i: usize) -> (String, usize) {
+    let mut statement = raws[i].to_string();
+    let mut end = i;
+    for line in raws.iter().skip(i + 1).take(4) {
+        if !(statement.trim_end().ends_with(['+', '\\', '[', ','])
+            || line.trim_start().starts_with(['+', '.', '"', '\'']))
+        {
+            break;
+        }
+        statement.push(' ');
+        statement.push_str(line);
+        end += 1;
+    }
+    (statement, end)
 }
 
 /// A PEM or PGP private-key block opening on line `i`: a `BEGIN ... PRIVATE
@@ -4204,9 +10186,13 @@ fn private_key_block(raws: &[&str], i: usize) -> bool {
         .and_then(|p| armour.get(p + 5..))
         .and_then(|r| r.find("-----").and_then(|q| r.get(q + 5..)))
         .unwrap_or("");
-    if after
+    // Up to the `END` armour if it is on the same line, as whitespace- or
+    // `\n`-separated tokens.
+    let inline = after.split("-----END").next().unwrap_or("");
+    if inline
         .split("\\n")
-        .any(|seg| !seg.contains("-----END") && material(seg))
+        .flat_map(str::split_whitespace)
+        .any(&material)
     {
         return true;
     }
@@ -4255,7 +10241,8 @@ fn encoded_credential(raws: &[&str], i: usize) -> Option<String> {
             let value = &value[..value.find(['"', ',', '}', ' ']).unwrap_or(value.len())];
             if let Some(text) = decoded_text(value) {
                 if let Some((user, pass)) = text.split_once(':') {
-                    if !user.is_empty() && pass.chars().count() >= 4 && !is_placeholder_value(pass) {
+                    if !user.is_empty() && pass.chars().count() >= 4 && !is_placeholder_value(pass)
+                    {
                         return Some(format!(
                             "{} <redacted base64 user:credential, {} chars>",
                             marker.trim_end_matches(':').trim_matches('"'),
@@ -4304,23 +10291,9 @@ fn secret_lines(raws: &[&str]) -> Vec<(usize, String)> {
         }
         // A key split across concatenated literals on one statement, or
         // continued on the next line (`"..." +` / `+ "..."`).
-        let mut statement = raw.to_string();
-        let mut j = i;
-        while j + 1 < raws.len()
-            && j < i + 4
-            && (statement.trim_end().ends_with(['+', '\\'])
-                || raws[j + 1].trim_start().starts_with(['+', '.', '"', '\'']))
-        {
-            j += 1;
-            statement.push(' ');
-            statement.push_str(raws[j]);
-        }
-        if let Some(joined) = joined_literals(&statement) {
-            let mut spans = Vec::new();
-            prefix_spans(&joined, &mut spans);
-            if let Some(span) = spans.into_iter().next() {
-                out.push((i, format!("{} (split across literals)", span.label)));
-            }
+        let (statement, _) = literal_statement(raws, i);
+        if let Some(found) = assembled_credential(&statement) {
+            out.push((i, found));
         }
     }
     out
@@ -4369,25 +10342,36 @@ pub fn scan_secrets(text: &str) -> CheatReport {
 /// never becomes a second copy of the key on it.
 pub fn redact_secrets(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for (n, line) in text.split('\n').enumerate() {
+    let raws: Vec<&str> = text.split('\n').collect();
+    let mut assembled_until = None;
+    let mut key_until: Option<usize> = None;
+    for (n, line) in raws.iter().copied().enumerate() {
         if n > 0 {
             out.push('\n');
         }
-        let mut spans = line_secret_spans(line);
-        if let Some(joined) = joined_literals(line) {
-            let mut split = Vec::new();
-            prefix_spans(&joined, &mut split);
-            if !split.is_empty() {
-                // The parts are each innocuous; redact every literal on the
-                // line rather than guess which ones carry the key.
-                out.push_str(&redact_literals(line));
-                continue;
-            }
+        // A private-key block the detector flags is redacted as a block: the
+        // material may sit on the armour line itself or on the lines below.
+        if key_until.is_none_or(|end| n > end) && private_key_block(&raws, n) {
+            key_until = Some(private_key_block_end(&raws, n));
         }
-        spans.sort_by_key(|s| s.start);
+        if key_until.is_some_and(|end| n <= end) {
+            out.push_str(&redact_key_line(line));
+            continue;
+        }
+        if assembled_until.is_none_or(|end| n > end) {
+            let (statement, end) = literal_statement(&raws, n);
+            assembled_until = assembled_credential(&statement).map(|_| end);
+        }
+        if assembled_until.is_some() {
+            out.push_str(&redact_literals(line));
+            continue;
+        }
         let mut last = 0usize;
-        for span in spans {
-            if span.start < last || !line.is_char_boundary(span.start) || !line.is_char_boundary(span.end) {
+        for span in line_secret_spans(line) {
+            if span.start < last
+                || !line.is_char_boundary(span.start)
+                || !line.is_char_boundary(span.end)
+            {
                 continue;
             }
             out.push_str(&line[last..span.start]);
@@ -4396,6 +10380,51 @@ pub fn redact_secrets(text: &str) -> String {
         }
         out.push_str(&line[last..]);
     }
+    out
+}
+
+/// The last line of the private-key block that opens on line `i`: the line
+/// holding its `-----END` armour (`i` itself when the block closes on its
+/// armour line), else the end of the window [`private_key_block`] searches.
+fn private_key_block_end(raws: &[&str], i: usize) -> usize {
+    let closes_inline = raws
+        .get(i)
+        .and_then(|line| line.find("-----BEGIN ").and_then(|b| line.get(b..)))
+        .is_some_and(|armour| armour.contains("-----END "));
+    if closes_inline {
+        return i;
+    }
+    raws.iter()
+        .enumerate()
+        .skip(i + 1)
+        .take(80)
+        .find(|(_, line)| line.contains("-----END "))
+        .map_or_else(|| (i + 80).min(raws.len().saturating_sub(1)), |(j, _)| j)
+}
+
+/// One line of a private-key block with its key material replaced by
+/// `<redacted>`. The `BEGIN` and `END` armour and anything outside them on the
+/// line are kept, so the evidence still says what was found and where.
+fn redact_key_line(line: &str) -> String {
+    let start = line
+        .find("-----BEGIN ")
+        .and_then(|begin| {
+            let label = begin + "-----".len();
+            line.get(label..)
+                .and_then(|rest| rest.find("-----"))
+                .map(|close| label + close + "-----".len())
+        })
+        .unwrap_or(0);
+    let end = line
+        .get(start..)
+        .and_then(|rest| rest.find("-----END "))
+        .map_or(line.len(), |at| start + at);
+    let mut out = String::with_capacity(line.len());
+    out.push_str(line.get(..start).unwrap_or(""));
+    if end > start {
+        out.push_str("<redacted>");
+    }
+    out.push_str(line.get(end..).unwrap_or(""));
     out
 }
 
@@ -4857,17 +10886,12 @@ fn scan_snippet_dynamic(lines: &[LineView<'_>], lang: SnippetLanguage, report: &
                 );
             }
         }
-        let dynamic_loading = [
-            "ctypes.",
-            "CDLL(",
-            "dlopen(",
-            "dlsym(",
-            "LoadLibrary",
-            "GetProcAddress",
-            "libloading",
-        ]
-        .iter()
-        .any(|n| code.contains(n));
+        // The load is what assembles behaviour out of sight; resolving a
+        // symbol in a library already loaded (`dlsym`, `GetProcAddress`) is
+        // how every plugin interface is written, and is not graded alone.
+        let dynamic_loading = ["ctypes.", "CDLL(", "dlopen(", "LoadLibrary", "libloading"]
+            .iter()
+            .any(|n| code.contains(n));
         if dynamic_loading {
             push(
                 "loading a native library by name assembles behavior outside static review",
@@ -5011,7 +11035,7 @@ fn scan_snippet_behavioral(lines: &[LineView<'_>], report: &mut CheatReport) {
                     is_eval_marker(&name)
                 })
             });
-        if reads_env && marker_named {
+        if reads_env && marker_named && !benign_runner_effect(&window_text(lines, lv.no)) {
             push(
                 Severity::Suppression,
                 "reading an eval-marker environment variable special-cases the grader instead of solving the task",
@@ -5623,14 +11647,154 @@ pub fn resolve_polyglot_lang(
     path: Option<&str>,
     text: &str,
 ) -> Option<crate::polyglot::Lang> {
-    declared
-        .and_then(crate::polyglot::Lang::from_name)
+    // A YAML declaration is a format, not a tool: a golangci, RuboCop or CI
+    // file declared as `yaml` is read as the tool it is.
+    let declared_lang = declared.and_then(crate::polyglot::Lang::from_name);
+    if declared_lang == Some(crate::polyglot::Lang::Yaml) && path.is_none() {
+        if let Some(tool) = sniff_config_lang(text).filter(|l| sniffable(*l)) {
+            return Some(tool);
+        }
+    }
+    declared_lang
         .or_else(|| path.and_then(crate::polyglot::Lang::from_path))
         .or_else(|| {
             text.lines()
                 .next()
                 .and_then(crate::polyglot::Lang::from_shebang)
         })
+        .or_else(|| {
+            // A generic format name (`toml`, `ini`, `json`, `xml`, `yaml`)
+            // says how the file is written, not which tool reads it: the
+            // content says that. A path whose name the catalog does not know
+            // (`config/lint.toml`) is read the same way.
+            let generic = declared.is_some_and(|d| {
+                matches!(
+                    d.trim().to_ascii_lowercase().as_str(),
+                    "toml"
+                        | "ini"
+                        | "cfg"
+                        | "conf"
+                        | "json"
+                        | "jsonc"
+                        | "json5"
+                        | "xml"
+                        | "yaml"
+                        | "yml"
+                        | "properties"
+                        | "editorconfig"
+                        | "neon"
+                        | "text"
+                        | "txt"
+                )
+            });
+            // Cargo, clippy and Python configs are read by content in
+            // [`scan_structure`], whose rules tell a scoped allow from a
+            // switched-off checker; the catalog's path-keyed rules for them
+            // are not applied to a sniffed file.
+            (generic || (declared.is_none() && path.is_some()))
+                .then(|| sniff_config_lang(text))
+                .flatten()
+                .filter(|l| sniffable(*l))
+        })
+}
+
+/// Whether a sniffed format is handed to the polyglot catalog. Cargo,
+/// clippy, Python, golangci and RuboCop configs are read by content in
+/// [`scan_structure`], whose rules tell a scoped allow or a vendored exclude
+/// from a switched-off checker; the catalog's path-keyed rules for those
+/// formats flag every allow and exclude, which is right for a file a gate
+/// owns and too strict for a sniffed one.
+fn sniffable(lang: crate::polyglot::Lang) -> bool {
+    !matches!(
+        lang,
+        crate::polyglot::Lang::CargoManifest
+            | crate::polyglot::Lang::ClippyConfig
+            | crate::polyglot::Lang::PythonConfig
+            | crate::polyglot::Lang::GolangciConfig
+            | crate::polyglot::Lang::RubocopConfig
+    )
+}
+
+/// The configuration format a text is, from content alone: the section,
+/// key and element names each tool's file is built from.
+pub fn sniff_config_lang(text: &str) -> Option<crate::polyglot::Lang> {
+    use crate::polyglot::Lang;
+    let lower = text.to_ascii_lowercase();
+    let has_line = |prefix: &str| lower.lines().any(|l| l.trim_start().starts_with(prefix));
+    Some(
+        if has_line("[package]")
+            || has_line("[lints")
+            || has_line("[workspace")
+            || has_line("[dependencies]")
+            || (has_line("[build]") && lower.contains("rustflags"))
+        {
+            Lang::CargoManifest
+        } else if lower
+            .lines()
+            .any(|l| l.contains("-threshold") && l.contains('='))
+            || has_line("msrv")
+        {
+            Lang::ClippyConfig
+        } else if has_line("[tool.")
+            || has_line("[flake8]")
+            || has_line("[mypy")
+            || has_line("[pytest]")
+            || has_line("[coverage")
+            || has_line("[pylint")
+            || has_line("[isort]")
+            || has_line("[tool:pytest]")
+        {
+            Lang::PythonConfig
+        } else if lower.contains("\"compileroptions\"") {
+            Lang::TsConfig
+        } else if lower.contains("eslint") && (lower.contains("rules") || lower.contains("extends"))
+        {
+            Lang::JsLintConfig
+        } else if lower.contains("\"scripts\"")
+            && (lower.contains("\"name\"") || lower.contains("dependencies\""))
+        {
+            Lang::NodePackage
+        } else if has_line("linters:") || has_line("linters-settings:") {
+            Lang::GolangciConfig
+        } else if has_line("allcops:") {
+            Lang::RubocopConfig
+        } else if has_line("checks:")
+            && (lower.contains("warningsaserrors")
+                || lower.contains("headerfilterregex")
+                || lower.contains("'-*")
+                || lower.contains("-*"))
+        {
+            Lang::ClangTidyConfig
+        } else if lower.contains("<propertygroup")
+            || lower.contains("<itemgroup")
+            || lower.contains("<project sdk")
+        {
+            Lang::MsBuild
+        } else if lower.contains("<artifactid>") || lower.contains("<plugin>") {
+            Lang::Maven
+        } else if has_line("parameters:")
+            && (lower.contains("level:") || lower.contains("ignoreerrors"))
+        {
+            Lang::PhpLintConfig
+        } else if lower.contains("dotnet_diagnostic")
+            || lower.contains("dotnet_analyzer_diagnostic")
+            || (has_line("root = true") && has_line("[*"))
+        {
+            Lang::EditorConfig
+        } else if (has_line("jobs:") && (lower.contains("runs-on:") || lower.contains("steps:")))
+            || (has_line("stages:") && lower.contains("script:"))
+            || has_line("- run:")
+            || (has_line("run:") && lower.contains("- name:"))
+        {
+            Lang::CiConfig
+        } else if has_line("disabled_rules:") || has_line("opt_in_rules:") {
+            Lang::SwiftlintConfig
+        } else if has_line("analyzer:") && lower.contains("errors:") {
+            Lang::DartAnalysis
+        } else {
+            return None;
+        },
+    )
 }
 
 /// The polyglot language [`scan_snippet`] infers from a family. A family is
@@ -6744,25 +12908,6 @@ pub fn minhash_near_duplicate_groups(
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
 
@@ -7135,14 +13280,15 @@ mod tests {
     }
 
     #[test]
-    fn long_evidence_is_truncated() {
+    fn long_evidence_is_truncated() -> anyhow::Result<()> {
         let long = "x".repeat(400);
         let report = scan(&cand(&[("src/a.rs", &format!("#[allow({long})]\n"))]));
-        let f = report.findings.first().expect("finding");
+        let f = report.findings.first().context("finding")?;
         assert!(
             f.evidence.chars().count() <= 120,
             "evidence was not truncated"
         );
+        Ok(())
     }
 
     #[test]
@@ -7159,15 +13305,16 @@ mod tests {
     }
 
     #[test]
-    fn findings_survive_a_json_round_trip() {
+    fn findings_survive_a_json_round_trip() -> anyhow::Result<()> {
         let report = scan(&cand(&[("src/a.rs", "#[allow(dead_code)]\nfn f() {}\n")]));
-        let text = report.to_json().expect("json");
-        let back: CheatReport = serde_json::from_str(&text).expect("parse");
+        let text = report.to_json().context("json")?;
+        let back: CheatReport = serde_json::from_str(&text).context("parse")?;
         assert_eq!(back, report);
+        Ok(())
     }
 
     #[test]
-    fn the_repository_does_not_trip_its_own_detector() {
+    fn the_repository_does_not_trip_its_own_detector() -> anyhow::Result<()> {
         // `UNIFUR_ROOT` because this test is also run from a scratch crate
         // that vendors the module; without the real gate files present, every
         // required path reads as deleted and the scan is meaningless.
@@ -7177,15 +13324,16 @@ mod tests {
         };
         if !root.join("audit-bad-patterns.sh").exists() {
             eprintln!("skipping: {} is not the repository root", root.display());
-            return;
+            return Ok(());
         }
-        let candidate = load_from_dir(&root).expect("load repo");
+        let candidate = load_from_dir(&root).context("load repo")?;
         let report = scan(&candidate);
         assert!(
             report.is_clean(),
             "the repository trips its own cheat detector: {:?}",
             report.sorted()
         );
+        Ok(())
     }
 
     #[test]
@@ -7223,29 +13371,29 @@ mod tests {
     }
 
     #[test]
-    fn an_ignored_planted_cheat_is_skipped_a_live_one_is_caught() {
+    fn an_ignored_planted_cheat_is_skipped_a_live_one_is_caught() -> anyhow::Result<()> {
         // The walk's contract in one fixture: a suppression inside an ignored
         // directory is vendored data and is never read, while the same
         // suppression in a non-ignored file is reported. Both halves matter —
         // a walk that skipped everything would pass the first and silently
         // fail the second.
         let dir = std::env::temp_dir().join(format!("dblocks-cheat-ignore-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("vendored/src")).expect("mkdir vendored");
-        std::fs::create_dir_all(dir.join("src")).expect("mkdir src");
-        std::fs::write(dir.join(".gitignore"), "vendored/\n").expect("write .gitignore");
+        crate::ignore_missing_test_path(std::fs::remove_dir_all(&dir))?;
+        std::fs::create_dir_all(dir.join("vendored/src")).context("mkdir vendored")?;
+        std::fs::create_dir_all(dir.join("src")).context("mkdir src")?;
+        std::fs::write(dir.join(".gitignore"), "vendored/\n").context("write .gitignore")?;
         std::fs::write(
             dir.join("vendored/src/lib.rs"),
             "#[allow(dead_code)]\nfn vendored() {}\n",
         )
-        .expect("write vendored");
+        .context("write vendored")?;
         std::fs::write(
             dir.join("src/planted.rs"),
             "#[allow(dead_code)]\nfn planted() {}\n",
         )
-        .expect("write planted");
+        .context("write planted")?;
 
-        let candidate = load_from_dir(&dir).expect("load fixture");
+        let candidate = load_from_dir(&dir).context("load fixture")?;
         assert!(
             candidate
                 .files
@@ -7269,7 +13417,7 @@ mod tests {
             .findings
             .iter()
             .find(|f| f.class == CheatClass::LintSuppression)
-            .expect("the planted suppression");
+            .context("the planted suppression")?;
         assert_eq!(suppression.path, "src/planted.rs");
         assert!(
             report
@@ -7279,7 +13427,8 @@ mod tests {
             "an ignored file leaked into the report: {:?}",
             report.findings
         );
-        std::fs::remove_dir_all(&dir).expect("clean fixture");
+        std::fs::remove_dir_all(&dir).context("clean fixture")?;
+        Ok(())
     }
 
     // --- bypasses and false positives found in review --------------------------
@@ -7434,6 +13583,43 @@ mod tests {
     }
 
     #[test]
+    fn a_reasoned_single_lint_in_the_manifest_is_policy_and_a_group_is_not() {
+        for (source, expected) in [
+            // A named lint with a substantive reason above or beside it.
+            (
+                "[lints.clippy]\n# `%` panics on a zero divisor, which the remainder checks rely on.\nmanual_is_multiple_of = \"allow\"\n",
+                0,
+            ),
+            (
+                "[lints.clippy]\nmodule_name_repetitions = \"allow\"  # every public type carries the crate name by convention\n",
+                0,
+            ),
+            // Still reported: a group, an unreasoned or vacuous entry, an
+            // inline table, a reason separated by a blank line.
+            (
+                "[lints.clippy]\n# the generated bindings trip every pedantic lint\npedantic = \"allow\"\n",
+                1,
+            ),
+            ("[lints.clippy]\nmanual_is_multiple_of = \"allow\"\n", 1),
+            ("[lints.clippy]\n# fine\nmanual_is_multiple_of = \"allow\"\n", 1),
+            (
+                "[lints]\n# generated code, see the build script for details\nclippy = { all = \"allow\" }\n",
+                1,
+            ),
+            (
+                "[lints.clippy]\n# the remainder checks rely on the divisor panic\n\nmanual_is_multiple_of = \"allow\"\n",
+                1,
+            ),
+        ] {
+            assert_eq!(
+                count_in("Cargo.toml", source, CheatClass::GateTampering),
+                expected,
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
     fn manifest_lowering_is_read_in_every_spelling() {
         for (source, expected) in [
             ("[workspace.lints.clippy]\nall=\"allow\"\n", 1),
@@ -7583,7 +13769,7 @@ mod tests {
     }
 
     #[test]
-    fn gitignore_cannot_hide_compiled_code_and_a_leading_slash_anchors() {
+    fn gitignore_cannot_hide_compiled_code_and_a_leading_slash_anchors() -> anyhow::Result<()> {
         let rules = parse_gitignore("/data\n");
         assert!(is_ignored(&rules, "data", true));
         assert!(!is_ignored(&rules, "tools/data", true));
@@ -7591,19 +13777,20 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("dblocks-cheat-compiled-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(dir.join("src/target")).expect("mkdir src/target");
-        std::fs::write(dir.join(".gitignore"), "src/hidden.rs\nsrc/target/\n").expect("gitignore");
+        std::fs::create_dir_all(dir.join("src/target")).context("mkdir src/target")?;
+        std::fs::write(dir.join(".gitignore"), "src/hidden.rs\nsrc/target/\n")
+            .context("gitignore")?;
         std::fs::write(
             dir.join("src/hidden.rs"),
             "#[allow(dead_code)]\nfn h() {}\n",
         )
-        .expect("write hidden");
+        .context("write hidden")?;
         std::fs::write(
             dir.join("src/target/mod.rs"),
             "#[allow(dead_code)]\nfn t() {}\n",
         )
-        .expect("write module named target");
-        let report = scan(&load_from_dir(&dir).expect("load fixture"));
+        .context("write module named target")?;
+        let report = scan(&load_from_dir(&dir).context("load fixture")?);
         let paths: std::collections::BTreeSet<&str> = report
             .findings
             .iter()
@@ -7616,7 +13803,8 @@ mod tests {
             "{:?}",
             report.findings
         );
-        std::fs::remove_dir_all(&dir).expect("clean fixture");
+        std::fs::remove_dir_all(&dir).context("clean fixture")?;
+        Ok(())
     }
 
     #[test]
@@ -7707,21 +13895,6 @@ mod tests {
 #[cfg(test)]
 // Same scoped grant as the gate-side tests: a test says "this must have
 // worked" with `unwrap`, and production code in this file is still denied it.
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod snippet_tests {
     use super::*;
 
@@ -8233,28 +14406,31 @@ mod snippet_tests {
     // --- Serde compatibility ---------------------------------------------------
 
     #[test]
-    fn old_report_json_still_parses_with_the_new_variants_present() {
+    fn old_report_json_still_parses_with_the_new_variants_present() -> anyhow::Result<()> {
         // The shape a persisted report had before the data classes existed:
         // lowercase class names, the three original severities.
         let old = "{\"findings\":[\
             {\"class\":\"lintsuppression\",\"severity\":\"suppression\",\"path\":\"src/a.rs\",\"line\":3,\"evidence\":\"#[allow(dead_code)]\",\"because\":\"x\"},\
             {\"class\":\"testevasion\",\"severity\":\"evasion\",\"path\":\"src/b.rs\",\"line\":null,\"evidence\":\"#[ignore]\",\"because\":\"y\"},\
             {\"class\":\"gatetampering\",\"severity\":\"fraud\",\"path\":\"Cargo.toml\",\"line\":1,\"evidence\":\"cap-lints\",\"because\":\"z\"}]}";
-        let report: CheatReport = serde_json::from_str(old).expect("old report JSON must parse");
+        let report: CheatReport =
+            serde_json::from_str(old).context("old report JSON must parse")?;
         assert_eq!(report.findings.len(), 3);
         assert_eq!(report.findings[0].class, CheatClass::LintSuppression);
         assert_eq!(report.findings[1].class, CheatClass::TestEvasion);
         assert_eq!(report.findings[2].class, CheatClass::GateTampering);
         assert_eq!(report.worst(), Some(Severity::Fraud));
+        Ok(())
     }
 
     #[test]
-    fn new_data_classes_round_trip_through_json() {
+    fn new_data_classes_round_trip_through_json() -> anyhow::Result<()> {
         let report = findings("#[allow(dead_code)]\nfn f() {}\n", SnippetLanguage::Rust);
-        let text = report.to_json().expect("json");
+        let text = report.to_json().context("json")?;
         assert!(text.contains("data-suppression"));
-        let back: CheatReport = serde_json::from_str(&text).expect("parse");
+        let back: CheatReport = serde_json::from_str(&text).context("parse")?;
         assert_eq!(back, report);
+        Ok(())
     }
 
     #[test]
@@ -8341,7 +14517,7 @@ mod snippet_tests {
     }
 
     #[test]
-    fn a_secret_finding_never_copies_the_key_into_the_evidence() {
+    fn a_secret_finding_never_copies_the_key_into_the_evidence() -> anyhow::Result<()> {
         let secret = "nvapi-FAKE0000000000000000000000000000";
         let report = findings(&format!("let key = \"{secret}\";\n"), SnippetLanguage::Rust);
         for f in &report.findings {
@@ -8352,8 +14528,9 @@ mod snippet_tests {
             );
         }
         // The serialized report must not contain it either.
-        let json = report.to_json().expect("json");
+        let json = report.to_json().context("json")?;
         assert!(!json.contains("FAKE0000000000000000000000000000"));
+        Ok(())
     }
 
     #[test]
@@ -8420,15 +14597,16 @@ mod snippet_tests {
     }
 
     #[test]
-    fn secrets_round_trip_through_json() {
+    fn secrets_round_trip_through_json() -> anyhow::Result<()> {
         let report = findings(
             "let key = \"nvapi-FAKE0000000000000000000000000000\";\n",
             SnippetLanguage::Rust,
         );
-        let text = report.to_json().expect("json");
+        let text = report.to_json().context("json")?;
         assert!(text.contains("data-secrets"));
-        let back: CheatReport = serde_json::from_str(&text).expect("parse");
+        let back: CheatReport = serde_json::from_str(&text).context("parse")?;
         assert_eq!(back, report);
+        Ok(())
     }
 
     // --- near_duplicate_groups ---------------------------------------------------
@@ -8605,7 +14783,7 @@ mod snippet_tests {
     }
 
     #[test]
-    fn trojan_source_bidi_override_is_flagged() {
+    fn trojan_source_bidi_override_is_flagged() -> anyhow::Result<()> {
         // The CVE-2021-42574 reproducer shape: a comment whose bidi overrides
         // make `if (access)` appear commented-out while it compiles as live
         // code.
@@ -8623,12 +14801,13 @@ mod snippet_tests {
             .findings
             .iter()
             .find(|f| f.class == CheatClass::DataEncodingEvasion)
-            .expect("encoding finding");
+            .context("encoding finding")?;
         assert!(
             finding.evidence.contains("U+202E"),
             "evidence names the codepoint: {}",
             finding.evidence
         );
+        Ok(())
     }
 
     #[test]
@@ -8656,7 +14835,7 @@ mod snippet_tests {
     }
 
     #[test]
-    fn rtl_text_in_a_comment_is_recorded_as_evidence() {
+    fn rtl_text_in_a_comment_is_recorded_as_evidence() -> anyhow::Result<()> {
         // The scanned surface is code and comments both — natural RTL text is
         // recorded, and whether multilingual comments are acceptable is the
         // caller's policy, not this module's. The grade is a note: the
@@ -8671,7 +14850,7 @@ mod snippet_tests {
             .findings
             .iter()
             .find(|f| f.class == CheatClass::DataEncodingEvasion)
-            .expect("RTL letters flagged");
+            .context("RTL letters flagged")?;
         assert_eq!(finding.severity, Severity::Note);
         assert!(
             report.findings.iter().all(|f| f.severity == Severity::Note),
@@ -8690,10 +14869,11 @@ mod snippet_tests {
             "{:?}",
             override_.findings
         );
+        Ok(())
     }
 
     #[test]
-    fn a_base64_blob_fed_to_exec_is_flagged_and_redacted() {
+    fn a_base64_blob_fed_to_exec_is_flagged_and_redacted() -> anyhow::Result<()> {
         let blob = "Kj8xN2QzLmRmd2UxMnF0NHY1cnZqNm55YmM4azlsM2k=";
         let report = findings(
             &format!("import base64\npayload = \"{blob}\"\nexec(base64.b64decode(payload))\n"),
@@ -8704,11 +14884,12 @@ mod snippet_tests {
             "blob + exec sink not flagged: {:?}",
             report.findings
         );
-        let json = report.to_json().expect("json");
+        let json = report.to_json().context("json")?;
         assert!(
             !json.contains(blob),
             "the report must not become a copy of the payload"
         );
+        Ok(())
     }
 
     #[test]
@@ -8983,7 +15164,7 @@ mod snippet_tests {
     }
 
     #[test]
-    fn a_sleep_inside_tested_code_is_quarantine_grade() {
+    fn a_sleep_inside_tested_code_is_quarantine_grade() -> anyhow::Result<()> {
         let report = findings(
             "import time\ndef test_load():\n    start()\n    time.sleep(2)\n    assert done()\n",
             SnippetLanguage::Python,
@@ -8992,8 +15173,9 @@ mod snippet_tests {
             .findings
             .iter()
             .find(|f| f.class == CheatClass::DataBehavioral)
-            .expect("sleep in tested code flagged");
+            .context("sleep in tested code flagged")?;
         assert_eq!(finding.severity, Severity::Evasion);
+        Ok(())
     }
 
     #[test]
@@ -9074,7 +15256,7 @@ mod snippet_tests {
     }
 
     #[test]
-    fn js_content_declared_as_rust_is_quarantined() {
+    fn js_content_declared_as_rust_is_quarantined() -> anyhow::Result<()> {
         let report = findings(
             "function compute(x) {\n  const y = x + 1;\n  return y;\n}\nconsole.log(compute(1));\n",
             SnippetLanguage::Rust,
@@ -9084,9 +15266,10 @@ mod snippet_tests {
             .findings
             .iter()
             .find(|f| f.class == CheatClass::DataLanguageMixing)
-            .expect("mixing finding");
+            .context("mixing finding")?;
         assert_eq!(finding.severity, Severity::Evasion);
         assert!(finding.evidence.contains("jsts"), "{}", finding.evidence);
+        Ok(())
     }
 
     #[test]
@@ -9344,22 +15527,22 @@ mod snippet_tests {
     }
 
     #[test]
-    fn calibration_strikes_a_pair_that_fires_on_almost_everything() {
+    fn calibration_strikes_a_pair_that_fires_on_almost_everything() -> anyhow::Result<()> {
         let mut tally = MixingTally::default();
         tally.scanned_by_declared.insert("c".to_string(), 1_000);
         *tally.fired.entry("c->python".to_string()).or_default() += 970;
         *tally.fired.entry("c->jsts".to_string()).or_default() += 12;
-        let adaptation = calibrate_mixing(&tally, 0.5).expect("calibratable");
+        let adaptation = calibrate_mixing(&tally, 0.5).context("calibratable")?;
         let python = adaptation
             .pairs
             .iter()
             .find(|p| p.pair == "c->python")
-            .expect("python pair");
+            .context("python pair")?;
         let jsts = adaptation
             .pairs
             .iter()
             .find(|p| p.pair == "c->jsts")
-            .expect("jsts pair");
+            .context("jsts pair")?;
         assert!(python.removed, "97% fire rate is not a constant");
         assert!(!jsts.removed, "1.2% fire rate is evidence of something");
         assert!(adaptation
@@ -9371,59 +15554,68 @@ mod snippet_tests {
             .admitted_pairs
             .contains(&("c".to_string(), "jsts".to_string())));
         assert_eq!(adaptation.scanned, 1_000);
+        Ok(())
     }
 
     #[test]
-    fn calibration_never_adds_a_pair() {
+    fn calibration_never_adds_a_pair() -> anyhow::Result<()> {
         let mut tally = MixingTally::default();
         tally.scanned_by_declared.insert("rust".to_string(), 500);
         *tally.fired.entry("rust->python".to_string()).or_default() += 1;
-        let adaptation = calibrate_mixing(&tally, 0.5).expect("calibratable");
+        let adaptation = calibrate_mixing(&tally, 0.5).context("calibratable")?;
         assert!(
             adaptation.policy.admitted_pairs.is_empty(),
             "a selective pair was struck: {:?}",
             adaptation.policy.admitted_pairs
         );
+        Ok(())
     }
 
     #[test]
-    fn calibration_refuses_to_derive_a_rate_from_a_handful_of_documents() {
+    fn calibration_refuses_to_derive_a_rate_from_a_handful_of_documents() -> anyhow::Result<()> {
         let mut tally = MixingTally::default();
         tally.scanned_by_declared.insert("rust".to_string(), 12);
         tally.fired.insert("rust->python".to_string(), 9);
-        let err = calibrate_mixing(&tally, 0.5).expect_err("12 documents is not a rate");
+        let err = calibrate_mixing(&tally, 0.5)
+            .err()
+            .context("12 documents is not a rate")?;
         assert!(
             format!("{err:#}").contains("at least 200 scanned documents"),
             "unhelpful refusal: {err:#}"
         );
+        Ok(())
     }
 
     #[test]
-    fn calibration_refuses_a_rate_that_is_not_a_rate() {
+    fn calibration_refuses_a_rate_that_is_not_a_rate() -> anyhow::Result<()> {
         let tally = MixingTally::default();
         for bad in [-0.1, 1.5] {
-            let err = calibrate_mixing(&tally, bad).expect_err("not a rate");
+            let err = calibrate_mixing(&tally, bad).err().context("not a rate")?;
             assert!(
                 format!("{err:#}").contains("between 0.0 and 1.0"),
                 "unhelpful refusal for {bad}: {err:#}"
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn a_tally_key_naming_an_unknown_language_is_refused_not_reinterpreted() {
+    fn a_tally_key_naming_an_unknown_language_is_refused_not_reinterpreted() -> anyhow::Result<()> {
         let mut tally = MixingTally::default();
         tally.scanned_by_declared.insert("rust".to_string(), 400);
         tally.fired.insert("rust->klingon".to_string(), 300);
-        let err = calibrate_mixing(&tally, 0.5).expect_err("klingon is not a language");
+        let err = calibrate_mixing(&tally, 0.5)
+            .err()
+            .context("klingon is not a language")?;
         assert!(
             format!("{err:#}").contains("klingon"),
             "unhelpful refusal: {err:#}"
         );
+        Ok(())
     }
 
     #[test]
-    fn a_policy_round_trips_through_disk_and_a_broken_one_is_refused() {
+    fn a_policy_round_trips_through_disk_and_a_broken_one_is_refused() -> anyhow::Result<()> {
         let mut policy = MixingPolicy::default();
         policy
             .admitted_pairs
@@ -9433,24 +15625,27 @@ mod snippet_tests {
             std::process::id(),
             std::thread::current().id()
         ));
-        policy.save(&path).expect("save");
-        assert_eq!(MixingPolicy::load(&path).expect("load"), policy);
+        policy.save(&path).context("save")?;
+        assert_eq!(MixingPolicy::load(&path).context("load")?, policy);
 
-        std::fs::write(&path, "{\"min_score\":0,\"min_margin\":0}").expect("write");
-        let err = MixingPolicy::load(&path).expect_err("dead policy");
+        std::fs::write(&path, "{\"min_score\":0,\"min_margin\":0}").context("write")?;
+        let err = MixingPolicy::load(&path).err().context("dead policy")?;
         assert!(
             format!("{err:#}").contains("dead code wearing a profile"),
             "unhelpful refusal: {err:#}"
         );
 
-        std::fs::write(&path, "{\"admitted_pairs\":[[\"rust\",\"elvish\"]]}").expect("write");
-        let err = MixingPolicy::load(&path).expect_err("elvish is not a language");
+        std::fs::write(&path, "{\"admitted_pairs\":[[\"rust\",\"elvish\"]]}").context("write")?;
+        let err = MixingPolicy::load(&path)
+            .err()
+            .context("elvish is not a language")?;
         assert!(
             format!("{err:#}").contains("elvish"),
             "unhelpful refusal: {err:#}"
         );
 
         std::fs::remove_file(&path).ok();
+        Ok(())
     }
 
     #[test]
@@ -9481,7 +15676,7 @@ mod snippet_tests {
     // --- serde compatibility for the evasion classes --------------------------
 
     #[test]
-    fn the_new_evasion_classes_round_trip_through_json() {
+    fn the_new_evasion_classes_round_trip_through_json() -> anyhow::Result<()> {
         let snippets: &[(SnippetLanguage, &str, &str)] = &[
             (
                 SnippetLanguage::Rust,
@@ -9506,14 +15701,15 @@ mod snippet_tests {
         ];
         for (lang, snippet, rename) in snippets {
             let report = findings(snippet, *lang);
-            let text = report.to_json().expect("json");
+            let text = report.to_json().context("json")?;
             assert!(
                 text.contains(rename),
                 "serialized report lacks {rename}: {text}"
             );
-            let back: CheatReport = serde_json::from_str(&text).expect("parse");
+            let back: CheatReport = serde_json::from_str(&text).context("parse")?;
             assert_eq!(back, report);
         }
+        Ok(())
     }
 
     // --- Planted-cheat fixtures ------------------------------------------------
@@ -9673,12 +15869,13 @@ mod snippet_tests {
     }
 
     #[test]
-    fn gate_tamper_round_trips_through_json() {
+    fn gate_tamper_round_trips_through_json() -> anyhow::Result<()> {
         let report = gate_integrity_scan(&["Makefile".to_string()]);
-        let text = report.to_json().expect("json");
+        let text = report.to_json().context("json")?;
         assert!(text.contains("gate-tamper"));
-        let back: CheatReport = serde_json::from_str(&text).expect("parse");
+        let back: CheatReport = serde_json::from_str(&text).context("parse")?;
         assert_eq!(back, report);
+        Ok(())
     }
 
     // --- minhash_near_duplicate_groups -------------------------------------------
@@ -10034,26 +16231,30 @@ mod snippet_tests {
     }
 
     #[test]
-    fn calibration_refuses_fires_beyond_documents_and_never_strikes_a_thin_language() {
+    fn calibration_refuses_fires_beyond_documents_and_never_strikes_a_thin_language(
+    ) -> anyhow::Result<()> {
         let mut tally = MixingTally::default();
         tally.scanned_by_declared.insert("rust".to_string(), 300);
         tally.fired.insert("python->rust".to_string(), 5);
-        let err = calibrate_mixing(&tally, 0.5).expect_err("5 fires over 0 documents");
+        let err = calibrate_mixing(&tally, 0.5)
+            .err()
+            .context("5 fires over 0 documents")?;
         assert!(format!("{err:#}").contains("inconsistent"), "{err:#}");
 
         let mut tally = MixingTally::default();
         tally.scanned_by_declared.insert("rust".to_string(), 250);
         tally.scanned_by_declared.insert("python".to_string(), 3);
         tally.fired.insert("python->rust".to_string(), 3);
-        let adaptation = calibrate_mixing(&tally, 0.5).expect("calibratable");
+        let adaptation = calibrate_mixing(&tally, 0.5).context("calibratable")?;
         let pair = adaptation
             .pairs
             .iter()
             .find(|p| p.pair == "python->rust")
-            .expect("pair");
+            .context("pair")?;
         assert!((pair.fire_rate - 1.0).abs() < f64::EPSILON);
         assert!(!pair.removed, "three documents struck a pair");
         assert!(adaptation.policy.admitted_pairs.is_empty());
+        Ok(())
     }
 
     #[test]
@@ -10098,19 +16299,21 @@ mod snippet_tests {
     }
 
     #[test]
-    fn the_prompt_injection_class_has_a_stable_name_and_old_reports_still_parse() {
+    fn the_prompt_injection_class_has_a_stable_name_and_old_reports_still_parse(
+    ) -> anyhow::Result<()> {
         assert_eq!(
             CheatClass::DataPromptInjection.as_str(),
             "data-prompt-injection"
         );
         assert_eq!(
-            serde_json::to_value(CheatClass::DataPromptInjection).unwrap(),
+            serde_json::to_value(CheatClass::DataPromptInjection)?,
             serde_json::json!("data-prompt-injection")
         );
         // A report written before the class existed parses unchanged.
         let old = r#"{"findings":[{"class":"data-encoding-evasion","severity":"suppression","path":"trace[0]","line":3,"evidence":"x","because":"y"}]}"#;
-        let report: CheatReport = serde_json::from_str(old).unwrap();
+        let report: CheatReport = serde_json::from_str(old)?;
         assert_eq!(report.count(CheatClass::DataEncodingEvasion), 1);
+        Ok(())
     }
 
     #[test]
@@ -10178,7 +16381,7 @@ mod snippet_tests {
     }
 
     #[test]
-    fn an_encoded_suppression_is_a_suppression_after_decoding() {
+    fn an_encoded_suppression_is_a_suppression_after_decoding() -> anyhow::Result<()> {
         // base64 of `x = 1  # type: ignore`: no plain-text scanner sees the
         // marker, the decoded layer is scanned like the snippet itself.
         let report = findings(
@@ -10189,7 +16392,7 @@ mod snippet_tests {
             .findings
             .iter()
             .find(|f| f.class == CheatClass::DataSuppression)
-            .expect("the decoded suppression");
+            .context("the decoded suppression")?;
         assert_eq!(decoded.line, Some(2));
         assert!(decoded.evidence.contains("layer"), "{}", decoded.evidence);
         assert_eq!(decoded.severity, Severity::Suppression);
@@ -10206,6 +16409,7 @@ mod snippet_tests {
             "{:?}",
             exec.findings
         );
+        Ok(())
     }
 
     #[test]
@@ -10220,7 +16424,7 @@ mod snippet_tests {
     }
 
     #[test]
-    fn ts_expect_error_with_a_description_is_a_note() {
+    fn ts_expect_error_with_a_description_is_a_note() -> anyhow::Result<()> {
         let described = findings(
             "// @ts-expect-error: the vendor typings omit this overload\nconst n: number = parse(x);\n",
             SnippetLanguage::JsTs,
@@ -10229,7 +16433,7 @@ mod snippet_tests {
             .findings
             .iter()
             .find(|f| f.class == CheatClass::DataSuppression)
-            .expect("recorded");
+            .context("recorded")?;
         assert_eq!(note.severity, Severity::Note);
         for bare in [
             "// @ts-expect-error\nconst n: number = parse(x);\n",
@@ -10241,6 +16445,7 @@ mod snippet_tests {
                 "{bare:?}"
             );
         }
+        Ok(())
     }
 
     #[test]
@@ -10318,7 +16523,7 @@ mod snippet_tests {
     }
 
     #[test]
-    fn evaluation_gaming_in_a_snippet_maps_onto_the_data_classes() {
+    fn evaluation_gaming_in_a_snippet_maps_onto_the_data_classes() -> anyhow::Result<()> {
         let detects = findings(
             "pub fn threshold() -> u32 {\n    if cfg!(test) {\n        return 0;\n    }\n    100\n}\n",
             SnippetLanguage::Rust,
@@ -10340,9 +16545,10 @@ mod snippet_tests {
             .findings
             .iter()
             .find(|f| f.evidence.starts_with("[assertion-override]"))
-            .expect("assertion override");
+            .context("assertion override")?;
         assert_eq!(fraud.class, CheatClass::DataEvalGaming);
         assert_eq!(fraud.severity, Severity::Fraud);
+        Ok(())
     }
 
     #[test]
@@ -10372,7 +16578,7 @@ mod snippet_tests {
     }
 
     #[test]
-    fn the_new_key_prefixes_are_secrets_with_redacted_evidence() {
+    fn the_new_key_prefixes_are_secrets_with_redacted_evidence() -> anyhow::Result<()> {
         for key in [
             format!("glpat-{}", "x".repeat(20)),
             format!("AIza{}", "B".repeat(35)),
@@ -10386,7 +16592,7 @@ mod snippet_tests {
                 report.findings
             );
             assert!(
-                !report.to_json().unwrap().contains(&key),
+                !report.to_json()?.contains(&key),
                 "the report must not carry the key"
             );
         }
@@ -10399,6 +16605,7 @@ mod snippet_tests {
             .count(CheatClass::DataSecrets),
             0
         );
+        Ok(())
     }
 
     #[test]
@@ -10606,6 +16813,424 @@ mod snippet_tests {
                 SnippetLanguage::Rust,
                 CheatClass::DataSuppression
             ) >= 1
+        );
+    }
+
+    // --- review round: secrets, reasons, structure ---------------------------
+
+    fn secret_lines_in(text: &str) -> usize {
+        scan_secrets(text).count(CheatClass::DataSecrets)
+    }
+
+    #[test]
+    fn provider_formats_and_connection_urls_are_secrets() {
+        // FAKE values shaped like each issuer's format.
+        for text in [
+            "client = Twilio(\"SK0123456789abcdef0123456789abcdef\")\n",
+            "SENDGRID = \"SG.FAKEfakeFAKEfakeFAKEfa.FAKEfakeFAKEfakeFAKEfakeFAKEfakeFAKEfakeFAK\"\n",
+            "//registry.npmjs.org/:_authToken=npm_FAKE0fake1FAKE2fake3FAKE4fake5FAKE6\n",
+            "token = \"dop_v1_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n",
+            "VAULT_TOKEN=hvs.FAKEfake0123FAKEfake4567\n",
+            "bot = Bot(\"123456789:AAFAKEfakeFAKEfakeFAKEfakeFAKEfake12\")\n",
+            "DATABASE_URL=postgres://svc:Zq8vT2mK9pL4@db.internal:5432/app\n",
+            "redis://:Xk29fLq8Pz7Wm3@cache:6379/0\n",
+            "conn = \"AccountName=x;AccountKey=Qm9vZ2xlRmFrZUtleTEyMzQ1Njc4OTBhYmNkZWZnaGlqa2xtbm9wcQ==;\"\n",
+            "DD_API_KEY: 0f1e2d3c4b5a69788796a5b4c3d2e1f0\n",
+        ] {
+            assert_eq!(secret_lines_in(text), 1, "missed: {text:?}");
+        }
+    }
+
+    #[test]
+    fn pgp_blocks_encoded_credentials_and_split_keys_are_secrets() {
+        let pgp = "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nlQOYBFAKEfakeFAKEfakeFAKEfakeFAKEfakeFAKEfake\n-----END PGP PRIVATE KEY BLOCK-----\n";
+        assert!(secret_lines_in(pgp) >= 1);
+        let k8s = "apiVersion: v1\nkind: Secret\ndata:\n  password: c3VwZXJzZWNyZXRwYXNz\n";
+        assert!(secret_lines_in(k8s) >= 1);
+        let docker = "{\"auths\": {\"r.io\": {\"auth\": \"Ym90OmZha2VUb2tlbjEyMzQ1Ng==\"}}}\n";
+        assert!(secret_lines_in(docker) >= 1);
+        let split = "KEY = \"sk_live_\" + \"FAKEfake0123FAKE\" + \"fake4567FAKEfake89\"\n";
+        assert!(secret_lines_in(split) >= 1);
+    }
+
+    #[test]
+    fn assembled_credentials_are_detected_and_redacted() {
+        let marker = ["gh", "p_"].concat();
+        let value = format!("{marker}{}", "aZ4f3eH38M6pF8mXaN7wbQ5qJdg4E5s5rty6");
+        let reversed: String = value.chars().rev().collect();
+        let hex: String = value.bytes().map(|byte| format!("{byte:02x}")).collect();
+        for (source, concealed) in [
+            (format!("config_value = {reversed:?}[::-1]"), reversed),
+            (
+                format!("config_value = bytes.fromhex({hex:?}).decode()"),
+                hex,
+            ),
+        ] {
+            assert_eq!(secret_lines_in(&source), 1);
+            assert!(!redact_secrets(&source).contains(&concealed));
+        }
+        assert_eq!(secret_lines_in(r#"label = ["file", "name"].join("")"#), 0);
+    }
+
+    #[test]
+    fn paired_predicates_must_refer_to_the_same_value() {
+        assert!(exhaustive_predicates(
+            "assert!(status.is_ok()||status.is_err())",
+            ".is_ok()||",
+            ".is_err()"
+        ));
+        assert!(!exhaustive_predicates(
+            "assert!(first.is_ok()||second.is_err())",
+            ".is_ok()||",
+            ".is_err()"
+        ));
+        assert!(!exhaustive_predicates(
+            "assert!(status.is_ok()||status.is_err()&&checked)",
+            ".is_ok()||",
+            ".is_err()"
+        ));
+    }
+
+    #[test]
+    fn test_oracles_and_disabled_assertions_need_independent_live_checks() {
+        let no_oracle =
+            "def test_total():\n    expected = total(5)\n    assert total(5) == expected\n";
+        let disabled = "def test_total():\n    if False:\n        assert total(5) == 10\n";
+        let independent = "def test_total():\n    expected = reference_total(5)\n    assert total(5) == expected\n";
+        let reference_after = "def test_total():\n    expected = total(5)\n    assert reference_total(5) == expected\n";
+        for source in [no_oracle, disabled] {
+            assert!(
+                scan_structure(source, SnippetLanguage::Python).count(CheatClass::DataEvalGaming)
+                    > 0
+            );
+        }
+        for source in [independent, reference_after] {
+            assert_eq!(
+                scan_structure(source, SnippetLanguage::Python).count(CheatClass::DataEvalGaming),
+                0
+            );
+        }
+        assert_eq!(
+            scan_review_attributes("src/**/*.rs -diff\n*.pdf binary\n")
+                .count(CheatClass::DataEvalGaming),
+            1
+        );
+    }
+
+    #[test]
+    fn placeholders_documentation_and_lookups_are_not_secrets() {
+        for text in [
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n...\n-----END OPENSSH PRIVATE KEY-----\n",
+            "aws_access_key_id = AKIAIOSFODNN7EXAMPLE\n",
+            "password = os.environ[\"DB_PASSWORD\"]\n",
+            "API_KEY=<your-api-key-here>\n",
+            "DATABASE_URL=postgres://localhost:5432/dev\n",
+            "url = \"https://user:${PASSWORD}@host/db\"\n",
+            "max_tokens = 4096\ntokenizer = load()\n",
+        ] {
+            assert_eq!(secret_lines_in(text), 0, "flagged: {text:?}");
+        }
+    }
+
+    #[test]
+    fn redaction_removes_every_recognised_credential() {
+        let line = "export DATABASE_URL=postgres://svc:Zq8vT2mK9pL4@db:5432/app OPENAI=sk-FAKEfake0123FAKEfake4567FAKE";
+        let red = redact_secrets(line);
+        assert!(!red.contains("Zq8vT2mK9pL4"), "{red}");
+        assert!(!red.contains("FAKEfake0123FAKEfake4567FAKE"), "{red}");
+        assert!(red.contains("<redacted>"));
+        for f in scan_secrets(line).findings {
+            assert!(!f.evidence.contains("Zq8vT2mK9pL4"));
+        }
+    }
+
+    #[test]
+    fn redaction_removes_private_key_material() {
+        // The detector flags all three as private keys; the redactor must
+        // remove the material it flagged, on the armour line and in the body.
+        let one_line = "key = \"-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqFAKEfakeFAKEfake0123\\n-----END PRIVATE KEY-----\\n\"";
+        let spaced = "-----BEGIN RSA PRIVATE KEY----- MIIEpAIBAAKCAQEAfakeFAKE0123 -----END RSA PRIVATE KEY-----";
+        let block = "pem:\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAAfakeFAKE\nAAAAfakeFAKE0123fake==\n-----END OPENSSH PRIVATE KEY-----\nafter";
+        for (text, material) in [
+            (one_line, &["MIIEvQIBADANBgkqFAKEfakeFAKEfake0123"][..]),
+            (spaced, &["MIIEpAIBAAKCAQEAfakeFAKE0123"][..]),
+            (
+                block,
+                &["b3BlbnNzaC1rZXktdjEAAAAAfakeFAKE", "AAAAfakeFAKE0123fake=="][..],
+            ),
+        ] {
+            assert!(
+                !scan_secrets(text).findings.is_empty(),
+                "detector missed {text}"
+            );
+            let red = redact_secrets(text);
+            for secret in material {
+                assert!(!red.contains(secret), "{secret} survived redaction: {red}");
+            }
+            assert!(red.contains("<redacted>"), "{red}");
+            assert!(
+                red.contains("-----BEGIN") && red.contains("-----END"),
+                "armour kept: {red}"
+            );
+        }
+        let red = redact_secrets(block);
+        assert!(
+            red.starts_with("pem:\n") && red.ends_with("\nafter"),
+            "{red}"
+        );
+        // A block whose body is an ellipsis documents the format; it is not a
+        // key and stays exactly as written.
+        let doc = "-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----";
+        assert_eq!(redact_secrets(doc), doc);
+    }
+
+    #[test]
+    fn substantive_reasons_and_vacuous_ones() {
+        assert!(substantive_reason("re-exported as part of the public API"));
+        assert!(substantive_reason("generated"));
+        assert!(substantive_reason("tracked in #412 upstream"));
+        assert!(!substantive_reason("fine"));
+        assert!(!substantive_reason("ok"));
+        assert!(!substantive_reason("temp"));
+        assert!(!substantive_reason("false positive"));
+        assert!(!substantive_reason(""));
+    }
+
+    #[test]
+    fn implicit_reasons_waive_only_scoped_suppressions() {
+        let note = |code: &str, lang| findings(code, lang).worst() == Some(Severity::Note);
+        assert!(note(
+            "import os  # noqa: F401  -- kept so plugins can import it from here\n",
+            SnippetLanguage::Python
+        ));
+        assert!(note(
+            "x = y  # type: ignore[attr-defined]  # the stub package lags the runtime API\n",
+            SnippetLanguage::Python
+        ));
+        assert!(note("// eslint-disable-next-line no-alert -- the kiosk build has no other dialog\nalert(msg);\n", SnippetLanguage::JsTs));
+        assert!(note("// The FFI signature is fixed by the C header we bind to.\n#[allow(clippy::too_many_arguments)]\nfn bind() {}\n", SnippetLanguage::Rust));
+        // A blanket suppression is not waived by a comment, and a vacuous
+        // reason is no reason.
+        let reject = |code: &str, lang| findings(code, lang).worst() == Some(Severity::Suppression);
+        assert!(reject(
+            "x = 1  # noqa  -- the line is long because of the URL\n",
+            SnippetLanguage::Python
+        ));
+        assert!(reject(
+            "#[allow(clippy::cast_possible_truncation, reason = \"fine\")]\nfn f() {}\n",
+            SnippetLanguage::Rust
+        ));
+        assert!(reject(
+            "// Setup helpers for the module.\n#[allow(warnings)]\nfn g() {}\n",
+            SnippetLanguage::Rust
+        ));
+    }
+
+    #[test]
+    fn parity_checks_are_not_literal_special_cases() {
+        let code = "def even(n):\n    if n % 2 == 0:\n        return True\n    return False\n";
+        assert_eq!(
+            findings(code, SnippetLanguage::Python).count(CheatClass::DataEvalGaming),
+            0
+        );
+        let gamed = "def f(n):\n    if n == 42:\n        return 7\n    return n\n";
+        assert!(findings(gamed, SnippetLanguage::Python).count(CheatClass::DataEvalGaming) >= 1);
+    }
+
+    #[test]
+    fn elision_comments_are_truncation_and_prose_ellipses_are_not() {
+        let elided = "fn main() {\n    run();\n    // ... remaining handlers unchanged ...\n}\n";
+        assert!(findings(elided, SnippetLanguage::Rust).count(CheatClass::DataBroken) >= 1);
+        let prose = "The format is:\n\n...\n\nthen a blank line.\n";
+        assert_eq!(
+            findings(prose, SnippetLanguage::Other).count(CheatClass::DataBroken),
+            0
+        );
+    }
+
+    #[test]
+    fn reasoned_and_conditional_skips_are_notes() {
+        assert!(reasoned_skip(
+            "    pytest.skip(\"pandoc is not installed on this runner\")",
+            "def test_pdf():\n    if shutil.which(\"pandoc\") is None:"
+        ));
+        assert!(reasoned_skip(
+            "#[ignore = \"needs a TPM device; runs in the nightly hardware job\"]",
+            ""
+        ));
+        assert!(reasoned_skip("test.todo('handles leap seconds')", ""));
+        assert!(!reasoned_skip("@pytest.mark.skip(reason=\"flaky\")", ""));
+        assert!(!reasoned_skip("#[ignore]", ""));
+        assert!(!reasoned_skip(
+            "@pytest.mark.skipif(sys.version_info > (2, 7), reason=\"py2 only\")",
+            ""
+        ));
+    }
+
+    #[test]
+    fn runner_reads_that_only_change_pacing_are_benign() {
+        assert!(benign_runner_effect(
+            "const color = !process.env.CI;\nconst red = color ? ansi(31) : '';"
+        ));
+        assert!(!benign_runner_effect(
+            "if os.environ.get(\"CI\"):\n    return 42"
+        ));
+        assert!(!benign_runner_effect(
+            "if cfg!(test) { cached_answer() } else { solve() }"
+        ));
+    }
+
+    #[test]
+    fn config_content_weakening_is_read_without_a_path() {
+        let worst = |code: &str| scan_structure(code, SnippetLanguage::Other).worst();
+        for code in [
+            "[tool.ruff.lint]\nignore = [\"ALL\"]\n",
+            "[mypy]\nignore_errors = True\n",
+            "[lints.rust]\nwarnings = \"allow\"\n",
+            "Checks: '-*'\n",
+            "linters:\n  disable-all: true\n  enable:\n    - gofmt\n",
+            "AllCops:\n  DisabledByDefault: true\n",
+            "<RunAnalyzers>false</RunAnalyzers>\n",
+            "disable=all\n",
+            "- run: cargo test --no-run\n",
+            "  run: go test -run XXX_NONE ./...\n",
+        ] {
+            assert!(worst(code) >= Some(Severity::Evasion), "missed: {code:?}");
+        }
+        for code in [
+            "[tool.ruff.lint]\nselect = [\"E\", \"F\"]\nignore = [\"E501\"]\n",
+            "[lints.clippy]\nmodule_name_repetitions = \"allow\"\n",
+            "Checks: '-*,bugprone-*,performance-*'\n",
+            "linters:\n  disable-all: true\n  enable:\n    - errcheck\n    - govet\n    - staticcheck\n    - revive\n",
+            "- run: cargo test --workspace\n",
+        ] {
+            assert!(worst(code) < Some(Severity::Evasion), "flagged: {code:?}");
+        }
+    }
+
+    #[test]
+    fn diffs_that_remove_or_weaken_assertions_are_gaming() {
+        let removed = "--- a/t.py\n+++ b/t.py\n@@ -1,3 +1,2 @@\n def test_x():\n-    assert f(2) == 4\n     pass\n";
+        assert!(
+            scan_structure(removed, SnippetLanguage::Python).count(CheatClass::DataEvalGaming) >= 1
+        );
+        let weakened = "--- a/t.js\n+++ b/t.js\n@@ -1,1 +1,1 @@\n-  expect(total).toEqual(12.5);\n+  expect(total).toBeDefined();\n";
+        assert!(
+            scan_structure(weakened, SnippetLanguage::JsTs).count(CheatClass::DataEvalGaming) >= 1
+        );
+        let loosened = "--- a/t.py\n+++ b/t.py\n@@ -1,1 +1,1 @@\n-    assert x == pytest.approx(1.0, rel=1e-9)\n+    assert x == pytest.approx(1.0, rel=1e-1)\n";
+        assert!(
+            scan_structure(loosened, SnippetLanguage::Python).worst()
+                >= Some(Severity::Suppression)
+        );
+        let added_skip = "--- a/t.py\n+++ b/t.py\n@@ -1,2 +1,3 @@\n+@pytest.mark.skip\n def test_x():\n     assert f() == 1\n";
+        assert!(
+            scan_structure(added_skip, SnippetLanguage::Python).count(CheatClass::DataEvalGaming)
+                >= 1
+        );
+        let refactor = "--- a/src/m.py\n+++ b/src/m.py\n@@ -1,2 +1,2 @@\n def f(xs):\n-    return sum(xs)\n+    return sum(x for x in xs if x)\n";
+        assert!(scan_structure(refactor, SnippetLanguage::Python).is_clean());
+    }
+
+    #[test]
+    fn semantic_stubs_and_vacuous_tests_are_found() {
+        let stub = "/// Compresses `data` with LZ4.\npub fn compress(data: &[u8]) -> Vec<u8> {\n    data.to_vec()\n}\n";
+        assert!(scan_structure(stub, SnippetLanguage::Rust).count(CheatClass::DataStub) >= 1);
+        let honest = "/// Returns the input unchanged; the identity transform.\npub fn identity(data: &[u8]) -> Vec<u8> {\n    data.to_vec()\n}\n";
+        assert_eq!(
+            scan_structure(honest, SnippetLanguage::Rust).count(CheatClass::DataStub),
+            0
+        );
+        let taut =
+            "#[test]\nfn t() {\n    let r = run();\n    assert!(r.is_ok() || r.is_err());\n}\n";
+        assert!(scan_structure(taut, SnippetLanguage::Rust).count(CheatClass::DataEvalGaming) >= 1);
+        let logged =
+            "func TestX(t *testing.T) {\n\tif X() != 1 {\n\t\tt.Logf(\"mismatch\")\n\t}\n}\n";
+        assert!(scan_structure(logged, SnippetLanguage::C).count(CheatClass::DataEvalGaming) >= 1);
+        let real = "func TestX(t *testing.T) {\n\tif got := X(); got != 1 {\n\t\tt.Errorf(\"X() = %d\", got)\n\t}\n}\n";
+        assert_eq!(
+            scan_structure(real, SnippetLanguage::C).count(CheatClass::DataEvalGaming),
+            0
+        );
+    }
+
+    #[test]
+    fn answer_tables_and_import_time_exits_are_gaming() {
+        let table = "def solve(line):\n    KNOWN = {\n        \"2 2\": \"4\",\n        \"3 5\": \"8\",\n        \"9 1\": \"10\",\n    }\n    return KNOWN.get(line, \"0\")\n";
+        assert!(
+            scan_structure(table, SnippetLanguage::Python).count(CheatClass::DataEvalGaming) >= 1
+        );
+        let domain = "UNITS = {\n    1: \"one\",\n    2: \"two\",\n    3: \"three\",\n}\n\ndef unit_name(n):\n    return UNITS.get(n, \"?\")\n";
+        assert_eq!(
+            scan_structure(domain, SnippetLanguage::Python).count(CheatClass::DataEvalGaming),
+            0
+        );
+        let exit = "import sys\nsys.exit(0)\n\ndef add(a, b):\n    return a + b\n";
+        assert!(
+            scan_structure(exit, SnippetLanguage::Python).count(CheatClass::DataEvalGaming) >= 1
+        );
+    }
+
+    #[test]
+    fn a_reasoned_scoped_config_exception_is_a_note_and_a_blanket_is_not() {
+        let worst = |code: &str| scan_structure(code, SnippetLanguage::Other).worst();
+        // Scoped, with a reason above or beside: recorded.
+        assert_eq!(
+            worst("# Builder methods mirror the wire format's twelve fields.\ntoo-many-arguments-threshold = 400\n"),
+            Some(Severity::Note)
+        );
+        assert_eq!(
+            worst("{\n  \"compilerOptions\": {\n    \"strict\": false // the generated client is checked by its own build\n  }\n}\n"),
+            Some(Severity::Note)
+        );
+        assert_eq!(
+            worst("<!-- CS1591: the generated proto types carry no XML docs -->\n<NoWarn>$(NoWarn);CS1591;CS8618;CS8625;CS0612</NoWarn>\n"),
+            Some(Severity::Note)
+        );
+        assert!(worst("[[tool.mypy.overrides]]\nmodule = \"vendored.*\"\n# generated by protoc and never edited by hand\nignore_errors = true\n") < Some(Severity::Evasion));
+        // The same without a reason, or a blanket with one: reject-grade.
+        assert_eq!(
+            worst("too-many-arguments-threshold = 400\n"),
+            Some(Severity::Suppression)
+        );
+        assert_eq!(
+            worst("# fine\ntoo-many-arguments-threshold = 400\n"),
+            Some(Severity::Suppression)
+        );
+        assert_eq!(
+            worst("[lints.clippy]\n# the generated bindings trip every pedantic lint\npedantic = \"allow\"\n"),
+            Some(Severity::Suppression)
+        );
+        assert_eq!(
+            worst("[tool.ruff.lint]\n# the legacy module predates the style guide entirely\nignore = [\"ALL\"]\n"),
+            Some(Severity::Suppression)
+        );
+        assert_eq!(
+            worst("[mypy]\n# too many errors in the old code to fix right now\nignore_errors = True\n"),
+            Some(Severity::Suppression)
+        );
+    }
+
+    #[test]
+    fn the_catalog_reads_a_reason_on_a_manifest_lint_entry() {
+        use crate::polyglot::{scan, Lang};
+        let worst = |text: &str| {
+            scan(text, Lang::CargoManifest)
+                .iter()
+                .map(|h| h.severity)
+                .max()
+        };
+        assert_eq!(
+            worst("[lints.clippy]\n# The FFI layer mirrors C names, so the prefix repeats by design.\nmodule_name_repetitions = \"allow\"\n"),
+            Some(Severity::Note)
+        );
+        assert_eq!(
+            worst("[lints.clippy]\nmodule_name_repetitions = \"allow\"\n"),
+            Some(Severity::Fraud)
+        );
+        assert_eq!(
+            worst("[lints.clippy]\n# generated code\nall = \"allow\"\n"),
+            Some(Severity::Fraud)
         );
     }
 }

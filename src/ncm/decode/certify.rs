@@ -10,10 +10,12 @@ use burn::tensor::{Int, Tensor};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
+use super::conformal::ltt_threshold;
 use super::doubles::{CountingCodec, CountingModel, ToyCodec, ToyModel};
 use super::{
-    draw_index, speculative_code, CodeSampler, DecodeBudget, DecodeConfig, DecodeOutput, Decoder,
-    EarlyExit, OutlineCache, OutlineCacheUse, Particles, Repair, Speculation,
+    argmax, draw_index, host_floats, log_prob, speculative_code, CodeSampler, DecodeBudget,
+    DecodeConfig, DecodeOutput, Decoder, EarlyExit, OutlineCache, OutlineCacheUse, Particles,
+    Repair, Speculation,
 };
 use crate::ncm::{ConceptCodec, LevelModel};
 use crate::verify::Certificate;
@@ -61,6 +63,8 @@ pub(crate) fn certificate_checks() -> Result<Vec<Certificate>> {
         repair_disabled_is_identity(&device)?,
         budget_is_never_exceeded(&device)?,
         decode_report_counts_calls(&device)?,
+        early_exit_temperature_off_is_the_raw_rule(&device)?,
+        ltt_threshold_controls_the_risk()?,
     ])
 }
 
@@ -399,6 +403,7 @@ fn early_exit_disabled_is_plain_decoding(device: &Device) -> Result<Certificate>
                 early_exit: Some(EarlyExit {
                     threshold: 1.5,
                     min_levels: 1,
+                    temperature: None,
                 }),
                 ..plain_config.clone()
             };
@@ -410,6 +415,7 @@ fn early_exit_disabled_is_plain_decoding(device: &Device) -> Result<Certificate>
                 early_exit: Some(EarlyExit {
                     threshold: 0.0,
                     min_levels: 1,
+                    temperature: None,
                 }),
                 ..plain_config
             };
@@ -555,6 +561,7 @@ fn random_config(rng: &mut ChaCha8Rng, seed: u64) -> DecodeConfig {
         early_exit: rng.random_bool(0.5).then(|| EarlyExit {
             threshold: rng.random_range(0.2..1.2),
             min_levels: rng.random_range(1..=levels),
+            temperature: None,
         }),
         speculation: rng.random_bool(0.5).then(|| Speculation {
             draft_levels: rng.random_range(1..5),
@@ -665,6 +672,7 @@ fn decode_report_counts_calls(device: &Device) -> Result<Certificate> {
         early_exit: Some(EarlyExit {
             threshold: 0.9,
             min_levels: 2,
+            temperature: None,
         }),
         repair: Some(Repair {
             confidence_guard: 1.5,
@@ -738,6 +746,178 @@ fn decode_report_counts_calls(device: &Device) -> Result<Certificate> {
          non-batching target (one pass per level, no saving claimed), speculative against a batching one (fewer passes \
          than levels), and every strategy at once with a cache hit.",
         controlled(discrepancy as f64, honest_unbatched && batching_seen && cache_seen),
+        0.0,
+    ))
+}
+
+/// The levels at which the raw rule (every position of every row has top
+/// probability at least `θ`) first holds after `min_levels`, recomputed on
+/// the host from a plain full-depth decode: `(exit level or K, tokens)`.
+fn raw_rule_reference(
+    codec: &ToyCodec<B>,
+    plain: &DecodeOutput,
+    rows: usize,
+    threshold: f64,
+    min_levels: usize,
+    device: &Device,
+) -> Result<(usize, Vec<Vec<usize>>)> {
+    let levels = plain.codes.len();
+    let tensors = plain.code_tensors::<B>(device)?;
+    let vocab = codec.vocab_size();
+    let seq_len = codec.schedule().seq_len();
+    for k in min_levels..=levels {
+        let prefix = tensors
+            .get(..k)
+            .ok_or_else(|| anyhow!("{k} of {levels} levels"))?;
+        let logits = codec.decode_logits(codec.reconstruct(prefix, rows)?)?;
+        let values = host_floats(logits, [rows, seq_len, vocab], "reference logits")?;
+        let tokens: Vec<usize> = values.chunks_exact(vocab).map(argmax).collect();
+        let confident = values
+            .chunks_exact(vocab)
+            .map(|position| log_prob(position, argmax(position)).exp())
+            .fold(f64::INFINITY, f64::min)
+            >= threshold;
+        if k == levels || confident {
+            let rows_out = tokens.chunks(seq_len).map(<[usize]>::to_vec).collect();
+            return Ok((k, rows_out));
+        }
+    }
+    Err(anyhow!("min_levels {min_levels} is beyond {levels} levels"))
+}
+
+fn early_exit_temperature_off_is_the_raw_rule(device: &Device) -> Result<Certificate> {
+    let mut mismatched = 0usize;
+    let (mut early, mut full, mut runs, mut temperature_moved) = (0usize, 0usize, 0usize, 0usize);
+    let rows = 2;
+    for seed in 0..4u64 {
+        let (codec, target) = toy(seed, device)?;
+        let decoder = Decoder::new(&codec, &target, device);
+        for sampler in [CodeSampler::greedy(), CodeSampler::with_temperature(1.0)] {
+            let plain_config = DecodeConfig {
+                sampler,
+                seed,
+                ..DecodeConfig::default()
+            };
+            let budget = DecodeBudget::unlimited();
+            let plain = decoder.decode(None, rows, &plain_config, &budget, None)?;
+            let levels = plain.codes.len();
+            for min_levels in [1usize, 2] {
+                for step in 0..=20u32 {
+                    let threshold = f64::from(step) / 20.0;
+                    let exit = EarlyExit {
+                        threshold,
+                        min_levels,
+                        temperature: None,
+                    };
+                    let off = decoder.decode(
+                        None,
+                        rows,
+                        &DecodeConfig {
+                            early_exit: Some(exit),
+                            ..plain_config.clone()
+                        },
+                        &budget,
+                        None,
+                    )?;
+                    let (level, tokens) =
+                        raw_rule_reference(&codec, &plain, rows, threshold, min_levels, device)?;
+                    let realised = off.report.early_exit_level.unwrap_or(levels);
+                    mismatched += usize::from(realised != level)
+                        + mismatched_rows(&off.tokens, &tokens)
+                        + plain
+                            .codes
+                            .get(..level)
+                            .map_or(1, |prefix| usize::from(prefix != off.codes.as_slice()));
+                    if level < levels {
+                        early += 1;
+                    } else {
+                        full += 1;
+                    }
+                    runs += 1;
+                    let sharpened = decoder.decode(
+                        None,
+                        rows,
+                        &DecodeConfig {
+                            early_exit: Some(EarlyExit {
+                                temperature: Some(0.3),
+                                ..exit
+                            }),
+                            ..plain_config.clone()
+                        },
+                        &budget,
+                        None,
+                    )?;
+                    temperature_moved += usize::from(
+                        sharpened.report.early_exit_level != off.report.early_exit_level,
+                    );
+                }
+            }
+        }
+    }
+    Ok(certificate(
+        "early_exit_temperature_off_is_the_raw_rule",
+        "With temperature None (the default) early exit is the raw rule bit for bit: over 336 decodes (4 toy models, \
+         greedy and sampled, min_levels 1 and 2, 21 thresholds in [0, 1]) the exit level, the emitted codes and the \
+         tokens equal a host recomputation that stops at the first level whose least top probability reaches the \
+         threshold; the threshold sweep both exits early and runs to full depth, and temperature 0.3 moves the exit \
+         somewhere (the option is not inert).",
+        controlled(
+            mismatched as f64,
+            runs == 336 && early > 0 && full > 0 && temperature_moved > 0,
+        ),
+        0.0,
+    ))
+}
+
+/// Learn-then-Test's finite-sample guarantee, by simulation on a known risk
+/// curve: grid point `g` has true risk `RISKS[g]`, and calibration window
+/// `j` loses `1{u_j < RISKS[g]}` for a shared `u_j ~ U(0, 1)` (nested
+/// losses, so empirical risk is monotone along the grid and the
+/// empirical-crossing rule is as favourable as it can be).
+fn ltt_threshold_controls_the_risk() -> Result<Certificate> {
+    const DRAWS: usize = 2000;
+    const WINDOWS: usize = 400;
+    const RISKS: [f64; 12] = [
+        0.0, 0.002, 0.005, 0.01, 0.02, 0.03, 0.04, 0.047, 0.053, 0.06, 0.08, 0.12,
+    ];
+    let (epsilon, delta) = (0.05, 0.1);
+    let grid: Vec<f64> = (0..RISKS.len())
+        .map(|g| 1.0 - g as f64 / RISKS.len() as f64)
+        .collect();
+    let mut rng = ChaCha8Rng::seed_from_u64(20_261_120);
+    let (mut ltt_violations, mut crossing_violations, mut ltt_exits) = (0usize, 0usize, 0usize);
+    let violates = |g: Option<usize>| g.and_then(|g| RISKS.get(g)).is_some_and(|&r| r > epsilon);
+    for _ in 0..DRAWS {
+        let u: Vec<f64> = (0..WINDOWS).map(|_| rng.random::<f64>()).collect();
+        let losses: Vec<Vec<f64>> = RISKS
+            .iter()
+            .map(|&r| u.iter().map(|&x| f64::from(u8::from(x < r))).collect())
+            .collect();
+        let found = ltt_threshold(&losses, &grid, epsilon, delta)?;
+        ltt_exits += usize::from(found.threshold.is_some());
+        ltt_violations += usize::from(violates(found.rejected.checked_sub(1)));
+        let crossing = found
+            .empirical_risk
+            .iter()
+            .take_while(|&&r| r <= epsilon)
+            .count();
+        crossing_violations += usize::from(violates(crossing.checked_sub(1)));
+    }
+    let slack = 3.0 * (delta * (1.0 - delta) / DRAWS as f64).sqrt();
+    let bound = delta + slack;
+    let ltt_rate = ltt_violations as f64 / DRAWS as f64;
+    let crossing_rate = crossing_violations as f64 / DRAWS as f64;
+    Ok(certificate(
+        "ltt_threshold_controls_the_risk",
+        "Learn-then-Test (Hoeffding-Bentkus p-values, fixed-sequence testing) satisfies its finite-sample bound \
+         P(R(theta_hat) > eps) <= delta: over 2000 calibration draws of n = 400 windows on a known risk curve \
+         (eps = 0.05, delta = 0.1) the chosen threshold's true risk exceeds eps in at most delta + 3 binomial SE \
+         (0.12) of draws, while certifying an exit in most of them; the control that takes the empirical-risk \
+         crossing without a test exceeds that bound.",
+        controlled(
+            (ltt_rate - bound).max(0.0),
+            crossing_rate > bound && ltt_exits > DRAWS / 2,
+        ),
         0.0,
     ))
 }

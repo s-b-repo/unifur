@@ -1201,7 +1201,7 @@ pub fn train_model<B: AutodiffBackend<FloatElem = f32>>(
     // evaluation: each point on the curve scores the *same* corrupted
     // windows (so points are comparable), and evaluating never advances the
     // training stream (so `eval_every` cannot change which batches train).
-    let eval_seed = seed ^ 0x5eed_0f_e7a1_u64;
+    let eval_seed = seed ^ 0x005e_ed0f_e7a1_u64;
     let mut report = TbTrainReport::default();
     let started = Instant::now();
     let n = config.context;
@@ -1781,17 +1781,6 @@ pub fn load_checkpoint(
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it.
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable
-)]
 mod tests {
     use super::*;
     use burn::module::AutodiffModule;
@@ -1835,10 +1824,10 @@ mod tests {
     }
 
     #[test]
-    fn forward_shapes_hold() {
+    fn forward_shapes_hold() -> anyhow::Result<()> {
         let device = device();
         let config = TbConfig::tiny();
-        let model = TokenBlockModel::<Nd>::new(&config, &device).unwrap();
+        let model = TokenBlockModel::<Nd>::new(&config, &device)?;
         let n = config.context;
         let tokens = pattern(&config);
         let bias = block_causal_bias::<Nd>(n, config.block_len, &device);
@@ -1853,10 +1842,11 @@ mod tests {
             &bias,
         );
         assert_eq!(out.dims(), [2, n, TB_VOCAB]);
+        Ok(())
     }
 
     #[test]
-    fn tiny_training_reduces_loss() {
+    fn tiny_training_reduces_loss() -> anyhow::Result<()> {
         let device = device();
         let config = TbConfig::tiny();
         let window = pattern(&config);
@@ -1874,8 +1864,7 @@ mod tests {
                 eval_every: 10,
                 seed: 42,
             },
-        )
-        .unwrap();
+        )?;
         assert!(
             report.final_val_loss < report.val_curve[0].1,
             "validation loss must fall: first {} final {}",
@@ -1894,17 +1883,17 @@ mod tests {
             &window[..8],
             config.context,
             &plan,
-        )
-        .unwrap();
+        )?;
         assert_eq!(out.len(), config.context);
         assert!(!stats.blocks.is_empty());
+        Ok(())
     }
 
     #[test]
-    fn adaptive_decode_runs_and_stays_bounded() {
+    fn adaptive_decode_runs_and_stays_bounded() -> anyhow::Result<()> {
         let device = device();
         let config = TbConfig::tiny();
-        let model = TokenBlockModel::<Nd>::new(&config, &device).unwrap();
+        let model = TokenBlockModel::<Nd>::new(&config, &device)?;
         let window = pattern(&config);
         let plan = DecodePlan {
             sizing: Sizing::Entropy,
@@ -1918,8 +1907,7 @@ mod tests {
             &window[..8],
             config.context,
             &plan,
-        )
-        .unwrap();
+        )?;
         assert_eq!(out.len(), config.context);
         // Halo and revision re-open generated tokens only: the caller's
         // prompt comes back exactly as given.
@@ -1944,13 +1932,14 @@ mod tests {
             stats.flips.keys().all(|p| *p >= 8),
             "a prompt position flipped"
         );
+        Ok(())
     }
 
     #[test]
-    fn generation_stops_at_total_len_and_rejects_empty_blocks() {
+    fn generation_stops_at_total_len_and_rejects_empty_blocks() -> anyhow::Result<()> {
         let device = device();
         let config = TbConfig::tiny();
-        let model = TokenBlockModel::<Nd>::new(&config, &device).unwrap();
+        let model = TokenBlockModel::<Nd>::new(&config, &device)?;
         let prompt = &pattern(&config)[..8];
         // 5 tokens asked for with blocks of 8: exactly 5 come back.
         let (out, stats) = generate::<Nd>(
@@ -1960,8 +1949,7 @@ mod tests {
             prompt,
             13,
             &DecodePlan::baseline(config.block_len),
-        )
-        .unwrap();
+        )?;
         assert_eq!(out.len(), 13, "generation overshot total_len");
         assert_eq!(stats.blocks.iter().map(|b| b.size).sum::<usize>(), 5);
         // A zero-size fixed block can never advance: an error, not a hang.
@@ -1974,25 +1962,26 @@ mod tests {
             &DecodePlan::baseline(0)
         )
         .is_err());
+        Ok(())
     }
 
     #[test]
-    fn continuation_scores_are_predictions_not_copies() {
+    fn continuation_scores_are_predictions_not_copies() -> anyhow::Result<()> {
         // Every one-token continuation is scored from the same masked
         // distribution, so the implied probabilities over the whole
         // vocabulary sum to one. Scoring the visible token (the old leak)
         // let each candidate see itself and broke this badly.
         let device = device();
         let config = TbConfig::tiny();
-        let model = TokenBlockModel::<Nd>::new(&config, &device).unwrap();
+        let model = TokenBlockModel::<Nd>::new(&config, &device)?;
         let prompt = &pattern(&config)[..8];
-        let total: f64 = (0..TB_VOCAB as u16)
-            .map(|t| {
-                let nll = score_continuation(&model, &config, &device, prompt, &[t]).unwrap();
-                (-nll).exp()
-            })
-            .sum();
+        let mut total = 0.0;
+        for token in 0..TB_VOCAB as u16 {
+            let nll = score_continuation(&model, &config, &device, prompt, &[token])?;
+            total += (-nll).exp();
+        }
         assert!((total - 1.0).abs() < 1e-3, "probabilities sum to {total}");
+        Ok(())
     }
 
     #[test]
@@ -2008,10 +1997,10 @@ mod tests {
     }
 
     #[test]
-    fn rebuild_restores_the_block_causal_cache_after_a_halo_window() {
+    fn rebuild_restores_the_block_causal_cache_after_a_halo_window() -> anyhow::Result<()> {
         let device = device();
         let config = TbConfig::tiny();
-        let model = TokenBlockModel::<Nd>::new(&config, &device).unwrap();
+        let model = TokenBlockModel::<Nd>::new(&config, &device)?;
         let bl = config.block_len;
         let n = 4 * bl;
         let seq: Vec<u16> = pattern(&config)[..n].to_vec();
@@ -2078,6 +2067,7 @@ mod tests {
         assert_eq!(rebuilt.len, 3 * bl);
         let got = flat(model.forward_cached(to_tensor(&seq[3 * bl..]), &mut rebuilt));
         assert!(max_diff(&got, &expected) < 1e-4);
+        Ok(())
     }
 
     #[test]

@@ -47,7 +47,7 @@
 //! | `qwennet` | Qwen3.8 trunk: full attention decodes from its KV cache bit for bit, a mixed linear+full trunk decodes to its prefill logits bit for bit, and the zero-centered RMSNorm is identity at zero weight |
 //! | `vecread` | The raw-vector readout lens ([`crate::vecread`]): at the output layer the lens is exactly the student's own readout (argmax agreement at tolerance 0.0), every decoded step's top-k is cut from a normalized softmax row, the decode measurably tracks interventions on the refinement trajectory (truncation and bounded offsets) while the certified descent holds, and the final logits depend on the refinement depth — causal validation, not just readability |
 //! | `routing` | Routing integrity and expert layout ([`crate::routeprobe`], [`crate::expertlayout`]): a random MoE LM's routing and layer outputs before position p ignore every token from p on, bit for bit, while a change before p does travel forward; a trace is deterministic; the causality probe flags a planted whole-sequence leak and clears its causal twin; layout plans are bijections whose laid-out reads are byte-identical; and a planted block structure is recovered contiguously without lowering locality |
-//! | `ncm` | The NCM residual-VQ tokenizer ([`crate::ncm::tokenizer`]): geometric level schedules and the alpha = 0 / alpha = 1 loss-weight identities; Down_k windows tile the sequence (dividing or not) and Down_k inverts Up_k; the quantizer and `encode` pick the nearest row of exactly the codebook `level_codebook` returns (brute-force f64 reference); the reconstruction telescopes and matches a host recomputation of the sum of lifted codes; the EMA codebook state equals its closed form; the straight-through gradient is the reconstruction gradient bit for bit within one backward pass and to the backend's backward reproducibility across passes; nested dropout truncates bit for bit; and the intent term at weight zero never runs (no reader call, no head gradient, bit-identical loss) with gradients equal to backward reproducibility; and the TRISKELE concept-field generator ([`crate::ncm::generator`]): generation makes exactly K level calls per sample (counted; a looping model is caught), the prefix-LM mask keeps prompt outputs bit-identical under target perturbation with the operator off and on, level-k logits depend only on coarser codes, corruption never touches labels (uniform and self-conditioned), the weighted loss and the sampled-level estimator's expectation match a scalar recomputation, the attractor energy descends for every step size up to the certified bound 2 (and rises at 3), the soft thought is a convex codebook mixture, the degenerate operator is one Euclidean-distance-attention block (host reference), thought readout round-trips hard codes, and crystal growth never exceeds its budget, reduces bit for bit to fixed depth, and never moves a crystal |
+//! | `ncm` | The NCM residual-VQ tokenizer ([`crate::ncm::tokenizer`]): geometric level schedules and the alpha = 0 / alpha = 1 loss-weight identities; Down_k windows tile the sequence (dividing or not) and Down_k inverts Up_k; the quantizer and `encode` pick the nearest row of exactly the codebook `level_codebook` returns (brute-force f64 reference); the reconstruction telescopes and matches a host recomputation of the sum of lifted codes; the EMA codebook state equals its closed form; the straight-through gradient is the reconstruction gradient bit for bit within one backward pass and to the backend's backward reproducibility across passes; nested dropout truncates bit for bit; the intent term at weight zero never runs (no reader call, no head gradient, bit-identical loss) with gradients equal to backward reproducibility; and the field-DRO weights stay on the simplex and equal their exponentiated-gradient closed form under a fixed loss vector (an additive step fails); and the TRISKELE concept-field generator ([`crate::ncm::generator`]): generation makes exactly K level calls per sample (counted; a looping model is caught), the prefix-LM mask keeps prompt outputs bit-identical under target perturbation with the operator off and on, level-k logits depend only on coarser codes, corruption never touches labels (uniform and self-conditioned), the weighted loss and the sampled-level estimator's expectation match a scalar recomputation, the attractor energy descends for every step size up to the certified bound 2 (and rises at 3), the soft thought is a convex codebook mixture, the degenerate operator is one Euclidean-distance-attention block (host reference), thought readout round-trips hard codes, and crystal growth never exceeds its budget, reduces bit for bit to fixed depth, and never moves a crystal; and codec stitching ([`crate::ncm::tokenizer::stitch`]): windows partition every row length, a row of exactly L tokens is the fixed-window reconstruct path ID for ID, each stitched window reconstructs as it does alone, and a lexical codec round-trips every length |
 //! | `ncm-decode` | NCM decoding strategies ([`crate::ncm::decode`]) on toy codecs and level models: speculative sampling emits the target's distribution (single code and a 2-level joint, total variation within 0.04, a wrong acceptance rule fails); greedy speculation is plain greedy bit for bit and a draft equal to the target is always accepted; early exit above threshold 1, one particle, and disabled repair are each plain decoding bit for bit; no strategy mix exceeds its budget; the decode report's call counts equal independent counters |
 //! | `router` | The three-layer hierarchical router ([`crate::hrouter`], [`crate::taxonomy`]): every layer of a routed plan is a distribution (a planted NaN is refused); every chosen specialist sits in a chosen category carrying exactly its weight within top-k bounds (a planted orphan is refused); routing is byte-for-byte deterministic and the comparison sees a one-ULP change; the taxonomy and a legacy expert index round-trip, and an unknown leaf id is refused |
 //! | `alien` | The ALIEN-FINDER between-space math ([`crate::alien`]): an affine combination (extrapolation included) reconstructs to itself on a rank-deficient hull and a known orthogonal offset comes back as exactly that residual; complement points score coherence ~0 while hull points score 1, and a hull that fills the space is refused; known vectors score as obvious while farthest-interior betweens do not; between-cluster midpoints outrank within-cluster ones by the likelihood term; the Poincare geodesic hits its endpoints, stays in the ball and is distance-additive (a chord is not); and the survival predictor refuses tiny samples without refusing everything |
@@ -249,7 +249,7 @@ impl Report {
 }
 
 /// Names of every certificate group, in the order [`run_all`] emits them.
-pub const GROUPS: [&str; 37] = [
+pub const GROUPS: [&str; 42] = [
     "schedule",
     "preconditioning",
     "stats",
@@ -286,7 +286,12 @@ pub const GROUPS: [&str; 37] = [
     "ncm",
     "ncm-decode",
     "alien",
+    "alienset",
     "integrity",
+    "datasel",
+    "merge",
+    "lowrank",
+    "second-opinion",
 ];
 
 /// Run only the certificates in `group`.
@@ -348,23 +353,66 @@ pub fn run_all() -> Report {
     certificates.extend(crate::tokenblocks::certificates());
     certificates.extend(crate::cohort::certificates());
     certificates.extend(checks_or_failed("routing", routing_checks));
+    certificates.extend(checks_or_failed(
+        "routing",
+        crate::routing_experts::certificate_checks,
+    ));
     certificates.extend(crate::hrouter::certificates());
     certificates.extend(checks_or_failed(
         "ncm",
         crate::ncm::tokenizer::certificate_checks,
     ));
+    certificates.extend(checks_or_failed(
+        "ncm",
+        crate::ncm::tokenizer::stitch::certificate_checks,
+    ));
     certificates.extend(checks_or_failed("ncm", crate::ncm::generator::certificates));
+    certificates.extend(crate::ncm::grounding::certificates());
+    certificates.extend(checks_or_failed(
+        "ncm",
+        crate::ncm::instruction::certificates,
+    ));
+    certificates.extend(checks_or_failed(
+        "ncm",
+        crate::ncm::projection::certificates,
+    ));
+    certificates.extend(checks_or_failed(
+        "ncm",
+        crate::ncm::generator::policy_training::certificates,
+    ));
+    certificates.extend(checks_or_failed(
+        "ncm",
+        crate::ncm::schedule_probe::certificates,
+    ));
     certificates.extend(checks_or_failed(
         "ncm-decode",
         crate::ncm::decode::certificate_checks,
     ));
+    certificates.extend(checks_or_failed("alien", crate::alien::certificate_checks));
     certificates.extend(checks_or_failed(
-        "alien",
-        crate::alien::certificate_checks,
+        "alienset",
+        crate::alienset::certificate_checks,
     ));
     certificates.extend(checks_or_failed(
         "integrity",
         crate::integrity::certificate_checks,
+    ));
+    certificates.extend(checks_or_failed(
+        "schedule",
+        crate::schedule::wsd_sketch_certificate_checks,
+    ));
+    certificates.extend(checks_or_failed(
+        "datasel",
+        crate::datasel::certificate_checks,
+    ));
+    certificates.extend(checks_or_failed("merge", crate::merge::certificate_checks));
+    certificates.extend(checks_or_failed(
+        "lowrank",
+        crate::lowrank::certificate_checks,
+    ));
+    certificates.extend(checks_or_failed(
+        "second-opinion",
+        crate::integrity::second_opinion_certificate_checks,
     ));
     Report { certificates }
 }
@@ -2079,6 +2127,70 @@ fn mosme_checks() -> anyhow::Result<Vec<Certificate>> {
     // is exact, so the two dispatch paths must agree bit-for-bit.
     let dispatch_err = (dense.probs - sparse.probs).abs().max().into_scalar() as f64;
 
+    // Growing by a whole *disabled box* is an exact identity too: the box
+    // mask gives the new box a -inf logit, so its gate is exactly zero and
+    // every other gate is untouched. This is what makes an expert module that
+    // is absent from a composition (`crate::modules`) cost nothing.
+    let mut box_growth_err: f64 = 0.0;
+    let mut box_gate_err: f64 = 0.0;
+    for top_box in [1usize, 2] {
+        let spec = ragged(top_box, 2);
+        let cfg = config(spec.clone());
+        let layer = MosmeFeedForward::<B>::new(&cfg, &device);
+        let (x, cond) = inputs();
+        let before = layer.forward(x.clone(), cond.clone()).output;
+        let mut grown_spec = spec.clone();
+        grown_spec.boxes.push(BoxSpec {
+            enabled: false,
+            ..BoxSpec::new(
+                "field:new",
+                "New",
+                vec![
+                    ExpertSpec::new("field:new/0", "New 0"),
+                    ExpertSpec::new("field:new/1", "New 1"),
+                ],
+            )
+        });
+        let grown = layer
+            .grown(&grown_spec, &cfg, &device)
+            .context("grow by a disabled box")?;
+        let after = grown.forward(x.clone(), cond.clone()).output;
+        box_growth_err = box_growth_err.max((before - after).abs().max().into_scalar() as f64);
+        let gates = grown.router().route(grown.router().router_input(&x, &cond));
+        box_gate_err = box_gate_err.max(
+            gates
+                .box_gates
+                .clone()
+                .narrow(1, 2, 1)
+                .abs()
+                .max()
+                .into_scalar() as f64,
+        );
+    }
+    // The layered module format (`crate::modules`): export/import and the
+    // absent-module identity on a real student. A setup failure fails all
+    // three rows rather than the whole group.
+    let module_rows = crate::modules::certificates().unwrap_or_else(|err| {
+        let residual = failed("mosme: module certificates", &err);
+        vec![
+            (
+                "module_export_import_round_trip",
+                "The module certificates could not be set up.",
+                residual,
+            ),
+            (
+                "absent_module_is_an_exact_identity",
+                "The module certificates could not be set up.",
+                residual,
+            ),
+            (
+                "module_files_tile_and_reread_exactly",
+                "The module certificates could not be set up.",
+                residual,
+            ),
+        ]
+    });
+
     // The manifest must survive a round trip through its wire format, since
     // an external engine is the whole reason it exists.
     let index = crate::expert_index::MosmeSpec::flat(3);
@@ -2169,7 +2281,28 @@ fn mosme_checks() -> anyhow::Result<Vec<Certificate>> {
             roundtrip_err,
             0.0,
         ),
-    ])
+        cert(
+            "mosme",
+            "disabled_box_growth_is_identity",
+            "Adding a whole box behind a -inf box-router logit leaves every output bit-identical (top_box 1 and 2).",
+            box_growth_err,
+            0.0,
+        ),
+        cert(
+            "mosme",
+            "disabled_box_gate_is_exactly_zero",
+            "A -inf box mask gives the disabled box a gate of exactly zero.",
+            box_gate_err,
+            0.0,
+        ),
+    ]
+    .into_iter()
+    .chain(
+        module_rows
+            .into_iter()
+            .map(|(name, theorem, residual)| cert("mosme", name, theorem, residual, 0.0)),
+    )
+    .collect())
 }
 
 // --------------------------------------------------------------------- lm --
@@ -8326,24 +8459,26 @@ pub fn model_health<BB: burn::tensor::backend::Backend<FloatElem = f32>>(
 
     // Class probabilities must be a distribution: everything downstream
     // (confidence gates, the x0 projection, the KL objective) assumes it.
-    let logits = model.denoise(
-        pixel_values.clone(),
-        latent.clone(),
-        &vec![1.0; batch],
-        None,
-    );
-    let partition_err = softmax(logits, 1)
-        .sum_dim(1)
-        .into_data()
-        .convert::<f32>()
-        .iter::<f32>()
-        .map(|s| (s as f64 - 1.0).abs())
-        .fold(0.0f64, worst);
+    let (x0, probs) = model.x0_estimate_probs(pixel_values, latent, 1.0, None, true);
+    let partition_err = probs.as_ref().map_or(f64::INFINITY, |probs| {
+        probs
+            .clone()
+            .sum_dim(1)
+            .into_data()
+            .convert::<f32>()
+            .iter::<f32>()
+            .map(|s| (s as f64 - 1.0).abs())
+            .fold(0.0f64, worst)
+    });
 
     // x0 = probs @ W is a convex combination of the label-embedding rows, so
     // it can never leave their convex hull. A violation means the projection is
     // not the one the sampler assumes -- or that a weight went non-finite.
-    let table = model.model().label_embedding_weight();
+    let ids = Tensor::<BB, 1, Int>::arange(
+        0..model.model().label_embedding_weight().dims()[0] as i64,
+        &device,
+    );
+    let table = model.model().normalized_label_embeds(ids);
     let max_row_norm = table
         .clone()
         .powf_scalar(2.0)
@@ -8354,8 +8489,16 @@ pub fn model_health<BB: burn::tensor::backend::Backend<FloatElem = f32>>(
     // Row norms come to the host and are folded NaN-propagating: a diverged
     // model's NaN estimate must fail here, and neither a device-side `max` nor
     // `f64::max` is guaranteed to keep a NaN.
-    let x0_norm = model
-        .x0_estimate(pixel_values, latent, 1.0, None)
+    let projection_err = probs.map_or(f64::INFINITY, |probs| {
+        (x0.clone() - probs.matmul(table.clone()))
+            .abs()
+            .into_data()
+            .convert::<f32>()
+            .iter::<f32>()
+            .map(f64::from)
+            .fold(0.0, worst)
+    });
+    let x0_norm = x0
         .powf_scalar(2.0)
         .sum_dim(1)
         .sqrt()
@@ -8397,8 +8540,15 @@ pub fn model_health<BB: burn::tensor::backend::Backend<FloatElem = f32>>(
         cert(
             "model",
             "x0_in_convex_hull",
-            "x0 = softmax(logits) W lies in the convex hull of the label embeddings, so its norm is bounded by theirs.",
+            "The sampler's x0 lies in the convex hull of the clean label embeddings.",
             hull_excess,
+            1e-6,
+        ),
+        cert(
+            "model",
+            "x0_projects_to_clean_embeddings",
+            "The sampler projects class probabilities onto the same normalized label embeddings used to construct training latents.",
+            projection_err,
             1e-6,
         ),
         cert(
@@ -9125,25 +9275,6 @@ fn lens_report_distance(a: &crate::vecread::LensReport, b: &crate::vecread::Lens
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
 
@@ -9167,6 +9298,7 @@ mod tests {
                 "ablation",
                 "accuracy",
                 "alien",
+                "alienset",
                 "antipattern",
                 "autodiff",
                 "cheat",
@@ -9176,6 +9308,7 @@ mod tests {
                 // were) this test could never pass.
                 "codequality",
                 "cohort",
+                "datasel",
                 "deltanet",
                 "experiment",
                 "geom",
@@ -9184,6 +9317,8 @@ mod tests {
                 "integrity",
                 "lm",
                 "loopgraph",
+                "lowrank",
+                "merge",
                 "model",
                 "moe",
                 "mosme",
@@ -9200,6 +9335,7 @@ mod tests {
                 "router",
                 "routing",
                 "schedule",
+                "second-opinion",
                 "solver",
                 "stats",
                 "tokenblocks",
@@ -9277,7 +9413,7 @@ mod tests {
     /// to catch a regression that moves the floor, cheap enough to keep in the
     /// default suite. The comment records the full sweep.
     #[test]
-    fn the_lens_truncation_claim_holds_across_weight_draws() {
+    fn the_lens_truncation_claim_holds_across_weight_draws() -> anyhow::Result<()> {
         use crate::student::{GeometricStudent, StudentConfig};
         use crate::tokenizer::ByteTokenizer;
         use crate::vecread::{PositionSelection, VecReader};
@@ -9323,24 +9459,20 @@ mod tests {
         let mut worst = f64::INFINITY;
         for seed in 0..4u64 {
             <B as burn::tensor::backend::Backend>::seed(&device, seed);
-            let _first = GeometricStudent::<B>::new(&config, &device).unwrap();
+            let _first = GeometricStudent::<B>::new(&config, &device)?;
             crate::tensor_ext::force_initialization(&_first);
-            let mut writing = GeometricStudent::<B>::new(&config, &device).unwrap();
+            let mut writing = GeometricStudent::<B>::new(&config, &device)?;
             crate::tensor_ext::force_initialization(&writing);
             writing.set_geom_readout(
                 burn::nn::LinearConfig::new(config.geom_dim, config.hidden_size)
                     .with_bias(true)
                     .init(&device),
             );
-            let shallow = reader
-                .read_student_thinking(&writing, tokens.clone(), &[2])
-                .unwrap();
-            let deep = reader
-                .read_student_thinking(&writing, tokens.clone(), &[4])
-                .unwrap();
+            let shallow = reader.read_student_thinking(&writing, tokens.clone(), &[2])?;
+            let deep = reader.read_student_thinking(&writing, tokens.clone(), &[4])?;
             let (a, b) = (
-                first_of(&shallow).expect("a depth-2 decode"),
-                first_of(&deep).expect("a depth-4 decode"),
+                first_of(&shallow).context("a depth-2 decode")?,
+                first_of(&deep).context("a depth-4 decode")?,
             );
             let tv = lens_report_distance(a, b);
             assert!(
@@ -9354,6 +9486,7 @@ mod tests {
             "the weakest of four weight draws moved the readout by only {worst:.3e}, against a \
              threshold of {LENS_REPORT_MOVE:.1e}; the margin this measure was chosen for is gone"
         );
+        Ok(())
     }
 
     /// The lens-report distance is a distance: zero against itself, non-zero

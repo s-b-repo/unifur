@@ -895,25 +895,6 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use std::io::Write;
@@ -922,19 +903,19 @@ mod tests {
     /// A file of `len` bytes whose content is a deterministic function of the
     /// offset, so a mis-assembled stripe is detected rather than merely
     /// changing the length.
-    fn patterned_file(dir: &Path, name: &str, len: usize) -> PathBuf {
+    fn patterned_file(dir: &Path, name: &str, len: usize) -> anyhow::Result<PathBuf> {
         let path = dir.join(name);
-        let mut file = File::create(&path).expect("create replica");
+        let mut file = File::create(&path).context("create replica")?;
         let bytes: Vec<u8> = (0..len).map(|i| ((i * 31 + 7) % 251) as u8).collect();
-        file.write_all(&bytes).expect("write replica");
-        path
+        file.write_all(&bytes).context("write replica")?;
+        Ok(path)
     }
 
-    fn tempdir(tag: &str) -> PathBuf {
+    fn tempdir(tag: &str) -> anyhow::Result<PathBuf> {
         let dir = std::env::temp_dir().join(format!("peregrine-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        dir
+        crate::ignore_missing_test_path(std::fs::remove_dir_all(&dir))?;
+        std::fs::create_dir_all(&dir).context("create temp dir")?;
+        Ok(dir)
     }
 
     /// The oracle: every striping of a region returns exactly the bytes the
@@ -943,13 +924,13 @@ mod tests {
     /// the region evenly -- an even division is the case a buggy splitter is
     /// least likely to break.
     #[test]
-    fn striped_reads_are_byte_identical_to_serial() {
-        let dir = tempdir("oracle");
+    fn striped_reads_are_byte_identical_to_serial() -> anyhow::Result<()> {
+        let dir = tempdir("oracle")?;
         let len = 300 * 1024;
         let paths: Vec<PathBuf> = (0..4)
             .map(|i| patterned_file(&dir, &format!("r{i}.bin"), len))
-            .collect();
-        let mut set = MirrorSet::open(&paths, Backend::Threaded).expect("open");
+            .collect::<anyhow::Result<_>>()?;
+        let mut set = MirrorSet::open(&paths, Backend::Threaded).context("open")?;
 
         for replicas in 1..=4 {
             for &(off, n) in &[
@@ -964,19 +945,20 @@ mod tests {
                 (0, MIN_STRIPE * 7 + 1),
             ] {
                 let region = Region::new(off as u64, n);
-                let serial = set.read_serial(region.clone()).expect("serial");
+                let serial = set.read_serial(region.clone()).context("serial")?;
                 // Force the plan to use exactly `replicas` copies even though
                 // the set has four, by planning directly.
                 let plan = MirrorPlan::new(region, replicas);
-                plan.validate().expect("valid plan");
-                let striped = set.read_plan(&plan).expect("striped");
+                plan.validate().context("valid plan")?;
+                let striped = set.read_plan(&plan).context("striped")?;
                 assert_eq!(
                     serial, striped,
                     "replicas={replicas} region=({off}, {n}): striped read differs from serial"
                 );
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::ignore_missing_test_path(std::fs::remove_dir_all(&dir))?;
+        Ok(())
     }
 
     /// The oracle above uses identical replicas, so it cannot tell a striped
@@ -984,25 +966,29 @@ mod tests {
     /// stripe from replica 0. Here each replica has distinct bytes, and every
     /// stripe of the result must be the bytes of the replica its plan names.
     #[test]
-    fn each_stripe_is_read_from_the_replica_its_plan_names() {
-        let dir = tempdir("routing");
+    fn each_stripe_is_read_from_the_replica_its_plan_names() -> anyhow::Result<()> {
+        let dir = tempdir("routing")?;
         let len = 64 * 1024;
         let contents: Vec<Vec<u8>> = (0..4u8)
-            .map(|r| (0..len).map(|i| ((i * 31 + 7) % 251) as u8 ^ (r * 64)).collect())
+            .map(|r| {
+                (0..len)
+                    .map(|i| ((i * 31 + 7) % 251) as u8 ^ (r * 64))
+                    .collect()
+            })
             .collect();
         let paths: Vec<PathBuf> = contents
             .iter()
             .enumerate()
             .map(|(r, bytes)| {
                 let path = dir.join(format!("d{r}.bin"));
-                std::fs::write(&path, bytes).expect("write replica");
-                path
+                std::fs::write(&path, bytes).context("write replica")?;
+                Ok(path)
             })
-            .collect();
-        let mut set = MirrorSet::open(&paths, Backend::Threaded).expect("open");
+            .collect::<anyhow::Result<_>>()?;
+        let mut set = MirrorSet::open(&paths, Backend::Threaded).context("open")?;
         let plan = MirrorPlan::new(Region::new(100, len - 200), 4);
         assert_eq!(plan.stripes.len(), 4, "one stripe per replica");
-        let got = set.read_plan(&plan).expect("striped");
+        let got = set.read_plan(&plan).context("striped")?;
         for stripe in &plan.stripes {
             let from = stripe.file_offset as usize;
             assert_eq!(
@@ -1013,14 +999,15 @@ mod tests {
                 stripe.replica
             );
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::ignore_missing_test_path(std::fs::remove_dir_all(&dir))?;
+        Ok(())
     }
 
     /// The plan covers the region exactly, for every replica count and a range
     /// of awkward lengths. A splitter that loses or duplicates a byte is caught
     /// here rather than as corrupted training data.
     #[test]
-    fn plans_cover_the_region_exactly() {
+    fn plans_cover_the_region_exactly() -> anyhow::Result<()> {
         for replicas in 1..=8usize {
             for len in [
                 0usize,
@@ -1033,7 +1020,7 @@ mod tests {
             ] {
                 let plan = MirrorPlan::new(Region::new(1000, len), replicas);
                 plan.validate()
-                    .unwrap_or_else(|e| panic!("replicas={replicas} len={len}: {e}"));
+                    .map_err(|e| anyhow::anyhow!("replicas={replicas} len={len}: {e}"))?;
                 assert_eq!(plan.planned_bytes(), len, "replicas={replicas} len={len}");
                 assert!(plan.stripes.len() <= replicas.max(1), "too many stripes");
                 for stripe in &plan.stripes {
@@ -1041,6 +1028,7 @@ mod tests {
                 }
             }
         }
+        Ok(())
     }
 
     /// A one-replica plan is the serial read: one stripe, replica 0. The
@@ -1097,23 +1085,23 @@ mod tests {
     /// divergence here means one of the two is assembling stripes wrongly, and
     /// the caller cannot tell which.
     #[test]
-    fn threaded_and_ring_backends_agree() {
-        let dir = tempdir("backends");
+    fn threaded_and_ring_backends_agree() -> anyhow::Result<()> {
+        let dir = tempdir("backends")?;
         let len = 400 * 1024;
         let paths: Vec<PathBuf> = (0..3)
             .map(|i| patterned_file(&dir, &format!("b{i}.bin"), len))
-            .collect();
+            .collect::<anyhow::Result<_>>()?;
 
-        let mut threaded = MirrorSet::open(&paths, Backend::Threaded).expect("open threaded");
+        let mut threaded = MirrorSet::open(&paths, Backend::Threaded).context("open threaded")?;
         let region = Region::new(4096, 250_000);
-        let want = threaded.read_serial(region.clone()).expect("serial");
+        let want = threaded.read_serial(region.clone()).context("serial")?;
         let from_threaded = threaded
             .read_striped(region.clone())
-            .expect("threaded striped");
+            .context("threaded striped")?;
 
         let mut ring = MirrorSet::open(&paths, Backend::detect(cfg!(feature = "peregrine-uring")))
-            .expect("open detected");
-        let from_ring = ring.read_striped(region.clone()).expect("ring striped");
+            .context("open detected")?;
+        let from_ring = ring.read_striped(region.clone()).context("ring striped")?;
 
         assert_eq!(
             from_threaded, want,
@@ -1133,20 +1121,21 @@ mod tests {
             assert_eq!(from_ring, want, "fallback backend disagrees with serial");
             assert!(!ring.backend().batched_syscalls());
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::ignore_missing_test_path(std::fs::remove_dir_all(&dir))?;
+        Ok(())
     }
 
     /// The counters report what actually happened, including the syscalls a
     /// batching reader avoided.
     #[test]
-    fn stats_account_for_batches_reads_and_syscalls() {
-        let dir = tempdir("stats");
+    fn stats_account_for_batches_reads_and_syscalls() -> anyhow::Result<()> {
+        let dir = tempdir("stats")?;
         let len = 256 * 1024;
         let paths: Vec<PathBuf> = (0..4)
             .map(|i| patterned_file(&dir, &format!("s{i}.bin"), len))
-            .collect();
-        let mut set = MirrorSet::open(&paths, Backend::Threaded).expect("open");
-        set.read_striped(Region::new(0, len)).expect("striped");
+            .collect::<anyhow::Result<_>>()?;
+        let mut set = MirrorSet::open(&paths, Backend::Threaded).context("open")?;
+        set.read_striped(Region::new(0, len)).context("striped")?;
         let stats = set.stats();
         assert_eq!(stats.batches, 1);
         assert_eq!(
@@ -1160,70 +1149,77 @@ mod tests {
         assert_eq!(stats.bytes, len as u64);
         assert_eq!(stats.reads_per_syscall(), 1.0);
 
-        let mut serial = MirrorSet::open(&paths, Backend::Threaded).expect("open");
-        serial.read_serial(Region::new(0, len)).expect("serial");
+        let mut serial = MirrorSet::open(&paths, Backend::Threaded).context("open")?;
+        serial.read_serial(Region::new(0, len)).context("serial")?;
         assert_eq!(serial.stats().reads, 1);
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::ignore_missing_test_path(std::fs::remove_dir_all(&dir))?;
+        Ok(())
     }
 
     /// A read past the end of a replica is an error, never a short buffer. A
     /// zero-filled tail would be indistinguishable from real data.
     #[test]
-    fn a_read_past_the_end_is_an_error_not_a_short_buffer() {
-        let dir = tempdir("short");
-        let paths = vec![patterned_file(&dir, "short.bin", 1024)];
-        let mut set = MirrorSet::open(&paths, Backend::Threaded).expect("open");
+    fn a_read_past_the_end_is_an_error_not_a_short_buffer() -> anyhow::Result<()> {
+        let dir = tempdir("short")?;
+        let paths = vec![patterned_file(&dir, "short.bin", 1024)?];
+        let mut set = MirrorSet::open(&paths, Backend::Threaded).context("open")?;
         let err = set
             .read_striped(Region::new(0, 4096))
-            .expect_err("must refuse");
+            .err()
+            .context("must refuse")?;
         let text = format!("{err:#}");
         assert!(
             text.contains("end of file") || text.contains("failed"),
             "unhelpful error for a read past the end: {text}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::ignore_missing_test_path(std::fs::remove_dir_all(&dir))?;
+        Ok(())
     }
 
     /// An empty region is legal, yields nothing, and issues no reads.
     #[test]
-    fn an_empty_region_is_legal_and_free() {
-        let dir = tempdir("empty");
-        let paths = vec![patterned_file(&dir, "e.bin", 4096)];
-        let mut set = MirrorSet::open(&paths, Backend::Threaded).expect("open");
+    fn an_empty_region_is_legal_and_free() -> anyhow::Result<()> {
+        let dir = tempdir("empty")?;
+        let paths = vec![patterned_file(&dir, "e.bin", 4096)?];
+        let mut set = MirrorSet::open(&paths, Backend::Threaded).context("open")?;
         assert!(set
             .read_striped(Region::new(0, 0))
-            .expect("empty read")
+            .context("empty read")?
             .is_empty());
         assert!(set
             .read_serial(Region::new(0, 0))
-            .expect("empty serial")
+            .context("empty serial")?
             .is_empty());
         assert_eq!(set.stats().reads, 0, "an empty region issued reads");
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::ignore_missing_test_path(std::fs::remove_dir_all(&dir))?;
+        Ok(())
     }
 
     /// A mirror set needs at least one replica, and the error says so.
     #[test]
-    fn an_empty_mirror_set_is_refused() {
-        let err = MirrorSet::open(&[], Backend::Threaded).expect_err("must refuse");
+    fn an_empty_mirror_set_is_refused() -> anyhow::Result<()> {
+        let err = MirrorSet::open(&[], Backend::Threaded)
+            .err()
+            .context("must refuse")?;
         assert!(
             format!("{err}").contains("at least one replica"),
             "unhelpful: {err}"
         );
+        Ok(())
     }
 
     /// A corrupt plan is refused before a single byte is read. Reassembly is
     /// by index, so a plan whose indices are not ascending is a plan that
     /// would scatter the file.
     #[test]
-    fn a_corrupt_plan_is_refused_before_any_read() {
-        let dir = tempdir("corrupt");
-        let paths = vec![patterned_file(&dir, "c.bin", 8192)];
-        let mut set = MirrorSet::open(&paths, Backend::Threaded).expect("open");
+    fn a_corrupt_plan_is_refused_before_any_read() -> anyhow::Result<()> {
+        let dir = tempdir("corrupt")?;
+        let paths = vec![patterned_file(&dir, "c.bin", 8192)?];
+        let mut set = MirrorSet::open(&paths, Backend::Threaded).context("open")?;
 
         let mut plan = MirrorPlan::new(Region::new(0, 4 * MIN_STRIPE), 4);
         plan.stripes.swap(0, 1);
-        let err = set.read_plan(&plan).expect_err("must refuse");
+        let err = set.read_plan(&plan).err().context("must refuse")?;
         assert!(
             format!("{err:#}").contains("reassembly is by index"),
             "unhelpful: {err:#}"
@@ -1234,7 +1230,8 @@ mod tests {
         let mut short = MirrorPlan::new(Region::new(0, 4 * MIN_STRIPE), 4);
         short.stripes[0].len -= 1;
         assert!(set.read_plan(&short).is_err(), "a short plan was accepted");
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::ignore_missing_test_path(std::fs::remove_dir_all(&dir))?;
+        Ok(())
     }
 
     /// A set opened for the ring reports the backend that will actually run:
@@ -1242,15 +1239,19 @@ mod tests {
     /// kernel that refuses a ring) it reads on threads and must say so --
     /// it used to report `IoUring` while every batch went to `pread`.
     #[test]
-    fn a_set_without_a_ring_reports_the_threaded_backend() {
-        let dir = tempdir("honest-backend");
-        let paths = vec![patterned_file(&dir, "h.bin", 64 * 1024)];
-        let mut set = MirrorSet::open(&paths, Backend::IoUring).expect("open");
+    fn a_set_without_a_ring_reports_the_threaded_backend() -> anyhow::Result<()> {
+        let dir = tempdir("honest-backend")?;
+        let paths = vec![patterned_file(&dir, "h.bin", 64 * 1024)?];
+        let mut set = MirrorSet::open(&paths, Backend::IoUring).context("open")?;
         assert_eq!(set.backend() == Backend::IoUring, has_ring(&set));
         #[cfg(not(feature = "peregrine-uring"))]
         assert_eq!(set.backend(), Backend::Threaded);
-        let want = set.read_serial(Region::new(0, 64 * 1024)).expect("serial");
-        let got = set.read_striped(Region::new(0, 64 * 1024)).expect("striped");
+        let want = set
+            .read_serial(Region::new(0, 64 * 1024))
+            .context("serial")?;
+        let got = set
+            .read_striped(Region::new(0, 64 * 1024))
+            .context("striped")?;
         assert_eq!(got, want);
         let stats = set.stats();
         assert_eq!(
@@ -1259,7 +1260,8 @@ mod tests {
             "ring batches {stats:?} disagree with the reported backend {:?}",
             set.backend()
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::ignore_missing_test_path(std::fs::remove_dir_all(&dir))?;
+        Ok(())
     }
 
     /// Backends report batching honestly, and detection never claims a ring it

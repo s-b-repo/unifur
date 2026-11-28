@@ -545,6 +545,15 @@ impl LmConfig {
 /// readable at a call site.
 pub type SpanStates<B> = (std::ops::Range<usize>, (LmOutput<B>, Vec<Tensor<B, 3>>));
 
+/// Denominators for the accumulated batch. Token-level sums use their own
+/// mask mass and regularizers retain their micro-batch weighting.
+#[derive(Clone, Copy)]
+pub(crate) struct LmReduction<'a> {
+    pub(crate) target_mass: f32,
+    pub(crate) mtp_masses: &'a [f32],
+    pub(crate) micro_batches: usize,
+}
+
 /// The optional auxiliary terms a training step can carry.
 ///
 /// Every one of these is independently absent, and "absent" has to mean the
@@ -959,6 +968,7 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         tokens: Tensor<B, 2, Int>,
         config: &LmConfig,
         expert_id: &str,
+        reduction: Option<LmReduction<'_>>,
     ) -> anyhow::Result<LmStep<B>> {
         let position = self.specialist_position(config, expert_id)?.0;
         let output = self.forward_span_states_with(
@@ -972,6 +982,7 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
             (0..self.num_layers(), output),
             LmExtras::plain(),
             None,
+            reduction,
         ))
     }
 
@@ -1187,6 +1198,98 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         self.forward_span(tokens, 0..self.layers.len())
     }
 
+    /// The residual stream entering layer `start` (the embedding for `0`),
+    /// `[b, n, hidden]`: the prefix a caller can compute once and then run
+    /// only the tail on, through [`Self::logits_from_layer`], for every
+    /// perturbation of the tail (alien set as-04). Refused for a trunk with a
+    /// routing state, whose tail would need the state the prefix carried.
+    pub fn hidden_before(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        start: usize,
+    ) -> anyhow::Result<Tensor<B, 3>> {
+        anyhow::ensure!(
+            start <= self.layers.len(),
+            "layer {start} is past the {} layers of the trunk",
+            self.layers.len()
+        );
+        anyhow::ensure!(
+            !self.has_routing_state(),
+            "a trunk with a routing state cannot be split: the tail needs the state the prefix \
+             carried"
+        );
+        let [b, _] = tokens.dims();
+        let cond = self.conditioning(b, &tokens.device());
+        let mut hidden = self.embed(tokens);
+        let mut carry = LayerCarry::at(0);
+        for layer in self.layers.iter().take(start) {
+            let (next, _) = layer.forward(hidden, &cond, &mut carry);
+            hidden = next;
+        }
+        Ok(hidden)
+    }
+
+    /// Layers `start..`, the final norm and the tied head applied to the
+    /// residual stream entering layer `start`. With [`Self::hidden_before`]
+    /// it reproduces [`Self::forward`]'s logits exactly: the same operations
+    /// in the same order (certificate `datasel/tail_forward_matches_forward`).
+    pub fn logits_from_layer(
+        &self,
+        hidden: Tensor<B, 3>,
+        start: usize,
+    ) -> anyhow::Result<Tensor<B, 3>> {
+        anyhow::ensure!(
+            start <= self.layers.len(),
+            "layer {start} is past the {} layers of the trunk",
+            self.layers.len()
+        );
+        anyhow::ensure!(
+            !self.has_routing_state(),
+            "a trunk with a routing state cannot be split"
+        );
+        let [b, _, _] = hidden.dims();
+        let cond = self.conditioning(b, &hidden.device());
+        let mut hidden = hidden;
+        let mut carry = LayerCarry::at(0);
+        for layer in self.layers.iter().skip(start) {
+            let (next, _) = layer.forward(hidden, &cond, &mut carry);
+            hidden = next;
+        }
+        let hidden = self.final_norm.forward(hidden);
+        let [bb, n, h] = hidden.dims();
+        Ok(hidden
+            .reshape([bb * n, h])
+            .matmul(self.embedding_weight().transpose())
+            .reshape([bb, n, self.vocab_size]))
+    }
+
+    /// Every trunk linear map's weight -- attention and feed-forward; the
+    /// adaLN modulation, the norms, the biases and the tied embedding are
+    /// left out -- with its `[rows, cols]` shape: what decay-phase spectral
+    /// truncation (alien set as-03) acts on.
+    pub fn trunk_linear_shapes(&self) -> Vec<(burn::module::ParamId, [usize; 2])> {
+        let mut collector = LinearCollector {
+            path: Vec::new(),
+            out: Vec::new(),
+        };
+        for layer in &self.layers {
+            layer.visit(&mut collector);
+        }
+        collector.out
+    }
+
+    /// The ids of the parameters of layers `start..` and of the final norm:
+    /// the tail [`Self::logits_from_layer`] runs, less the tied embedding,
+    /// which the prefix reads too.
+    pub fn tail_param_ids(&self, start: usize) -> Vec<burn::module::ParamId> {
+        let mut collector = IdCollector { ids: Vec::new() };
+        for layer in self.layers.iter().skip(start) {
+            layer.visit(&mut collector);
+        }
+        self.final_norm.visit(&mut collector);
+        collector.ids
+    }
+
     /// Every layer's output for `tokens`, before the final norm.
     pub fn hidden_states(&self, tokens: Tensor<B, 2, Int>) -> Vec<Tensor<B, 3>> {
         self.forward_span_states(tokens, 0..self.layers.len(), None)
@@ -1378,6 +1481,22 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         (step.loss, step.metrics)
     }
 
+    /// The predicting positions of a window whose last token is a target.
+    pub(crate) fn window_inputs(
+        &self,
+        tokens: &Tensor<B, 2, Int>,
+    ) -> anyhow::Result<Tensor<B, 2, Int>> {
+        let [_, span] = tokens.dims();
+        anyhow::ensure!(span >= 2, "a scoring window needs an input and a target");
+        let length = span - 1;
+        anyhow::ensure!(
+            !self.bounded || length <= self.context,
+            "scoring window has {length} input positions, but the model context is {}",
+            self.context
+        );
+        Ok(tokens.clone().narrow(1, 0, length))
+    }
+
     pub fn next_token_loss_masked(
         &self,
         tokens: Tensor<B, 2, Int>,
@@ -1488,11 +1607,29 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         self.mtp_weight > 0.0 && self.mtp_heads.is_some()
     }
 
+    pub(crate) fn mtp_depth(&self) -> usize {
+        self.mtp_heads
+            .as_ref()
+            .filter(|_| self.mtp_active())
+            .map_or(0, Vec::len)
+    }
+
     fn objective(
         &self,
         tokens: Tensor<B, 2, Int>,
         span: std::ops::Range<usize>,
         extras: LmExtras<'_, B>,
+    ) -> LmStep<B> {
+        self.training_step(tokens, span, extras, None, None)
+    }
+
+    pub(crate) fn training_step(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        span: std::ops::Range<usize>,
+        extras: LmExtras<'_, B>,
+        mask: Option<Tensor<B, 2>>,
+        reduction: Option<LmReduction<'_>>,
     ) -> LmStep<B> {
         assert!(
             tokens.dims()[1] >= 2,
@@ -1506,7 +1643,7 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
             false => (self.forward_span(tokens.clone(), span.clone()), Vec::new()),
         };
 
-        self.objective_from_output(tokens, (span, (out, states)), extras, None)
+        self.objective_from_output(tokens, (span, (out, states)), extras, mask, reduction)
     }
 
     fn objective_masked(
@@ -1525,17 +1662,7 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         mask: Tensor<B, 2>,
         extras: LmExtras<'_, B>,
     ) -> LmStep<B> {
-        assert_eq!(mask.dims()[0], tokens.dims()[0]);
-        assert_eq!(mask.dims()[1], tokens.dims()[1]);
-        // The same rule as the unmasked path: MTP reads the last hidden state,
-        // and without it the configured MTP term was silently dropped from
-        // every masked (SFT) step.
-        let need_states = extras.has_active_direction() || self.mtp_active();
-        let (out, states) = match need_states {
-            true => self.forward_span_states(tokens.clone(), span.clone(), None),
-            false => (self.forward_span(tokens.clone(), span.clone()), Vec::new()),
-        };
-        self.objective_from_output(tokens, (span, (out, states)), extras, Some(mask))
+        self.training_step(tokens, span, extras, Some(mask), None)
     }
 
     fn objective_from_output(
@@ -1544,6 +1671,7 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         output: SpanStates<B>,
         extras: LmExtras<'_, B>,
         loss_mask: Option<Tensor<B, 2>>,
+        reduction: Option<LmReduction<'_>>,
     ) -> LmStep<B> {
         let LmExtras {
             negatives,
@@ -1586,7 +1714,7 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
                     * keep.clone()
             }
         };
-        let counted = loss_keep.clone().sum().clamp_min(1.0);
+        let counted = loss_keep.clone().sum().clamp_min(f32::MIN_POSITIVE);
         let keep_all = loss_keep.clone();
         // Targets that actually carry loss. Counted *before* the clamp above:
         // reading the clamped denominator reported one target for a window
@@ -1599,6 +1727,10 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         let mean_nll: f32 =
             ((nll.clone() * loss_keep.clone()).sum() / counted.clone()).into_scalar();
 
+        let mtp_negatives = negatives
+            .as_ref()
+            .filter(|(_, penalty)| self.mtp_active() && !penalty.is_off())
+            .map(|(weights, _)| weights.clone().greater_elem(0.0));
         let (loss, penalized_tokens, penalty, penalized_prob) = match negatives {
             None => ((nll * loss_keep).sum() / counted.clone(), 0, 0.0, 0.0),
             Some((weights, unlikelihood_term)) => {
@@ -1611,8 +1743,8 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
                 // A flagged target is measured whether or not it is charged;
                 // a padded position is neither.
                 let flagged = w.clone().greater_elem(0.0).float() * loss_keep.clone();
-                let count = flagged.clone().sum();
-                let per_flagged = count.clone().clamp_min(1.0);
+                let count = flagged.clone().greater_elem(0.0).float().sum();
+                let per_flagged = flagged.clone().sum().clamp_min(f32::MIN_POSITIVE);
                 let prob =
                     (target_log_prob.clone().exp() * flagged.clone()).sum() / per_flagged.clone();
                 let charge =
@@ -1684,6 +1816,7 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
                 let teacher_logits: Vec<(Tensor<B, 2>, f64)> = d
                     .teachers
                     .iter()
+                    .filter(|(_, weight)| *weight != 0.0)
                     .map(|(teacher, w)| {
                         let t = teacher
                             .forward(tokens.clone())
@@ -1694,10 +1827,12 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
                         (t, *w)
                     })
                     .collect();
-                // Log-domain mixture (roadmap 33.1): no clamp, no underflow.
-                // Non-empty and positive-weight by the guard on this arm.
-                let log_p =
-                    crate::distill::log_teacher_mixture_nonempty(&teacher_logits, d.temperature);
+                // Trainers validate weights before the first batch. The
+                // infallible tensor API signals invalid inputs as a NaN loss.
+                let log_p = crate::distill::log_teacher_mixture(&teacher_logits, d.temperature)
+                    .unwrap_or_else(|_| {
+                        Tensor::full([b * (n - 1), self.vocab_size], f32::NAN, &device)
+                    });
                 let t = d.temperature.max(1e-6) as f32;
                 let log_q = log_softmax(flat_logits.div_scalar(t), 1);
                 let per_row = (log_p.clone().exp() * (log_p - log_q))
@@ -1711,6 +1846,8 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         };
 
         // --- direction penalty (roadmap 31.2) ---------------------------------
+        let mut reduced = reduction
+            .map(|r| loss.clone() * counted.div_scalar(r.target_mass.max(f32::MIN_POSITIVE)));
         let (loss, direction_projection) = match active_direction {
             None => (loss, 0.0),
             Some(d) => {
@@ -1721,7 +1858,11 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
                 let h = &states[local];
                 let penalty = crate::ablation::projection_penalty(h, d.direction);
                 let value: f32 = penalty.clone().into_scalar();
-                (loss + penalty.mul_scalar(d.weight as f32), value)
+                let term = penalty.mul_scalar(d.weight as f32);
+                if let (Some(loss), Some(r)) = (&mut reduced, reduction) {
+                    *loss = loss.clone() + term.clone().div_scalar(r.micro_batches as f32);
+                }
+                (loss + term, value)
             }
         };
 
@@ -1740,6 +1881,7 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
                     let [_bb, nn, hdim] = h.dims();
                     let embed = self.embedding_weight();
                     let mut acc: Option<Tensor<B, 1>> = None;
+                    let mut reduced_mtp: Option<Tensor<B, 1>> = None;
                     let mut depths = 0usize;
                     for (k, head) in heads.iter().enumerate() {
                         let ahead = k + 1;
@@ -1768,8 +1910,22 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
                                     * keep_k
                             }
                         };
-                        let counted_k = keep_k.clone().sum().clamp_min(1.0);
-                        let term = (nll_k * keep_k).sum() / counted_k;
+                        let keep_k = if let Some(negatives) = &mtp_negatives {
+                            let flagged = negatives.clone().narrow(1, ahead, m).reshape([b * m]);
+                            keep_k.mask_fill(flagged, 0.0)
+                        } else {
+                            keep_k
+                        };
+                        let counted_k = keep_k.clone().sum().clamp_min(f32::MIN_POSITIVE);
+                        let numerator = (nll_k * keep_k).sum();
+                        if let Some(total) = reduction.and_then(|r| r.mtp_masses.get(k)) {
+                            let term = numerator.clone().div_scalar(total.max(f32::MIN_POSITIVE));
+                            reduced_mtp = Some(match reduced_mtp {
+                                None => term,
+                                Some(sum) => sum + term,
+                            });
+                        }
+                        let term = numerator / counted_k;
                         acc = Some(match acc {
                             None => term,
                             Some(a) => a + term,
@@ -1780,6 +1936,9 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
                         (Some(sum), d) if d > 0 => {
                             let mean = sum / (d as f32);
                             let value: f32 = mean.clone().into_scalar();
+                            if let (Some(loss), Some(mtp)) = (&mut reduced, reduced_mtp) {
+                                *loss = loss.clone() + mtp.mul_scalar(w as f32 / d as f32);
+                            }
                             (loss + mean.mul_scalar(w as f32), value)
                         }
                         _ => (loss, 0.0),
@@ -1789,21 +1948,34 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
             _ => (loss, 0.0),
         };
 
-        let value: f32 = loss.clone().into_scalar();
         let routing: Vec<crate::moe::RoutingStats> = out
             .balance_loss
             .as_ref()
             .map_or_else(Vec::new, |aux| aux.to_host());
         let (_, routing_entropy, _, routing_max_load) =
             crate::moe::RoutingStats::summarize(&routing);
+        let balance_loss = out
+            .balance_loss
+            .as_ref()
+            .map_or(0.0, |aux| aux.balance.clone().into_scalar());
+        let loss = match out.balance_loss {
+            Some(aux) => {
+                let balance = aux.balance.mul_scalar(0.01);
+                if let (Some(loss), Some(r)) = (&mut reduced, reduction) {
+                    let scale = r.micro_batches as f32;
+                    *loss = loss.clone()
+                        + balance.clone().div_scalar(scale)
+                        + aux.z.clone().div_scalar(scale);
+                }
+                loss + balance + aux.z
+            }
+            None => loss,
+        };
         let metrics = LmMetrics {
-            loss: value,
+            loss: loss.clone().into_scalar(),
             perplexity: mean_nll.exp(),
             tokens_counted: supervised.into_scalar() as usize,
-            balance_loss: out
-                .balance_loss
-                .as_ref()
-                .map_or(0.0, |aux| aux.balance.clone().into_scalar()),
+            balance_loss,
             penalized_tokens,
             penalty,
             penalized_prob,
@@ -1816,15 +1988,8 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
             mtp_loss,
         };
 
-        // The balance term is scaled; the z-loss already carries its own
-        // `z_level` and is added at weight 1, so a stabilizer is not silently
-        // attenuated by a routing regularizer's coefficient.
-        let loss = match out.balance_loss {
-            Some(aux) => loss + aux.balance.mul_scalar(0.01) + aux.z,
-            None => loss,
-        };
         LmStep {
-            loss,
+            loss: reduced.unwrap_or(loss),
             metrics,
             routing,
         }
@@ -2308,43 +2473,86 @@ impl Sampling {
     }
 }
 
+/// Collects the 2-D `weight` of every linear map under an `attention` or
+/// `mlp` field, tracking the module path the derive reports.
+struct LinearCollector {
+    path: Vec<String>,
+    out: Vec<(burn::module::ParamId, [usize; 2])>,
+}
+
+impl<B: Backend> burn::module::ModuleVisitor<B> for LinearCollector {
+    fn enter_module(&mut self, name: &str, _container_type: &str) {
+        self.path.push(name.to_string());
+    }
+
+    fn exit_module(&mut self, _name: &str, _container_type: &str) {
+        self.path.pop();
+    }
+
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
+        let in_linear_branch = self.path.iter().any(|s| s == "attention" || s == "mlp");
+        let is_weight = self.path.last().is_some_and(|s| s == "weight");
+        if !(in_linear_branch && is_weight) {
+            return;
+        }
+        if let [rows, cols] = param.val().dims().as_slice() {
+            self.out.push((param.id, [*rows, *cols]));
+        }
+    }
+}
+
+/// Collects the ids of the float parameters a module visits.
+struct IdCollector {
+    ids: Vec<burn::module::ParamId>,
+}
+
+impl<B: Backend> burn::module::ModuleVisitor<B> for IdCollector {
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
+        self.ids.push(param.id);
+    }
+}
+
+/// Mean next-token NLL of each window, `[b]`, from tokens `[b, n]`
+/// and at least `n - 1` predicting positions. Position `i` predicts token
+/// `i + 1`. A window with only padding targets reports zero.
+pub fn window_nll<B: Backend>(logits: Tensor<B, 3>, tokens: Tensor<B, 2, Int>) -> Tensor<B, 1> {
+    let (nll, counted) = window_nll_terms(logits, tokens);
+    nll / counted.clamp_min(1.0)
+}
+
+/// Per-window NLL sums and target counts with padding targets excluded.
+pub(crate) fn window_nll_terms<B: Backend>(
+    logits: Tensor<B, 3>,
+    tokens: Tensor<B, 2, Int>,
+) -> (Tensor<B, 1>, Tensor<B, 1>) {
+    let [b, n] = tokens.dims();
+    let [_, _, v] = logits.dims();
+    let device = tokens.device();
+    let targets = tokens.narrow(1, 1, n - 1).reshape([b * (n - 1), 1]);
+    let log_probs = log_softmax(logits.narrow(1, 0, n - 1).reshape([b * (n - 1), v]), 1);
+    let nll = -log_probs.gather(1, targets.clone()).reshape([b, n - 1]);
+    let pad = Tensor::<B, 2, Int>::full([b * (n - 1), 1], Special::Pad.id() as i64, &device);
+    let keep = targets.equal(pad).bool_not().float().reshape([b, n - 1]);
+    let counted = keep.clone().sum_dim(1).reshape([b]);
+    ((nll * keep).sum_dim(1).reshape([b]), counted)
+}
+
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use crate::tokenizer::ByteTokenizer;
+    use anyhow::Context as _;
     use burn::backend::NdArray;
     use rand::{rngs::StdRng, SeedableRng};
 
     type B = NdArray<f32>;
 
-    fn model() -> (
+    fn model() -> anyhow::Result<(
         LanguageModel<B>,
         <B as burn::tensor::backend::BackendTypes>::Device,
-    ) {
+    )> {
         let device = Default::default();
-        (
-            LanguageModel::<B>::new(&LmConfig::tiny(), &device).unwrap(),
-            device,
-        )
+        Ok((LanguageModel::<B>::new(&LmConfig::tiny(), &device)?, device))
     }
 
     fn tokens(
@@ -2378,7 +2586,8 @@ mod tests {
     }
 
     #[test]
-    fn test_compact_specialist_training_transplant_preserves_every_other_parameter() {
+    fn test_compact_specialist_training_transplant_preserves_every_other_parameter(
+    ) -> anyhow::Result<()> {
         use crate::expert_index::{BoxSpec, ExpertSpec, MosmeSpec};
         use crate::train::DefaultTrainBackend as A;
         use crate::vit::MosmeTrunkConfig;
@@ -2396,37 +2605,30 @@ mod tests {
         ));
         let config =
             LmConfig::tiny().with_mosme(MosmeTrunkConfig::new(spec).with_balance_bias(true));
-        let full = LanguageModel::<A>::new(&config, &device).unwrap();
-        let (compact, compact_config) = full.compact_specialist(&config, "other/b").unwrap();
-        let selected = full.specialist_trainable(&config, "other/b").unwrap();
-        let compact_selected = compact
-            .specialist_trainable(&compact_config, "other/b")
-            .unwrap();
+        let full = LanguageModel::<A>::new(&config, &device)?;
+        let (compact, compact_config) = full.compact_specialist(&config, "other/b")?;
+        let selected = full.specialist_trainable(&config, "other/b")?;
+        let compact_selected = compact.specialist_trainable(&compact_config, "other/b")?;
         assert_eq!(selected.ids(), compact_selected.ids());
         let input = Tensor::<A, 2, Int>::from_ints([[4, 8, 15, 16, 23, 42]], &device);
         let train = |model: LanguageModel<A>, cfg: &LmConfig| {
-            let allowed = model.specialist_trainable(cfg, "other/b").unwrap();
+            let allowed = model.specialist_trainable(cfg, "other/b")?;
             let model = allowed.freeze(model);
-            let step = model
-                .next_token_specialist_step(input.clone(), cfg, "other/b")
-                .unwrap();
+            let step = model.next_token_specialist_step(input.clone(), cfg, "other/b", None)?;
             let mut grads = step.loss.backward();
             let params = allowed.gradients(&mut grads, &model);
             assert!(!params.is_empty());
-            AdamWConfig::new().init().step(1e-2, model, params)
+            Ok::<_, anyhow::Error>(AdamWConfig::new().init().step(1e-2, model, params))
         };
-        let trained_full = train(full.clone(), &config);
-        let trained_compact = train(compact, &compact_config);
-        let applied = full
-            .apply_specialist(&config, &trained_compact, &compact_config, "other/b")
-            .unwrap();
+        let trained_full = train(full.clone(), &config)?;
+        let trained_compact = train(compact, &compact_config)?;
+        let applied =
+            full.apply_specialist(&config, &trained_compact, &compact_config, "other/b")?;
         let expected = trained_compact
-            .forward_specialist(input.clone(), &compact_config, "other/b")
-            .unwrap()
+            .forward_specialist(input.clone(), &compact_config, "other/b")?
             .logits;
         let actual = applied
-            .forward_specialist(input.clone(), &config, "other/b")
-            .unwrap()
+            .forward_specialist(input.clone(), &config, "other/b")?
             .logits;
         assert_eq!((actual - expected).abs().max().into_scalar(), 0.0);
         assert_eq!(
@@ -2435,12 +2637,10 @@ mod tests {
         );
         assert!(
             (full
-                .forward_specialist(input.clone(), &config, "other/b")
-                .unwrap()
+                .forward_specialist(input.clone(), &config, "other/b")?
                 .logits
                 - applied
-                    .forward_specialist(input, &config, "other/b")
-                    .unwrap()
+                    .forward_specialist(input, &config, "other/b")?
                     .logits)
                 .abs()
                 .max()
@@ -2460,7 +2660,7 @@ mod tests {
                 ));
             }
         }
-        let mut protected = compact_selected.ids().unwrap().to_vec();
+        let mut protected = compact_selected.ids().context("expected ids")?.to_vec();
         for layer in &trained_compact.layers {
             layer.router_param_ids(&mut protected);
         }
@@ -2478,9 +2678,8 @@ mod tests {
             }
         }
         let reidentified = trained_compact.map(&mut ReidentifyAndPoison(&protected));
-        let transplanted = full
-            .apply_specialist(&config, &reidentified, &compact_config, "other/b")
-            .unwrap();
+        let transplanted =
+            full.apply_specialist(&config, &reidentified, &compact_config, "other/b")?;
         let mut before = Snapshot(Vec::new());
         let mut after = Snapshot(Vec::new());
         full.visit(&mut before);
@@ -2489,7 +2688,7 @@ mod tests {
         let mut moved = false;
         for ((old_id, old), (new_id, new)) in before.0.iter().zip(&after.0) {
             assert_eq!(old_id, new_id);
-            if selected.ids().unwrap().contains(old_id) {
+            if selected.ids().context("expected ids")?.contains(old_id) {
                 moved |= old != new;
             } else {
                 assert_eq!(old, new);
@@ -2500,16 +2699,17 @@ mod tests {
             crate::checkpoint::canonical_hash_hex::<A, _>(&applied),
             crate::checkpoint::canonical_hash_hex::<A, _>(&transplanted)
         );
+        Ok(())
     }
 
     #[test]
-    fn test_compact_specialist_rejects_incompatible_inputs() {
+    fn test_compact_specialist_rejects_incompatible_inputs() -> anyhow::Result<()> {
         use crate::expert_index::MosmeSpec;
         use crate::vit::MosmeTrunkConfig;
         let device = Default::default();
         let config = LmConfig::tiny().with_mosme(MosmeTrunkConfig::new(MosmeSpec::flat(3)));
-        let full = LanguageModel::<B>::new(&config, &device).unwrap();
-        let (compact, compact_config) = full.compact_specialist(&config, "flat/1").unwrap();
+        let full = LanguageModel::<B>::new(&config, &device)?;
+        let (compact, compact_config) = full.compact_specialist(&config, "flat/1")?;
         assert!(full.compact_specialist(&config, "absent").is_err());
         assert!(full
             .apply_specialist(&config, &full, &config, "flat/1")
@@ -2527,22 +2727,31 @@ mod tests {
             "context",
             "vocab_size",
         ] {
-            let mut value = serde_json::to_value(&config).unwrap();
-            value[field] = serde_json::json!(value[field].as_u64().unwrap() + 1);
-            let wrong: LmConfig = serde_json::from_value(value).unwrap();
+            let mut value = serde_json::to_value(&config)?;
+            value[field] = serde_json::json!(
+                value[field]
+                    .as_u64()
+                    .context("expected an unsigned integer")?
+                    + 1
+            );
+            let wrong: LmConfig = serde_json::from_value(value)?;
             assert!(
                 full.compact_specialist(&wrong, "flat/1").is_err(),
                 "{field}"
             );
         }
         let mut wrong = config.clone();
-        wrong.mosme.as_mut().unwrap().every_n_layers = 1;
+        wrong
+            .mosme
+            .as_mut()
+            .context("expected mosme")?
+            .every_n_layers = 1;
         assert!(full.compact_specialist(&wrong, "flat/1").is_err());
         wrong = config.clone();
-        wrong.mosme.as_mut().unwrap().spec = MosmeSpec::flat(2);
+        wrong.mosme.as_mut().context("expected mosme")?.spec = MosmeSpec::flat(2);
         assert!(full.compact_specialist(&wrong, "flat/1").is_err());
         wrong = config.clone();
-        wrong.mosme.as_mut().unwrap().spec.boxes[0].experts[0].enabled = false;
+        wrong.mosme.as_mut().context("expected mosme")?.spec.boxes[0].experts[0].enabled = false;
         assert!(full.compact_specialist(&wrong, "flat/1").is_err());
         let mut malformed = compact.clone();
         malformed.layers[1] = full.layers[1].clone();
@@ -2553,24 +2762,23 @@ mod tests {
             intermediate_size: compact_config.intermediate_size + 1,
             ..compact_config.clone()
         };
-        let malformed = LanguageModel::<B>::new(&wider, &device).unwrap();
+        let malformed = LanguageModel::<B>::new(&wider, &device)?;
         assert!(full
             .apply_specialist(&config, &malformed, &compact_config, "flat/1")
             .is_err());
         let dense = LmConfig::tiny();
-        assert!(LanguageModel::<B>::new(&dense, &device)
-            .unwrap()
+        assert!(LanguageModel::<B>::new(&dense, &device)?
             .compact_specialist(&dense, "flat/1")
             .is_err());
         let routing = config.clone().with_routing_state(2);
-        assert!(LanguageModel::<B>::new(&routing, &device)
-            .unwrap()
+        assert!(LanguageModel::<B>::new(&routing, &device)?
             .compact_specialist(&routing, "flat/1")
             .is_err());
+        Ok(())
     }
 
     #[test]
-    fn test_compact_specialist_checkpoint_parity_and_bounded_parameters() {
+    fn test_compact_specialist_checkpoint_parity_and_bounded_parameters() -> anyhow::Result<()> {
         use crate::expert_index::MosmeSpec;
         use crate::vit::MosmeTrunkConfig;
         use burn::record::{FullPrecisionSettings, NamedMpkBytesRecorder, Recorder};
@@ -2579,63 +2787,69 @@ mod tests {
         for experts in [2, 8, 32] {
             let config =
                 LmConfig::tiny().with_mosme(MosmeTrunkConfig::new(MosmeSpec::flat(experts)));
-            let full = LanguageModel::<B>::new(&config, &device).unwrap();
-            let (compact, compact_config) = full.compact_specialist(&config, "flat/1").unwrap();
+            let full = LanguageModel::<B>::new(&config, &device)?;
+            let (compact, compact_config) = full.compact_specialist(&config, "flat/1")?;
             assert_eq!(
                 compact_config
                     .mosme
                     .as_ref()
-                    .unwrap()
+                    .context("expected a value")?
                     .spec
                     .position("flat/1"),
                 Some((0, 0))
             );
-            assert_eq!(compact_config.mosme.as_ref().unwrap().spec.num_experts(), 1);
+            assert_eq!(
+                compact_config
+                    .mosme
+                    .as_ref()
+                    .context("expected mosme")?
+                    .spec
+                    .num_experts(),
+                1
+            );
             counts.push(compact.num_params());
             assert!(compact.num_params() < full.num_params());
             let input = tokens(&device, &[4, 8, 15, 16, 23, 42]);
             let expected = full
-                .forward_specialist(input.clone(), &config, "flat/1")
-                .unwrap()
+                .forward_specialist(input.clone(), &config, "flat/1")?
                 .logits;
             let recorder = NamedMpkBytesRecorder::<FullPrecisionSettings>::default();
-            let bytes = recorder.record(compact.into_record(), ()).unwrap();
-            let restored = LanguageModel::<B>::new(&compact_config, &device)
-                .unwrap()
-                .load_record(recorder.load(bytes, &device).unwrap());
-            assert_eq!(restored.num_params(), *counts.last().unwrap());
+            let bytes = recorder.record(compact.into_record(), ())?;
+            let restored = LanguageModel::<B>::new(&compact_config, &device)?
+                .load_record(recorder.load(bytes, &device)?);
+            assert_eq!(
+                restored.num_params(),
+                *counts.last().context("expected a last item")?
+            );
             let actual = restored
-                .forward_specialist(input, &compact_config, "flat/1")
-                .unwrap()
+                .forward_specialist(input, &compact_config, "flat/1")?
                 .logits;
             assert_eq!((expected - actual).abs().max().into_scalar(), 0.0);
-            let applied = full
-                .apply_specialist(&config, &restored, &compact_config, "flat/1")
-                .unwrap();
+            let applied = full.apply_specialist(&config, &restored, &compact_config, "flat/1")?;
             assert_eq!(
                 crate::checkpoint::canonical_hash_hex::<B, _>(&full),
                 crate::checkpoint::canonical_hash_hex::<B, _>(&applied)
             );
         }
         assert!(counts.windows(2).all(|w| w[0] == w[1]));
+        Ok(())
     }
 
     #[test]
-    fn test_resident_specialist_matches_dense_routing_and_skips_router_gradients() {
+    fn test_resident_specialist_matches_dense_routing_and_skips_router_gradients(
+    ) -> anyhow::Result<()> {
         use crate::expert_index::MosmeSpec;
         use crate::train::DefaultTrainBackend as A;
         use crate::vit::MosmeTrunkConfig;
         let device = Default::default();
         let cfg = LmConfig::tiny()
             .with_mosme(MosmeTrunkConfig::new(MosmeSpec::flat(2)).with_every_n_layers(2));
-        let model = LanguageModel::<A>::new(&cfg, &device).unwrap();
+        let model = LanguageModel::<A>::new(&cfg, &device)?;
         crate::tensor_ext::force_initialization(&model);
         let ids = [4u16, 8, 15, 16, 23, 42];
         let tokens = tokens(&device, &ids);
         let tokens = Tensor::<A, 2, _>::from_data(tokens.into_data(), &device);
-        let specialist = model
-            .forward_specialist(tokens.clone(), &cfg, "flat/1")
-            .unwrap();
+        let specialist = model.forward_specialist(tokens.clone(), &cfg, "flat/1")?;
         assert!(
             specialist.balance_loss.is_none(),
             "forced routing runs no router"
@@ -2663,18 +2877,19 @@ mod tests {
                 .is_empty(),
             "forced routing must leave the router without gradients"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_resident_specialist_aggregates_model_wide_ids() {
+    fn test_resident_specialist_aggregates_model_wide_ids() -> anyhow::Result<()> {
         use crate::expert_index::MosmeSpec;
         use crate::train::DefaultTrainBackend as A;
         use crate::vit::MosmeTrunkConfig;
         let device = Default::default();
         let cfg = LmConfig::tiny()
             .with_mosme(MosmeTrunkConfig::new(MosmeSpec::flat(3)).with_every_n_layers(2));
-        let model = LanguageModel::<A>::new(&cfg, &device).unwrap();
-        let set = model.specialist_trainable(&cfg, "flat/2").unwrap();
+        let model = LanguageModel::<A>::new(&cfg, &device)?;
+        let set = model.specialist_trainable(&cfg, "flat/2")?;
         let per_site = (1..cfg.num_layers).step_by(2).count();
         assert_eq!(
             set.len(),
@@ -2683,35 +2898,37 @@ mod tests {
         );
         let cfg_small = LmConfig::tiny()
             .with_mosme(MosmeTrunkConfig::new(MosmeSpec::flat(2)).with_every_n_layers(2));
-        let model = LanguageModel::<A>::new(&cfg_small, &device).unwrap();
+        let model = LanguageModel::<A>::new(&cfg_small, &device)?;
         assert!(model.specialist_trainable(&cfg_small, "nope").is_err());
         let flat_moe = LmConfig {
             moe: Some(Default::default()),
             ..LmConfig::tiny()
         };
-        assert!(LanguageModel::<A>::new(&flat_moe, &device)
-            .unwrap()
+        assert!(LanguageModel::<A>::new(&flat_moe, &device)?
             .specialist_trainable(&flat_moe, "flat/0")
             .is_err());
+        Ok(())
     }
 
     #[test]
-    fn test_ffn_config_defaults_roundtrip_and_validation() {
+    fn test_ffn_config_defaults_roundtrip_and_validation() -> anyhow::Result<()> {
         for cfg in [LmConfig::default(), LmConfig::tiny()] {
             assert_eq!(cfg.ffn_kind, FfnKind::Gelu);
-            let mut old = serde_json::to_value(&cfg).unwrap();
-            old.as_object_mut().unwrap().remove("ffn_kind");
-            let parsed: LmConfig = serde_json::from_value(old).unwrap();
+            let mut old = serde_json::to_value(&cfg)?;
+            old.as_object_mut()
+                .context("expected as object mut")?
+                .remove("ffn_kind");
+            let parsed: LmConfig = serde_json::from_value(old)?;
             assert_eq!(parsed.ffn_kind, FfnKind::Gelu);
-            assert_eq!(parsed.cost(8).unwrap(), cfg.cost(8).unwrap());
+            assert_eq!(parsed.cost(8)?, cfg.cost(8)?);
             for kind in [FfnKind::Gelu, FfnKind::SwiGlu] {
                 let configured = cfg.clone().with_ffn_kind(kind);
                 assert_eq!(configured.trunk().ffn_kind, kind);
-                let value = serde_json::to_value(&configured).unwrap();
+                let value = serde_json::to_value(&configured)?;
                 assert_eq!(value["ffn_kind"], kind.name());
-                let back: LmConfig = serde_json::from_value(value.clone()).unwrap();
+                let back: LmConfig = serde_json::from_value(value.clone())?;
                 assert_eq!(back.ffn_kind, kind);
-                assert_eq!(serde_json::to_value(back).unwrap(), value);
+                assert_eq!(serde_json::to_value(back)?, value);
             }
         }
         let swiglu = LmConfig::tiny().with_ffn_kind(FfnKind::SwiGlu);
@@ -2727,22 +2944,24 @@ mod tests {
         for cfg in [flat, hierarchical] {
             assert!(cfg
                 .validate_ffn()
-                .unwrap_err()
+                .err()
+                .context("expected the operation to fail")?
                 .to_string()
                 .contains("cannot be combined"));
             assert!(cfg.trunk().validate_ffn().is_err());
             assert!(cfg.with_ffn_kind(FfnKind::Gelu).validate_ffn().is_ok());
         }
-        let mut invalid = serde_json::to_value(LmConfig::tiny()).unwrap();
+        let mut invalid = serde_json::to_value(LmConfig::tiny())?;
         invalid["ffn_kind"] = serde_json::json!("unknown");
         assert!(serde_json::from_value::<LmConfig>(invalid).is_err());
+        Ok(())
     }
 
     #[test]
-    fn test_swiglu_cost_charges_the_extra_projection() {
+    fn test_swiglu_cost_charges_the_extra_projection() -> anyhow::Result<()> {
         let cfg = LmConfig::tiny();
-        let gelu = cfg.cost(7).unwrap();
-        let swiglu = cfg.clone().with_ffn_kind(FfnKind::SwiGlu).cost(7).unwrap();
+        let gelu = cfg.cost(7)?;
+        let swiglu = cfg.clone().with_ffn_kind(FfnKind::SwiGlu).cost(7)?;
         for (a, b) in gelu.layers.iter().zip(&swiglu.layers) {
             assert_eq!(
                 b.active_params - a.active_params,
@@ -2755,27 +2974,34 @@ mod tests {
             assert_eq!(a.state_floats, b.state_floats);
             assert_eq!(a.keys_read, b.keys_read);
         }
+        Ok(())
     }
 
     #[test]
-    #[should_panic(expected = "cannot be combined with MoE or MoSME")]
-    fn test_swiglu_cost_rejects_experts() {
-        LmConfig {
+    fn test_swiglu_cost_rejects_experts() -> anyhow::Result<()> {
+        let err = LmConfig {
             moe: Some(Default::default()),
             ..LmConfig::tiny()
         }
         .with_ffn_kind(FfnKind::SwiGlu)
         .cost(8)
-        .unwrap();
+        .err()
+        .context("expected cost to reject SwiGLU with experts")?;
+        assert!(
+            err.to_string()
+                .contains("cannot be combined with MoE or MoSME"),
+            "{err}"
+        );
+        Ok(())
     }
 
     #[test]
-    fn test_swiglu_cached_full_and_record_roundtrip() {
+    fn test_swiglu_cached_full_and_record_roundtrip() -> anyhow::Result<()> {
         use burn::record::{FullPrecisionSettings, NamedMpkBytesRecorder, Recorder};
         let device = Default::default();
         let cfg = LmConfig::tiny().with_ffn_kind(FfnKind::SwiGlu);
         let ids = [4u16, 8, 15, 16, 23, 42];
-        let m = LanguageModel::<B>::new(&cfg, &device).unwrap();
+        let m = LanguageModel::<B>::new(&cfg, &device)?;
         let full = m.forward(tokens(&device, &ids)).logits;
         for chunks in [vec![6], vec![1; 6], vec![2, 3, 1]] {
             let mut cache = m.new_cache();
@@ -2795,10 +3021,9 @@ mod tests {
             assert!(error < 2e-4, "cached/full divergence: {error}");
         }
         let recorder = NamedMpkBytesRecorder::<FullPrecisionSettings>::default();
-        let bytes = recorder.record(m.into_record(), ()).unwrap();
-        let restored = LanguageModel::<B>::new(&cfg, &device)
-            .unwrap()
-            .load_record(recorder.load(bytes, &device).unwrap());
+        let bytes = recorder.record(m.into_record(), ())?;
+        let restored =
+            LanguageModel::<B>::new(&cfg, &device)?.load_record(recorder.load(bytes, &device)?);
         assert_eq!(
             (restored.forward(tokens(&device, &ids)).logits - full)
                 .abs()
@@ -2806,13 +3031,14 @@ mod tests {
                 .into_scalar(),
             0.0
         );
+        Ok(())
     }
 
     #[test]
-    fn test_penalized_loss_with_no_labels_is_the_plain_loss_bitwise() {
+    fn test_penalized_loss_with_no_labels_is_the_plain_loss_bitwise() -> anyhow::Result<()> {
         // Every run with labels open but nothing flagged in the batch goes
         // through the penalized path; it must cost exactly nothing.
-        let (m, device) = model();
+        let (m, device) = model()?;
         let ids = [65u16, 66, 67, 68, 69, 70];
         let (plain, pm) = m.next_token_loss(tokens(&device, &ids), 0..m.num_layers());
         let zeros = Tensor::<B, 2>::zeros([1, ids.len()], &device);
@@ -2831,14 +3057,15 @@ mod tests {
             (qm.penalized_tokens, qm.penalty, qm.penalized_prob),
             (0, 0.0, 0.0)
         );
+        Ok(())
     }
 
     #[test]
-    fn test_a_penalized_target_is_charged_and_leaves_the_likelihood() {
+    fn test_a_penalized_target_is_charged_and_leaves_the_likelihood() -> anyhow::Result<()> {
         // Recomputed by hand from the logits: the loss must be
         //   (sum over positives of -log p + alpha * sum over negatives of w * -log(1 - p)) / counted
         // with each negative in exactly one of the two sums.
-        let (m, device) = model();
+        let (m, device) = model()?;
         let ids = [65u16, 66, 67, 68, 69];
         let logp = logp_of_targets(&m, &ids, &device);
 
@@ -2892,15 +3119,16 @@ mod tests {
             (metrics.perplexity - metrics.loss.exp()).abs() > 1e-3 * metrics.perplexity,
             "the charge must not leak into the perplexity"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_a_penalty_of_zero_is_the_plain_objective_with_metrics() {
+    fn test_a_penalty_of_zero_is_the_plain_objective_with_metrics() -> anyhow::Result<()> {
         // "Measure only" must train on the flagged tokens exactly as a plain
         // run would. The first version excluded them from the likelihood
         // while charging nothing, and a plain run's p(bad) *fell* -- the
         // metric was measuring tokens the model was never shown.
-        let (m, device) = model();
+        let (m, device) = model()?;
         let ids = [65u16, 66, 67, 68, 69];
         let w = [0.0f32, 0.0, 1.0, 0.0, 0.5];
         let weights = Tensor::<B, 1>::from_floats(w.as_slice(), &device).reshape([1, 5]);
@@ -2917,13 +3145,14 @@ mod tests {
             metrics.penalized_prob > 0.0 && metrics.penalty > 0.0,
             "still measured"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_padding_is_never_a_negative_target() {
+    fn test_padding_is_never_a_negative_target() -> anyhow::Result<()> {
         // A weight on a padded position must not conjure a negative: padding
         // is outside both sums, whatever the label file says about it.
-        let (m, device) = model();
+        let (m, device) = model()?;
         let pad = Special::Pad.id();
         let ids = [65u16, 66, pad, pad];
         let w = [0.0f32, 0.0, 1.0, 1.0];
@@ -2941,6 +3170,7 @@ mod tests {
             plain.into_scalar().to_bits(),
             penalized.into_scalar().to_bits()
         );
+        Ok(())
     }
 
     #[test]
@@ -2993,8 +3223,8 @@ mod tests {
     }
 
     #[test]
-    fn test_forward_shapes_and_tied_head() {
-        let (m, device) = model();
+    fn test_forward_shapes_and_tied_head() -> anyhow::Result<()> {
+        let (m, device) = model()?;
         let out = m.forward(tokens(&device, &[1, 2, 3, 4]));
         assert_eq!(out.logits.dims(), [1, 4, VOCAB_SIZE]);
         assert!(
@@ -3005,14 +3235,15 @@ mod tests {
         // Weight tying is structural: the logits ARE a product with the
         // embedding table, so there is no separate output projection to drift.
         assert_eq!(m.embedding_weight().dims(), [VOCAB_SIZE, 32]);
+        Ok(())
     }
 
     #[test]
-    fn test_logits_at_position_i_ignore_tokens_after_i() {
+    fn test_logits_at_position_i_ignore_tokens_after_i() -> anyhow::Result<()> {
         // The property that makes next-token training meaningful: if position
         // `i` could see `i + 1`, the model would learn to copy the answer and
         // the loss would collapse without learning anything.
-        let (m, device) = model();
+        let (m, device) = model()?;
         let base = [5u16, 6, 7, 8, 9];
         let reference = m.forward(tokens(&device, &base)).logits;
 
@@ -3032,14 +3263,15 @@ mod tests {
             .max()
             .into_scalar();
         assert!(tail > 0.0);
+        Ok(())
     }
 
     #[test]
-    fn test_next_token_loss_starts_near_uniform() {
+    fn test_next_token_loss_starts_near_uniform() -> anyhow::Result<()> {
         // An untrained model should be near-uniform over the vocabulary, so the
         // loss should sit around ln(V) and the perplexity around V. A value far
         // from that means the shift or the masking is wrong.
-        let (m, device) = model();
+        let (m, device) = model()?;
         let (loss, metrics) = m.next_token_loss(tokens(&device, &[10, 20, 30, 40, 50]), 0..4);
         assert!(loss.into_scalar().is_finite());
 
@@ -3057,14 +3289,15 @@ mod tests {
             metrics.perplexity
         );
         assert_eq!(metrics.tokens_counted, 4, "5 tokens give 4 targets");
+        Ok(())
     }
 
     #[test]
-    fn test_padding_is_excluded_from_the_loss() {
+    fn test_padding_is_excluded_from_the_loss() -> anyhow::Result<()> {
         // Padding must leave the denominator, not just the numerator. Zeroing
         // only the numerator would make a mostly-padded batch report an
         // artificially small loss and quietly dominate a run.
-        let (m, device) = model();
+        let (m, device) = model()?;
         let pad = Special::Pad.id();
 
         let (_, dense) = m.next_token_loss(tokens(&device, &[1, 2, 3, 4]), 0..4);
@@ -3080,11 +3313,12 @@ mod tests {
         // ...and must say it counted nothing: the clamped denominator is not a
         // target, and the trainer's empty-window guard keys on this being 0.
         assert_eq!(empty.tokens_counted, 0);
+        Ok(())
     }
 
     #[test]
-    fn test_block_spans_partition_the_layers() {
-        let (m, _) = model();
+    fn test_block_spans_partition_the_layers() -> anyhow::Result<()> {
+        let (m, _) = model()?;
         assert_eq!(m.num_blocks(), 2);
         assert_eq!(m.layer_range(0), 0..2);
         assert_eq!(m.layer_range(1), 2..4);
@@ -3092,20 +3326,22 @@ mod tests {
         // routing exhaustive.
         assert_eq!(m.layer_range(0).end, m.layer_range(1).start);
         assert_eq!(m.layer_range(m.num_blocks() - 1).end, m.num_layers());
+        Ok(())
     }
 
     #[test]
-    fn test_partial_span_differs_from_the_full_trunk() {
-        let (m, device) = model();
+    fn test_partial_span_differs_from_the_full_trunk() -> anyhow::Result<()> {
+        let (m, device) = model()?;
         let full = m.forward(tokens(&device, &[1, 2, 3])).logits;
         let partial = m.forward_span(tokens(&device, &[1, 2, 3]), 0..2).logits;
         let diff = (full - partial).abs().max().into_scalar();
         assert!(diff > 0.0, "running fewer layers must change the output");
+        Ok(())
     }
 
     #[test]
-    fn test_greedy_generation_is_deterministic_and_bounded() {
-        let (m, device) = model();
+    fn test_greedy_generation_is_deterministic_and_bounded() -> anyhow::Result<()> {
+        let (m, device) = model()?;
         let tok = ByteTokenizer::new();
         let prompt = tok.encode("hi");
 
@@ -3127,11 +3363,12 @@ mod tests {
         assert!(a.len() <= prompt.len() + 5);
         assert!(a.starts_with(&prompt), "the prompt must be preserved");
         assert!(a.iter().all(|t| (*t as usize) < VOCAB_SIZE));
+        Ok(())
     }
 
     #[test]
-    fn test_sampling_is_reproducible_from_the_seed() {
-        let (m, device) = model();
+    fn test_sampling_is_reproducible_from_the_seed() -> anyhow::Result<()> {
+        let (m, device) = model()?;
         let prompt = vec![Special::Bos.id(), 65];
         let s = Sampling::TopK {
             k: 8,
@@ -3161,13 +3398,14 @@ mod tests {
             &device,
         );
         assert_eq!(top1, greedy, "top-1 sampling is greedy decoding");
+        Ok(())
     }
 
     #[test]
-    fn test_generation_respects_the_context_window() {
+    fn test_generation_respects_the_context_window() -> anyhow::Result<()> {
         // A prompt longer than the position table must be windowed, not
         // panic on the position slice.
-        let (m, device) = model();
+        let (m, device) = model()?;
         let long: Vec<u16> = (0..m.context() as u16 + 5).map(|i| 65 + (i % 26)).collect();
         let out = m.generate(
             &long,
@@ -3177,28 +3415,30 @@ mod tests {
             &device,
         );
         assert_eq!(out.len(), long.len() + 3);
+        Ok(())
     }
 
     #[test]
-    fn test_sampling_parse() {
+    fn test_sampling_parse() -> anyhow::Result<()> {
         assert!(matches!(
-            Sampling::parse("greedy", 1, 1.0).unwrap(),
+            Sampling::parse("greedy", 1, 1.0)?,
             Sampling::Greedy
         ));
         assert!(matches!(
-            Sampling::parse("topk", 5, 0.8).unwrap(),
+            Sampling::parse("topk", 5, 0.8)?,
             Sampling::TopK { k: 5, .. }
         ));
         assert!(Sampling::parse("nucleus", 1, 1.0).is_err());
+        Ok(())
     }
 
     #[test]
-    fn test_lookahead_with_no_depth_reproduces_greedy_exactly() {
+    fn test_lookahead_with_no_depth_reproduces_greedy_exactly() -> anyhow::Result<()> {
         // Containment: lookahead must be a generalization of greedy decoding,
         // not a different decoder that happens to be similar. Depth 0 with
         // top_k 1 leaves nothing to search, so the two must agree token for
         // token -- and at the same cost, one forward pass per token.
-        let (m, device) = model();
+        let (m, device) = model()?;
         let prompt = ByteTokenizer::new().encode("hello");
 
         let mut rng = StdRng::seed_from_u64(7);
@@ -3214,13 +3454,14 @@ mod tests {
             "and it must not cost more: {} calls/token",
             stats.calls_per_token()
         );
+        Ok(())
     }
 
     #[test]
-    fn test_lookahead_never_exceeds_its_budget() {
+    fn test_lookahead_never_exceeds_its_budget() -> anyhow::Result<()> {
         // The guarantee that makes lookahead deployable: a bounded multiple of
         // greedy's cost, per token, no matter how the search branches.
-        let (m, device) = model();
+        let (m, device) = model()?;
         let prompt = ByteTokenizer::new().encode("abc");
 
         for max_evaluations in [1usize, 3, 8] {
@@ -3243,14 +3484,15 @@ mod tests {
             );
             assert!(stats.evaluations <= max_evaluations * stats.committed);
         }
+        Ok(())
     }
 
     #[test]
-    fn test_lookahead_reuses_shared_prefixes() {
+    fn test_lookahead_reuses_shared_prefixes() -> anyhow::Result<()> {
         // A beam's paths share prefixes by construction. Without the cache the
         // same continuation is recomputed once per sibling, which would make
         // the cost quadratic in beam width for no new information.
-        let (m, device) = model();
+        let (m, device) = model()?;
         let prompt = ByteTokenizer::new().encode("xy");
         let budget = Budget {
             max_evaluations: 64,
@@ -3265,14 +3507,15 @@ mod tests {
             stats.model_calls,
             stats.evaluations
         );
+        Ok(())
     }
 
     #[test]
-    fn test_lookahead_is_deterministic() {
+    fn test_lookahead_is_deterministic() -> anyhow::Result<()> {
         // No sampling is involved, so two runs of the same model on the same
         // prompt must agree. A search that depended on hash iteration order
         // would fail here.
-        let (m, device) = model();
+        let (m, device) = model()?;
         let prompt = ByteTokenizer::new().encode("determinism");
         let budget = Budget {
             max_evaluations: 40,
@@ -3283,13 +3526,14 @@ mod tests {
         let (first, _) = m.generate_lookahead(&prompt, 6, 3, budget, &device);
         let (second, _) = m.generate_lookahead(&prompt, 6, 3, budget, &device);
         assert_eq!(first, second);
+        Ok(())
     }
 
     #[test]
-    fn test_lookahead_stops_at_eos() {
+    fn test_lookahead_stops_at_eos() -> anyhow::Result<()> {
         // The stopping rule has to survive the extra indirection: a plan that
         // commits <eos> must end the sequence, not decode past it.
-        let (m, device) = model();
+        let (m, device) = model()?;
         let prompt = vec![Special::Bos.id(), Special::Eos.id()];
         let budget = Budget {
             max_evaluations: 16,
@@ -3299,15 +3543,16 @@ mod tests {
         let (out, stats) = m.generate_lookahead(&prompt, 8, 2, budget, &device);
         assert!(out.len() <= prompt.len() + 8);
         assert_eq!(stats.committed, out.len() - prompt.len());
+        Ok(())
     }
 
     #[test]
-    fn test_kv_cache_reproduces_full_recompute_exactly() {
+    fn test_kv_cache_reproduces_full_recompute_exactly() -> anyhow::Result<()> {
         // The claim that makes caching free rather than a trade: a causal
         // model's keys and values at position i depend only on tokens up to i,
         // so recomputing them can only reproduce the same numbers. Anything
         // beyond float summation order here would be a real divergence.
-        let (m, device) = model();
+        let (m, device) = model()?;
         // Kept inside `LmConfig::tiny`'s 16-position context window.
         let ids: Vec<u16> = ByteTokenizer::new().encode("exact caching!");
 
@@ -3345,13 +3590,14 @@ mod tests {
                 );
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn test_cached_generation_matches_uncached() {
+    fn test_cached_generation_matches_uncached() -> anyhow::Result<()> {
         // The user-visible statement: same prompt, same seed, same text -- at
         // O(n) per token instead of O(n^2).
-        let (m, device) = model();
+        let (m, device) = model()?;
         let prompt = ByteTokenizer::new().encode("once ");
 
         // Prompt plus continuation must stay inside the context: past it the
@@ -3381,15 +3627,16 @@ mod tests {
             );
             assert_eq!(cached, plain, "cached decoding changed the output");
         }
+        Ok(())
     }
 
     #[test]
-    fn test_cached_generation_stops_at_the_context_edge() {
+    fn test_cached_generation_stops_at_the_context_edge() -> anyhow::Result<()> {
         // Past the window the two paths part ways by design: uncached
         // generation slides its window left and keeps going, while a cache
         // cannot drop its oldest positions without invalidating every position
         // embedding after them. Stopping is stated behaviour, so it is tested.
-        let (m, device) = model();
+        let (m, device) = model()?;
         let prompt = ByteTokenizer::new().encode("once upon");
         let cached = m.generate_cached(
             &prompt,
@@ -3411,14 +3658,15 @@ mod tests {
             cached.len() > prompt.len(),
             "it should still emit something"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_a_cache_can_be_reused_after_clearing() {
+    fn test_a_cache_can_be_reused_after_clearing() -> anyhow::Result<()> {
         // A cache is bound to one sequence. Reusing it without clearing would
         // silently prepend the previous prompt, which is the kind of bug that
         // shows up as mysteriously worse output rather than as an error.
-        let (m, device) = model();
+        let (m, device) = model()?;
         let a = ByteTokenizer::new().encode("alpha");
         let b = ByteTokenizer::new().encode("beta!");
 
@@ -3447,21 +3695,34 @@ mod tests {
             assert!((x - y).abs() <= 2e-4 * y.abs().max(1.0));
         }
         let _ = first;
+        Ok(())
     }
 
     #[test]
-    #[should_panic(expected = "exceeds the")]
-    fn test_a_cache_refuses_to_overrun_the_context() {
+    fn test_a_cache_refuses_to_overrun_the_context() -> anyhow::Result<()> {
         // Silently dropping the oldest cached positions would invalidate every
         // position embedding after them. Refusing is the honest behaviour.
-        let (m, device) = model();
+        let (m, device) = model()?;
         let long: Vec<u16> = (0..m.context() as u16 + 4).map(|i| i % 200).collect();
         let mut cache = m.new_cache();
-        m.forward_cached(tokens(&device, &long), &mut cache);
+        let tokens = tokens(&device, &long);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            m.forward_cached(tokens, &mut cache)
+        }));
+        let payload = result
+            .err()
+            .context("expected the cache to reject the long input")?;
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .context("expected a cache panic message")?;
+        assert!(message.contains("exceeds the"), "{message}");
+        Ok(())
     }
 
     #[test]
-    fn test_every_attention_schedule_decodes_cached_like_uncached() {
+    fn test_every_attention_schedule_decodes_cached_like_uncached() -> anyhow::Result<()> {
         // Phase 25: whatever a layer keeps between steps -- keys, a window's
         // tail, a linear state, or both -- decoding from it must emit the
         // tokens a full recompute emits.
@@ -3469,10 +3730,10 @@ mod tests {
         let device = Default::default();
         let layers = LmConfig::tiny().num_layers;
         let schedules = vec![
-            AttentionSchedule::parse("3:1", layers, 3, 2).unwrap(),
-            AttentionSchedule::parse("sliding3", layers, 3, 2).unwrap(),
-            AttentionSchedule::parse("retrieval2", layers, 3, 2).unwrap(),
-            AttentionSchedule::parse("learned,linear,dense,sliding2", layers, 3, 2).unwrap(),
+            AttentionSchedule::parse("3:1", layers, 3, 2)?,
+            AttentionSchedule::parse("sliding3", layers, 3, 2)?,
+            AttentionSchedule::parse("retrieval2", layers, 3, 2)?,
+            AttentionSchedule::parse("learned,linear,dense,sliding2", layers, 3, 2)?,
         ];
         let prompt = ByteTokenizer::new().encode("once ");
         for schedule in schedules {
@@ -3480,8 +3741,7 @@ mod tests {
             let m = LanguageModel::<B>::new(
                 &LmConfig::tiny().with_attention(schedule.clone()),
                 &device,
-            )
-            .unwrap();
+            )?;
             assert_eq!(m.attention_modes(), schedule.modes);
             let max_new = m.context() - prompt.len();
             let plain = m.generate(
@@ -3500,10 +3760,11 @@ mod tests {
             );
             assert_eq!(cached, plain, "schedule {} diverged", schedule.pattern());
         }
+        Ok(())
     }
 
     #[test]
-    fn test_rotary_sliding_trunk_runs_past_the_context() {
+    fn test_rotary_sliding_trunk_runs_past_the_context() -> anyhow::Result<()> {
         // Under a position table decoding stops at the table's edge; under
         // rotary positions with bounded-state layers it keeps going, and the
         // per-layer state stays bounded however far it goes.
@@ -3522,8 +3783,7 @@ mod tests {
                 .with_attention(schedule.clone())
                 .with_positions(PositionKind::Rotary),
             &device,
-        )
-        .unwrap();
+        )?;
         assert!(!unbounded.positions_bounded());
         let prompt = vec![Special::Bos.id(), 65, 66];
         let want = base.context * 2;
@@ -3560,13 +3820,14 @@ mod tests {
                     assert!(state.len() < window, "window kept {} keys", state.len())
                 }
                 AttentionMode::Linear => assert!(state.keys.is_none() && state.linear.is_some()),
-                _ => unreachable!(),
+                _ => anyhow::bail!(
+                    "unexpected value in test rotary sliding trunk runs past the context"
+                ),
             }
         }
 
         // A learned table still stops where it always did.
-        let bounded =
-            LanguageModel::<B>::new(&base.clone().with_attention(schedule), &device).unwrap();
+        let bounded = LanguageModel::<B>::new(&base.clone().with_attention(schedule), &device)?;
         assert!(bounded.positions_bounded());
         let out = bounded.generate_cached(
             &prompt,
@@ -3576,10 +3837,11 @@ mod tests {
             &device,
         );
         assert!(out.len() <= base.context + 1);
+        Ok(())
     }
 
     #[test]
-    fn test_routing_state_trunk_reports_locality() {
+    fn test_routing_state_trunk_reports_locality() -> anyhow::Result<()> {
         // A MoE trunk carrying a routing state routes, trains a step, and
         // reports token stability and layer agreement (roadmap 25.4-25.6).
         use crate::vit::MoeTrunkConfig;
@@ -3596,7 +3858,7 @@ mod tests {
             ..LmConfig::tiny()
         }
         .with_routing_state(6);
-        let m = LanguageModel::<B>::new(&config, &device).unwrap();
+        let m = LanguageModel::<B>::new(&config, &device)?;
         assert!(m.has_routing_state());
         let ids = [65u16, 66, 67, 68, 69, 70, 71, 72];
         let step = m.next_token_step(tokens(&device, &ids), LmExtras::plain(), 0..m.num_layers());
@@ -3616,7 +3878,7 @@ mod tests {
         );
         let agreement = step.routing[1]
             .agreement
-            .expect("equal widths are comparable");
+            .context("equal widths are comparable")?;
         assert!((0.0..=1.0).contains(&agreement));
 
         // The state also decodes: cached and uncached generation still agree.
@@ -3636,38 +3898,39 @@ mod tests {
             &device,
         );
         assert_eq!(plain, cached);
+        Ok(())
     }
 
     #[test]
-    fn test_config_fields_from_phase_25_survive_json_and_default_to_off() {
+    fn test_config_fields_from_phase_25_survive_json_and_default_to_off() -> anyhow::Result<()> {
         use crate::hybrid::{AttentionSchedule, PositionKind};
         let config = LmConfig::tiny()
-            .with_attention(AttentionSchedule::parse("2:1@sliding8", 4, 8, 4).unwrap())
+            .with_attention(AttentionSchedule::parse("2:1@sliding8", 4, 8, 4)?)
             .with_positions(PositionKind::Rotary)
             .with_routing_state(3);
-        let json = serde_json::to_string(&config).unwrap();
-        let back: LmConfig = serde_json::from_str(&json).unwrap();
+        let json = serde_json::to_string(&config)?;
+        let back: LmConfig = serde_json::from_str(&json)?;
         assert_eq!(back.attention_schedule().pattern(), "SSDS");
         assert_eq!(back.positions, PositionKind::Rotary);
         assert_eq!(back.routing_state, 3);
         // A Phase 19 state file, written before these fields existed, still parses.
-        let old = serde_json::to_string(&LmConfig::tiny())
-            .unwrap()
+        let old = serde_json::to_string(&LmConfig::tiny())?
             .replace(",\"attention\":null", "")
             .replace(",\"positions\":\"learned\"", "")
             .replace(",\"routing_state\":0", "");
         assert!(!old.contains("routing_state"));
-        let parsed: LmConfig = serde_json::from_str(&old).unwrap();
+        let parsed: LmConfig = serde_json::from_str(&old)?;
         assert!(
             parsed.attention.is_none()
                 && parsed.positions == PositionKind::Learned
                 && parsed.routing_state == 0
         );
+        Ok(())
     }
 
     #[test]
-    fn test_masked_loss_counts_only_response_targets() {
-        let (m, device) = model();
+    fn test_masked_loss_counts_only_response_targets() -> anyhow::Result<()> {
+        let (m, device) = model()?;
         let ids = [4u16, 8, 15, 16, 23, 42];
         let input = tokens(&device, &ids);
         let (plain_loss, plain_metrics) = m.next_token_loss(input.clone(), 0..m.num_layers());
@@ -3690,15 +3953,16 @@ mod tests {
             (got - expected).abs() < 1e-5 * expected.abs().max(1.0),
             "masked loss {got} vs hand {expected}"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_the_masked_path_keeps_the_mtp_term() {
+    fn test_the_masked_path_keeps_the_mtp_term() -> anyhow::Result<()> {
         // The masked (SFT) objective used to skip the per-layer states MTP
         // reads, so the configured MTP term silently vanished from it. With an
         // all-ones mask it must be the unmasked objective, MTP included.
         let device = Default::default();
-        let m = LanguageModel::<B>::new(&LmConfig::tiny().with_mtp(2, 0.5), &device).unwrap();
+        let m = LanguageModel::<B>::new(&LmConfig::tiny().with_mtp(2, 0.5), &device)?;
         let ids = [4u16, 8, 15, 16, 23, 42];
         let input = tokens(&device, &ids);
         let plain = m.next_token_step(input.clone(), LmExtras::plain(), 0..m.num_layers());
@@ -3712,5 +3976,56 @@ mod tests {
             plain.metrics.mtp_loss
         );
         assert!((masked.metrics.loss - plain.metrics.loss).abs() < 1e-5);
+        Ok(())
+    }
+
+    #[test]
+    fn masked_accumulation_matches_a_batch_with_penalized_mtp_targets() -> anyhow::Result<()> {
+        let device = Default::default();
+        let model = LanguageModel::<B>::new(&LmConfig::tiny().with_mtp(2, 0.5), &device)?;
+        let input =
+            Tensor::<B, 2, Int>::from_ints([[4, 8, 15, 16, 23], [7, 8, 9, 10, 11]], &device);
+        let mask = Tensor::<B, 2>::from_floats(
+            [[0.0, 0.5, 0.0, 0.0, 0.0], [0.0, 1.0, 1.0, 1.0, 1.0]],
+            &device,
+        );
+        let penalties = Tensor::<B, 2>::from_floats(
+            [[0.0, 1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0, 0.0]],
+            &device,
+        );
+        let span = 0..model.num_layers();
+        let expected = model.next_token_step_masked(
+            input.clone(),
+            mask.clone(),
+            LmExtras::with_negatives((penalties.clone(), Unlikelihood::default())),
+            span.clone(),
+        );
+        let reduction = LmReduction {
+            target_mass: 4.5,
+            mtp_masses: &[3.0, 2.0],
+            micro_batches: 2,
+        };
+        let micro = |row| {
+            model.training_step(
+                input.clone().narrow(0, row, 1),
+                span.clone(),
+                LmExtras::with_negatives((
+                    penalties.clone().narrow(0, row, 1),
+                    Unlikelihood::default(),
+                )),
+                Some(mask.clone().narrow(0, row, 1)),
+                Some(reduction),
+            )
+        };
+        let first = micro(0);
+        assert_eq!(first.metrics.mtp_loss, 0.0);
+        assert_eq!(first.metrics.penalized_tokens, 1);
+        let accumulated: f32 = (first.loss + micro(1).loss).into_scalar();
+        assert!(
+            (expected.metrics.loss - accumulated).abs() < 1e-5,
+            "batch {} vs accumulated {accumulated}",
+            expected.metrics.loss
+        );
+        Ok(())
     }
 }

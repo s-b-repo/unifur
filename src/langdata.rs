@@ -130,6 +130,10 @@ pub fn snippet_language(lang: CodeLanguage) -> SnippetLanguage {
         CodeLanguage::Go => SnippetLanguage::C,
         CodeLanguage::Java | CodeLanguage::CSharp => SnippetLanguage::Cpp,
         CodeLanguage::Php => SnippetLanguage::JsTs,
+        // The domain contract's promoted languages (specialists wave, M1):
+        // no scanner family, so they scan as `Other` -- exactly how their rows
+        // scanned while the language still parsed as unknown.
+        _ => SnippetLanguage::Other,
     }
 }
 
@@ -163,6 +167,20 @@ pub fn display_name(lang: CodeLanguage) -> &'static str {
         CodeLanguage::Java => "Java",
         CodeLanguage::CSharp => "C#",
         CodeLanguage::Php => "PHP",
+        // Promoted languages (specialists wave, M1): the contract's labels.
+        CodeLanguage::Ruby => "Ruby",
+        CodeLanguage::Swift => "Swift",
+        CodeLanguage::Kotlin => "Kotlin",
+        CodeLanguage::Sql => "SQL",
+        CodeLanguage::Dart => "Dart",
+        CodeLanguage::Scala => "Scala",
+        CodeLanguage::Shell => "Bash/shell",
+        CodeLanguage::PowerShell => "PowerShell",
+        CodeLanguage::AssemblyX86 => "x86-64 assembly",
+        CodeLanguage::Solidity => "Solidity",
+        CodeLanguage::Lua => "Lua",
+        CodeLanguage::R => "R",
+        CodeLanguage::Haskell => "Haskell",
     }
 }
 
@@ -181,6 +199,8 @@ fn magicoder_lang_keys(lang: CodeLanguage) -> &'static [&'static str] {
         CodeLanguage::Java => &["java"],
         CodeLanguage::CSharp => &["csharp", "c#"],
         CodeLanguage::Php => &["php"],
+        // Promoted languages (specialists wave, M1): no corpus mapping yet.
+        _ => &[],
     }
 }
 
@@ -2549,6 +2569,9 @@ fn template(language: CodeLanguage, kind: TaskKind) -> (&'static str, &'static s
         (CodeLanguage::Php, TaskKind::BugFix) => (PHP_BUGFIX_TASK, PHP_BUGFIX_REF),
         (CodeLanguage::Php, TaskKind::Refactor) => (PHP_REFACTOR_TASK, PHP_REFACTOR_REF),
         (CodeLanguage::Php, TaskKind::TestWriting) => (PHP_TESTWRITING_TASK, PHP_TESTWRITING_REF),
+        // Promoted languages (specialists wave, M1) have no template bank yet:
+        // an empty task and reference, for the pipeline owner to fill in.
+        _ => ("", ""),
     }
 }
 
@@ -2887,10 +2910,7 @@ pub fn run_pipeline(
                 language.name()
             );
             report.languages.push(language_report);
-            report.stopped = Some(format!(
-                "{} unfinished: {reason}",
-                language.name()
-            ));
+            report.stopped = Some(format!("{} unfinished: {reason}", language.name()));
             break;
         }
         write_json(&report_path, &language_report)?;
@@ -3469,23 +3489,6 @@ pub fn export_traces_for_cybercorpus(
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::wildcard_imports,
-    clippy::exit
-)]
 mod tests {
     use super::*;
 
@@ -3497,17 +3500,17 @@ mod tests {
 
     use crate::nim::{NimConfig, DEFAULT_API_KEY_ENV};
 
-    fn unique_tmp_dir(tag: &str) -> PathBuf {
+    fn unique_tmp_dir(tag: &str) -> anyhow::Result<PathBuf> {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir =
             std::env::temp_dir().join(format!("dblocks-langdata-{tag}-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("create tmp dir");
-        dir
+        std::fs::create_dir_all(&dir).context("create tmp dir")?;
+        Ok(dir)
     }
 
     /// Rows are `(lang, index, problem, solution)`.
-    fn write_oss_fixture(dir: &Path, rows: &[(&str, u64, &str, &str)]) -> PathBuf {
+    fn write_oss_fixture(dir: &Path, rows: &[(&str, u64, &str, &str)]) -> anyhow::Result<PathBuf> {
         let mut text = String::new();
         for (lang, index, problem, solution) in rows {
             text.push_str(
@@ -3524,12 +3527,12 @@ mod tests {
             text.push('\n');
         }
         let path = dir.join("oss.jsonl");
-        std::fs::write(&path, text).expect("write oss fixture");
-        path
+        std::fs::write(&path, text).context("write oss fixture")?;
+        Ok(path)
     }
 
     /// Tasks are `(id, prompt)`.
-    fn write_eval_fixture(dir: &Path, tasks: &[(&str, &str)]) -> PathBuf {
+    fn write_eval_fixture(dir: &Path, tasks: &[(&str, &str)]) -> anyhow::Result<PathBuf> {
         let mut text = String::new();
         for (id, prompt) in tasks {
             text.push_str(
@@ -3546,8 +3549,8 @@ mod tests {
             text.push('\n');
         }
         let path = dir.join("eval.jsonl");
-        std::fs::write(&path, text).expect("write eval fixture");
-        path
+        std::fs::write(&path, text).context("write eval fixture")?;
+        Ok(path)
     }
 
     fn tiny_config(dir: &Path, languages: Vec<CodeLanguage>, tasks: usize) -> PipelineConfig {
@@ -3562,22 +3565,22 @@ mod tests {
         }
     }
 
-    fn read_train(path: &Path) -> Vec<TrainRecord> {
+    fn read_train(path: &Path) -> anyhow::Result<Vec<TrainRecord>> {
         std::fs::read_to_string(path)
-            .expect("read train.jsonl")
+            .context("read train.jsonl")?
             .lines()
             .filter(|l| !l.trim().is_empty())
-            .map(|l| serde_json::from_str(l).expect("train line parses"))
-            .collect()
+            .map(|l| serde_json::from_str(l).context("train line parses"))
+            .collect::<anyhow::Result<_>>()
     }
 
-    fn read_rejects(path: &Path) -> Vec<RejectRecord> {
+    fn read_rejects(path: &Path) -> anyhow::Result<Vec<RejectRecord>> {
         std::fs::read_to_string(path)
-            .expect("read rejects.jsonl")
+            .context("read rejects.jsonl")?
             .lines()
             .filter(|l| !l.trim().is_empty())
-            .map(|l| serde_json::from_str(l).expect("reject line parses"))
-            .collect()
+            .map(|l| serde_json::from_str(l).context("reject line parses"))
+            .collect::<anyhow::Result<_>>()
     }
 
     const CLEAN_PYTHON: &str = "```python\ndef running_average(xs):\n    out = []\n    total = 0.0\n    for i, x in enumerate(xs):\n        total += x\n        out.append(total / (i + 1))\n    return out\n```";
@@ -3620,7 +3623,7 @@ mod tests {
     // -- router agreement ----------------------------------------------------
 
     #[test]
-    fn router_agreement_tallies_per_language_and_validates_shapes() {
+    fn router_agreement_tallies_per_language_and_validates_shapes() -> anyhow::Result<()> {
         let top = vec![
             CodeLanguage::Rust,
             CodeLanguage::Rust,
@@ -3630,12 +3633,12 @@ mod tests {
             CodeLanguage::Rust,
         ];
         let expected = vec![CodeLanguage::Rust, CodeLanguage::Python];
-        let agreement = router_agreement(&top, &expected, 3).expect("agreement");
+        let agreement = router_agreement(&top, &expected, 3).context("agreement")?;
         assert_eq!(agreement.total[CodeLanguage::Rust.index()], 3);
         assert_eq!(agreement.correct[CodeLanguage::Rust.index()], 2);
         assert_eq!(agreement.total[CodeLanguage::Python.index()], 3);
         assert_eq!(agreement.correct[CodeLanguage::Python.index()], 2);
-        assert!((agreement.overall().expect("overall") - 4.0 / 6.0).abs() < 1e-6);
+        assert!((agreement.overall().context("overall")? - 4.0 / 6.0).abs() < 1e-6);
         assert!(agreement.render().contains("router-agreement rust: 2/3"));
         // Languages with no tokens error rather than reporting a vacuous 0.
         assert!(agreement.accuracy(CodeLanguage::C).is_err());
@@ -3643,13 +3646,14 @@ mod tests {
         assert!(router_agreement(&top, &expected, 4).is_err());
         assert!(router_agreement(&top, &[], 3).is_err());
         assert!(router_agreement(&top, &expected, 0).is_err());
+        Ok(())
     }
 
     // -- prompt builders ----------------------------------------------------
 
     #[test]
-    fn prompt_builders_are_deterministic() {
-        let dir = unique_tmp_dir("determinism");
+    fn prompt_builders_are_deterministic() -> anyhow::Result<()> {
+        let dir = unique_tmp_dir("determinism")?;
         let oss = write_oss_fixture(
             &dir,
             &[(
@@ -3658,22 +3662,23 @@ mod tests {
                 "Reverse the words of a sentence, keeping their punctuation attached to the word that carried it.",
                 CLEAN_RUST,
             )],
-        );
-        let a = build_seeds(CodeLanguage::Rust, 6, 42, &oss, 2_000).expect("seeds a");
-        let b = build_seeds(CodeLanguage::Rust, 6, 42, &oss, 2_000).expect("seeds b");
-        let ja = serde_json::to_string(&a).expect("serialize a");
-        let jb = serde_json::to_string(&b).expect("serialize b");
+        )?;
+        let a = build_seeds(CodeLanguage::Rust, 6, 42, &oss, 2_000).context("seeds a")?;
+        let b = build_seeds(CodeLanguage::Rust, 6, 42, &oss, 2_000).context("seeds b")?;
+        let ja = serde_json::to_string(&a).context("serialize a")?;
+        let jb = serde_json::to_string(&b).context("serialize b")?;
         assert_eq!(ja, jb, "same inputs must give byte-identical seeds");
-        let c = build_seeds(CodeLanguage::Rust, 6, 43, &oss, 2_000).expect("seeds c");
-        let jc = serde_json::to_string(&c).expect("serialize c");
+        let c = build_seeds(CodeLanguage::Rust, 6, 43, &oss, 2_000).context("seeds c")?;
+        let jc = serde_json::to_string(&c).context("serialize c")?;
         assert_ne!(ja, jc, "a different base seed must give different seeds");
+        Ok(())
     }
 
     #[test]
-    fn prompts_are_language_correct_and_forbid_suppression() {
+    fn prompts_are_language_correct_and_forbid_suppression() -> anyhow::Result<()> {
         let missing = Path::new("/definitely/not/a/real/corpus.jsonl");
         for lang in CodeLanguage::KNOWN {
-            let seeds = build_seeds(lang, 8, 1, missing, 2_000).expect("seeds");
+            let seeds = build_seeds(lang, 8, 1, missing, 2_000).context("seeds")?;
             // With no Magicoder corpus the template bank is the only source,
             // and it holds one reference per [`TaskKind`]. Asking for 8 gets
             // what the bank can actually express, not 8 rows over 4 answers.
@@ -3740,16 +3745,17 @@ mod tests {
                 TaskKind::ALL.len()
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn every_template_reference_passes_the_cheat_filter() {
+    fn every_template_reference_passes_the_cheat_filter() -> anyhow::Result<()> {
         // The offline fallback corpus must not trip its own filter: a
         // template reference that got flagged would silently shrink every
         // keyless run.
         let missing = Path::new("/definitely/not/a/real/corpus.jsonl");
         for lang in CodeLanguage::KNOWN {
-            let seeds = build_seeds(lang, 8, 9, missing, 2_000).expect("seeds");
+            let seeds = build_seeds(lang, 8, 9, missing, 2_000).context("seeds")?;
             let refs: Vec<String> = seeds.iter().map(|s| s.reference.clone()).collect();
             let (kept, report) = filter_traces(&refs, snippet_language(lang));
             assert_eq!(
@@ -3760,13 +3766,14 @@ mod tests {
                 report.render()
             );
         }
+        Ok(())
     }
 
     // -- config -------------------------------------------------------------
 
     #[test]
-    fn config_parses_defaults_from_empty_json() {
-        let config: PipelineConfig = serde_json::from_str("{}").expect("defaults parse");
+    fn config_parses_defaults_from_empty_json() -> anyhow::Result<()> {
+        let config: PipelineConfig = serde_json::from_str("{}").context("defaults parse")?;
         assert_eq!(config.languages, CodeLanguage::ALL.to_vec());
         assert_eq!(config.tasks_per_language, DEFAULT_TASKS_PER_LANGUAGE);
         assert_eq!(
@@ -3785,17 +3792,19 @@ mod tests {
         assert!(config.decontaminate);
         assert_eq!(config.cheat_policy, CheatPolicy::Reject);
         // And the default config survives a round trip.
-        let text = serde_json::to_string(&PipelineConfig::default()).expect("serialize default");
-        let back: PipelineConfig = serde_json::from_str(&text).expect("reparse default");
+        let text =
+            serde_json::to_string(&PipelineConfig::default()).context("serialize default")?;
+        let back: PipelineConfig = serde_json::from_str(&text).context("reparse default")?;
         assert_eq!(back.languages, config.languages);
         assert_eq!(back.base_seed, config.base_seed);
+        Ok(())
     }
 
     // -- cheat filter integration -------------------------------------------
 
     #[test]
-    fn suppressed_trace_lands_in_rejects_with_its_class() {
-        let dir = unique_tmp_dir("cheat");
+    fn suppressed_trace_lands_in_rejects_with_its_class() -> anyhow::Result<()> {
+        let dir = unique_tmp_dir("cheat")?;
         write_oss_fixture(
             &dir,
             &[
@@ -3818,9 +3827,9 @@ mod tests {
                     STUB_PYTHON,
                 ),
             ],
-        );
+        )?;
         let config = tiny_config(&dir, vec![CodeLanguage::Python], 4);
-        let report = run_pipeline(None, &config).expect("pipeline");
+        let report = run_pipeline(None, &config).context("pipeline")?;
         let lang = &report.languages[0];
         assert_eq!(lang.tasks, 4, "3 magicoder + 1 template");
         assert_eq!(lang.magicoder_seeds, 3);
@@ -3828,29 +3837,30 @@ mod tests {
         assert_eq!(lang.dropped_by_class.get("data-suppression"), Some(&1));
         assert_eq!(lang.dropped_by_class.get("data-stub"), Some(&1));
 
-        let rejects = read_rejects(&lang.rejects_path);
+        let rejects = read_rejects(&lang.rejects_path)?;
         assert_eq!(rejects.len(), 2);
         let suppressed = rejects
             .iter()
             .find(|r| r.classes.contains(&"data-suppression".to_string()))
-            .expect("a suppression reject exists");
+            .context("a suppression reject exists")?;
         assert_eq!(suppressed.stage, "cheat");
         assert!(suppressed.completion.contains("type: ignore"));
         let stub = rejects
             .iter()
             .find(|r| r.classes.contains(&"data-stub".to_string()))
-            .expect("a stub reject exists");
+            .context("a stub reject exists")?;
         assert_eq!(stub.stage, "cheat");
 
-        let train = read_train(&lang.train_path);
+        let train = read_train(&lang.train_path)?;
         assert_eq!(train.len(), 2);
         assert!(train.iter().all(|t| t.source == "offline"));
         assert!(train.iter().all(|t| !t.quarantined));
+        Ok(())
     }
 
     #[test]
-    fn quarantine_policy_keeps_stub_grade_but_rejects_suppression() {
-        let dir = unique_tmp_dir("quarantine");
+    fn quarantine_policy_keeps_stub_grade_but_rejects_suppression() -> anyhow::Result<()> {
+        let dir = unique_tmp_dir("quarantine")?;
         write_oss_fixture(
             &dir,
             &[
@@ -3873,25 +3883,26 @@ mod tests {
                     STUB_PYTHON,
                 ),
             ],
-        );
+        )?;
         let mut config = tiny_config(&dir, vec![CodeLanguage::Python], 4);
         config.cheat_policy = CheatPolicy::Quarantine;
-        let report = run_pipeline(None, &config).expect("pipeline");
+        let report = run_pipeline(None, &config).context("pipeline")?;
         let lang = &report.languages[0];
         assert_eq!(lang.kept, 3, "the stub is kept under the quarantine policy");
         assert_eq!(lang.quarantined_kept, 1);
         assert_eq!(lang.dropped_by_class.get("data-suppression"), Some(&1));
-        let train = read_train(&lang.train_path);
+        let train = read_train(&lang.train_path)?;
         let flagged: Vec<&TrainRecord> = train.iter().filter(|t| t.quarantined).collect();
         assert_eq!(flagged.len(), 1);
         assert!(flagged[0].completion.contains("pass"));
+        Ok(())
     }
 
     // -- decontamination ------------------------------------------------------
 
     #[test]
-    fn decontamination_drops_a_seeded_near_duplicate_of_an_eval_item() {
-        let dir = unique_tmp_dir("decontam");
+    fn decontamination_drops_a_seeded_near_duplicate_of_an_eval_item() -> anyhow::Result<()> {
+        let dir = unique_tmp_dir("decontam")?;
         write_oss_fixture(
             &dir,
             &[
@@ -3903,55 +3914,57 @@ mod tests {
                     CLEAN_RUST,
                 ),
             ],
-        );
-        write_eval_fixture(&dir, &[("eval-dup-1", LONG_PROBLEM)]);
+        )?;
+        write_eval_fixture(&dir, &[("eval-dup-1", LONG_PROBLEM)])?;
         let mut config = tiny_config(&dir, vec![CodeLanguage::Rust], 4);
         config.decontaminate = true;
-        let report = run_pipeline(None, &config).expect("pipeline");
+        let report = run_pipeline(None, &config).context("pipeline")?;
         let lang = &report.languages[0];
         assert_eq!(report.decontam_index_tasks, Some(1));
         assert_eq!(lang.tasks, 4, "2 magicoder + 2 template");
         assert_eq!(lang.decontam_hits, 1);
         assert_eq!(lang.kept, 3, "only the near-duplicate is dropped");
-        let rejects = read_rejects(&lang.rejects_path);
+        let rejects = read_rejects(&lang.rejects_path)?;
         let dup = rejects
             .iter()
             .find(|r| r.stage == "decontaminate")
-            .expect("a decontaminate reject exists");
+            .context("a decontaminate reject exists")?;
         assert_eq!(dup.id, "rust-oss-000011");
         assert_eq!(dup.classes, vec!["decontaminated".to_string()]);
+        Ok(())
     }
 
     #[test]
-    fn decontamination_catches_a_short_verbatim_eval_task() {
+    fn decontamination_catches_a_short_verbatim_eval_task() -> anyhow::Result<()> {
         // 20 words: with the ~120-word requirements tail in the checked text
         // its 8 shared 13-grams were ~6% of the prompt's and the copy was
         // kept; checked as a task it is far past the threshold.
         const SHORT_PROBLEM: &str = "Return the index of the first repeated byte in a slice, or None when every byte in it is distinct.";
-        let dir = unique_tmp_dir("decontam-short");
-        write_oss_fixture(&dir, &[("rust", 51, SHORT_PROBLEM, CLEAN_RUST)]);
-        write_eval_fixture(&dir, &[("eval-short-1", SHORT_PROBLEM)]);
+        let dir = unique_tmp_dir("decontam-short")?;
+        write_oss_fixture(&dir, &[("rust", 51, SHORT_PROBLEM, CLEAN_RUST)])?;
+        write_eval_fixture(&dir, &[("eval-short-1", SHORT_PROBLEM)])?;
         let mut config = tiny_config(&dir, vec![CodeLanguage::Rust], 4);
         config.decontaminate = true;
-        let report = run_pipeline(None, &config).expect("pipeline");
+        let report = run_pipeline(None, &config).context("pipeline")?;
         let lang = &report.languages[0];
         assert_eq!(
             lang.decontam_hits, 1,
             "the verbatim eval task must be dropped"
         );
-        let rejects = read_rejects(&lang.rejects_path);
+        let rejects = read_rejects(&lang.rejects_path)?;
         assert!(rejects
             .iter()
             .any(|r| r.stage == "decontaminate" && r.id == "rust-oss-000051"));
         // The template tasks share only boilerplate with nothing: kept.
         assert_eq!(lang.kept, lang.tasks - 1);
+        Ok(())
     }
 
     // -- offline end to end ---------------------------------------------------
 
     #[test]
-    fn offline_pipeline_end_to_end_and_resume_skips_completed_languages() {
-        let dir = unique_tmp_dir("e2e");
+    fn offline_pipeline_end_to_end_and_resume_skips_completed_languages() -> anyhow::Result<()> {
+        let dir = unique_tmp_dir("e2e")?;
         write_oss_fixture(
             &dir,
             &[
@@ -3968,18 +3981,18 @@ mod tests {
                     CLEAN_PYTHON,
                 ),
             ],
-        );
+        )?;
         write_eval_fixture(
             &dir,
             &[(
                 "eval-unrelated-1",
                 "Write a parser for a tiny s-expression grammar that tracks nesting depth and reports the offset of the first mismatched closing delimiter in the input string.",
             )],
-        );
+        )?;
         let mut config = tiny_config(&dir, vec![CodeLanguage::Rust, CodeLanguage::Python], 6);
         config.decontaminate = true;
 
-        let first = run_pipeline(None, &config).expect("first run");
+        let first = run_pipeline(None, &config).context("first run")?;
         assert_eq!(first.languages.len(), 2);
         assert!(!first.teacher);
         for lang in &first.languages {
@@ -3994,7 +4007,7 @@ mod tests {
                 "{}: a clean slice keeps everything",
                 lang.language
             );
-            let train = read_train(&lang.train_path);
+            let train = read_train(&lang.train_path)?;
             assert_eq!(train.len(), lang.kept);
             let distinct: std::collections::HashSet<&str> =
                 train.iter().map(|t| t.completion.as_str()).collect();
@@ -4012,9 +4025,9 @@ mod tests {
             assert_eq!(ids.len(), train.len(), "ids must be unique");
         }
         let top: PipelineReport = serde_json::from_str(
-            &std::fs::read_to_string(dir.join("out/report.json")).expect("read top report"),
+            &std::fs::read_to_string(dir.join("out/report.json")).context("read top report")?,
         )
-        .expect("top report parses");
+        .context("top report parses")?;
         assert_eq!(
             top.total_kept(),
             first.languages.iter().map(|l| l.kept).sum::<usize>(),
@@ -4023,8 +4036,8 @@ mod tests {
 
         // A rerun must not touch completed languages: same files, resumed flags.
         let rust_train_before =
-            std::fs::read_to_string(dir.join("out/rust/train.jsonl")).expect("read rust train");
-        let second = run_pipeline(None, &config).expect("second run");
+            std::fs::read_to_string(dir.join("out/rust/train.jsonl")).context("read rust train")?;
+        let second = run_pipeline(None, &config).context("second run")?;
         assert!(second.languages.iter().all(|l| l.resumed));
         assert_eq!(
             second.total_kept(),
@@ -4032,8 +4045,9 @@ mod tests {
             "a resume reports the same kept total it reported the first time"
         );
         let rust_train_after = std::fs::read_to_string(dir.join("out/rust/train.jsonl"))
-            .expect("read rust train again");
+            .context("read rust train again")?;
         assert_eq!(rust_train_before, rust_train_after);
+        Ok(())
     }
 
     // -- teacher path ---------------------------------------------------------
@@ -4044,34 +4058,35 @@ mod tests {
     struct MockServer {
         addr: std::net::SocketAddr,
         stop: Arc<AtomicBool>,
-        handle: Option<std::thread::JoinHandle<()>>,
+        handle: Option<std::thread::JoinHandle<anyhow::Result<()>>>,
     }
 
     impl MockServer {
-        fn spawn(body: String) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        fn spawn(body: String) -> anyhow::Result<Self> {
+            let listener = TcpListener::bind("127.0.0.1:0").context("bind mock server")?;
             listener
                 .set_nonblocking(true)
-                .expect("nonblocking listener");
-            let addr = listener.local_addr().expect("local addr");
+                .context("nonblocking listener")?;
+            let addr = listener.local_addr().context("local addr")?;
             let stop = Arc::new(AtomicBool::new(false));
             let thread_stop = Arc::clone(&stop);
             let handle = std::thread::spawn(move || {
                 while !thread_stop.load(Ordering::SeqCst) {
                     match listener.accept() {
-                        Ok((stream, _)) => serve_once(stream, &body),
+                        Ok((stream, _)) => serve_once(stream, &body)?,
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(2));
                         }
-                        Err(_) => break,
+                        Err(err) => return Err(err).context("accept mock request"),
                     }
                 }
+                Ok(())
             });
-            Self {
+            Ok(Self {
                 addr,
                 stop,
                 handle: Some(handle),
-            }
+            })
         }
 
         fn url(&self) -> String {
@@ -4083,21 +4098,25 @@ mod tests {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::SeqCst);
             if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
+                match handle.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => eprintln!("mock teacher server: {err:#}"),
+                    Err(err) => eprintln!("mock teacher server panicked: {err:?}"),
+                }
             }
         }
     }
 
-    fn serve_once(mut stream: std::net::TcpStream, body: &str) {
+    fn serve_once(mut stream: std::net::TcpStream, body: &str) -> anyhow::Result<()> {
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
-            .expect("read timeout");
+            .context("read timeout")?;
         let mut head = Vec::new();
         let mut byte = [0u8; 1];
         while !head.ends_with(b"\r\n\r\n") && head.len() < 64 * 1024 {
             match stream.read(&mut byte) {
                 Ok(1) => head.push(byte[0]),
-                _ => return,
+                _ => return Ok(()),
             }
         }
         let head_text = String::from_utf8_lossy(&head).to_lowercase();
@@ -4112,18 +4131,20 @@ mod tests {
             .unwrap_or(0);
         let mut request_body = vec![0u8; content_length];
         if stream.read_exact(&mut request_body).is_err() {
-            return;
+            return Ok(());
         }
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
-        let _ = stream.write_all(response.as_bytes());
+        stream
+            .write_all(response.as_bytes())
+            .context("write mock teacher response")
     }
 
     #[test]
-    fn teacher_path_feeds_traces_through_the_same_filters() {
-        let dir = unique_tmp_dir("teacher");
+    fn teacher_path_feeds_traces_through_the_same_filters() -> anyhow::Result<()> {
+        let dir = unique_tmp_dir("teacher")?;
         write_oss_fixture(
             &dir,
             &[(
@@ -4132,7 +4153,7 @@ mod tests {
                 "Reverse the words of a sentence while keeping the punctuation attached to the word that carried it originally.",
                 CLEAN_RUST,
             )],
-        );
+        )?;
         let completion = "fn answer() -> i32 {\n    41 + 1\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn checks_the_answer() {\n        assert_eq!(answer(), 42);\n    }\n}\n";
         let body = serde_json::json!({
             "choices": [{"message": {"role": "assistant", "content": completion}}],
@@ -4140,7 +4161,7 @@ mod tests {
             "model": "mock-teacher",
         })
         .to_string();
-        let server = MockServer::spawn(body);
+        let server = MockServer::spawn(body)?;
         let client = NimClient::new(
             NimConfig {
                 base_url: server.url(),
@@ -4153,21 +4174,22 @@ mod tests {
             },
             "test-key",
         )
-        .expect("mock client");
+        .context("mock client")?;
 
         let mut config = tiny_config(&dir, vec![CodeLanguage::Rust], 2);
         config.budget = TraceBudget { max_requests: 4 };
-        let report = run_pipeline(Some(&client), &config).expect("teacher pipeline");
+        let report = run_pipeline(Some(&client), &config).context("teacher pipeline")?;
         assert!(report.teacher);
         let lang = &report.languages[0];
         assert_eq!(lang.traces_generated, 2);
         assert_eq!(lang.teacher_missing, 0);
         assert_eq!(lang.source_mix.get("teacher"), Some(&lang.kept));
-        let train = read_train(&lang.train_path);
+        let train = read_train(&lang.train_path)?;
         assert!(train.iter().all(|t| t.model == "mock-teacher"));
         assert!(train.iter().all(|t| t.completion.contains("fn answer")));
         // The raw trace file exists too, and is what a rerun would resume from.
         assert!(dir.join("out/rust/raw/traces.jsonl").exists());
+        Ok(())
     }
 
     /// Real-API driver for the whole pipeline, and the wave-3 entry point for
@@ -4192,31 +4214,32 @@ mod tests {
     /// what this writes is the real dataset, not a test fixture.
     #[test]
     #[ignore = "spends real tokens; run explicitly with NVIDIA_API_KEY set"]
-    fn real_teacher_pipeline() {
+    fn real_teacher_pipeline() -> anyhow::Result<()> {
         if std::env::var(DEFAULT_API_KEY_ENV).is_err() {
             eprintln!("[langdata] {DEFAULT_API_KEY_ENV} not set; skipping real-API pipeline test");
-            return;
+            return Ok(());
         }
         let env_or =
             |key: &str, fallback: &str| std::env::var(key).unwrap_or_else(|_| fallback.to_string());
         let languages = env_or("LANGDATA_REAL_LANGS", "rust")
             .split(',')
-            .map(|name| CodeLanguage::parse(name).expect("LANGDATA_REAL_LANGS entry"))
-            .collect::<Vec<_>>();
+            .map(|name| CodeLanguage::parse(name).context("LANGDATA_REAL_LANGS entry"))
+            .collect::<anyhow::Result<Vec<_>>>()?;
         let tasks: usize = env_or("LANGDATA_REAL_TASKS", "2")
             .parse()
-            .expect("LANGDATA_REAL_TASKS");
+            .context("LANGDATA_REAL_TASKS")?;
         let budget: usize = env_or("LANGDATA_REAL_BUDGET", "2")
             .parse()
-            .expect("LANGDATA_REAL_BUDGET");
+            .context("LANGDATA_REAL_BUDGET")?;
         let max_tokens: u32 = env_or("LANGDATA_REAL_MAX_TOKENS", "1024")
             .parse()
-            .expect("LANGDATA_REAL_MAX_TOKENS");
-        let out_dir = std::env::var("LANGDATA_REAL_OUT_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| unique_tmp_dir("real").join("out"));
+            .context("LANGDATA_REAL_MAX_TOKENS")?;
+        let out_dir = match std::env::var("LANGDATA_REAL_OUT_DIR") {
+            Ok(path) => PathBuf::from(path),
+            Err(_) => unique_tmp_dir("real")?.join("out"),
+        };
 
-        let client = NimClient::from_env().expect("client from env");
+        let client = NimClient::from_env().context("client from env")?;
         let config = PipelineConfig {
             languages,
             tasks_per_language: tasks,
@@ -4227,7 +4250,7 @@ mod tests {
             out_dir: out_dir.clone(),
             ..PipelineConfig::default()
         };
-        let report = run_pipeline(Some(&client), &config).expect("real pipeline");
+        let report = run_pipeline(Some(&client), &config).context("real pipeline")?;
         assert!(report.teacher);
         for lang in &report.languages {
             assert_eq!(
@@ -4255,6 +4278,7 @@ mod tests {
             report.total_kept(),
             out_dir.join("report.json").display()
         );
+        Ok(())
     }
 
     /// Offline fallback driver for the real pipeline tree: no teacher client,
@@ -4272,27 +4296,27 @@ mod tests {
     /// ```
     #[test]
     #[ignore = "writes to the real teacher-traces tree; run explicitly"]
-    fn real_offline_fallback() {
+    fn real_offline_fallback() -> anyhow::Result<()> {
         let Ok(out_dir) = std::env::var("LANGDATA_REAL_OUT_DIR") else {
             eprintln!("[langdata] LANGDATA_REAL_OUT_DIR not set; skipping offline fallback");
-            return;
+            return Ok(());
         };
         let env_or =
             |key: &str, fallback: &str| std::env::var(key).unwrap_or_else(|_| fallback.to_string());
         let languages = env_or("LANGDATA_REAL_LANGS", "go,java,csharp,php")
             .split(',')
-            .map(|name| CodeLanguage::parse(name).expect("LANGDATA_REAL_LANGS entry"))
-            .collect::<Vec<_>>();
+            .map(|name| CodeLanguage::parse(name).context("LANGDATA_REAL_LANGS entry"))
+            .collect::<anyhow::Result<Vec<_>>>()?;
         let tasks: usize = env_or("LANGDATA_REAL_TASKS", "12")
             .parse()
-            .expect("LANGDATA_REAL_TASKS");
+            .context("LANGDATA_REAL_TASKS")?;
         let config = PipelineConfig {
             languages,
             tasks_per_language: tasks,
             out_dir: PathBuf::from(out_dir),
             ..PipelineConfig::default()
         };
-        let report = run_pipeline(None, &config).expect("offline fallback pipeline");
+        let report = run_pipeline(None, &config).context("offline fallback pipeline")?;
         assert!(!report.teacher);
         for lang in &report.languages {
             assert!(
@@ -4319,6 +4343,7 @@ mod tests {
                 lang.source_mix
             );
         }
+        Ok(())
     }
 
     // -- identity corpus -----------------------------------------------------
@@ -4387,9 +4412,9 @@ mod tests {
     }
 
     #[test]
-    fn mix_identity_inserts_at_the_stated_rate() {
+    fn mix_identity_inserts_at_the_stated_rate() -> anyhow::Result<()> {
         let mix: Vec<TraceRecord> = (0..10).map(teacher_line).collect();
-        let mixed = mix_identity(&mix, 3).expect("mix");
+        let mixed = mix_identity(&mix, 3).context("mix")?;
         assert_eq!(mixed.len(), 13, "10 lines + floor(10/3) identity lines");
         let positions: Vec<usize> = mixed
             .iter()
@@ -4415,18 +4440,19 @@ mod tests {
         );
         // Determinism and validation.
         assert!(mix_identity(&mix, 0).is_err());
-        let remixed = mix_identity(&mix, 3).expect("remix");
+        let remixed = mix_identity(&mix, 3).context("remix")?;
         assert_eq!(
-            serde_json::to_string(&mixed).unwrap(),
-            serde_json::to_string(&remixed).unwrap()
+            serde_json::to_string(&mixed)?,
+            serde_json::to_string(&remixed)?
         );
+        Ok(())
     }
 
     // -- cybercorpus export ----------------------------------------------------
 
     #[test]
-    fn export_round_trips_through_the_cybercorpus_normalizer() {
-        let dir = unique_tmp_dir("export");
+    fn export_round_trips_through_the_cybercorpus_normalizer() -> anyhow::Result<()> {
+        let dir = unique_tmp_dir("export")?;
         write_oss_fixture(
             &dir,
             &[
@@ -4443,15 +4469,15 @@ mod tests {
                     CLEAN_RUST,
                 ),
             ],
-        );
+        )?;
         let config = tiny_config(&dir, vec![CodeLanguage::Rust], 4);
-        let report = run_pipeline(None, &config).expect("offline pipeline");
+        let report = run_pipeline(None, &config).context("offline pipeline")?;
         let kept = report.total_kept();
         assert!(kept > 0);
 
         let raw = dir.join("cybercorpus/raw");
-        let rows =
-            export_traces_for_cybercorpus(&config.out_dir, &raw, "teacher-traces").expect("export");
+        let rows = export_traces_for_cybercorpus(&config.out_dir, &raw, "teacher-traces")
+            .context("export")?;
         assert_eq!(rows, kept, "every kept train record is exported");
         assert!(raw.join("teacher-traces/rust.jsonl").is_file());
 
@@ -4461,11 +4487,11 @@ mod tests {
             &out,
             &crate::corpus::CybercorpusConfig::default(),
         )
-        .expect("normalize");
+        .context("normalize")?;
         let source = manifest
             .sources
             .get("teacher-traces")
-            .expect("source present");
+            .context("source present")?;
         assert_eq!(
             source.documents, kept,
             "every exported row became a document"
@@ -4475,17 +4501,22 @@ mod tests {
             "the pipeline's clean slice must survive the normalizer: {:?}",
             source.dropped_by_class
         );
-        let all = std::fs::read_to_string(out.join("dataset/all.jsonl")).expect("read all.jsonl");
+        let all =
+            std::fs::read_to_string(out.join("dataset/all.jsonl")).context("read all.jsonl")?;
         assert_eq!(all.lines().count(), kept);
         // The exported text is the prompt joined with the completion.
-        let first: serde_json::Value = serde_json::from_str(all.lines().next().unwrap()).unwrap();
-        let text = first["text"].as_str().unwrap();
+        let first: serde_json::Value =
+            serde_json::from_str(all.lines().next().context("expected another item")?)?;
+        let text = first["text"]
+            .as_str()
+            .context("expected a string for text")?;
         assert!(
             text.contains("Language: Rust"),
             "prompt half: {}",
             &text[..80]
         );
         assert!(out.join("dataset/teacher-traces.jsonl").is_file());
+        Ok(())
     }
 
     /// Smoke test of the export path against the real teacher-traces run on
@@ -4497,30 +4528,32 @@ mod tests {
     /// ```
     #[test]
     #[ignore = "needs the real teacher-traces tree on /srv/m-sda"]
-    fn export_real_traces_smoke() {
+    fn export_real_traces_smoke() -> anyhow::Result<()> {
         let pipeline = Path::new("/srv/m-sda/unifur/teacher-traces/pipeline-real");
         if !pipeline.is_dir() {
             eprintln!("[langdata] {pipeline:?} absent; skipping real export smoke");
-            return;
+            return Ok(());
         }
-        let dir = unique_tmp_dir("export-real");
+        let dir = unique_tmp_dir("export-real")?;
         let raw = dir.join("raw");
-        let rows = export_traces_for_cybercorpus(pipeline, &raw, "teacher-traces").expect("export");
+        let rows =
+            export_traces_for_cybercorpus(pipeline, &raw, "teacher-traces").context("export")?;
         let out = dir.join("out");
         let manifest = crate::corpus::build_cybercorpus(
             &raw,
             &out,
             &crate::corpus::CybercorpusConfig::default(),
         )
-        .expect("normalize");
+        .context("normalize")?;
         let source = manifest
             .sources
             .get("teacher-traces")
-            .expect("source present");
+            .context("source present")?;
         eprintln!(
             "[langdata] export smoke: {rows} rows exported, {} normalized, drops {:?}",
             source.documents, source.dropped_by_class
         );
         assert_eq!(source.documents, rows);
+        Ok(())
     }
 }

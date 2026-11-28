@@ -2121,25 +2121,6 @@ pub fn load_qwen_trunk_nf4<B: Backend>(
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
 
@@ -2290,7 +2271,7 @@ mod tests {
     }
 
     #[test]
-    fn real_shard_layer_zero_loads_and_runs_finite() {
+    fn real_shard_layer_zero_loads_and_runs_finite() -> anyhow::Result<()> {
         // Same skip-if-absent pattern as qwen.rs: env override, workspace
         // default, note on stderr when the weights have not landed.
         let dir = std::env::var("QWEN_WEIGHTS_DIR")
@@ -2298,12 +2279,12 @@ mod tests {
         let shard1 = Path::new(&dir).join("model-00001-of-00012.safetensors");
         if !shard1.is_file() {
             eprintln!("skip: shard 1 not landed yet ({})", shard1.display());
-            return;
+            return Ok(());
         }
         let device = Default::default();
         let dims = QwenArchDims::qwen38();
         let head = load_gated_delta_head(Path::new(&dir), 0, &dims, &device)
-            .unwrap_or_else(|e| panic!("load layer 0: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("load layer 0: {e:#}"))?;
         let x = Tensor::<B, 3>::random(
             [1, 4, dims.hidden_size],
             Distribution::Normal(0.0, 0.02),
@@ -2316,6 +2297,7 @@ mod tests {
             vals.iter().all(|v| v.is_finite()),
             "non-finite outputs on real weights"
         );
+        Ok(())
     }
 
     #[test]
@@ -2388,7 +2370,7 @@ mod tests {
     }
 
     #[test]
-    fn trunk_step_matches_prefill() {
+    fn trunk_step_matches_prefill() -> anyhow::Result<()> {
         // Mixed trunk (4 linear + 1 full layer): token-by-token decode vs
         // prefill logits, positions 3 and last, exact zero tolerance.
         let device = Default::default();
@@ -2401,7 +2383,7 @@ mod tests {
         for t in 0..n {
             let out = trunk
                 .step(tokens.clone().narrow(1, t, 1), &mut state)
-                .unwrap_or_else(|e| panic!("step {t}: {e:#}"));
+                .map_err(|e| anyhow::anyhow!("step {t}: {e:#}"))?;
             if t == 3 || t == n - 1 {
                 let want = flat3(logits.clone().narrow(1, t, 1));
                 let got: Vec<f32> = out
@@ -2413,10 +2395,11 @@ mod tests {
                 assert!(close(&got, &want, 0.0), "step {t} diverged from prefill");
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn checkpoint_round_trip_is_bit_identical() {
+    fn checkpoint_round_trip_is_bit_identical() -> anyhow::Result<()> {
         // A saved+reloaded trunk must reproduce its outputs bit for bit:
         // the content-addressed record carries every parameter losslessly.
         let device = Default::default();
@@ -2430,16 +2413,18 @@ mod tests {
             FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         let path = crate::checkpoint::save_content_addressed(trunk, &dir, "qwtrunk")
-            .unwrap_or_else(|e| panic!("save: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("save: {e:#}"))?;
         let fresh = QwenTrunk::<B>::new(tiny_config(), &device);
         let loaded = crate::checkpoint::load(fresh, &path, &device)
-            .unwrap_or_else(|e| panic!("load: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("load: {e:#}"))?;
         let got = flat3(loaded.forward(tokens));
         assert!(
             close(&got, &want, 0.0),
             "outputs drifted across the round trip"
         );
-        std::fs::remove_dir_all(&dir).unwrap_or_else(|e| panic!("clean {}: {e}", dir.display()));
+        std::fs::remove_dir_all(&dir)
+            .map_err(|e| anyhow::anyhow!("clean {}: {e}", dir.display()))?;
+        Ok(())
     }
 
     #[test]
@@ -2472,7 +2457,7 @@ mod tests {
     }
 
     #[test]
-    fn real_weight_reduced_trunk_forward() {
+    fn real_weight_reduced_trunk_forward() -> anyhow::Result<()> {
         // Loads embed + layers 0..N + final norm + lm_head from the real
         // BF16 shards (~16 GB transient) and runs a short prompt. Layer
         // count from `QWEN_TRUNK_TEST_LAYERS` (default 4).
@@ -2481,7 +2466,7 @@ mod tests {
         let shard1 = Path::new(&dir).join("model-00001-of-00012.safetensors");
         if !shard1.is_file() {
             eprintln!("skip: shard 1 not landed yet ({})", shard1.display());
-            return;
+            return Ok(());
         }
         let layers: usize = std::env::var("QWEN_TRUNK_TEST_LAYERS")
             .ok()
@@ -2494,7 +2479,7 @@ mod tests {
         };
         let start = std::time::Instant::now();
         let trunk = load_qwen_trunk(Path::new(&dir), &config, &device)
-            .unwrap_or_else(|e| panic!("load trunk: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("load trunk: {e:#}"))?;
         eprintln!("loaded {layers} layers in {:?}", start.elapsed());
         let tokens = Tensor::<B, 2, Int>::from_ints([[151643, 9707, 1879, 330]], &device);
         let hidden = flat3(trunk.forward_hidden(tokens.clone()));
@@ -2513,6 +2498,7 @@ mod tests {
             peak < 200.0,
             "logit scale insane for pretrained weights: {peak}"
         );
+        Ok(())
     }
 
     #[test]
@@ -2565,19 +2551,19 @@ mod tests {
     struct Lcg(u64);
 
     impl Lcg {
-        fn next_f32(&mut self) -> f32 {
+        fn next_f32(&mut self) -> anyhow::Result<f32> {
             self.0 = self
                 .0
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
-            let bits = u16::try_from(self.0 >> 48).expect("16 bits fit u16");
-            (f32::from(bits) / f32::from(u16::MAX) - 0.5) * 0.1
+            let bits = u16::try_from(self.0 >> 48).context("16 bits fit u16")?;
+            Ok((f32::from(bits) / f32::from(u16::MAX) - 0.5) * 0.1)
         }
     }
 
     /// Write a synthetic one-shard safetensors dir holding every tensor a
     /// trunk of `dims` needs (F32 dtype, import.rs fixture pattern).
-    fn write_tiny_fixture(dims: &QwenArchDims) -> std::path::PathBuf {
+    fn write_tiny_fixture(dims: &QwenArchDims) -> anyhow::Result<std::path::PathBuf> {
         write_tiny_fixture_with(dims, &[])
     }
 
@@ -2585,7 +2571,7 @@ mod tests {
     fn write_tiny_fixture_with(
         dims: &QwenArchDims,
         extra: &[(String, Vec<usize>)],
-    ) -> std::path::PathBuf {
+    ) -> anyhow::Result<std::path::PathBuf> {
         let mut specs: Vec<(String, Vec<usize>)> = extra.to_vec();
         let h = dims.hidden_size;
         let inter = dims.intermediate_size;
@@ -2665,9 +2651,9 @@ mod tests {
             let count: usize = shape.iter().product();
             let mut bytes = Vec::with_capacity(4 * count);
             for _ in 0..count {
-                bytes.extend_from_slice(&rng.next_f32().to_le_bytes());
+                bytes.extend_from_slice(&rng.next_f32()?.to_le_bytes());
             }
-            let end = offset + u64::try_from(bytes.len()).expect("fixture small");
+            let end = offset + u64::try_from(bytes.len()).context("fixture small")?;
             header.insert(
                 name.clone(),
                 serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": [offset, end]}),
@@ -2680,20 +2666,21 @@ mod tests {
             std::process::id(),
             FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(&dir).expect("create fixture dir");
-        let header_str = serde_json::to_string(&header).expect("header json");
+        std::fs::create_dir_all(&dir).context("create fixture dir")?;
+        let header_str = serde_json::to_string(&header).context("header json")?;
         use std::io::Write as _;
         let mut file = std::fs::File::create(dir.join("model-00001-of-00001.safetensors"))
-            .expect("create fixture");
+            .context("create fixture")?;
         file.write_all(
             &u64::try_from(header_str.len())
-                .expect("small header")
+                .context("small header")?
                 .to_le_bytes(),
         )
-        .expect("write header len");
-        file.write_all(header_str.as_bytes()).expect("write header");
-        file.write_all(&payload).expect("write payload");
-        dir
+        .context("write header len")?;
+        file.write_all(header_str.as_bytes())
+            .context("write header")?;
+        file.write_all(&payload).context("write payload")?;
+        Ok(dir)
     }
 
     /// All (f32-weight, nf4-weight) value pairs of two same-config trunks.
@@ -2701,7 +2688,7 @@ mod tests {
         f32_trunk: &QwenTrunk<B>,
         nf4_trunk: &QwenTrunk<B>,
         device: &<B as burn::tensor::backend::BackendTypes>::Device,
-    ) -> Vec<(Vec<f32>, Vec<f32>)> {
+    ) -> anyhow::Result<Vec<(Vec<f32>, Vec<f32>)>> {
         let linear_values = |l: &QwenLinear<B>| -> Vec<f32> {
             let t = match l {
                 QwenLinear::F32(lin) => lin.weight.val(),
@@ -2759,10 +2746,10 @@ mod tests {
                         pairs.push((linear_values(x), linear_values(y)));
                     }
                 }
-                _ => panic!("mixer kinds differ between trunks"),
+                _ => anyhow::bail!("mixer kinds differ between trunks"),
             }
         }
-        pairs
+        Ok(pairs)
     }
 
     /// Largest relative Frobenius error over the weight pairs.
@@ -2786,18 +2773,18 @@ mod tests {
     }
 
     #[test]
-    fn tiny_trunk_nf4_matches_f32_within_measured_bound() {
+    fn tiny_trunk_nf4_matches_f32_within_measured_bound() -> anyhow::Result<()> {
         // End-to-end through the synthetic fixture: the NF4 trunk's logits
         // must sit within a bound computed FROM THE WEIGHTS (per-tensor
         // relative Frobenius quant error, amplified (1 + eps) per linear),
         // never from a hand-picked number.
         let device = Default::default();
         let config = tiny_config();
-        let dir = write_tiny_fixture(&config.dims);
-        let trunk_f32 =
-            load_qwen_trunk(&dir, &config, &device).unwrap_or_else(|e| panic!("f32 load: {e:#}"));
+        let dir = write_tiny_fixture(&config.dims)?;
+        let trunk_f32 = load_qwen_trunk(&dir, &config, &device)
+            .map_err(|e| anyhow::anyhow!("f32 load: {e:#}"))?;
         let (trunk_nf4, report) = load_qwen_trunk_nf4(&dir, &config, &device)
-            .unwrap_or_else(|e| panic!("nf4 load: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("nf4 load: {e:#}"))?;
         let tokens = tiny_tokens();
         let logits_f32 = flat3(trunk_f32.forward(tokens.clone()));
         let logits_nf4 = flat3(trunk_nf4.forward(tokens));
@@ -2806,10 +2793,10 @@ mod tests {
             .zip(&logits_nf4)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        let pairs = collect_weight_pairs(&trunk_f32, &trunk_nf4, &device);
+        let pairs = collect_weight_pairs(&trunk_f32, &trunk_nf4, &device)?;
         let eps_max = max_rel_frobenius(&pairs);
         let peak = logits_f32.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-        let n = i32::try_from(pairs.len()).expect("few weights");
+        let n = i32::try_from(pairs.len()).context("few weights")?;
         let bound = ((1.0 + eps_max).powi(n) - 1.0) * f64::from(peak);
         eprintln!(
             "tiny trunk NF4: gap {gap:.6}, eps_max {eps_max:.4}, bound {bound:.4}, resident {} bytes ({} packed + {} f32)",
@@ -2831,18 +2818,19 @@ mod tests {
         // the NF4 trunk's DEQUANTIZED weights computes bit-identical logits
         // (same values, same ops) -- which pins every packed weight to its
         // slot and orientation, something no error bound can do.
-        let deq = |l: &mut QwenLinear<B>| {
+        let deq = |l: &mut QwenLinear<B>| -> anyhow::Result<()> {
             let old = std::mem::replace(l, placeholder_linear(&device));
             *l = match old {
                 QwenLinear::Nf4(n) => QwenLinear::F32(Linear {
                     weight: Param::from_tensor(n.dequantized_weight(&device)),
                     bias: None,
                 }),
-                other => panic!("expected an NF4-resident weight, got {other:?}"),
+                other => anyhow::bail!("expected an NF4-resident weight, got {other:?}"),
             };
+            Ok(())
         };
         let (mut twin, _) = load_qwen_trunk_nf4::<B>(&dir, &config, &device)
-            .unwrap_or_else(|e| panic!("nf4 reload: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("nf4 reload: {e:#}"))?;
         twin.embed_tokens = match std::mem::replace(
             &mut twin.embed_tokens,
             QwenEmbed::F32(EmbeddingConfig::new(1, 1).init(&device)),
@@ -2850,9 +2838,9 @@ mod tests {
             QwenEmbed::Nf4(e) => QwenEmbed::F32(Embedding {
                 weight: Param::from_tensor(e.dequantized_weight::<B>(&device)),
             }),
-            QwenEmbed::F32(_) => panic!("expected an NF4-resident embedding"),
+            QwenEmbed::F32(_) => anyhow::bail!("expected an NF4-resident embedding"),
         };
-        deq(&mut twin.lm_head);
+        deq(&mut twin.lm_head)?;
         for layer in &mut twin.layers {
             match &mut layer.mixer {
                 QwenMixer::Linear(h) => {
@@ -2863,12 +2851,12 @@ mod tests {
                         &mut h.in_proj_a,
                         &mut h.out_proj,
                     ] {
-                        deq(l);
+                        deq(l)?;
                     }
                 }
                 QwenMixer::Full(a) => {
                     for l in [&mut a.q_proj, &mut a.k_proj, &mut a.v_proj, &mut a.o_proj] {
-                        deq(l);
+                        deq(l)?;
                     }
                 }
             }
@@ -2877,7 +2865,7 @@ mod tests {
                 &mut layer.mlp.up_proj,
                 &mut layer.mlp.down_proj,
             ] {
-                deq(l);
+                deq(l)?;
             }
         }
         let logits_twin = flat3(twin.forward(tiny_tokens()));
@@ -2885,23 +2873,25 @@ mod tests {
             close(&logits_twin, &logits_nf4, 0.0),
             "NF4 trunk != f32 trunk of its dequantized weights"
         );
-        std::fs::remove_dir_all(&dir).unwrap_or_else(|e| panic!("clean {}: {e}", dir.display()));
+        std::fs::remove_dir_all(&dir)
+            .map_err(|e| anyhow::anyhow!("clean {}: {e}", dir.display()))?;
+        Ok(())
     }
 
     #[test]
-    fn real_shard_nf4_layer_loads_within_budget() {
+    fn real_shard_nf4_layer_loads_within_budget() -> anyhow::Result<()> {
         // skip-if-absent
         let dir = std::env::var("QWEN_WEIGHTS_DIR")
             .unwrap_or_else(|_| "/srv/m-sdd/unifur/weights/qwen38-bf16".to_string());
         let shard1 = Path::new(&dir).join("model-00001-of-00012.safetensors");
         if !shard1.is_file() {
             eprintln!("skip: shard 1 not landed yet ({})", shard1.display());
-            return;
+            return Ok(());
         }
         let device = Default::default();
         let dims = QwenArchDims::qwen38();
         let (nf4_head, report) = load_gated_delta_head_nf4(Path::new(&dir), 0, &dims, &device)
-            .unwrap_or_else(|e| panic!("nf4 load: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("nf4 load: {e:#}"))?;
         // Pin the residency accounting against the formula (computed, not
         // quoted): five packed projections plus the f32-kept smalls.
         let est = PackedNf4Tensor::estimated_resident_bytes;
@@ -2932,7 +2922,7 @@ mod tests {
 
         // Forward agreement, TWO ways.
         let f32_head = load_gated_delta_head(Path::new(&dir), 0, &dims, &device)
-            .unwrap_or_else(|e| panic!("f32 load: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("f32 load: {e:#}"))?;
         let x = Tensor::<B, 3>::random([1, 4, h], Distribution::Normal(0.0, 0.02), &device);
         let get = |l: &QwenLinear<B>| -> Vec<f32> {
             let t = match l {
@@ -2942,8 +2932,8 @@ mod tests {
             };
             t.into_data().convert::<f32>().iter().collect()
         };
-        let as_f32 = |l: &QwenLinear<B>| -> QwenLinear<B> {
-            match l {
+        let as_f32 = |l: &QwenLinear<B>| -> anyhow::Result<QwenLinear<B>> {
+            Ok(match l {
                 QwenLinear::Nf4(n) => QwenLinear::F32(Linear {
                     weight: Param::from_tensor(n.dequantized_weight(&device)),
                     bias: None,
@@ -2952,8 +2942,8 @@ mod tests {
                     weight: Param::from_tensor(q.base.dequantized_weight(&device)),
                     bias: None,
                 }),
-                QwenLinear::F32(_) => panic!("expected an NF4-resident weight"),
-            }
+                QwenLinear::F32(_) => anyhow::bail!("expected an NF4-resident weight"),
+            })
         };
         let pairs: Vec<(Vec<f32>, Vec<f32>)> = [
             (&f32_head.in_proj_qkv, &nf4_head.in_proj_qkv),
@@ -2971,11 +2961,11 @@ mod tests {
         //    values, same ops). This is what proves the enum plumbing fills
         //    every real weight correctly.
         let mut ref_head = f32_head.clone();
-        ref_head.in_proj_qkv = as_f32(&nf4_head.in_proj_qkv);
-        ref_head.in_proj_z = as_f32(&nf4_head.in_proj_z);
-        ref_head.in_proj_b = as_f32(&nf4_head.in_proj_b);
-        ref_head.in_proj_a = as_f32(&nf4_head.in_proj_a);
-        ref_head.out_proj = as_f32(&nf4_head.out_proj);
+        ref_head.in_proj_qkv = as_f32(&nf4_head.in_proj_qkv)?;
+        ref_head.in_proj_z = as_f32(&nf4_head.in_proj_z)?;
+        ref_head.in_proj_b = as_f32(&nf4_head.in_proj_b)?;
+        ref_head.in_proj_a = as_f32(&nf4_head.in_proj_a)?;
+        ref_head.out_proj = as_f32(&nf4_head.out_proj)?;
         let out_ref = flat3(ref_head.forward(x.clone()));
         let out_nf4 = flat3(nf4_head.forward(x.clone()));
         assert!(
@@ -3014,10 +3004,11 @@ mod tests {
             gap.is_finite() && f64::from(gap) <= bound,
             "gap {gap} exceeds sanity bound {bound}"
         );
+        Ok(())
     }
 
     #[test]
-    fn nf4_quantization_is_deterministic() {
+    fn nf4_quantization_is_deterministic() -> anyhow::Result<()> {
         // skip-if-absent. Quantization is a pure function of the shard
         // bytes: quantizing the same real tensor twice must give identical
         // packed bytes. THAT is 3b's resume story -- re-quantize the trunk
@@ -3027,9 +3018,10 @@ mod tests {
         let shard1 = Path::new(&dir).join("model-00001-of-00012.safetensors");
         if !shard1.is_file() {
             eprintln!("skip: shard 1 not landed yet ({})", shard1.display());
-            return;
+            return Ok(());
         }
-        let map = ShardMap::open(Path::new(&dir)).unwrap_or_else(|e| panic!("shard map: {e:#}"));
+        let map =
+            ShardMap::open(Path::new(&dir)).map_err(|e| anyhow::anyhow!("shard map: {e:#}"))?;
         let dims = QwenArchDims::qwen38();
         let tensor = map
             .read_part(
@@ -3037,7 +3029,7 @@ mod tests {
                 QwenPart::LinearB,
                 &dims,
             )
-            .unwrap_or_else(|e| panic!("read: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("read: {e:#}"))?;
         let q1 = PackedNf4Tensor::quantize(&tensor.data).with_double_quantization();
         let q2 = PackedNf4Tensor::quantize(&tensor.data).with_double_quantization();
         assert!(
@@ -3046,10 +3038,11 @@ mod tests {
         );
         assert_eq!(q1.dequantize(), q2.dequantize());
         assert_eq!(q1.len(), 48 * 5120);
+        Ok(())
     }
 
     #[test]
-    fn conv_param_follows_pytorch_tap_order() {
+    fn conv_param_follows_pytorch_tap_order() -> anyhow::Result<()> {
         // PyTorch `Conv1d(padding=K-1)[..., :n]` with checkpoint taps
         // [1, 2, 3] on an impulse at t=2 reads w[K-1]=3 at t=2, then 2, then
         // 1 (cross-correlation over the left-padded input). The loaded
@@ -3060,7 +3053,7 @@ mod tests {
             shape: vec![2, 1, 3],
             data: vec![1.0, 2.0, 3.0, 10.0, 20.0, 30.0],
         };
-        let weight = conv_param::<B>(&tensor, &device).unwrap().val();
+        let weight = conv_param::<B>(&tensor, &device)?.val();
         let mut x = vec![0.0f32; 12];
         x[2 * 2] = 1.0; // channel 0, t = 2
         x[2 * 2 + 1] = 1.0; // channel 1, t = 2
@@ -3070,6 +3063,7 @@ mod tests {
             0.0, 0.0, 0.0, 0.0, 3.0, 30.0, 2.0, 20.0, 1.0, 10.0, 0.0, 0.0,
         ];
         assert!(close(&out, &want, 0.0), "got {out:?}");
+        Ok(())
     }
 
     #[test]
@@ -3121,7 +3115,7 @@ mod tests {
     }
 
     #[test]
-    fn loader_refuses_a_conv_bias_it_cannot_hold() {
+    fn loader_refuses_a_conv_bias_it_cannot_hold() -> anyhow::Result<()> {
         // The audit knows `conv1d.bias` by name, but the head has no bias
         // slot: a checkpoint carrying one must fail the load, not lose it.
         let device = Default::default();
@@ -3133,12 +3127,14 @@ mod tests {
                 "model.language_model.layers.0.linear_attn.conv1d.bias".to_string(),
                 vec![conv_c],
             )],
-        );
+        )?;
         let err = match load_qwen_trunk::<B>(&dir, &tiny_config(), &device) {
-            Ok(_) => panic!("a conv bias was silently dropped"),
+            Ok(_) => anyhow::bail!("a conv bias was silently dropped"),
             Err(e) => format!("{e:#}"),
         };
         assert!(err.contains("conv1d.bias"), "unexpected error: {err}");
-        std::fs::remove_dir_all(&dir).unwrap_or_else(|e| panic!("clean {}: {e}", dir.display()));
+        std::fs::remove_dir_all(&dir)
+            .map_err(|e| anyhow::anyhow!("clean {}: {e}", dir.display()))?;
+        Ok(())
     }
 }

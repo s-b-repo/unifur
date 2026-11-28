@@ -307,11 +307,17 @@ fn apply_unified_diff_inner(source: &str, diff: &str) -> Option<String> {
     let source_lines: Vec<&str> = source.split_inclusive('\n').collect();
     let mut out = String::with_capacity(source.len());
     let mut source_idx = 0usize;
+    let mut output_idx = 0usize;
     for hunk in &hunks {
         // Copy source lines up to the hunk's start.
-        while source_idx < hunk.old_start.saturating_sub(1) && source_idx < source_lines.len() {
-            out.push_str(source_lines[source_idx]);
-            source_idx += 1;
+        let unchanged = source_lines.get(source_idx..hunk.old.start)?;
+        for line in unchanged {
+            out.push_str(line);
+        }
+        output_idx += unchanged.len();
+        source_idx = hunk.old.start;
+        if output_idx != hunk.new.start || hunk.old.end() > source_lines.len() {
+            return None;
         }
         // Apply the hunk's lines.
         for line in &hunk.lines {
@@ -328,9 +334,6 @@ fn apply_unified_diff_inner(source: &str, diff: &str) -> Option<String> {
                 }
                 LineKind::Add => {
                     out.push_str(&line.content);
-                    if !line.content.ends_with('\n') {
-                        out.push('\n');
-                    }
                 }
                 LineKind::Remove => {
                     // Content check: a `-foo` line that does not match
@@ -349,6 +352,7 @@ fn apply_unified_diff_inner(source: &str, diff: &str) -> Option<String> {
                 }
             }
         }
+        output_idx = hunk.new.end();
     }
     // Copy any trailing lines.
     while source_idx < source_lines.len() {
@@ -373,8 +377,53 @@ struct DiffLine {
 
 #[derive(Debug, Clone)]
 struct Hunk {
-    old_start: usize,
+    old: HunkRange,
+    new: HunkRange,
     lines: Vec<DiffLine>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HunkRange {
+    // Number of lines before the range. An empty range is already in this
+    // form, while a nonempty range starts at a one-based line number.
+    start: usize,
+    count: usize,
+}
+
+impl HunkRange {
+    fn parse(text: &str, sign: char) -> Option<Self> {
+        let text = text.strip_prefix(sign)?;
+        let (start, count) = text.split_once(',').unwrap_or((text, "1"));
+        let start: usize = start.parse().ok()?;
+        let count: usize = count.parse().ok()?;
+        let start = if count == 0 {
+            start
+        } else {
+            start.checked_sub(1)?
+        };
+        start.checked_add(count)?;
+        Some(Self { start, count })
+    }
+
+    fn end(self) -> usize {
+        self.start + self.count
+    }
+}
+
+impl Hunk {
+    fn counts_match(&self) -> bool {
+        let old = self
+            .lines
+            .iter()
+            .filter(|line| line.kind != LineKind::Add)
+            .count();
+        let new = self
+            .lines
+            .iter()
+            .filter(|line| line.kind != LineKind::Remove)
+            .count();
+        !self.lines.is_empty() && old == self.old.count && new == self.new.count
+    }
 }
 
 /// Minimal unified-diff parser. Supports `--- a/path`, `+++ b/path`,
@@ -382,7 +431,7 @@ struct Hunk {
 /// fancier (binary patches, rename detection, git extensions) is
 /// refused.
 fn parse_hunks(diff: &str) -> Option<Vec<Hunk>> {
-    let mut lines = diff.lines();
+    let mut lines = diff.split_inclusive('\n');
     // Skip the header lines.
     while let Some(line) = lines.clone().next() {
         if line.starts_with("@@") {
@@ -397,40 +446,46 @@ fn parse_hunks(diff: &str) -> Option<Vec<Hunk>> {
     for line in lines {
         if let Some(rest) = line.strip_prefix("@@") {
             if let Some(h) = current.take() {
+                if !h.counts_match() {
+                    return None;
+                }
                 hunks.push(h);
             }
-            // Parse `@@ -old_start[,old_count] +new_start[,new_count] @@`.
-            let header = rest.trim().trim_end_matches("@@").trim();
-            let parts: Vec<&str> = header.split_whitespace().collect();
-            if parts.len() < 2 {
+            let mut header = rest.split_whitespace();
+            let old = HunkRange::parse(header.next()?, '-')?;
+            let new = HunkRange::parse(header.next()?, '+')?;
+            if header.next()? != "@@" {
                 return None;
             }
-            let old_part = parts[0].trim_start_matches('-');
-            let old_start: usize = old_part.split(',').next().and_then(|s| s.parse().ok())?;
             current = Some(Hunk {
-                old_start,
+                old,
+                new,
                 lines: Vec::new(),
             });
         } else if let Some(h) = current.as_mut() {
-            if let Some(content) = line.strip_prefix(' ') {
-                h.lines.push(DiffLine {
-                    kind: LineKind::Context,
-                    content: content.to_string() + "\n",
-                });
-            } else if let Some(content) = line.strip_prefix('+') {
-                h.lines.push(DiffLine {
-                    kind: LineKind::Add,
-                    content: content.to_string(),
-                });
-            } else if let Some(content) = line.strip_prefix('-') {
-                h.lines.push(DiffLine {
-                    kind: LineKind::Remove,
-                    content: content.to_string() + "\n",
-                });
+            if line.trim_end_matches(['\r', '\n']) == "\\ No newline at end of file" {
+                let content = &mut h.lines.last_mut()?.content;
+                let without_newline = content.strip_suffix('\n')?.len();
+                content.truncate(without_newline);
+                continue;
             }
+            let kind = match line.as_bytes().first()? {
+                b' ' => LineKind::Context,
+                b'+' => LineKind::Add,
+                b'-' => LineKind::Remove,
+                _ => return None,
+            };
+            let mut content = line[1..].to_string();
+            if !content.ends_with('\n') {
+                content.push('\n');
+            }
+            h.lines.push(DiffLine { kind, content });
         }
     }
     if let Some(h) = current.take() {
+        if !h.counts_match() {
+            return None;
+        }
         hunks.push(h);
     }
     if hunks.is_empty() {
@@ -511,7 +566,9 @@ fn touches_lines_outside_defect(patch: &Patch, prompt: &str) -> bool {
     for hunk in &hunks {
         // `line` is the old-file line the next hunk line refers to; an
         // added line is inserted before it.
-        let mut line = hunk.old_start.max(1);
+        let Some(mut line) = hunk.old.start.checked_add(1) else {
+            return true;
+        };
         for l in &hunk.lines {
             match l.kind {
                 LineKind::Context => line += 1,
@@ -570,29 +627,32 @@ fn line_range(source: &str, start: usize, end: usize) -> (usize, usize) {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_empty_hunk_ranges_and_coordinates() {
+        let source = "a\nb\nc\n";
+        assert_eq!(
+            apply_unified_diff_inner(source, "@@ -2,0 +3 @@\n+x\n").as_deref(),
+            Some("a\nb\nx\nc\n")
+        );
+        assert_eq!(
+            apply_unified_diff_inner(source, "@@ -2 +1,0 @@\n-b\n").as_deref(),
+            Some("a\nc\n")
+        );
+        for diff in [
+            "@@ -2,0 +2 @@\n+x\n",
+            "@@ -2,2 +2 @@\n-b\n+x\n",
+            "@@ -4,0 +5 @@\n+x\n",
+            "@@ -2 +2 @@\n-b\n+x\n@@ -2 +2 @@\n-b\n+y\n",
+        ] {
+            assert!(apply_unified_diff_inner(source, diff).is_none(), "{diff}");
+        }
+    }
     use crate::codequality::Language;
     use crate::quality_coder::{Defect, Patch, Task};
+    use anyhow::Context as _;
 
     fn sample_task(source: &str) -> Task {
         Task {
@@ -615,11 +675,11 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_unified_diff_handles_a_simple_replacement() {
+    fn test_apply_unified_diff_handles_a_simple_replacement() -> anyhow::Result<()> {
         let source = "def f():\n    return 1\n";
         let task = sample_task(source);
         let prompt = task.prompt();
-        let patch_text = "--- a/src/foo.py\n+++ b/src/foo.py\n@@ -1 +1 @@\n-def f():\n-    return 1\n+def f():\n+    return 2\n";
+        let patch_text = "--- a/src/foo.py\n+++ b/src/foo.py\n@@ -1,2 +1,2 @@\n-def f():\n-    return 1\n+def f():\n+    return 2\n";
         let patched = apply_unified_diff(
             &prompt.text,
             &Patch {
@@ -627,8 +687,9 @@ mod tests {
                 refusal_reason: None,
             },
         )
-        .unwrap();
+        .context("expected a value")?;
         assert_eq!(patched, "def f():\n    return 2\n");
+        Ok(())
     }
 
     #[test]
@@ -671,7 +732,7 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_unified_diff_bypasses_for_whole_file_marker() {
+    fn test_apply_unified_diff_bypasses_for_whole_file_marker() -> anyhow::Result<()> {
         let source = "def f():\n    return 1\n";
         let task = sample_task(source);
         let prompt = task.prompt();
@@ -683,8 +744,9 @@ mod tests {
                 refusal_reason: None,
             },
         )
-        .unwrap();
+        .context("expected a value")?;
         assert_eq!(patched, "def f():\n    return 2\n");
+        Ok(())
     }
 
     #[test]
@@ -696,14 +758,14 @@ mod tests {
     }
 
     #[test]
-    fn test_score_reports_correct_metrics_on_gold_patches() {
+    fn test_score_reports_correct_metrics_on_gold_patches() -> anyhow::Result<()> {
         // The harness scoring a perfect patch should give apply=1.0;
         // lint and test depend on whether the patch actually improves
         // the file, which a hand-crafted patch in the test fixture does.
         let source = "def f():\n    try:\n        x = 1/0\n    except:\n        pass\n";
         let task = sample_task(source);
         let prompt = task.prompt();
-        let good_patch = "--- a/src/foo.py\n+++ b/src/foo.py\n@@ -1,4 +1,5 @@\n def f():\n     try:\n         x = 1/0\n-    except:\n-        pass\n+    except ZeroDivisionError as e:\n+        log.error(e)\n";
+        let good_patch = "--- a/src/foo.py\n+++ b/src/foo.py\n@@ -1,5 +1,5 @@\n def f():\n     try:\n         x = 1/0\n-    except:\n-        pass\n+    except ZeroDivisionError as e:\n+        log.error(e)\n";
         let example = super::super::dataset::Example {
             source: Source::SweBench,
             id: "t1".into(),
@@ -713,7 +775,7 @@ mod tests {
                 refusal_reason: None,
             },
         };
-        let harness = EvalHarness::new().expect("built-in rules");
+        let harness = EvalHarness::new().context("built-in rules")?;
         let (report, rows) = harness.score(
             Source::SweBench,
             std::slice::from_ref(&example),
@@ -731,6 +793,7 @@ mod tests {
         // corpus and the harness's coarse structural proxy don't
         // always agree with a perfect patch; the metric contract is
         // exercised end-to-end in the eval scripts.
+        Ok(())
     }
 
     #[test]

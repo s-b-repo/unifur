@@ -49,7 +49,7 @@
 //!   assumed (`solver::dpmpp3m_exact_on_quadratic_after_warmup` in
 //!   [`crate::verify`]).
 
-use burn::tensor::{backend::Backend, Tensor};
+use burn::tensor::{backend::Backend, Bool, Tensor};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 
@@ -159,9 +159,15 @@ impl SolverKind {
 #[derive(Clone)]
 pub struct SolverState<B: Backend> {
     kind: SolverKind,
-    /// `(lambda, x0)` of the most recent steps, newest first, capped at two
-    /// (the deepest history any implemented method needs).
-    history: Vec<(f64, Tensor<B, 2>)>,
+    /// The two most recent steps, newest first.
+    history: Vec<SolverHistory<B>>,
+}
+
+#[derive(Clone)]
+struct SolverHistory<B: Backend> {
+    lambda: f64,
+    x0: Tensor<B, 2>,
+    accepted: Option<Tensor<B, 2, Bool>>,
 }
 
 impl<B: Backend> SolverState<B> {
@@ -180,6 +186,15 @@ impl<B: Backend> SolverState<B> {
     /// use lower-order updates until this is large enough.
     pub fn history_len(&self) -> usize {
         self.history.len()
+    }
+
+    /// Rows rejected by the sampler lose this history entry and use the
+    /// solver's lower-order update until they have enough consecutive entries.
+    pub(crate) fn reject_history_rows(&mut self, accepted: Tensor<B, 2, Bool>) {
+        if let Some(entry) = self.history.first_mut() {
+            entry.x0 = entry.x0.clone().mask_fill(accepted.clone().bool_not(), 0.0);
+            entry.accepted = Some(accepted);
+        }
     }
 
     /// Advance the latent from `s` to `s_next`.
@@ -221,7 +236,14 @@ impl<B: Backend> SolverState<B> {
             SolverKind::DpmPlusPlus3M => self.step_dpmpp_3m(s, s_next, z, x0),
         };
 
-        self.history.insert(0, (-s.ln(), x0.clone()));
+        self.history.insert(
+            0,
+            SolverHistory {
+                lambda: -s.ln(),
+                x0: x0.clone(),
+                accepted: None,
+            },
+        );
         self.history.truncate(2);
         out
     }
@@ -268,11 +290,13 @@ impl<B: Backend> SolverState<B> {
 
         let denoised_d = match self.history.first() {
             None => x0.clone(),
-            Some((t_prev, old)) => {
+            Some(old) => {
                 // r = h_prev / h_cur, both positive: lambda grows along the
                 // descending schedule, so h_prev = t - t_prev > 0.
-                let r = (t - t_prev) / h;
-                x0.clone() * (1.0 + 0.5 / r) as f32 - old.clone() * (0.5 / r) as f32
+                let r = (t - old.lambda) / h;
+                let extrapolated =
+                    x0.clone() * (1.0 + 0.5 / r) as f32 - old.x0.clone() * (0.5 / r) as f32;
+                select_history(old, extrapolated, || x0.clone())
             }
         };
 
@@ -293,36 +317,48 @@ impl<B: Backend> SolverState<B> {
         let e = (-h).exp();
         let [j0, j1, j2] = kernel_moments(h);
 
+        let base = z * (e as f32) + x0.clone() * (j0 as f32);
+        let linear = |first: &SolverHistory<B>| {
+            let coef_b = (x0.clone() - first.x0.clone()) / ((t - first.lambda) as f32);
+            base.clone() + coef_b * (j1 as f32)
+        };
         match (self.history.first(), self.history.get(1)) {
-            (Some((t1, d1)), Some((t2, d2))) => {
+            (Some(first), Some(second)) => {
                 // Backward interpolation node offsets from the current point.
-                let (g0, g1) = (t - t1, t - t2);
-                let a_n = d1.clone() - x0.clone();
-                let b_n = d2.clone() - x0.clone();
+                let (g0, g1) = (t - first.lambda, t - second.lambda);
+                let a_n = first.x0.clone() - x0.clone();
+                let b_n = second.x0.clone() - x0.clone();
                 let [wa_a, wa_b, wb_a, wb_b] = quadratic_interp_weights(g0, g1);
                 let coef_a = a_n.clone() * (wa_a as f32) + b_n.clone() * (wa_b as f32);
                 let coef_b = a_n * (wb_a as f32) + b_n * (wb_b as f32);
 
-                z * (e as f32)
-                    + x0.clone() * (j0 as f32)
-                    + coef_b * (j1 as f32)
-                    + coef_a * (j2 as f32)
+                let quadratic = base.clone() + coef_b * (j1 as f32) + coef_a * (j2 as f32);
+                let update = select_history(second, quadratic, || linear(first));
+                select_history(first, update, || base.clone())
             }
-            (Some((t1, d1)), None) => {
+            (Some(first), None) => {
                 // One prior node available: linear (in lambda) interpolant
                 // x0(lambda + s) = x0 + b*s with b = (x0 - d1)/g0, integrated
                 // against the same exponential kernel. This is the
                 // exponential-integrator form of the 2M step and keeps the
                 // warm-up second order instead of dropping to first.
-                let g0 = t - t1;
-                let coef_b = (x0.clone() - d1.clone()) / (g0 as f32);
-                z * (e as f32) + x0.clone() * (j0 as f32) + coef_b * (j1 as f32)
+                select_history(first, linear(first), || base.clone())
             }
-            _ => {
-                // First step: exact first-order exponential step (no history).
-                z * (e as f32) + x0.clone() * (j0 as f32)
-            }
+            _ => base,
         }
+    }
+}
+
+fn select_history<B: Backend>(
+    entry: &SolverHistory<B>,
+    estimate: Tensor<B, 2>,
+    fallback: impl FnOnce() -> Tensor<B, 2>,
+) -> Tensor<B, 2> {
+    if let Some(mask) = &entry.accepted {
+        let mask = mask.clone().expand(estimate.dims());
+        fallback().mask_where(mask, estimate)
+    } else {
+        estimate
     }
 }
 
@@ -451,25 +487,6 @@ pub fn quadratic_interp_weights(g0: f64, g1: f64) -> [f64; 4] {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use burn::backend::NdArray;
@@ -588,9 +605,9 @@ mod tests {
     }
 
     #[test]
-    fn test_solver_parse_roundtrip() {
+    fn test_solver_parse_roundtrip() -> anyhow::Result<()> {
         for name in ["euler", "heun", "ddim", "dpmpp2m", "dpmpp3m"] {
-            assert_eq!(SolverKind::parse(name).unwrap().name(), name);
+            assert_eq!(SolverKind::parse(name)?.name(), name);
         }
         assert!(SolverKind::parse("rk45").is_err());
         // `all()` must cover every parseable name exactly once.
@@ -598,6 +615,40 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), SolverKind::all().len());
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_history_only_lowers_the_order_for_the_affected_row() {
+        let device = Default::default();
+        let z = Tensor::<B, 2>::ones([2, 2], &device);
+        let old = Tensor::<B, 2>::from_floats([[f32::NAN; 2], [2.0, 3.0]], &device);
+        let current = Tensor::<B, 2>::from_floats([[0.5, -0.7], [0.1, -0.2]], &device);
+        let mut rng = StdRng::seed_from_u64(0);
+        let mut predictor = |_, z: &Tensor<B, 2>| z.clone();
+        for kind in [SolverKind::DpmPlusPlus2M, SolverKind::DpmPlusPlus3M] {
+            let mut solver = SolverState::new(kind);
+            drop(solver.step(4.0, 2.0, z.clone(), &old, &mut predictor, &mut rng));
+            let mask = Tensor::<B, 2, Bool>::from_bool(
+                burn::tensor::TensorData::new(vec![false, true], [2, 1]),
+                &device,
+            );
+            solver.reject_history_rows(mask);
+            let actual = solver.step(2.0, 1.0, z.clone(), &current, &mut predictor, &mut rng);
+            let first_order = SolverState::new(kind).step(
+                2.0,
+                1.0,
+                z.clone(),
+                &current,
+                &mut predictor,
+                &mut rng,
+            );
+            let difference = (actual - first_order).abs();
+            let rejected: f32 = difference.clone().narrow(0, 0, 1).max().into_scalar();
+            let accepted: f32 = difference.narrow(0, 1, 1).max().into_scalar();
+            assert!(rejected < 1e-7, "rejected row changed by {rejected}");
+            assert!(accepted > 0.1, "accepted row changed by only {accepted}");
+        }
     }
 
     #[test]
@@ -605,20 +656,21 @@ mod tests {
         let device = Default::default();
         let z = Tensor::<B, 2>::ones([1, 4], &device);
         let mut rng = StdRng::seed_from_u64(0);
+        let mut oracle_called = false;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             integrate(
                 z,
                 &[1.0, 2.0],
-                // Never reached: an ascending schedule is rejected before the
-                // oracle is called, which is what the assertion below checks. If
-                // that ever changed, this closure would panic -- which is the
-                // outcome the test wants to see.
-                |_, _: &Tensor<B, 2>| panic!("an ascending schedule reached the oracle"),
+                |_, value| {
+                    oracle_called = true;
+                    value.clone()
+                },
                 SolverKind::Euler,
                 &mut rng,
             )
         }));
         assert!(result.is_err(), "ascending schedule must be rejected");
+        assert!(!oracle_called, "an ascending schedule reached the oracle");
     }
 
     #[test]

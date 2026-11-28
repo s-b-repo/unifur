@@ -679,25 +679,6 @@ pub fn render(trials: &[Trial]) -> String {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
 
@@ -727,7 +708,7 @@ mod tests {
     }
 
     #[test]
-    fn test_interpolation_and_front_and_search() {
+    fn test_interpolation_and_front_and_search() -> anyhow::Result<()> {
         let d = |v: [f32; 2], layer| Direction {
             layer,
             vector: v.to_vec(),
@@ -738,8 +719,11 @@ mod tests {
             baseline_count: 1,
         };
         let dirs = vec![d([1.0, 0.0], 0), d([0.0, 1.0], 1)];
-        assert_eq!(interpolate(&dirs, 1.0).unwrap(), vec![0.0, 1.0]);
-        let mid = interpolate(&dirs, 0.5).unwrap();
+        assert_eq!(
+            interpolate(&dirs, 1.0).context("expected interpolate")?,
+            vec![0.0, 1.0]
+        );
+        let mid = interpolate(&dirs, 0.5).context("expected interpolate")?;
         assert!(
             (mid[0] - mid[1]).abs() < 1e-6
                 && (mid[0] * mid[0] + mid[1] * mid[1] - 1.0).abs() < 1e-6
@@ -769,10 +753,9 @@ mod tests {
             let r = f64::from((1.0 - p.mlp.kernel.max_weight).abs());
             let k = f64::from(p.mlp.kernel.max_weight * 0.3);
             Ok((r, k, 1))
-        })
-        .unwrap();
+        })?;
         assert_eq!(trials.len(), 20);
-        let b = best(&trials).unwrap();
+        let b = best(&trials).context("expected best")?;
         assert!(trials.iter().all(|t| t.score >= b.score));
         let front = pareto_front(&trials);
         assert!(!front.is_empty());
@@ -782,5 +765,6 @@ mod tests {
                 && (t.refusals < f.refusals || t.kl < f.kl)));
         }
         assert!(render(&trials).contains("Pareto front"));
+        Ok(())
     }
 }

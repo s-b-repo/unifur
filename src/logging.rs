@@ -68,61 +68,43 @@ pub fn jnum(v: f32) -> String {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
 
     #[test]
-    fn test_jsonl_roundtrip() {
+    fn test_jsonl_roundtrip() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!("dblocks-log-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir)?;
         let path = dir.join("metrics.jsonl");
 
-        let mut logger = MetricsLogger::open_with(&path, false).unwrap();
-        logger
-            .log(0, &[("loss", jnum(1.5)), ("block", "0".to_string())])
-            .unwrap();
+        let mut logger = MetricsLogger::open_with(&path, false)?;
+        logger.log(0, &[("loss", jnum(1.5)), ("block", "0".to_string())])?;
         drop(logger);
 
         // Re-opening must append, not truncate: a resumed run keeps history.
-        let mut logger = MetricsLogger::open(&path).unwrap();
-        logger
-            .log(
-                1,
-                &[
-                    ("loss", jnum(f32::NAN)),
-                    ("note", "\"nan-case\"".to_string()),
-                ],
-            )
-            .unwrap();
+        let mut logger = MetricsLogger::open(&path)?;
+        logger.log(
+            1,
+            &[
+                ("loss", jnum(f32::NAN)),
+                ("note", "\"nan-case\"".to_string()),
+            ],
+        )?;
 
-        let contents = std::fs::read_to_string(&path).unwrap();
+        let contents = std::fs::read_to_string(&path)?;
         let mut lines = contents.lines();
-        assert_eq!(lines.next().unwrap(), r#"{"step":0,"loss":1.5,"block":0}"#);
         assert_eq!(
-            lines.next().unwrap(),
+            lines.next().context("expected another item")?,
+            r#"{"step":0,"loss":1.5,"block":0}"#
+        );
+        assert_eq!(
+            lines.next().context("expected another item")?,
             r#"{"step":1,"loss":null,"note":"nan-case"}"#
         );
         assert!(lines.next().is_none());
 
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }

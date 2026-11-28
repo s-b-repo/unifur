@@ -208,6 +208,119 @@ each for a stated reason rather than for lack of time:
 
 ---
 
+## NCM training efficiency
+
+The target is **20× fewer end-to-end training FLOPs at the same held-out quality** for a TRISKELE NCM specialist. Count the tokenizer, generation training, data scoring and cache preparation when a run pays for them. Report the amortized cost across specialists and elapsed training time on the same device as additional measurements.
+
+### What the papers measure
+
+| Idea | Evidence and application to NCM |
+| --- | --- |
+| **Next-Concept Modeling** | NCM's tokenizer and generator use 13.36B full-length token exposures on LM1B versus 66B for the diffusion baselines, and 127.22B on OpenWebText versus 500B-plus. These counts include repeated exposures. The 21× LM1B figure is generation wall time. NCM trains all levels together with a frozen codec and already identifies adaptive level lengths as future work. [NCM, §4.6 and Appendix C.2](https://arxiv.org/html/2610.14162) |
+| **Loop a small part of the model** | LoopMDM replays two early-middle blocks and reports 2.34–3.34× lower modeled training FLOPs to match the same-size masked diffusion baseline's NLL. Looped uniform diffusion reports up to 2.8× on OpenWebText and 3.3× on FineWeb-Edu, evaluated with loops enabled. Cost-weighted loop sampling favored cheaper depths. These are experiments on diffusion denoisers. Unifur already repeats its whole NCM interaction trunk, so try a full first pass followed by a smaller shared refinement block. [LoopMDM](https://arxiv.org/html/2605.26106), [Looped Uniform Diffusion](https://arxiv.org/html/2610.30066) |
+| **Run the wide model on fewer positions** | H-Net learns variable-length chunks and improves bits per byte under matched training bytes and FLOPs at its larger scales. DLCM compares 2, 4 and 8 tokens per concept and selects 4 as the practical setting. It reports a 2.69 percentage-point average gain across 12 evaluations at comparable inference FLOPs. BLT reports training-FLOP parity up to 8B and up to 50% inference FLOP savings. Adapt their local/global split by keeping a narrow full-resolution path for fine NCM codes. [H-Net](https://arxiv.org/html/2507.07955), [DLCM](https://arxiv.org/html/2512.24617), [BLT](https://arxiv.org/html/2412.09871) |
+| **Compare simple chunking first** | MEGABYTE uses fixed patches, SpaceByte places large blocks at lexical boundaries, and ATDC gradually raises a learned chunker's compression target. Meta's LCM gives a frozen sentence-codec example and measures the fragility of its embeddings. A small fixed-chunk baseline and a lossless tokenizer give two relatively inexpensive controls before learning boundaries. Keep tests for digits, identifiers, punctuation and indentation. [MEGABYTE](https://arxiv.org/abs/2305.07185), [SpaceByte](https://arxiv.org/html/2404.14408), [ATDC](https://arxiv.org/html/2605.30080), [LCM](https://arxiv.org/html/2412.08821) |
+| **Lossless token compression** | SuperBPE's 200k-vocabulary experiments increased encoding density from 4.46 to 6.09–6.63 bytes per token under equal total training FLOPs. The strongest downstream variant won on 25 of 30 tasks. For small NCM specialists, compare byte tokens with small BPE and cross-word BPE vocabularies at matched raw-byte coverage. Include the larger codec vocabulary projection in the cost. [SuperBPE](https://arxiv.org/html/2503.13423), [Vocabulary scaling laws](https://arxiv.org/html/2407.13623) |
+| **Execute only selected rows** | Mixture-of-Recursions reports 25% fewer training FLOPs and 19% less training time on a 20B-token comparison. MoD routes selected positions into a fixed-size block. Random-LTD saved 26–31% of layer-token work and 8–12% of GPU cost in its BERT experiment. Unifur's crystal-growth mask freezes states while still running the dense trunk on all rows. Gather active rows and measure the cost of retaining context, packing and scattering. [MoR](https://arxiv.org/html/2507.10524), [MoD](https://arxiv.org/html/2404.02258), [Random-LTD](https://arxiv.org/html/2211.11586), [Current generator](src/ncm/generator.rs) |
+| **Make corruption cheaper and reduce estimator variance** | Duo++ reports 25% lower training time and 33% lower peak memory versus Duo with an efficient soft-input curriculum. Block Diffusion shows how changing the sampling schedule reduces loss-estimator variance in a controlled case. LAW counts extra forward-only passes explicitly and tests stop-gradient between them at equal FLOPs. Try uniform-corruption controls, batch-level self-conditioning frequency, and a cost-aware level sampler that preserves the NCM objective with importance weights. [Duo++](https://arxiv.org/html/2602.21185), [Block Diffusion](https://arxiv.org/html/2503.09573), [LAW](https://arxiv.org/html/2610.30068) |
+| **Reach quality with fewer data exposures** | DoReMi reaches the baseline's downstream accuracy in 2.6× fewer main-model steps on The Pile, with proxy training costing about 8% of a full main run. Rho-1 reports up to 10× earlier baseline accuracy on math continual pretraining while still feeding the whole sequence through the model. DCLM demonstrates large gains from data curation across different training recipes. ESLM is a useful timing check because its FLOP savings took longer in wall time than standard training on its setup. Start with offline deduplication and source-balanced window selection, then compare against Unifur's existing forward-only selector. [DoReMi](https://arxiv.org/html/2305.10429), [Rho-1](https://arxiv.org/html/2404.07965), [DCLM](https://arxiv.org/html/2406.11794), [ESLM](https://arxiv.org/html/2505.19893), [Deduplication](https://arxiv.org/html/2107.06499), [Unifur window selector](src/datasel.rs) |
+| **Reuse learned weights across stages and specialists** | Staged Training reports up to 22% compute savings against a strong from-scratch baseline with depth/width growth. A shared NCM base and codec give a different comparison across a fleet of specialists: count the base once and the actual update FLOPs for each specialist. LoRA reduces trainable weights and memory, and an end-to-end adaptation pass still pays for frozen layers used in the forward computation. Switch shows large sample-efficiency gains from conditional capacity on TPU-scale T5. Profile real expert dispatch before budgeting such gains on the laptop. [Staged Training](https://arxiv.org/html/2203.06211), [LoRA](https://arxiv.org/abs/2106.09685), [Switch](https://arxiv.org/html/2101.03961) |
+
+The arXiv search used queries such as `site:arxiv.org/abs "training FLOPs" "hierarchical" "language models"` and `site:arxiv.org/abs "fewer training FLOPs" "diffusion language models"`. The comparisons above come from the papers' methods and results. Track both FLOPs and elapsed time, and give each training budget its own learning-rate decay. [No Train No Gain](https://arxiv.org/html/2307.06440)
+
+### Unifur baseline and experiments
+
+The generator already has one sampled NCM level per example by default, one-step gradients, Warmup–Stable–Decay, and Level-DoReMi. In the baseline, the self-conditioning path calculates predictions for every preceding level in an eligible group whenever the per-code self-conditioning probability is positive. Prompt length is sampled for each example, and the dense trunk processes a prefix padded to the configured length. [Generator training loop](src/ncm/generator.rs#L3825)
+
+For the documented width-256 smoke shape, batch 8, 64 target tokens per example, prefix capacity 32, two blocks, and level lengths `[2, 4, 8, 16, 32, 64]`, the workspace FLOP counter gives the following **estimates per optimizer step**. The recorded laptop timings and the counter use the NdArray path. [Measurement assumptions](AGENTS.md#training-feasibility-on-the-dev-laptop-for-agents)
+
+| Configuration | Estimated GFLOPs/step | Reduction from the smoke baseline |
+| --- | ---: | ---: |
+| Two relaxation passes, self-conditioning 0.25 | 23.05 | 1.00× |
+| Two passes, self-conditioning off | 13.40 | 1.72× |
+| One pass, self-conditioning 0.25 | 12.65 | 1.82× |
+| One pass, self-conditioning off | 7.32 | 3.15× |
+
+At unchanged data exposure, 20× requires about 1.15 GFLOPs per equivalent batch. The 7.32-GFLOP variant would need about 6.35× fewer exposures to hit that target. If hierarchical computation halves its FLOPs per raw byte again, the remaining requirement is about 3.17× fewer exposures before charging setup. Use these numbers as experiment budgets.
+
+1. **Remove duplicate work and measure it.** Time the codec, prompt/level preparation, self-conditioning, differentiable forward and backward, and optimizer. Reuse metric terms that are constant within a relaxation and compare objective-equivalent runs. Next, bucket by actual prompt length and reuse prompt projections within a step where the weights and dropout masks agree. Cache frozen codec targets by codec digest, corpus digest and exact window location when repeat reads pay for the cache.
+2. **Vary training depth and self-conditioning.** Compare one full pass, fixed two passes, a mixture of one and two passes, and one full pass plus a shorter shared refinement. Measure cheap uniform corruption against occasional self-conditioning and keep the generation pass count fixed for the comparison. Use the existing last-step gradient path as a separate ablation.
+3. **Shrink the fine-level path.** At `alpha=0.5` the 32- and 64-code levels account for about 88% of sampled target positions in the smoke schedule. Keep the wide geometry block on coarse levels and test a narrow local fine-code predictor conditioned on coarse states. Compare lossless vocabularies, fixed chunks and entropy-based boundaries before training an end-to-end boundary predictor. Hold the raw bytes per training example and evaluated prompt coverage constant.
+4. **Sample levels and windows by what they teach.** Use offline source-balanced deduplication and cheap target-domain scores against random sampling. The cost-only sampler is a baseline for variance-aware sampling. Given per-level mean cost `c[k]` and gradient second moment `m[k]`, `p[k] ∝ q[k]·sqrt(m[k]/c[k])` minimizes expected cost times the uncentered second moment of the importance-weighted gradient. Estimating those moments also costs compute. Weight each sampled loss by `q[k]/p[k]` to retain the expected all-level objective, and monitor fine-level coverage. [Importance sampling for deep learning](https://arxiv.org/abs/1803.00942), [Training data deduplication](https://arxiv.org/abs/2107.06499)
+5. **Reuse the base across domains.** Compare an independently trained small specialist against a warm-start from the same shared NCM codec and base. Then compare short full updates, adapters and cached-feature heads at matched quality. Report both marginal specialist cost and total fleet cost. Track unique documents and repeated exposure, especially for small fields. [Data-constrained scaling](https://arxiv.org/html/2305.16264)
+
+Use a document-disjoint held-out split and freeze the quality threshold before each comparison. Record FLOPs per raw target byte and total FLOPs and seconds to reach the threshold. Compare per-level cross-entropy with the same codec, text reconstruction and exact-detail accuracy across codecs, and generated quality with the same decoding budget. Include tokenizer and teacher costs, record all seeds, and run the same fixtures after checkpoint resume.
+
+### Running the training experiments
+
+`ncm train` accepts `--refinement-blocks` for later passes, `--fine-level-start` and `--fine-level-blocks` for shallower fine levels, `--single-pass-probability` for mixed training depth, and `--self-condition-step-probability` for less frequent self-conditioning forwards. `--level-cost-exponent` biases sampling toward less expensive levels and applies importance weights. `--trim-prompt-padding`, `--cache-attractor-norms` and `--cache-codec-windows` exercise three kinds of reuse. The codec window cache is bounded and local to one training run. `--warm-start` loads compatible weights and starts a fresh optimizer. `--paired-batch-sampling` pairs window offsets, prompt lengths and level draws across runs on the same corpus and seed.
+
+The CPU experiment runs offline on synthetic arithmetic text. It compares a byte codec, two fixed patch widths, within-word BPE, cross-word BPE and variable patches from a fitted byte bigram model. The variable patcher splits after a high-entropy byte context with an eight-byte cap. Every encoding round-trips with single-byte fallback before codec training. The generator uses width 32, two blocks, batch size 4 and a 16-token prompt budget. The baseline uses two relaxation passes and a self-conditioning probability of 0.25. Each run keeps a JSON report with cumulative training work, validation curves, setup and training times, and greedy exact-answer probes. [Benchmark runner](tools/benchmark_ncm_training.py)
+
+```bash
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=1 cargo build --locked --bin dblocks
+python3 tools/benchmark_ncm_training.py --binary target/debug/dblocks \
+  --out /tmp/ncm-training-seed42 --steps 128 --codec-steps 128 --seed 42 --budget-follow-up
+python3 tools/benchmark_ncm_training.py --binary target/debug/dblocks \
+  --out /tmp/ncm-training-seed43 --steps 128 --codec-steps 128 --seed 43 --byte-only --budget-follow-up
+```
+
+### Pilot results
+
+The pilot ran on the laptop's NdArray backend with optimization level 1. Each seed used 48 held-out documents and 16 fixed validation windows. The byte baseline's 448 training documents contained 192 unique documents. The corpus balanced across templates retained all 192 unique documents. The equal-size random subset retained 113 and 112 unique documents on seeds 42 and 43. The shared base saw 192 additional training documents. The six exact-answer probes keep both operands in the prompt and scored **0/6 for every model**, including the baseline. This pilot measures learning of the codec's code distribution on synthetic text. The 20× end-to-end target at useful quality remains open.
+
+The estimates below count matrix operations in the generator trunk, including forward-only self-conditioning, and estimate the backward cost as twice the corresponding forward cost. Measurements of the tokenizer, data preparation and whole process wall time are in the JSON report. The validation CE in nats is measured with clean lower-level conditioning on the same frozen byte codec within each seed. The warm and cold specialists use 64 steps, and other rows use 128 steps.
+
+| Byte-codec run | Seed 42 final CE | Seed 42 trunk GFLOPs | Seed 43 final CE | Seed 43 trunk GFLOPs |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline | 3.44246 | 11.94 | 3.43810 | 12.25 |
+| Trim padding and cache | 3.44246 | 10.17 | 3.43810 | 10.56 |
+| One training pass | 3.45450 | 7.43 | 3.45443 | 7.63 |
+| Uniform corruption | 3.44298 | 9.02 | 3.43931 | 9.23 |
+| Self-condition on 25% of batches | 3.44255 | 9.69 | 3.43882 | 9.79 |
+| One refinement block | 3.44288 | 8.96 | 3.44445 | 9.19 |
+| Mixed depth and one refinement block | 3.45305 | 7.21 | 3.45810 | 7.54 |
+| Shallower fine levels | 3.44848 | 7.54 | 3.44337 | 7.69 |
+| Cost-aware level sampling | 3.44316 | 10.47 | 3.44015 | 10.76 |
+| One-step gradient | 3.44859 | 8.94 | 3.44459 | 9.17 |
+| Balanced deduplication | 3.43970 | 11.94 | 3.42763 | 12.25 |
+| Equal-size random subset | 3.44349 | 11.94 | 3.43801 | 12.25 |
+| Combined schedule on original corpus | 3.45325 | 2.65 | 3.45501 | 2.91 |
+| Combined schedule on balanced corpus | 3.45107 | 2.65 | 3.44726 | 2.91 |
+| Shared base | 3.43998 | 11.94 | 3.43408 | 12.25 |
+| Cold specialist | 3.45509 | 1.34 | 3.45549 | 1.54 |
+| Warm specialist | 3.44517 | 1.34 | 3.44107 | 1.54 |
+
+- **Reuse** trimmed about 14–15% of modeled trunk work and kept final validation CE within `1e-7`. The frozen cache hit 1–4 of 512 windows in these runs. Generator training time moved from 19.51 s to 18.59 s on seed 42 and from 21.82 s to 25.45 s on seed 43. Timing varied with concurrent work on the machine.
+- **Balanced deduplication** reached the 128-step byte baseline CE at step 80 on seed 42 and step 64 on seed 43. This used **1.60× and 1.95× fewer trunk FLOPs**. The random subset reached the target at step 128 on seed 43. Deliberate source duplication in this fixture makes it a controlled test of deduplication.
+- **Combined schedule** cut fixed-step trunk work by **4.22–4.51×** and finished above the baseline loss on both seeds. It uses one pass on 75% of batches, one refinement block, one block at the two finest levels, self-conditioning on 25% of eligible batches, cost-weighted level sampling and the reuse options.
+- **Warm starts** lowered specialist CE by 0.010–0.014 at the same 64-step cost. The warm run paid 1.34–1.54 trunk GFLOPs after a shared base that cost 11.94–12.25 trunk GFLOPs. Both warm runs finished above their baseline loss. The cold cost of the codec is additional.
+
+The follow-up froze each seed's 128-step baseline CE as the target before extending runs. Each variant is paired with a baseline using the same cosine schedule horizon, warmup and validation interval. The table shows the first recorded step that reached target and cumulative trunk GFLOPs at that point.
+
+| Longer run | Seed 42 step / GFLOPs | Seed 43 step / GFLOPs | Trunk savings, seed 42 / 43 |
+| --- | ---: | ---: | ---: |
+| Full baseline, 256-step horizon | 96 / 8.924 | 96 / 9.398 | 1.00× / 1.00× |
+| Short refinement with scheduled self-conditioning and reuse | 96 / 4.584 | 128 / 6.431 | 1.95× / 1.46× |
+| Same refinement on balanced data | 96 / 4.584 | 96 / 4.982 | 1.95× / 1.89× |
+| Full baseline, 384-step horizon | 96 / 8.924 | 96 / 9.398 | 1.00× / 1.00× |
+| Combined schedule, original corpus | 240 / 4.926 | 192 / 4.278 | 1.81× / 2.20× |
+
+All compressed cases below use the combined schedule on seed 42. Target exposure is estimated at 32.0–33.1 thousand raw bytes per 128 generator steps, including the byte baseline. The codec fits and reconstruction accuracy use each encoding's own symbols. Across codecs the shared task is the six greedy exact-answer probes. The byte baseline's data preparation and tokenizer process took 6.75 s of the 29.35 s cold run before probe evaluation, so the one-time codec matters when amortizing costs.
+
+| Input encoding | Train bytes/token | Target tokens/window | Codec token reconstruction accuracy | Generator trunk GFLOPs |
+| --- | ---: | ---: | ---: | ---: |
+| Byte, full baseline | 0.98 | 64 | 33.5% | 11.94 |
+| Fixed two-byte patches | 1.84 | 35 | 19.6% | 1.62 |
+| Fixed four-byte patches | 2.01 | 32 | 34.8% | 1.53 |
+| Within-word BPE | 1.65 | 39 | 32.5% | 1.83 |
+| Cross-word BPE | 2.81 | 23 | 26.4% | 1.37 |
+| Entropy-based patches | 2.45 | 26 | 15.9% | 1.42 |
+
+Cross-word BPE gives **8.72× lower fixed-step trunk FLOPs** against the full byte baseline, including the effect of the combined training schedule. The entropy-based baseline produced 2–8 byte patches and took about 0.035 s to fit its vocabulary and encode the splits. The most direct follow-up for the training path is a narrow local predictor at fine levels. Validate it first on byte-aligned text reconstruction that clears the baseline's exact-detail quality threshold. A true compacted relaxation also needs the active queries gathered before matrix operations and context retained for their keys and values. The pilot does whole-level depth reduction and removes common prompt padding.
+
+The default training traces passed their bit-identical regression check. A step-16 checkpoint resumed through step 32 with a weighted validation CE difference of `6.4e-8` on the paired schedule. Independent repeat runs also showed floating-point rounding differences at that scale. The NCM unit suite passed 66 tests, and the compiled binary passed all 357 numerical certificates.
+
 ## Table of Contents
 
 1. [Project Overview](#project-overview)

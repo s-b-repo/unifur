@@ -7,27 +7,7 @@
 //! and the draws it governs. Cargo runs each integration test binary as its
 //! own process, and the lock below keeps these two tests from overlapping each
 //! other, so this file is the one place the guarantee can be asserted.
-//!
-//! This entire file is a test binary: every function here exists to be called
-//! by `cargo test`, and a test says "this must have worked" with `unwrap`. The
-//! grant below is file-scoped for that reason -- see the "Testing exemptions"
-//! section of `src/lib.rs` for why it is written here rather than at the crate
-//! root.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
+use anyhow::Context as _;
 use burn::backend::{Autodiff, NdArray};
 use burn::tensor::backend::BackendTypes;
 
@@ -42,40 +22,48 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn scratch(name: &str) -> std::path::PathBuf {
+fn scratch(name: &str) -> anyhow::Result<std::path::PathBuf> {
     let dir = std::env::temp_dir().join(format!("dblocks-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
 }
 
-fn logged_losses(path: &std::path::Path) -> Vec<(usize, String)> {
+fn logged_losses(path: &std::path::Path) -> anyhow::Result<Vec<(usize, String)>> {
     // The `loss` field's exact text per step: bit-identity is asserted on the
     // printed decimal, which is a function of the bits.
-    std::fs::read_to_string(path)
-        .unwrap()
+    std::fs::read_to_string(path)?
         .lines()
         .filter(|l| !l.is_empty())
         .map(|l| {
-            let v: serde_json::Value = serde_json::from_str(l).unwrap();
-            (v["step"].as_u64().unwrap() as usize, v["loss"].to_string())
+            let v: serde_json::Value = serde_json::from_str(l)?;
+            Ok((
+                v["step"]
+                    .as_u64()
+                    .context("expected an unsigned integer for step")? as usize,
+                v["loss"].to_string(),
+            ))
         })
-        .collect()
+        .collect::<anyhow::Result<_>>()
 }
 
 #[test]
-fn integration_resume_is_bit_identical_for_the_image_trainer() {
+fn integration_resume_is_bit_identical_for_the_image_trainer() -> anyhow::Result<()> {
     let _guard = serial();
     // Roadmap Phase 28: a run of six steps and a run of three steps resumed
     // for three more must produce the same weights, the same EMA shadow and
     // the same logged losses, to the bit -- with every stateful feature on:
     // EMA, the uncertainty head and its optimizer, importance sampling, block
     // loss normalization, gradient accumulation and dropout.
-    use diffusionblocks::checkpoint::{canonical_hash_hex, TrainState};
+    use diffusionblocks::checkpoint::{canonical_hash_hex, load, TrainState};
     use diffusionblocks::train::{train, TrainConfig};
 
-    let dir_a = scratch("resume-a");
-    let dir_b = scratch("resume-b");
+    let dir_a = scratch("resume-a")?;
+    let dir_b = scratch("resume-b")?;
     let base = TrainConfig {
         image_size: 32,
         num_labels: 10,
@@ -97,7 +85,7 @@ fn integration_resume_is_bit_identical_for_the_image_trainer() {
         log_file: Some(dir_a.join("log.jsonl")),
         ..base.clone()
     };
-    let (model_a, summary_a) = train(&full).unwrap();
+    let (model_a, summary_a) = train(&full)?;
     assert_eq!(
         summary_a.periodic_checkpoints.len(),
         1,
@@ -106,7 +94,7 @@ fn integration_resume_is_bit_identical_for_the_image_trainer() {
     );
     let (at, halfway) = summary_a.periodic_checkpoints[0].clone();
     assert_eq!(at, 3);
-    let final_a = summary_a.checkpoint.clone().expect("final checkpoint");
+    let final_a = summary_a.checkpoint.clone().context("final checkpoint")?;
     assert!(TrainState::dir_for(&final_a).join("state.json").exists());
 
     let resumed = TrainConfig {
@@ -115,15 +103,16 @@ fn integration_resume_is_bit_identical_for_the_image_trainer() {
         log_file: Some(dir_b.join("log.jsonl")),
         ..base.clone()
     };
-    let (model_b, summary_b) = train(&resumed).unwrap();
+    let (model_b, summary_b) = train(&resumed)?;
     assert_eq!(summary_b.resumed_from_step, 3);
     assert_eq!(summary_b.steps_taken, summary_a.steps_taken);
-    let final_b = summary_b.checkpoint.clone().expect("final checkpoint");
-    // Content-addressed names embed the canonical parameter hash: identical
-    // live weights mean identical file names.
+    let final_b = summary_b.checkpoint.clone().context("final checkpoint")?;
+    let device = Device::default();
+    let live_a = load::<B, _>(model_a.clone(), &final_a, &device)?;
+    let live_b = load::<B, _>(model_b.clone(), &final_b, &device)?;
     assert_eq!(
-        final_a.file_name(),
-        final_b.file_name(),
+        canonical_hash_hex::<B, _>(&live_a),
+        canonical_hash_hex::<B, _>(&live_b),
         "live weights differ after resume"
     );
     // `train` returns the EMA shadow when EMA is on; it must match too.
@@ -132,8 +121,8 @@ fn integration_resume_is_bit_identical_for_the_image_trainer() {
         canonical_hash_hex::<B, _>(&model_b),
         "EMA shadow differs after resume"
     );
-    let losses_a = logged_losses(&dir_a.join("log.jsonl"));
-    let losses_b = logged_losses(&dir_b.join("log.jsonl"));
+    let losses_a = logged_losses(&dir_a.join("log.jsonl"))?;
+    let losses_b = logged_losses(&dir_b.join("log.jsonl"))?;
     let tail_a: Vec<_> = losses_a.iter().filter(|(s, _)| *s >= 3).collect();
     let tail_b: Vec<_> = losses_b.iter().collect();
     assert_eq!(
@@ -143,25 +132,25 @@ fn integration_resume_is_bit_identical_for_the_image_trainer() {
 
     // Corruption is refused by name, not loaded.
     let optimizer_file = TrainState::dir_for(&halfway).join("optimizer.mpk");
-    let mut bytes = std::fs::read(&optimizer_file).unwrap();
+    let mut bytes = std::fs::read(&optimizer_file)?;
     let mid = bytes.len() / 2;
     bytes[mid] ^= 0xff;
-    std::fs::write(&optimizer_file, bytes).unwrap();
+    std::fs::write(&optimizer_file, bytes)?;
     let err = train(&TrainConfig {
         steps: 4,
         ..resumed.clone()
     })
-    .unwrap_err()
+    .err()
+    .context("expected the operation to fail")?
     .to_string();
     assert!(err.contains("corrupted"), "unhelpful error: {err}");
 
     // A different dataset is refused before any step runs.
-    std::fs::remove_dir_all(TrainState::dir_for(&halfway)).unwrap();
+    std::fs::remove_dir_all(TrainState::dir_for(&halfway))?;
     let (model_c, summary_c) = train(&TrainConfig {
         steps: 4,
         ..resumed.clone()
-    })
-    .unwrap();
+    })?;
     assert_eq!(
         summary_c.resumed_from_step, 0,
         "without a state directory only the weights load"
@@ -172,8 +161,7 @@ fn integration_resume_is_bit_identical_for_the_image_trainer() {
         resume: Some(final_a.clone()),
         num_labels: 10,
         ..base.clone()
-    })
-    .unwrap();
+    })?;
     assert_eq!(
         summary_d.resumed_from_step, 6,
         "resuming a finished run continues from its last step"
@@ -184,38 +172,43 @@ fn integration_resume_is_bit_identical_for_the_image_trainer() {
         num_labels: 7,
         ..base
     })
-    .unwrap_err()
+    .err()
+    .context("expected the operation to fail")?
     .to_string();
     assert!(err.contains("refusing to resume"), "unhelpful error: {err}");
+    Ok(())
 }
 
 #[test]
-fn integration_resume_is_bit_identical_for_the_lm_trainer() {
+fn integration_resume_is_bit_identical_for_the_lm_trainer() -> anyhow::Result<()> {
     let _guard = serial();
-    use diffusionblocks::checkpoint::canonical_hash_hex;
+    use diffusionblocks::checkpoint::{canonical_hash_hex, load, TrainState};
     use diffusionblocks::corpus::TokenCorpus;
     use diffusionblocks::lm::{LanguageModel, LmConfig};
+    use diffusionblocks::tensor_ext::force_initialization;
     use diffusionblocks::train::{train_lm, LmTrainConfig};
 
-    let dir = scratch("lm-resume");
+    let dir = scratch("lm-resume")?;
     let source = dir.join("text.txt");
     std::fs::write(
         &source,
         "all work and no play makes jack a dull boy. ".repeat(30),
-    )
-    .unwrap();
+    )?;
     let corpus_path = dir.join("text.bin");
-    TokenCorpus::tokenize_file(&source, &corpus_path).unwrap();
-    let mut corpus = TokenCorpus::in_memory(&corpus_path).unwrap();
+    TokenCorpus::tokenize_file(&source, &corpus_path)?;
+    let mut corpus = TokenCorpus::in_memory(&corpus_path)?;
 
     let device: Device = Default::default();
     let config = LmConfig::tiny();
     <B as burn::tensor::backend::Backend>::seed(&device, 3);
-    let init = LanguageModel::<B>::new(&config, &device).unwrap();
+    let init = LanguageModel::<B>::new(&config, &device)?;
+    force_initialization(&init);
 
     let base = LmTrainConfig {
         steps: 6,
         batch_size: 2,
+        accumulate: 2,
+        ema_decay: Some(0.9),
         log_every: 0,
         model_config: Some(config.clone()),
         ..Default::default()
@@ -225,19 +218,27 @@ fn integration_resume_is_bit_identical_for_the_lm_trainer() {
         checkpoint_every: 3,
         ..base.clone()
     };
-    let (model_a, report_a) = train_lm(init.clone(), &mut corpus, &full, &device).unwrap();
-    let (_, halfway) = report_a.periodic_checkpoints[0].clone();
+    let (model_a, report_a) = train_lm(init.clone(), &mut corpus, &full, &device)?;
+    let partial = LmTrainConfig {
+        steps: 3,
+        out_dir: Some(dir.join("partial")),
+        ..base.clone()
+    };
+    let (_, partial_report) = train_lm(init, &mut corpus, &partial, &device)?;
+    let halfway = partial_report.checkpoint.context("partial checkpoint")?;
+    let state = TrainState::for_model(&halfway)?.context("partial checkpoint state")?;
+    assert_eq!(state.step, 2, "resume from the last complete update");
 
     // Resume into a *fresh* model: the weights come from the file.
     <B as burn::tensor::backend::Backend>::seed(&device, 99);
-    let fresh = LanguageModel::<B>::new(&config, &device).unwrap();
+    let fresh = LanguageModel::<B>::new(&config, &device)?;
     let resumed = LmTrainConfig {
-        out_dir: Some(dir.join("b")),
+        out_dir: full.out_dir.clone(),
         resume: Some(halfway),
         ..base
     };
-    let (model_b, report_b) = train_lm(fresh, &mut corpus, &resumed, &device).unwrap();
-    assert_eq!(report_b.resumed_from_step, 3);
+    let (model_b, report_b) = train_lm(fresh, &mut corpus, &resumed, &device)?;
+    assert_eq!(report_b.resumed_from_step, 2);
     assert_eq!(report_a.steps_taken, report_b.steps_taken);
     assert_eq!(
         report_a.last_loss.to_bits(),
@@ -250,8 +251,35 @@ fn integration_resume_is_bit_identical_for_the_lm_trainer() {
         canonical_hash_hex::<B, _>(&model_a),
         canonical_hash_hex::<B, _>(&model_b)
     );
-    assert_eq!(
-        report_a.checkpoint.unwrap().file_name(),
-        report_b.checkpoint.unwrap().file_name()
+    let final_a = report_a.checkpoint.context("full run checkpoint")?;
+    let final_b = report_b.checkpoint.context("resumed checkpoint")?;
+    assert_ne!(
+        final_a, final_b,
+        "equal weights have independent training state"
     );
+    for path in [&final_a, &final_b] {
+        TrainState::for_model(path)?
+            .context("training state")?
+            .verify_files(&TrainState::dir_for(path))?;
+    }
+    let live_a = load::<B, _>(model_a.clone(), &final_a, &device)?;
+    let live_b = load::<B, _>(model_b, &final_b, &device)?;
+    assert_eq!(
+        canonical_hash_hex::<B, _>(&live_a),
+        canonical_hash_hex::<B, _>(&live_b)
+    );
+    let export = report_a.evaluation_checkpoint.context("EMA export")?;
+    let exported = load::<B, _>(live_a.clone(), &export, &device)?;
+    assert_eq!(
+        canonical_hash_hex::<B, _>(&exported),
+        canonical_hash_hex::<B, _>(&model_a)
+    );
+    assert_ne!(
+        canonical_hash_hex::<B, _>(&exported),
+        canonical_hash_hex::<B, _>(&live_a)
+    );
+    let eval_state = TrainState::for_model(&export)?.context("EMA export metadata")?;
+    assert_eq!(eval_state.kind, "lm-eval");
+    assert!(eval_state.optimizer.is_none());
+    Ok(())
 }

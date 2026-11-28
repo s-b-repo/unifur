@@ -1663,8 +1663,7 @@ pub struct FusedStepReport {
     pub grad_norm_trunk: f32,
     pub grad_norm_fusion: f32,
     pub clipped: bool,
-    /// Whether an optimizer step happened (the accumulation cycle
-    /// completed; a discarded non-finite micro-batch is also not a step).
+    /// Whether the cycle completed with gradients from an accepted micro-batch.
     pub stepped: bool,
 }
 
@@ -1815,7 +1814,6 @@ impl<B: AutodiffBackend<FloatElem = f32>> FusedQwenTrainer<B> {
         )?;
         self.micro_counter += 1;
         self.tokens_seen += scenes.iter().map(TokenizedScene::len).sum::<usize>();
-        self.loss_sum += f64::from(grads.loss);
         let base = FusedStepReport {
             loss: grads.loss,
             accuracy: grads.accuracy,
@@ -1826,15 +1824,15 @@ impl<B: AutodiffBackend<FloatElem = f32>> FusedQwenTrainer<B> {
             clipped: false,
             stepped: false,
         };
-        if !grads.loss.is_finite() {
-            // The crate-wide policy: a pathological step is discarded, not
-            // clipped into something that looks fine.
-            drop(self.acc_trunk.skip());
-            drop(self.acc_fusion.skip());
-            return Ok(base);
-        }
-        let cycle_trunk = self.acc_trunk.fold(grads.trunk, &self.model.trunk);
-        let cycle_fusion = self.acc_fusion.fold(grads.fusion, &self.model.fusion);
+        let (cycle_trunk, cycle_fusion) = if grads.loss.is_finite() {
+            self.loss_sum += f64::from(grads.loss);
+            (
+                self.acc_trunk.fold(grads.trunk, &self.model.trunk),
+                self.acc_fusion.fold(grads.fusion, &self.model.fusion),
+            )
+        } else {
+            (self.acc_trunk.skip(), self.acc_fusion.skip())
+        };
         let (Some(mut g_trunk), Some(mut g_fusion)) =
             (cycle_trunk.into_gradients(), cycle_fusion.into_gradients())
         else {
@@ -1884,75 +1882,79 @@ impl<B: AutodiffBackend<FloatElem = f32>> FusedQwenTrainer<B> {
         })
     }
 
-    /// Content-addressed checkpoint + `TrainState` sidecar: fused-model
+    /// Checkpoint with a matching `TrainState` sidecar: fused-model
     /// record (in NF4 mode only the f32 params -- adapters, smalls, and the
     /// whole stream -- are recorded, the packed weights re-quantize from the
     /// shards on resume), both optimizer records, both EMA shadows, the host
     /// RNG and the counters.
     pub fn save_checkpoint(&self, dir: &Path, rng: &ChaCha12Rng) -> anyhow::Result<PathBuf> {
-        let model_path = checkpoint::save_content_addressed(self.model.clone(), dir, "geomfusion")?;
-        let state_dir = TrainState::dir_for(&model_path);
-        if state_dir.exists() {
-            std::fs::remove_dir_all(&state_dir)
-                .with_context(|| format!("clear {}", state_dir.display()))?;
-        }
-        let optimizer = Some(checkpoint::save_record::<B, _>(
-            self.trunk_optim.to_record(),
-            &state_dir,
-            "optimizer",
-        )?);
-        let ema_file = self
-            .ema_trunk
-            .as_ref()
-            .map(|e| {
-                checkpoint::save_record::<B, _>(e.shadow().clone().into_record(), &state_dir, "ema")
-            })
-            .transpose()?;
-        let fusion_optimizer = Some(checkpoint::save_record::<B, _>(
-            self.fusion_optim.to_record(),
-            &state_dir,
-            "fusion-optimizer",
-        )?);
-        let fusion_ema = self
-            .ema_fusion
-            .as_ref()
-            .map(|e| {
-                checkpoint::save_record::<B, _>(
-                    e.shadow().clone().into_record(),
-                    &state_dir,
-                    "fusion-ema",
-                )
-            })
-            .transpose()?;
-        let extras = FusedTrainExtras {
-            micro_counter: self.micro_counter,
-            tokens_seen: self.tokens_seen,
-            loss_sum: self.loss_sum,
-            ema_updates_trunk: self.ema_trunk.as_ref().map(Ema::updates),
-            ema_updates_fusion: self.ema_fusion.as_ref().map(Ema::updates),
-            lora: self.config.lora,
-            fusion_optimizer,
-            fusion_ema,
-        };
-        let state = TrainState {
-            format_version: checkpoint::STATE_FORMAT_VERSION,
-            kind: "geomfusion".into(),
-            step: self.step,
-            seed: self.config.seed,
-            host_rng: serde_json::to_value(rng).context("serialize host RNG")?,
-            config: serde_json::to_value(&self.config).context("serialize training config")?,
-            build: checkpoint::BuildInfo::current(),
-            datasets: Vec::new(),
-            model: checkpoint::model_entry(&model_path)?,
-            optimizer,
-            ema: ema_file,
-            head: None,
-            head_optimizer: None,
-            extras: serde_json::to_value(&extras).context("serialize training extras")?,
-            saved_unix_secs: checkpoint::unix_now(),
-        };
-        state.write(&state_dir)?;
-        Ok(model_path)
+        checkpoint::save_training_checkpoint(
+            &self.model,
+            dir,
+            "geomfusion",
+            |model_file, state_dir| {
+                let optimizer = Some(checkpoint::save_record::<B, _>(
+                    self.trunk_optim.to_record(),
+                    state_dir,
+                    "optimizer",
+                )?);
+                let ema_file = self
+                    .ema_trunk
+                    .as_ref()
+                    .map(|e| {
+                        checkpoint::save_record::<B, _>(
+                            e.shadow().clone().into_record(),
+                            state_dir,
+                            "ema",
+                        )
+                    })
+                    .transpose()?;
+                let fusion_optimizer = Some(checkpoint::save_record::<B, _>(
+                    self.fusion_optim.to_record(),
+                    state_dir,
+                    "fusion-optimizer",
+                )?);
+                let fusion_ema = self
+                    .ema_fusion
+                    .as_ref()
+                    .map(|e| {
+                        checkpoint::save_record::<B, _>(
+                            e.shadow().clone().into_record(),
+                            state_dir,
+                            "fusion-ema",
+                        )
+                    })
+                    .transpose()?;
+                let extras = FusedTrainExtras {
+                    micro_counter: self.micro_counter,
+                    tokens_seen: self.tokens_seen,
+                    loss_sum: self.loss_sum,
+                    ema_updates_trunk: self.ema_trunk.as_ref().map(Ema::updates),
+                    ema_updates_fusion: self.ema_fusion.as_ref().map(Ema::updates),
+                    lora: self.config.lora,
+                    fusion_optimizer,
+                    fusion_ema,
+                };
+                Ok(TrainState {
+                    format_version: checkpoint::STATE_FORMAT_VERSION,
+                    kind: "geomfusion".into(),
+                    step: self.step,
+                    seed: self.config.seed,
+                    host_rng: serde_json::to_value(rng).context("serialize host RNG")?,
+                    config: serde_json::to_value(&self.config)
+                        .context("serialize training config")?,
+                    build: checkpoint::BuildInfo::current(),
+                    datasets: Vec::new(),
+                    model: model_file,
+                    optimizer,
+                    ema: ema_file,
+                    head: None,
+                    head_optimizer: None,
+                    extras: serde_json::to_value(&extras).context("serialize training extras")?,
+                    saved_unix_secs: checkpoint::unix_now(),
+                })
+            },
+        )
     }
 
     /// Resume from a checkpoint. The caller supplies a FRESH fused model (in
@@ -1976,6 +1978,14 @@ impl<B: AutodiffBackend<FloatElem = f32>> FusedQwenTrainer<B> {
         state.verify_files(&state_dir)?;
         let extras: FusedTrainExtras = serde_json::from_value(state.extras.clone())
             .context("parse geomfusion training extras")?;
+        for (file, name) in [
+            (&extras.fusion_optimizer, "fusion optimizer"),
+            (&extras.fusion_ema, "fusion EMA shadow"),
+        ] {
+            if let Some(file) = file {
+                file.verify(&state_dir, name)?;
+            }
+        }
 
         qwentrain::attach_lora(&mut model.trunk, &config.lora, device)?;
         model = checkpoint::load(model, model_path, device)?;
@@ -2111,10 +2121,11 @@ pub fn train_fused_qwen<B: AutodiffBackend<FloatElem = f32>>(
             scenes.push(tokenize_scene(tokenizer, &window)?);
         }
         let step_report = trainer.train_step(&scenes)?;
+        report.steps_clipped += usize::from(step_report.clipped);
         if !step_report.loss.is_finite() {
             report.steps_skipped += 1;
             println!(
-                "step {step}: non-finite loss {}, step discarded",
+                "step {step}: non-finite loss {}, micro-batch discarded",
                 step_report.loss
             );
             continue;
@@ -2125,7 +2136,6 @@ pub fn train_fused_qwen<B: AutodiffBackend<FloatElem = f32>>(
         }
         report.last_loss = step_report.loss;
         report.last_accuracy = step_report.accuracy;
-        report.steps_clipped += usize::from(step_report.clipped);
         report.scenes_seen += scenes.len();
         loss_sum += f64::from(step_report.loss);
         accuracy_sum += f64::from(step_report.accuracy);
@@ -2401,25 +2411,6 @@ pub fn prove<B: Backend<FloatElem = f32>>(
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use burn::backend::NdArray;
@@ -2427,9 +2418,9 @@ mod tests {
 
     type B = NdArray<f32>;
 
-    fn tiny_model() -> GeomFusion<B> {
+    fn tiny_model() -> anyhow::Result<GeomFusion<B>> {
         let device = Default::default();
-        GeomFusion::<B>::new(&GeomFusionConfig::tiny(), &device).unwrap()
+        GeomFusion::<B>::new(&GeomFusionConfig::tiny(), &device)
     }
 
     fn tiny_hidden() -> Tensor<B, 3> {
@@ -2438,10 +2429,10 @@ mod tests {
     }
 
     #[test]
-    fn test_fused_forward_is_finite_and_shaped() {
-        let model = tiny_model();
+    fn test_fused_forward_is_finite_and_shaped() -> anyhow::Result<()> {
+        let model = tiny_model()?;
         let hidden = tiny_hidden();
-        let out = model.forward(hidden, None).unwrap();
+        let out = model.forward(hidden, None)?;
         assert_eq!(out.hidden.dims(), [2, 12, 64]);
         assert_eq!(out.final_state.dims(), [2, 8, 16]);
         assert_eq!(out.traces.len(), model.num_blocks());
@@ -2449,42 +2440,45 @@ mod tests {
         assert!(finite.is_finite(), "fused output is not finite: {finite}");
         // One gate row per token, one column per (box, expert) head.
         assert_eq!(out.gates.dims(), [2 * 12, 4 * 2]);
+        Ok(())
     }
 
     #[test]
-    fn test_the_residual_is_added_exactly() {
-        let model = tiny_model();
+    fn test_the_residual_is_added_exactly() -> anyhow::Result<()> {
+        let model = tiny_model()?;
         let hidden = tiny_hidden();
         // The fused output is `hidden + out_proj(mixture)`: recompute the
         // right-hand side from the geometric path's own parts and demand bit
         // equality -- the same op order, so any deviation is the residual
         // wiring, not float noise.
-        let path = model.geometric_path(&hidden, None).unwrap();
+        let path = model.geometric_path(&hidden, None)?;
         let expected = hidden
             .clone()
             .add(model.out_proj.forward(path.mixture.clone()));
-        let fused = model.forward(hidden, None).unwrap().hidden;
+        let fused = model.forward(hidden, None)?.hidden;
         let diff: f32 = (fused - expected).abs().max().into_scalar();
         assert_eq!(diff, 0.0, "the geometric readout is not added as-is");
+        Ok(())
     }
 
     #[test]
-    fn test_fusion_is_the_identity_at_zero_projection() {
-        let model = tiny_model();
+    fn test_fusion_is_the_identity_at_zero_projection() -> anyhow::Result<()> {
+        let model = tiny_model()?;
         let hidden = tiny_hidden();
-        let fused = model.forward(hidden.clone(), None).unwrap().hidden;
+        let fused = model.forward(hidden.clone(), None)?.hidden;
         let diff: f32 = (fused - hidden).abs().max().into_scalar();
         assert_eq!(
             diff, 0.0,
             "a zero-initialized out_proj must leave the trunk untouched"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_refine_depth_lowers_the_energy_monotonically() {
-        let model = tiny_model();
+    fn test_refine_depth_lowers_the_energy_monotonically() -> anyhow::Result<()> {
+        let model = tiny_model()?;
         let hidden = tiny_hidden();
-        let deep = model.forward(hidden.clone(), Some(12)).unwrap();
+        let deep = model.forward(hidden.clone(), Some(12))?;
         // Within a block the landscape is fixed, so the certified step never
         // raises the energy it reports (the geometry.rs discipline: 1e-4).
         for (block, trace) in deep.traces.iter().enumerate() {
@@ -2500,20 +2494,24 @@ mod tests {
         }
         // Across depths: block 0's relaxation is the same trajectory sampled
         // at different lengths, so the longer run ends no higher.
-        let shallow = model.forward(hidden, Some(1)).unwrap();
+        let shallow = model.forward(hidden, Some(1))?;
         let e1 = shallow.traces[0].energy[0];
-        let e12 = *deep.traces[0].energy.last().unwrap();
+        let e12 = *deep.traces[0]
+            .energy
+            .last()
+            .context("expected a last item")?;
         assert!(
             e12 <= e1 + 1e-4,
             "twelve steps ended at {e12}, above one step's {e1}"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_readout_gates_are_a_distribution_per_row() {
-        let model = tiny_model();
+    fn test_readout_gates_are_a_distribution_per_row() -> anyhow::Result<()> {
+        let model = tiny_model()?;
         let hidden = tiny_hidden();
-        let out = model.forward(hidden, None).unwrap();
+        let out = model.forward(hidden, None)?;
         // The composed gates come straight out of the certified
         // `moe::scatter_gates` inside `HierarchicalRouter::route`: every row
         // is a distribution over the (box, expert) heads. This is the check
@@ -2530,18 +2528,19 @@ mod tests {
         for (row, s) in sums.iter().enumerate() {
             assert!((s - 1.0).abs() < 1e-6, "gate row {row} sums to {s}, not 1");
         }
+        Ok(())
     }
 
     #[test]
-    fn test_the_geometric_path_is_live() {
+    fn test_the_geometric_path_is_live() -> anyhow::Result<()> {
         // Turn the output projection on and drive the refinement to two
         // depths: if the fused outputs agree, the stream is decoration.
         let device = Default::default();
-        let mut model = tiny_model();
+        let mut model = tiny_model()?;
         model.out_proj = LinearConfig::new(32, 64).with_bias(false).init(&device);
         let hidden = tiny_hidden();
-        let shallow = model.forward(hidden.clone(), Some(1)).unwrap().hidden;
-        let deep = model.forward(hidden.clone(), Some(8)).unwrap().hidden;
+        let shallow = model.forward(hidden.clone(), Some(1))?.hidden;
+        let deep = model.forward(hidden.clone(), Some(8))?.hidden;
         let moved: f32 = (shallow.clone() - deep.clone()).abs().max().into_scalar();
         assert!(
             moved > 1e-6,
@@ -2551,10 +2550,11 @@ mod tests {
         // out_proj over the refined readout is not the trunk input.
         let base: f32 = (shallow - hidden).abs().max().into_scalar();
         assert!(base > 1e-6, "the residual added nothing");
+        Ok(())
     }
 
     #[test]
-    fn test_invalid_config_names_the_field() {
+    fn test_invalid_config_names_the_field() -> anyhow::Result<()> {
         let device = Default::default();
         let cases: Vec<(GeomFusionConfig, &str)> = vec![
             (
@@ -2594,7 +2594,9 @@ mod tests {
             ),
         ];
         for (config, field) in cases {
-            let err = GeomFusion::<B>::new(&config, &device).unwrap_err();
+            let err = GeomFusion::<B>::new(&config, &device)
+                .err()
+                .context("expected the operation to fail")?;
             assert!(
                 format!("{err:#}").contains(field),
                 "error for {field} names something else: {err:#}"
@@ -2602,13 +2604,20 @@ mod tests {
         }
         // A forward pass on a mismatched width or a too-short sequence names
         // its constraint too.
-        let model = tiny_model();
+        let model = tiny_model()?;
         let wide = Tensor::<B, 3>::random([1, 12, 128], Distribution::Normal(0.0, 1.0), &device);
-        let err = model.forward(wide, None).unwrap_err();
+        let err = model
+            .forward(wide, None)
+            .err()
+            .context("expected the operation to fail")?;
         assert!(format!("{err:#}").contains("hidden_size"));
         let short = Tensor::<B, 3>::random([1, 4, 64], Distribution::Normal(0.0, 1.0), &device);
-        let err = model.forward(short, None).unwrap_err();
+        let err = model
+            .forward(short, None)
+            .err()
+            .context("expected the operation to fail")?;
         assert!(format!("{err:#}").contains("slots"));
+        Ok(())
     }
 
     // ------------------------------------------------------------ fused ----
@@ -2657,22 +2666,24 @@ mod tests {
     /// A fused tiny model on a freshly seeded NF4 trunk. Two calls with the
     /// same seed produce identical weights AND identical `ParamId`s, which is
     /// what makes value comparisons between two builds meaningful.
-    fn fused_seeded(seed: u64) -> FusedQwen<AB> {
+    fn fused_seeded(seed: u64) -> anyhow::Result<FusedQwen<AB>> {
         let device = Default::default();
         <AB as Backend>::seed(&device, seed);
         let mut trunk = QwenTrunk::<AB>::new(tiny_trunk_config(), &device);
-        trunk.to_nf4().unwrap_or_else(|e| panic!("to_nf4: {e:#}"));
+        trunk
+            .to_nf4()
+            .map_err(|e| anyhow::anyhow!("to_nf4: {e:#}"))?;
         force_initialization(&trunk);
         let config = GeomFusionConfig {
             hidden_size: 64,
             ..GeomFusionConfig::tiny()
         };
-        FusedQwen::<AB>::new(trunk, &config, &device).unwrap_or_else(|e| panic!("fused: {e:#}"))
+        FusedQwen::<AB>::new(trunk, &config, &device).map_err(|e| anyhow::anyhow!("fused: {e:#}"))
     }
 
     /// A byte-level tokenizer over the scene alphabet, with no merges: every
     /// byte is its own token (id = ascii code, all below the tiny vocab 128).
-    fn tiny_tokenizer() -> BpeTokenizer {
+    fn tiny_tokenizer() -> anyhow::Result<BpeTokenizer> {
         let chars = "P0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZnfdicy_?";
         let vocab: serde_json::Map<String, serde_json::Value> = chars
             .chars()
@@ -2682,17 +2693,17 @@ mod tests {
             "model": { "vocab": vocab, "merges": [] },
             "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": false },
         });
-        BpeTokenizer::from_json(&json.to_string()).unwrap_or_else(|e| panic!("tokenizer: {e:#}"))
+        BpeTokenizer::from_json(&json.to_string()).map_err(|e| anyhow::anyhow!("tokenizer: {e:#}"))
     }
 
-    fn tiny_corpus() -> (Vec<u16>, crate::geometry::GeomMeta) {
+    fn tiny_corpus() -> anyhow::Result<(Vec<u16>, crate::geometry::GeomMeta)> {
         generate_corpus(
             4,
             &["nearest", "farthest", "direction", "inside", "collinear"],
             120,
             3,
         )
-        .unwrap_or_else(|e| panic!("corpus: {e:#}"))
+        .map_err(|e| anyhow::anyhow!("corpus: {e:#}"))
     }
 
     fn tokenized_scenes(
@@ -2700,16 +2711,16 @@ mod tests {
         tokens: &[u16],
         meta: &crate::geometry::GeomMeta,
         count: usize,
-    ) -> Vec<TokenizedScene> {
+    ) -> anyhow::Result<Vec<TokenizedScene>> {
         (0..count)
             .map(|i| {
                 tokenize_scene(
                     tokenizer,
                     &tokens[i * meta.scene_len..(i + 1) * meta.scene_len],
                 )
-                .unwrap_or_else(|e| panic!("tokenize scene {i}: {e:#}"))
+                .map_err(|e| anyhow::anyhow!("tokenize scene {i}: {e:#}"))
             })
-            .collect()
+            .collect::<anyhow::Result<_>>()
     }
 
     fn tmp_dir(tag: &str) -> PathBuf {
@@ -2740,11 +2751,12 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_scene_matches_the_label_logic() {
-        let (tokens, meta) = tiny_corpus();
+    fn test_parse_scene_matches_the_label_logic() -> anyhow::Result<()> {
+        let (tokens, meta) = tiny_corpus()?;
         for i in 0..meta.scenes {
             let window = &tokens[i * meta.scene_len..(i + 1) * meta.scene_len];
-            let parsed = parse_scene(window).unwrap_or_else(|e| panic!("parse scene {i}: {e:#}"));
+            let parsed =
+                parse_scene(window).map_err(|e| anyhow::anyhow!("parse scene {i}: {e:#}"))?;
             assert_eq!(parsed.answer, window[meta.scene_len - 1] as u8);
             assert_eq!(parsed.points.len(), meta.points);
             assert!(meta.kinds.contains(&parsed.kind));
@@ -2758,17 +2770,19 @@ mod tests {
                 parsed.kind
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_kernel_check_verifies_gold_and_falsifies_flips() {
-        let (tokens, meta) = tiny_corpus();
+    fn test_kernel_check_verifies_gold_and_falsifies_flips() -> anyhow::Result<()> {
+        let (tokens, meta) = tiny_corpus()?;
         let mut checked = 0;
         for i in 0..meta.scenes {
             let window = &tokens[i * meta.scene_len..(i + 1) * meta.scene_len];
-            let parsed = parse_scene(window).unwrap_or_else(|e| panic!("parse scene {i}: {e:#}"));
+            let parsed =
+                parse_scene(window).map_err(|e| anyhow::anyhow!("parse scene {i}: {e:#}"))?;
             let gold = kernel_check(&parsed, parsed.answer)
-                .unwrap_or_else(|e| panic!("kernel scene {i}: {e:#}"));
+                .map_err(|e| anyhow::anyhow!("kernel scene {i}: {e:#}"))?;
             match parsed.kind.as_str() {
                 "direction" => assert_eq!(gold, KernelVerdict::Indeterminate),
                 _ => assert_eq!(
@@ -2781,7 +2795,8 @@ mod tests {
             if matches!(parsed.kind.as_str(), "collinear" | "inside") {
                 let flipped = if parsed.answer == b'y' { b'n' } else { b'y' };
                 assert_eq!(
-                    kernel_check(&parsed, flipped).unwrap_or_else(|e| panic!("flip {i}: {e:#}")),
+                    kernel_check(&parsed, flipped)
+                        .map_err(|e| anyhow::anyhow!("flip {i}: {e:#}"))?,
                     KernelVerdict::Falsified,
                     "scene {i} ({}): flipped answer not falsified",
                     parsed.kind
@@ -2790,16 +2805,17 @@ mod tests {
             checked += 1;
         }
         assert_eq!(checked, meta.scenes);
+        Ok(())
     }
 
     #[test]
-    fn test_tokenize_scene_places_the_answer_span() {
-        let tokenizer = tiny_tokenizer();
-        let (tokens, meta) = tiny_corpus();
-        let candidates =
-            answer_token_ids(&tokenizer, &meta).unwrap_or_else(|e| panic!("candidates: {e:#}"));
+    fn test_tokenize_scene_places_the_answer_span() -> anyhow::Result<()> {
+        let tokenizer = tiny_tokenizer()?;
+        let (tokens, meta) = tiny_corpus()?;
+        let candidates = answer_token_ids(&tokenizer, &meta)
+            .map_err(|e| anyhow::anyhow!("candidates: {e:#}"))?;
         assert_eq!(candidates.len(), meta.answer_tokens.len());
-        let scenes = tokenized_scenes(&tokenizer, &tokens, &meta, 12);
+        let scenes = tokenized_scenes(&tokenizer, &tokens, &meta, 12)?;
         for (i, scene) in scenes.iter().enumerate() {
             assert_eq!(scene.query + 1, scene.tokens.len() - 1, "scene {i}");
             assert_eq!(scene.tokens[scene.query + 1], scene.answer, "scene {i}");
@@ -2811,10 +2827,11 @@ mod tests {
                 "scene {i}: answer token not in the candidate set"
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_fused_qwen_is_the_trunk_at_birth() {
+    fn test_fused_qwen_is_the_trunk_at_birth() -> anyhow::Result<()> {
         let device: <NdArray<f32> as burn::tensor::backend::BackendTypes>::Device =
             Default::default();
         <NdArray<f32> as Backend>::seed(&device, 0xF05ED);
@@ -2825,28 +2842,29 @@ mod tests {
             ..GeomFusionConfig::tiny()
         };
         let model = FusedQwen::<NdArray<f32>>::new(trunk, &config, &device)
-            .unwrap_or_else(|e| panic!("fused: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("fused: {e:#}"))?;
         let tokens = Tensor::<NdArray<f32>, 2, Int>::from_ints(
             [[3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8]],
             &device,
         );
         let fused = model
             .forward(tokens.clone(), None)
-            .unwrap_or_else(|e| panic!("forward: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("forward: {e:#}"))?;
         let plain = model.trunk.forward(tokens);
         let gap: f32 = (fused - plain).abs().max().into_scalar();
         assert_eq!(gap, 0.0, "a fresh fusion must leave the trunk untouched");
+        Ok(())
     }
 
     #[test]
-    fn test_fused_traced_reports_gates_and_traces() {
-        let model = fused_seeded(7);
+    fn test_fused_traced_reports_gates_and_traces() -> anyhow::Result<()> {
+        let model = fused_seeded(7)?;
         let device = Default::default();
         let tokens =
             Tensor::<AB, 2, Int>::from_ints([[3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8]], &device);
         let out = model
             .forward_traced(tokens, Some(3))
-            .unwrap_or_else(|e| panic!("traced: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("traced: {e:#}"))?;
         assert_eq!(out.logits.dims(), [1, 12, 128]);
         assert_eq!(out.fused.traces.len(), model.fusion.num_blocks());
         for trace in &out.fused.traces {
@@ -2863,27 +2881,28 @@ mod tests {
         for (row, s) in sums.iter().enumerate() {
             assert!((s - 1.0).abs() < 1e-6, "gate row {row} sums to {s}, not 1");
         }
+        Ok(())
     }
 
     #[test]
-    fn test_fused_segmented_backward_matches_one_shot() {
+    fn test_fused_segmented_backward_matches_one_shot() -> anyhow::Result<()> {
         // The training loop's numerical identity, driven through the actual
         // loss: segment-checkpointed == one-shot, gradient for gradient, on
         // the trunk adapters AND the geometric stream.
         let device = Default::default();
-        let mut model = fused_seeded(11);
+        let mut model = fused_seeded(11)?;
         attach_lora(&mut model.trunk, &model_lora(), &device)
-            .unwrap_or_else(|e| panic!("attach: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("attach: {e:#}"))?;
         freeze_non_adapter_params(&mut model.trunk);
-        let tokenizer = tiny_tokenizer();
-        let (tokens, meta) = tiny_corpus();
-        let scenes = tokenized_scenes(&tokenizer, &tokens, &meta, 2);
+        let tokenizer = tiny_tokenizer()?;
+        let (tokens, meta) = tiny_corpus()?;
+        let scenes = tokenized_scenes(&tokenizer, &tokens, &meta, 2)?;
         let batch = padded_batch(&scenes, &device);
 
         // One-shot reference: the same loss from a full grad forward.
         let hidden = model.trunk.forward_hidden(batch.clone());
         let loss = fused_answer_loss(&model, hidden, &scenes, FusedLossSpec::Answer, None, 0.01)
-            .unwrap_or_else(|e| panic!("loss: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("loss: {e:#}"))?;
         let mut all = GradientsParams::from_grads(loss.loss.backward(), &model);
         let one_shot_fusion = take_module_grads(&mut all, &model.fusion);
         let one_shot_trunk = all;
@@ -2897,7 +2916,7 @@ mod tests {
             0.01,
             1.0,
         )
-        .unwrap_or_else(|e| panic!("segmented: {e:#}"));
+        .map_err(|e| anyhow::anyhow!("segmented: {e:#}"))?;
         assert!(segmented.loss.is_finite());
 
         let mut worst = 0.0f32;
@@ -2920,7 +2939,7 @@ mod tests {
             for (id, va) in ga {
                 let vb = gb
                     .get(id)
-                    .unwrap_or_else(|| panic!("{module}: missing grad"));
+                    .ok_or_else(|| anyhow::anyhow!("{module}: missing grad"))?;
                 assert_eq!(va.len(), vb.len());
                 for (x, y) in va.iter().zip(vb) {
                     worst = worst.max((x - y).abs());
@@ -2940,6 +2959,7 @@ mod tests {
         // systematic error -- a dropped term, a wrong scale, a missing
         // segment -- still fails loudly.
         assert!(worst <= 1e-6, "segmented diverged from one-shot: {worst}");
+        Ok(())
     }
 
     fn model_lora() -> QwenLoraConfig {
@@ -3015,9 +3035,9 @@ mod tests {
     }
 
     #[test]
-    fn test_trainer_moves_the_stream_and_not_the_trunk() {
+    fn test_trainer_moves_the_stream_and_not_the_trunk() -> anyhow::Result<()> {
         let device = Default::default();
-        let model = fused_seeded(13);
+        let model = fused_seeded(13)?;
         let frozen_before = param_values::<_, AB>(&model.trunk.final_norm);
         let out_proj_before = param_values::<_, AB>(&model.fusion);
         let config = FusedTrainConfig {
@@ -3030,13 +3050,13 @@ mod tests {
             ..FusedTrainConfig::default()
         };
         let mut trainer = FusedQwenTrainer::new(model, config, &device)
-            .unwrap_or_else(|e| panic!("trainer: {e:#}"));
-        let tokenizer = tiny_tokenizer();
-        let (tokens, meta) = tiny_corpus();
-        let scenes = tokenized_scenes(&tokenizer, &tokens, &meta, 2);
+            .map_err(|e| anyhow::anyhow!("trainer: {e:#}"))?;
+        let tokenizer = tiny_tokenizer()?;
+        let (tokens, meta) = tiny_corpus()?;
+        let scenes = tokenized_scenes(&tokenizer, &tokens, &meta, 2)?;
         let report = trainer
             .train_step(&scenes)
-            .unwrap_or_else(|e| panic!("step: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("step: {e:#}"))?;
         assert!(
             report.stepped && report.loss.is_finite(),
             "step: {report:?}"
@@ -3053,10 +3073,11 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(moved > 0.0, "the geometric stream did not train");
+        Ok(())
     }
 
     #[test]
-    fn test_fused_resume_is_bit_identical() {
+    fn test_fused_resume_is_bit_identical() -> anyhow::Result<()> {
         // 2 steps, checkpoint, 2 more -- versus resume + the same 2 batches.
         //
         // What is pinned, and why it is proof against the parallel gate:
@@ -3090,32 +3111,32 @@ mod tests {
             log_every: 0,
             ..FusedTrainConfig::default()
         };
-        let tokenizer = tiny_tokenizer();
-        let (tokens, meta) = tiny_corpus();
-        let scenes = tokenized_scenes(&tokenizer, &tokens, &meta, 8);
+        let tokenizer = tiny_tokenizer()?;
+        let (tokens, meta) = tiny_corpus()?;
+        let scenes = tokenized_scenes(&tokenizer, &tokens, &meta, 8)?;
         let batches: Vec<&[TokenizedScene]> =
             vec![&scenes[0..2], &scenes[2..4], &scenes[4..6], &scenes[6..8]];
         let host_rng = ChaCha12Rng::seed_from_u64(43);
 
         let dir = tmp_dir("resume");
-        let base = fused_seeded(0x51D1_F05E_D00D_1234);
+        let base = fused_seeded(0x51D1_F05E_D00D_1234)?;
         // The resume target: the same packed weights, no adapters yet
         // (resume attaches fresh ones and the record overwrites them).
         let pristine = base.clone();
         let mut trainer = FusedQwenTrainer::new(base, config.clone(), &device)
-            .unwrap_or_else(|e| panic!("trainer: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("trainer: {e:#}"))?;
         let mut losses = Vec::new();
         for batch in &batches[..2] {
             losses.push(
                 trainer
                     .train_step(batch)
-                    .unwrap_or_else(|e| panic!("step: {e:#}"))
+                    .map_err(|e| anyhow::anyhow!("step: {e:#}"))?
                     .loss,
             );
         }
         let model_path = trainer
             .save_checkpoint(&dir, &host_rng)
-            .unwrap_or_else(|e| panic!("save: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("save: {e:#}"))?;
         // The checkpoint's exact content (forced parameters share values
         // with the clone).
         let at_save = trainer.model.clone();
@@ -3123,13 +3144,13 @@ mod tests {
             losses.push(
                 trainer
                     .train_step(batch)
-                    .unwrap_or_else(|e| panic!("step: {e:#}"))
+                    .map_err(|e| anyhow::anyhow!("step: {e:#}"))?
                     .loss,
             );
         }
 
         let (mut resumed, _) = FusedQwenTrainer::resume(&model_path, pristine, config, &device)
-            .unwrap_or_else(|e| panic!("resume: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("resume: {e:#}"))?;
         assert_eq!(resumed.step, 2, "resume continues at the saved step");
 
         // (1) The restored weights are the checkpoint's, bit for bit.
@@ -3160,20 +3181,20 @@ mod tests {
                 0.01,
                 1.0,
             )
-            .unwrap_or_else(|e| panic!("backward: {e:#}"))
+            .map_err(|e| anyhow::anyhow!("backward: {e:#}"))
         };
-        let g0 = grad_map(&backward(&at_save).trunk, &at_save.trunk);
-        let g1 = grad_map(&backward(&at_save).trunk, &at_save.trunk);
-        let g1b = grad_map(&backward(&at_save).trunk, &at_save.trunk);
-        let g2 = grad_map(&backward(&resumed.model).trunk, &resumed.model.trunk);
+        let g0 = grad_map(&backward(&at_save)?.trunk, &at_save.trunk);
+        let g1 = grad_map(&backward(&at_save)?.trunk, &at_save.trunk);
+        let g1b = grad_map(&backward(&at_save)?.trunk, &at_save.trunk);
+        let g2 = grad_map(&backward(&resumed.model)?.trunk, &resumed.model.trunk);
         let mut noise = 0.0f32;
         let mut resumed_grad = 0.0f32;
         for (id, v0) in &g0 {
-            let v1 = g1.get(id).unwrap_or_else(|| panic!("missing grad"));
-            let v1b = g1b.get(id).unwrap_or_else(|| panic!("missing grad"));
+            let v1 = g1.get(id).ok_or_else(|| anyhow::anyhow!("missing grad"))?;
+            let v1b = g1b.get(id).ok_or_else(|| anyhow::anyhow!("missing grad"))?;
             let v2 = g2
                 .get(id)
-                .unwrap_or_else(|| panic!("missing grad after resume"));
+                .ok_or_else(|| anyhow::anyhow!("missing grad after resume"))?;
             for (((u0, u1), u1b), u2) in v0.iter().zip(v1).zip(v1b).zip(v2) {
                 noise = noise.max((u0 - u1).abs()).max((u0 - u1b).abs());
                 resumed_grad = resumed_grad.max((u0 - u2).abs());
@@ -3197,7 +3218,7 @@ mod tests {
             losses_resumed.push(
                 resumed
                     .train_step(batch)
-                    .unwrap_or_else(|e| panic!("step: {e:#}"))
+                    .map_err(|e| anyhow::anyhow!("step: {e:#}"))?
                     .loss,
             );
         }
@@ -3239,16 +3260,18 @@ mod tests {
             fworst <= bound,
             "stream params diverged across resume by {fworst}, above {bound}"
         );
-        std::fs::remove_dir_all(&dir).unwrap_or_else(|e| panic!("clean {}: {e}", dir.display()));
+        std::fs::remove_dir_all(&dir)
+            .map_err(|e| anyhow::anyhow!("clean {}: {e}", dir.display()))?;
+        Ok(())
     }
 
     #[test]
-    fn test_trainer_diffusion_step_is_finite() {
+    fn test_trainer_diffusion_step_is_finite() -> anyhow::Result<()> {
         // The EDM denoising objective on the geometric state: one block at
         // one sampled sigma, sigma-weighted answer CE through the denoised
         // pathway. Same corpus, model-side noise.
         let device = Default::default();
-        let model = fused_seeded(19);
+        let model = fused_seeded(19)?;
         let config = FusedTrainConfig {
             steps: 2,
             batch_size: 2,
@@ -3260,13 +3283,13 @@ mod tests {
             ..FusedTrainConfig::default()
         };
         let mut trainer = FusedQwenTrainer::new(model, config, &device)
-            .unwrap_or_else(|e| panic!("trainer: {e:#}"));
-        let tokenizer = tiny_tokenizer();
-        let (tokens, meta) = tiny_corpus();
-        let scenes = tokenized_scenes(&tokenizer, &tokens, &meta, 2);
+            .map_err(|e| anyhow::anyhow!("trainer: {e:#}"))?;
+        let tokenizer = tiny_tokenizer()?;
+        let (tokens, meta) = tiny_corpus()?;
+        let scenes = tokenized_scenes(&tokenizer, &tokens, &meta, 2)?;
         let report = trainer
             .train_step(&scenes)
-            .unwrap_or_else(|e| panic!("step: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("step: {e:#}"))?;
         assert!(
             report.stepped && report.loss.is_finite(),
             "step: {report:?}"
@@ -3276,29 +3299,32 @@ mod tests {
             "denoising term: {}",
             report.mse
         );
+        Ok(())
     }
 
     #[test]
-    fn test_the_answer_loss_never_sees_the_answer_token() {
+    fn test_the_answer_loss_never_sees_the_answer_token() -> anyhow::Result<()> {
         // The trunk is causal, the geometric stream is not: it pools every
         // position it is handed and writes back into the query position. So
         // the loss must hand it the question prefix only. Overwrite everything
         // after each row's query (the answer token, and padding) with junk:
         // with a live stream, a loss that still read those positions moves.
         let device = Default::default();
-        let mut model = fused_seeded(23);
+        let mut model = fused_seeded(23)?;
         model.fusion.out_proj = LinearConfig::new(32, 64).with_bias(false).init(&device);
-        let tokenizer = tiny_tokenizer();
-        let (tokens, meta) = tiny_corpus();
-        let scenes = tokenized_scenes(&tokenizer, &tokens, &meta, 2);
+        let tokenizer = tiny_tokenizer()?;
+        let (tokens, meta) = tiny_corpus()?;
+        let scenes = tokenized_scenes(&tokenizer, &tokens, &meta, 2)?;
         let hidden = model.trunk.forward_hidden(padded_batch(&scenes, &device));
-        let loss_of = |h: Tensor<AB, 3>| -> f32 {
-            fused_answer_loss(&model, h, &scenes, FusedLossSpec::Answer, None, 0.0)
-                .unwrap_or_else(|e| panic!("loss: {e:#}"))
-                .loss
-                .into_scalar()
+        let loss_of = |h: Tensor<AB, 3>| -> anyhow::Result<f32> {
+            Ok(
+                fused_answer_loss(&model, h, &scenes, FusedLossSpec::Answer, None, 0.0)
+                    .map_err(|e| anyhow::anyhow!("loss: {e:#}"))?
+                    .loss
+                    .into_scalar(),
+            )
         };
-        let clean = loss_of(hidden.clone());
+        let clean = loss_of(hidden.clone())?;
         let [_, n, width] = hidden.dims();
         let rows: Vec<Tensor<AB, 3>> = scenes
             .iter()
@@ -3316,39 +3342,40 @@ mod tests {
                 Tensor::cat(vec![keep, junk], 1)
             })
             .collect();
-        let tampered = loss_of(Tensor::cat(rows, 0));
+        let tampered = loss_of(Tensor::cat(rows, 0))?;
         assert!(
             (clean - tampered).abs() <= 1e-6,
             "the answer loss reads past the query: {clean} vs {tampered}"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_prediction_never_reads_the_answer_token() {
+    fn test_prediction_never_reads_the_answer_token() -> anyhow::Result<()> {
         // The same leak on the evaluation side: `TokenizedScene::tokens` ends
         // in the gold answer, and the prediction must not depend on it.
         let device = Default::default();
-        let mut model = fused_seeded(29);
+        let mut model = fused_seeded(29)?;
         model.fusion.out_proj = LinearConfig::new(32, 64).with_bias(false).init(&device);
-        let tokenizer = tiny_tokenizer();
-        let (tokens, meta) = tiny_corpus();
-        let candidates =
-            answer_token_ids(&tokenizer, &meta).unwrap_or_else(|e| panic!("candidates: {e:#}"));
-        let scene = tokenized_scenes(&tokenizer, &tokens, &meta, 1).remove(0);
+        let tokenizer = tiny_tokenizer()?;
+        let (tokens, meta) = tiny_corpus()?;
+        let candidates = answer_token_ids(&tokenizer, &meta)
+            .map_err(|e| anyhow::anyhow!("candidates: {e:#}"))?;
+        let scene = tokenized_scenes(&tokenizer, &tokens, &meta, 1)?.remove(0);
         let mut flipped = scene.clone();
         let last = flipped.tokens.len() - 1;
         flipped.tokens[last] = candidates
             .iter()
             .map(|(_, id)| i64::from(*id))
             .find(|id| *id != scene.answer)
-            .unwrap_or_else(|| panic!("a second candidate"));
+            .ok_or_else(|| anyhow::anyhow!("a second candidate"))?;
         flipped.answer = flipped.tokens[last];
         let (_, gold) = model
             .predict_answer(&scene, &candidates, None, &device)
-            .unwrap_or_else(|e| panic!("predict: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("predict: {e:#}"))?;
         let (_, other) = model
             .predict_answer(&flipped, &candidates, None, &device)
-            .unwrap_or_else(|e| panic!("predict: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("predict: {e:#}"))?;
         let at_query = |f: &FusedForward<AB>| f.hidden.clone().narrow(1, scene.query, 1);
         let gap: f32 = (at_query(&gold) - at_query(&other))
             .abs()
@@ -3358,21 +3385,22 @@ mod tests {
             gap <= 1e-6,
             "the query state moved by {gap} when only the answer token changed"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_prove_reports_structure_on_a_tiny_model() {
+    fn test_prove_reports_structure_on_a_tiny_model() -> anyhow::Result<()> {
         let device = Default::default();
-        let model = fused_seeded(17);
-        let tokenizer = tiny_tokenizer();
-        let (tokens, meta) = tiny_corpus();
+        let model = fused_seeded(17)?;
+        let tokenizer = tiny_tokenizer()?;
+        let (tokens, meta) = tiny_corpus()?;
         let dir = tmp_dir("prove");
-        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        std::fs::create_dir_all(&dir).map_err(|e| anyhow::anyhow!("mkdir: {e}"))?;
         let corpus_path = dir.join("corpus.bin");
         crate::corpus::TokenCorpus::write(&corpus_path, &tokens)
-            .unwrap_or_else(|e| panic!("write corpus: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("write corpus: {e:#}"))?;
         let mut corpus = crate::corpus::TokenCorpus::in_memory(&corpus_path)
-            .unwrap_or_else(|e| panic!("open corpus: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("open corpus: {e:#}"))?;
         let proof = ProofConfig {
             scenes: 10,
             depth: None,
@@ -3380,7 +3408,7 @@ mod tests {
             sweep_depths: vec![1, 2],
         };
         let report = prove(&model, &mut corpus, &meta, &tokenizer, &proof, &device)
-            .unwrap_or_else(|e| panic!("prove: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("prove: {e:#}"))?;
         assert_eq!(report.scenes, 10);
         assert_eq!(
             report.verified + report.falsified + report.indeterminate,
@@ -3394,7 +3422,9 @@ mod tests {
             assert!(point.agree_with_depth1 > 0.0 && point.agree_with_depth1 <= 1.0);
         }
         assert_eq!(report.per_kind.iter().map(|k| k.scenes).sum::<usize>(), 10);
-        std::fs::remove_dir_all(&dir).unwrap_or_else(|e| panic!("clean {}: {e}", dir.display()));
+        std::fs::remove_dir_all(&dir)
+            .map_err(|e| anyhow::anyhow!("clean {}: {e}", dir.display()))?;
+        Ok(())
     }
 
     fn print_proof(tag: &str, report: &ProofReport) {
@@ -3452,13 +3482,13 @@ mod tests {
     /// source tokenizer), `GEOM_CORPUS_DIR` (default `geom`).
     #[test]
     #[ignore = "real weights: several minutes of load + CPU compute"]
-    fn test_real_weight_reduced_fused_proof() {
+    fn test_real_weight_reduced_fused_proof() -> anyhow::Result<()> {
         let weights_dir = std::env::var("QWEN_WEIGHTS_DIR")
             .unwrap_or_else(|_| "/srv/m-sdd/unifur/weights/qwen38-bf16".to_string());
         let shard1 = Path::new(&weights_dir).join("model-00001-of-00012.safetensors");
         if !shard1.is_file() {
             eprintln!("skip: shard 1 not present ({})", shard1.display());
-            return;
+            return Ok(());
         }
         let layers: usize = std::env::var("QWEN_PROOF_LAYERS")
             .ok()
@@ -3494,7 +3524,7 @@ mod tests {
             &trunk_config,
             &device,
         )
-        .unwrap_or_else(|e| panic!("load trunk: {e:#}"));
+        .map_err(|e| anyhow::anyhow!("load trunk: {e:#}"))?;
         eprintln!(
             "loaded {layers} layers NF4-resident in {:?} (packed {} MiB, f32-kept {} MiB)",
             t.elapsed(),
@@ -3513,21 +3543,22 @@ mod tests {
             ..GeomFusionConfig::default()
         };
         let model = FusedQwen::<AB>::new(trunk, &fusion_config, &device)
-            .unwrap_or_else(|e| panic!("fuse: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("fuse: {e:#}"))?;
 
         // ---- corpus + tokenizer (real artifacts, read-only) ----
         let tokenizer = BpeTokenizer::from_json(
-            &std::fs::read_to_string(&tok_path).unwrap_or_else(|e| panic!("read {tok_path}: {e}")),
+            &std::fs::read_to_string(&tok_path)
+                .map_err(|e| anyhow::anyhow!("read {tok_path}: {e}"))?,
         )
-        .unwrap_or_else(|e| panic!("parse tokenizer: {e:#}"));
+        .map_err(|e| anyhow::anyhow!("parse tokenizer: {e:#}"))?;
         let meta: crate::geometry::GeomMeta = serde_json::from_str(
             &std::fs::read_to_string(Path::new(&corpus_dir).join("geom-meta.json"))
-                .unwrap_or_else(|e| panic!("read geom-meta.json: {e}")),
+                .map_err(|e| anyhow::anyhow!("read geom-meta.json: {e}"))?,
         )
-        .unwrap_or_else(|e| panic!("parse geom-meta.json: {e:#}"));
+        .map_err(|e| anyhow::anyhow!("parse geom-meta.json: {e:#}"))?;
         let mut corpus =
             crate::corpus::TokenCorpus::streaming(&Path::new(&corpus_dir).join("corpus.bin"))
-                .unwrap_or_else(|e| panic!("open corpus: {e:#}"));
+                .map_err(|e| anyhow::anyhow!("open corpus: {e:#}"))?;
         let proof = ProofConfig {
             scenes: eval_scenes,
             depth: None,
@@ -3546,7 +3577,7 @@ mod tests {
         };
         let t = std::time::Instant::now();
         let pre = prove(&eval_model, &mut corpus, &meta, &tokenizer, &proof, &device)
-            .unwrap_or_else(|e| panic!("prove (pre): {e:#}"));
+            .map_err(|e| anyhow::anyhow!("prove (pre): {e:#}"))?;
         eprintln!("pre-training proof in {:?}", t.elapsed());
         print_proof("pre-train", &pre);
 
@@ -3563,10 +3594,10 @@ mod tests {
             ..FusedTrainConfig::default()
         };
         let mut trainer = FusedQwenTrainer::new(model, train_config, &device)
-            .unwrap_or_else(|e| panic!("trainer: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("trainer: {e:#}"))?;
         let t = std::time::Instant::now();
         let report = train_fused_qwen(&mut trainer, &mut corpus, &meta, &tokenizer, None)
-            .unwrap_or_else(|e| panic!("train: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("train: {e:#}"))?;
         eprintln!(
             "trained {} steps in {:?} | loss {:.4} -> {:.4} | accuracy {:.4} -> {:.4}",
             report.steps_taken,
@@ -3591,7 +3622,7 @@ mod tests {
             &proof,
             &device,
         )
-        .unwrap_or_else(|e| panic!("prove (post): {e:#}"));
+        .map_err(|e| anyhow::anyhow!("prove (post): {e:#}"))?;
         eprintln!("post-training proof in {:?}", t.elapsed());
         print_proof("post-train", &post);
         eprintln!("total wall-clock: {:?}", run_started.elapsed());
@@ -3609,5 +3640,6 @@ mod tests {
         );
         assert!(post.accuracy.is_finite() && post.chance > 0.0);
         assert_eq!(post.sweep.len(), 3);
+        Ok(())
     }
 }

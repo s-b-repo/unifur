@@ -198,52 +198,35 @@ pub fn format_duration(d: Duration) -> String {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
 
     /// Build stats from explicit nanosecond samples so the tests do not
     /// depend on wall-clock timing at all.
-    fn stats_from(samples: &[u64]) -> ScopeStats {
+    fn stats_from(samples: &[u64]) -> anyhow::Result<ScopeStats> {
         let mut p = Profiler::new();
         for &ns in samples {
             p.record("s", Duration::from_nanos(ns));
         }
-        p.stats("s").unwrap().clone()
+        Ok(p.stats("s").context("expected stats")?.clone())
     }
 
     #[test]
-    fn test_accumulation() {
-        let s = stats_from(&[10, 20, 30, 40]);
+    fn test_accumulation() -> anyhow::Result<()> {
+        let s = stats_from(&[10, 20, 30, 40])?;
         assert_eq!(s.count(), 4);
         assert_eq!(s.total_nanos(), 100);
         assert_eq!(s.mean(), Duration::from_nanos(25));
         assert_eq!(s.min(), Duration::from_nanos(10));
         assert_eq!(s.max(), Duration::from_nanos(40));
+        Ok(())
     }
 
     #[test]
-    fn test_nearest_rank_percentiles() {
+    fn test_nearest_rank_percentiles() -> anyhow::Result<()> {
         // Nearest-rank on 1..=100: p50 = 50, p95 = 95, p100 = 100, p0 = 1.
-        let s = stats_from(&(1..=100).collect::<Vec<u64>>());
+        let s = stats_from(&(1..=100).collect::<Vec<u64>>())?;
         assert_eq!(s.percentile(0.5), Duration::from_nanos(50));
         assert_eq!(s.percentile(0.95), Duration::from_nanos(95));
         assert_eq!(s.percentile(1.0), Duration::from_nanos(100));
@@ -251,28 +234,31 @@ mod tests {
         // Out-of-range quantiles clamp instead of panicking.
         assert_eq!(s.percentile(-5.0), Duration::from_nanos(1));
         assert_eq!(s.percentile(9.0), Duration::from_nanos(100));
+        Ok(())
     }
 
     #[test]
-    fn test_percentiles_ignore_insertion_order() {
-        let ascending = stats_from(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-        let shuffled = stats_from(&[7, 2, 10, 4, 1, 9, 3, 8, 5, 6]);
+    fn test_percentiles_ignore_insertion_order() -> anyhow::Result<()> {
+        let ascending = stats_from(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10])?;
+        let shuffled = stats_from(&[7, 2, 10, 4, 1, 9, 3, 8, 5, 6])?;
         assert_eq!(ascending.percentile(0.5), shuffled.percentile(0.5));
         assert_eq!(ascending.percentile(0.95), shuffled.percentile(0.95));
         assert_eq!(ascending.total_nanos(), shuffled.total_nanos());
+        Ok(())
     }
 
     #[test]
-    fn test_percentiles_expose_a_skewed_tail() {
+    fn test_percentiles_expose_a_skewed_tail() -> anyhow::Result<()> {
         // The reason percentiles are reported at all: a mean that looks fine
         // can hide a p95 that does not.
         let mut samples = vec![10u64; 95];
         samples.extend(std::iter::repeat_n(1000u64, 5));
-        let s = stats_from(&samples);
+        let s = stats_from(&samples)?;
         assert_eq!(s.percentile(0.5), Duration::from_nanos(10));
         assert_eq!(s.percentile(0.95), Duration::from_nanos(10));
         assert_eq!(s.percentile(0.96), Duration::from_nanos(1000));
         assert!(s.mean() < Duration::from_nanos(100), "mean hides the tail");
+        Ok(())
     }
 
     #[test]
@@ -285,16 +271,17 @@ mod tests {
     }
 
     #[test]
-    fn test_time_returns_the_value_and_records_a_sample() {
+    fn test_time_returns_the_value_and_records_a_sample() -> anyhow::Result<()> {
         let mut p = Profiler::new();
         let value = p.time("work", || 6 * 7);
         assert_eq!(value, 42);
-        assert_eq!(p.stats("work").unwrap().count(), 1);
+        assert_eq!(p.stats("work").context("expected stats")?.count(), 1);
         assert!(p.stats("missing").is_none());
+        Ok(())
     }
 
     #[test]
-    fn test_ranking_is_by_total_time() {
+    fn test_ranking_is_by_total_time() -> anyhow::Result<()> {
         let mut p = Profiler::new();
         p.record("fast", Duration::from_nanos(1));
         p.record("slow", Duration::from_nanos(1000));
@@ -306,7 +293,10 @@ mod tests {
         );
 
         let rendered = p.render();
-        let slow_line = rendered.lines().nth(2).unwrap();
+        let slow_line = rendered
+            .lines()
+            .nth(2)
+            .context("expected the requested item")?;
         assert!(
             slow_line.starts_with("slow"),
             "slowest scope must come first"
@@ -315,10 +305,11 @@ mod tests {
 
         p.clear();
         assert!(p.is_empty());
+        Ok(())
     }
 
     #[test]
-    fn test_shares_sum_to_one_hundred_percent() {
+    fn test_shares_sum_to_one_hundred_percent() -> anyhow::Result<()> {
         let mut p = Profiler::new();
         p.record("a", Duration::from_nanos(250));
         p.record("b", Duration::from_nanos(750));
@@ -329,16 +320,16 @@ mod tests {
             .lines()
             .skip(2)
             .map(|l| {
-                l.split_whitespace()
+                Ok(l.split_whitespace()
                     .last()
-                    .unwrap()
+                    .context("expected a last item")?
                     .trim_end_matches('%')
-                    .parse()
-                    .unwrap()
+                    .parse()?)
             })
-            .collect();
+            .collect::<anyhow::Result<_>>()?;
         assert_eq!(shares, vec![75.0, 25.0]);
         assert!((shares.iter().sum::<f64>() - 100.0).abs() < 1e-9);
+        Ok(())
     }
 
     #[test]

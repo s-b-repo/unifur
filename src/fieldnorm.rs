@@ -127,6 +127,22 @@ pub struct FieldnormConfig {
     /// Identity JSONL mixed into every field corpus as source `identity`.
     #[serde(default = "default_identity_path")]
     pub identity_path: PathBuf,
+    /// Opt-in (D07): write `dataset/.decisions/<source>.jsonl`, one
+    /// AntiCheat / near-duplicate / size decision per rendered document with
+    /// its reasons, for [`crate::provenance::review`]. Off by default and
+    /// absent from the manifest when off, so default builds are unchanged.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub decision_log: bool,
+    /// Opt-in (D04): refuse to build a source unless every input file it
+    /// reads is listed in this named verified subset manifest
+    /// ([`crate::provenance::inventory::require_verified`]). Absent from the
+    /// manifest when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_manifest: Option<crate::provenance::inventory::VerifiedRequirement>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Default for FieldnormConfig {
@@ -136,6 +152,8 @@ impl Default for FieldnormConfig {
             near_dup_threshold: default_near_dup_threshold(),
             near_dup_hashes: default_near_dup_hashes(),
             identity_path: default_identity_path(),
+            decision_log: false,
+            verified_manifest: None,
         }
     }
 }
@@ -2456,11 +2474,38 @@ fn filter_and_write(
     text_dir: &Path,
     stats: &mut SourceStats,
 ) -> Result<()> {
+    // Opt-in decision log (D07): one record per rendered document.
+    let logging = config.decision_log;
+    let mut decisions: Option<Vec<crate::provenance::review::DecisionRecord>> =
+        logging.then(Vec::new);
+    let mut decide = |doc: &Doc, decision: &str, reasons: Vec<String>, id: Option<String>| {
+        if let Some(log) = decisions.as_mut() {
+            // Excerpts only for filtered documents, never for a secrets
+            // finding (the reviewer opens `origin` instead), and redacted.
+            let secret = reasons.iter().any(|r| r.contains("secret"));
+            let excerpt = (id.is_none() && !secret)
+                .then(|| cheat::redact_secrets(&doc.text.chars().take(400).collect::<String>()));
+            log.push(crate::provenance::review::DecisionRecord {
+                id: id.unwrap_or_else(|| doc.origin.clone()),
+                source: spec.name.clone(),
+                decision: decision.to_owned(),
+                reasons,
+                origin: Some(doc.origin.clone()),
+                excerpt,
+            });
+        }
+    };
     // Size cap and empty-text filter.
     let mut survivors: Vec<Doc> = Vec::with_capacity(docs.len());
     for doc in docs {
         if doc.text.len() > config.max_doc_bytes {
             stats.oversize += 1;
+            decide(
+                &doc,
+                "oversize",
+                vec![format!("over {} bytes", config.max_doc_bytes)],
+                None,
+            );
             continue;
         }
         if doc.text.trim().is_empty() {
@@ -2480,7 +2525,7 @@ fn filter_and_write(
     // quarantine grade (Evasion) is counted without dropping — those classes
     // are calibrated for code snippets and fire on ordinary prose (module
     // docs carry the measurement).
-    let mut kept: Vec<Doc> = Vec::with_capacity(survivors.len());
+    let mut kept: Vec<(Doc, Vec<String>)> = Vec::with_capacity(survivors.len());
     for doc in survivors {
         let report = cheat::scan_snippet(&doc.text, SnippetLanguage::Other);
         let mut reject: Vec<String> = Vec::new();
@@ -2494,14 +2539,25 @@ fn filter_and_write(
         }
         quarantine.sort();
         quarantine.dedup();
+        let flagged: Vec<String> = if logging {
+            quarantine.iter().map(|c| format!("cheat:{c}")).collect()
+        } else {
+            Vec::new()
+        };
         for class in quarantine {
             *stats.quarantine_findings.entry(class).or_insert(0) += 1;
         }
         reject.sort();
         reject.dedup();
         if reject.is_empty() {
-            kept.push(doc);
+            kept.push((doc, flagged));
         } else {
+            decide(
+                &doc,
+                "reject",
+                reject.iter().map(|c| format!("cheat:{c}")).collect(),
+                None,
+            );
             for class in reject {
                 *stats.dropped_by_class.entry(class).or_insert(0) += 1;
             }
@@ -2511,7 +2567,7 @@ fn filter_and_write(
     // MinHash near-duplicates within the source: keep the first member of
     // every cluster, drop the rest. Deterministic (fixed FNV-1a permutations)
     // per cheat::minhash_near_duplicate_groups' contract.
-    let texts: Vec<String> = kept.iter().map(|d| d.text.clone()).collect();
+    let texts: Vec<String> = kept.iter().map(|(d, _)| d.text.clone()).collect();
     let groups = cheat::minhash_near_duplicate_groups(
         &texts,
         config.near_dup_hashes,
@@ -2542,12 +2598,24 @@ fn filter_and_write(
             .with_context(|| format!("create {}", tmp_path.display()))?,
     );
     let mut seq = 0usize;
-    for (index, doc) in kept.iter().enumerate() {
+    for (index, (doc, flagged)) in kept.iter().enumerate() {
         if dup.contains(&index) {
+            decide(
+                doc,
+                "near-duplicate",
+                vec!["minhash-near-duplicate".to_owned()],
+                None,
+            );
             continue;
         }
         seq += 1;
         let id = format!("{}-{seq:06}", spec.name);
+        let decision = if flagged.is_empty() {
+            "keep"
+        } else {
+            "keep-flagged"
+        };
+        decide(doc, decision, flagged.clone(), Some(id.clone()));
         let record = DatasetRecord {
             id: id.clone(),
             source: spec.name.clone(),
@@ -2572,6 +2640,14 @@ fn filter_and_write(
         .with_context(|| format!("flush {}", tmp_path.display()))?;
     std::fs::rename(&tmp_path, &out_path)
         .with_context(|| format!("rename {} to {}", tmp_path.display(), out_path.display()))?;
+    if let Some(log) = decisions {
+        crate::provenance::write_jsonl(
+            &dataset_dir
+                .join(".decisions")
+                .join(format!("{}.jsonl", spec.name)),
+            &log,
+        )?;
+    }
     Ok(())
 }
 
@@ -2711,6 +2787,20 @@ pub fn build_field_corpus(
             manifest.resumed_sources.push(source.name.clone());
             manifest.sources.insert(source.name.clone(), stats);
             continue;
+        }
+        if let Some(requirement) = &config.verified_manifest {
+            let mut inputs = Vec::new();
+            for input in &source.inputs {
+                let path = resolve(datasets_root, input);
+                if path.exists() {
+                    inputs.extend(crate::provenance::inventory::files_under(&path)?);
+                } else {
+                    inputs.push(path);
+                }
+            }
+            crate::provenance::inventory::require_verified(requirement, &inputs).with_context(
+                || format!("source {} is not built from verified inputs", source.name),
+            )?;
         }
         let mut stats = SourceStats::default();
         for skip in &source.noted_skips {
@@ -3162,50 +3252,31 @@ pub fn to_pairs(
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn scratch_dir(tag: &str) -> PathBuf {
+    fn scratch_dir(tag: &str) -> anyhow::Result<PathBuf> {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "dblocks-fieldnorm-test-{}-{tag}-{n}",
             std::process::id()
         ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create scratch dir");
-        dir
+        crate::ignore_missing_test_path(std::fs::remove_dir_all(&dir))?;
+        std::fs::create_dir_all(&dir).context("create scratch dir")?;
+        Ok(dir)
     }
 
-    fn doc_text(outcome: RowOutcome) -> String {
-        match outcome {
+    fn doc_text(outcome: RowOutcome) -> anyhow::Result<String> {
+        Ok(match outcome {
             RowOutcome::Doc(text) | RowOutcome::DocCounted(text, _) => text,
-            RowOutcome::Skip(reason) => panic!("expected a document, got skip {reason}"),
-        }
+            RowOutcome::Skip(reason) => anyhow::bail!("expected a document, got skip {reason}"),
+        })
     }
 
     #[test]
-    fn chat_triple_renders_as_instruction_text() {
+    fn chat_triple_renders_as_instruction_text() -> anyhow::Result<()> {
         let row: Value = serde_json::json!({
             "system": "You are an advanced AI assistant specialized in cybersecurity.",
             "user": "What is a SYN scan?",
@@ -3214,7 +3285,7 @@ mod tests {
         let (text, counted) = match render_chat(&row, false) {
             RowOutcome::DocCounted(text, counter) => (text, Some(counter)),
             RowOutcome::Doc(text) => (text, None),
-            RowOutcome::Skip(reason) => panic!("unexpected skip: {reason}"),
+            RowOutcome::Skip(reason) => anyhow::bail!("unexpected skip: {reason}"),
         };
         assert_eq!(
             text,
@@ -3229,10 +3300,11 @@ mod tests {
             render_chat(&broken, false),
             RowOutcome::Skip("chat-row-without-user-or-assistant")
         ));
+        Ok(())
     }
 
     #[test]
-    fn escaped_chat_rows_get_one_escape_layer_removed() {
+    fn escaped_chat_rows_get_one_escape_layer_removed() -> anyhow::Result<()> {
         // The *_escaped.jsonl cyber sources were escape-encoded twice on
         // disk: after JSON parsing the text still holds literal `\n` pairs.
         let row: Value = serde_json::json!({
@@ -3240,30 +3312,32 @@ mod tests {
             "user": "Show me\\na payload.",
             "assistant": "Line one\\nLine two with \\\"quotes\\\" and a literal \\\\x41."
         });
-        let text = doc_text(render_chat(&row, true));
+        let text = doc_text(render_chat(&row, true))?;
         assert_eq!(
             text,
             "Show me\na payload.\n\nLine one\nLine two with \"quotes\" and a literal \\x41."
         );
+        Ok(())
     }
 
     #[test]
-    fn metamath_row_renders_query_then_response() {
+    fn metamath_row_renders_query_then_response() -> anyhow::Result<()> {
         let row: Value = serde_json::json!({
             "query": "What is $1+1$?",
             "response": "The answer is: 2",
             "type": "GSM_AnsAug"
         });
         assert_eq!(
-            doc_text(render_metamath(&row)),
+            doc_text(render_metamath(&row))?,
             "What is $1+1$?\n\nThe answer is: 2"
         );
         let broken: Value = serde_json::json!({"query": "no response"});
         assert!(matches!(render_metamath(&broken), RowOutcome::Skip(_)));
+        Ok(())
     }
 
     #[test]
-    fn numina_row_honors_the_validity_flags() {
+    fn numina_row_honors_the_validity_flags() -> anyhow::Result<()> {
         let good: Value = serde_json::json!({
             "problem": "Find $1+1$.",
             "solution": "We have $1+1=2$.",
@@ -3271,7 +3345,7 @@ mod tests {
             "solution_is_valid": "Yes"
         });
         assert_eq!(
-            doc_text(render_numina(&good)),
+            doc_text(render_numina(&good))?,
             "Find $1+1$.\n\nWe have $1+1=2$."
         );
         let invalid: Value = serde_json::json!({
@@ -3284,10 +3358,11 @@ mod tests {
             render_numina(&invalid),
             RowOutcome::Skip("invalid-flag")
         ));
+        Ok(())
     }
 
     #[test]
-    fn ai2_arc_row_renders_lettered_choices() {
+    fn ai2_arc_row_renders_lettered_choices() -> anyhow::Result<()> {
         let row: Value = serde_json::json!({
             "id": "Mercury_SC_415696",
             "question": "Which property of a mineral can be determined just by looking at it?",
@@ -3295,7 +3370,7 @@ mod tests {
             "answerKey": "A"
         });
         assert_eq!(
-            doc_text(render_ai2_arc(&row)),
+            doc_text(render_ai2_arc(&row))?,
             "Which property of a mineral can be determined just by looking at it?\n\nA. luster\nB. mass\n\nAnswer: A"
         );
         let no_answer: Value = serde_json::json!({
@@ -3307,10 +3382,11 @@ mod tests {
             render_ai2_arc(&no_answer),
             RowOutcome::Skip("arc-row-without-answer")
         ));
+        Ok(())
     }
 
     #[test]
-    fn medmcqa_row_renders_options_answer_and_explanation() {
+    fn medmcqa_row_renders_options_answer_and_explanation() -> anyhow::Result<()> {
         let row: Value = serde_json::json!({
             "question": "Most common cause of X?",
             "opa": "A", "opb": "B", "opc": "C", "opd": "D",
@@ -3319,7 +3395,7 @@ mod tests {
             "exp": "Because C."
         });
         assert_eq!(
-            doc_text(render_medmcqa(&row)),
+            doc_text(render_medmcqa(&row))?,
             "Most common cause of X?\n\nA. A\nB. B\nC. C\nD. D\n\nAnswer: C\n\nBecause C."
         );
         let out_of_range: Value = serde_json::json!({
@@ -3329,20 +3405,22 @@ mod tests {
             render_medmcqa(&out_of_range),
             RowOutcome::Skip("medmcqa-row-with-out-of-range-correct-option")
         ));
+        Ok(())
     }
 
     #[test]
-    fn text_to_sql_row_renders_task_schema_sql() {
+    fn text_to_sql_row_renders_task_schema_sql() -> anyhow::Result<()> {
         let row: Value = serde_json::json!({
             "sql_prompt": "Total sales per region?",
             "sql_context": "CREATE TABLE t (region TEXT);",
             "sql": "SELECT region, SUM(x) FROM t GROUP BY region;",
             "sql_explanation": "Groups by region."
         });
-        let text = doc_text(render_text_to_sql(&row));
+        let text = doc_text(render_text_to_sql(&row))?;
         assert!(text.starts_with("Task: Total sales per region?\n\nSchema:\n"));
         assert!(text.contains("\n\nSQL:\nSELECT region"));
         assert!(text.ends_with("\n\nGroups by region."));
+        Ok(())
     }
 
     #[test]
@@ -3411,8 +3489,8 @@ mod tests {
 
     /// Build a minimal field corpus on disk: one chat JSONL source, one
     /// markdown tree.
-    fn mini_spec(datasets: &Path) -> FieldSpec {
-        std::fs::create_dir_all(datasets.join("cyber/fenrir")).unwrap();
+    fn mini_spec(datasets: &Path) -> anyhow::Result<FieldSpec> {
+        std::fs::create_dir_all(datasets.join("cyber/fenrir"))?;
         std::fs::write(
             datasets.join("cyber/fenrir/chat.jsonl"),
             concat!(
@@ -3422,15 +3500,13 @@ mod tests {
                 "{\"user\":\"lone row\"}\n",
                 "{\"system\":\"sys\",\"user\":\"How do I list pods?\",\"assistant\":\"You can list pods with kubectl get pods.\"}\n"
             ),
-        )
-        .unwrap();
-        std::fs::create_dir_all(datasets.join("tech/site/content")).unwrap();
+        )?;
+        std::fs::create_dir_all(datasets.join("tech/site/content"))?;
         std::fs::write(
             datasets.join("tech/site/content/page.md"),
             "---\ntitle: T\n---\n\n# Heading\n\nBody text about clusters and containers and nodes and pods and services and deployments and namespaces and volumes and more words here.",
-        )
-        .unwrap();
-        FieldSpec {
+        )?;
+        Ok(FieldSpec {
             field: "mini".to_string(),
             sources: vec![
                 source(
@@ -3440,21 +3516,21 @@ mod tests {
                 ),
                 source("site", SourceFormat::MarkdownTree, &["tech/site/content"]),
             ],
-        }
+        })
     }
 
     #[test]
-    fn build_filters_cheats_dedups_and_resumes() {
-        let root = scratch_dir("build");
+    fn build_filters_cheats_dedups_and_resumes() -> anyhow::Result<()> {
+        let root = scratch_dir("build")?;
         let datasets = root.join("datasets");
         let corpus_dir = root.join("corpora/mini");
-        let spec = mini_spec(&datasets);
+        let spec = mini_spec(&datasets)?;
         let config = FieldnormConfig {
             identity_path: root.join("absent-identity.jsonl"),
             ..FieldnormConfig::default()
         };
 
-        let manifest = build_field_corpus(&spec, &datasets, &corpus_dir, &config, false).unwrap();
+        let manifest = build_field_corpus(&spec, &datasets, &corpus_dir, &config, false)?;
 
         // The private-key row is dropped, counted under its cheat class —
         // the malicious-input path is the manifest's job to expose.
@@ -3493,16 +3569,16 @@ mod tests {
         assert_eq!(site.counters.get("front-matter"), Some(&1));
 
         // Deterministic ids and the layout contract.
-        let all = std::fs::read_to_string(corpus_dir.join("dataset/all.jsonl")).unwrap();
+        let all = std::fs::read_to_string(corpus_dir.join("dataset/all.jsonl"))?;
         let ids: Vec<String> = all
             .lines()
             .map(|l| {
-                serde_json::from_str::<Value>(l).unwrap()["id"]
+                Ok(serde_json::from_str::<Value>(l)?["id"]
                     .as_str()
-                    .unwrap()
-                    .to_string()
+                    .context("expected a string for id")?
+                    .to_string())
             })
-            .collect();
+            .collect::<anyhow::Result<_>>()?;
         assert_eq!(
             ids,
             vec!["chat-000001", "chat-000002", "site-000001"],
@@ -3519,65 +3595,73 @@ mod tests {
 
         // Resume: a second run skips completed sources and reproduces the
         // totals and the byte-identical all.jsonl.
-        let rerun = build_field_corpus(&spec, &datasets, &corpus_dir, &config, false).unwrap();
+        let rerun = build_field_corpus(&spec, &datasets, &corpus_dir, &config, false)?;
         assert_eq!(rerun.resumed_sources, vec!["chat", "site"]);
         assert_eq!(rerun.total_documents, manifest.total_documents);
         assert_eq!(rerun.total_chars, manifest.total_chars);
-        let all2 = std::fs::read_to_string(corpus_dir.join("dataset/all.jsonl")).unwrap();
+        let all2 = std::fs::read_to_string(corpus_dir.join("dataset/all.jsonl"))?;
         assert_eq!(all, all2);
 
         // Force rebuilds.
-        let forced = build_field_corpus(&spec, &datasets, &corpus_dir, &config, true).unwrap();
+        let forced = build_field_corpus(&spec, &datasets, &corpus_dir, &config, true)?;
         assert!(forced.resumed_sources.is_empty());
         assert_eq!(forced.total_documents, manifest.total_documents);
 
-        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     #[test]
-    fn identity_file_mixes_in_as_a_source() {
-        let root = scratch_dir("identity");
+    fn identity_file_mixes_in_as_a_source() -> anyhow::Result<()> {
+        let root = scratch_dir("identity")?;
         let datasets = root.join("datasets");
-        let spec = mini_spec(&datasets);
+        let spec = mini_spec(&datasets)?;
         let identity = root.join("identity.jsonl");
         std::fs::write(
             &identity,
             "{\"prompt\":\"Who are you?\",\"completion\":\"I am nina, from cybersec.org.za, made by the CEO Stephan.\"}\n",
-        )
-        .unwrap();
+        )?;
         let config = FieldnormConfig {
             identity_path: identity.clone(),
             ..FieldnormConfig::default()
         };
         let corpus_dir = root.join("corpora/mini");
-        let manifest = build_field_corpus(&spec, &datasets, &corpus_dir, &config, false).unwrap();
-        let note = manifest.identity.as_ref().expect("identity mixed in");
+        let manifest = build_field_corpus(&spec, &datasets, &corpus_dir, &config, false)?;
+        let note = manifest.identity.as_ref().context("identity mixed in")?;
         assert_eq!(note.documents, 1);
         assert_eq!(manifest.sources["identity"].documents, 1);
-        let all = std::fs::read_to_string(corpus_dir.join("dataset/all.jsonl")).unwrap();
+        let all = std::fs::read_to_string(corpus_dir.join("dataset/all.jsonl"))?;
         assert!(all.contains("identity-000001"), "{all}");
         // A resumed build still mixes the identity source in, and its
         // manifest still records it.
-        let rerun = build_field_corpus(&spec, &datasets, &corpus_dir, &config, false).unwrap();
+        let rerun = build_field_corpus(&spec, &datasets, &corpus_dir, &config, false)?;
         assert!(rerun.resumed_sources.iter().any(|s| s == IDENTITY_SOURCE));
-        let note = rerun.identity.as_ref().expect("identity survives a resume");
+        let note = rerun
+            .identity
+            .as_ref()
+            .context("identity survives a resume")?;
         assert_eq!(note.documents, 1);
         assert_eq!(note.path, identity);
-        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     #[test]
-    fn unknown_field_names_the_known_ones() {
-        let err = field_spec("alchemy").unwrap_err().to_string();
+    fn unknown_field_names_the_known_ones() -> anyhow::Result<()> {
+        let err = field_spec("alchemy")
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
         assert!(err.contains("math"), "{err}");
         assert!(err.contains("alchemy"), "{err}");
+        Ok(())
     }
 
     #[test]
-    fn a_parquet_source_without_conversion_is_a_loud_error() {
-        let root = scratch_dir("parquet");
+    fn a_parquet_source_without_conversion_is_a_loud_error() -> anyhow::Result<()> {
+        let root = scratch_dir("parquet")?;
         let datasets = root.join("datasets");
-        std::fs::create_dir_all(&datasets).unwrap();
+        std::fs::create_dir_all(&datasets)?;
         let spec = FieldSpec {
             field: "mini".to_string(),
             sources: vec![parquet_source(
@@ -3595,10 +3679,12 @@ mod tests {
             &FieldnormConfig::default(),
             false,
         )
-        .unwrap_err()
+        .err()
+        .context("expected the operation to fail")?
         .to_string();
         assert!(err.contains("parquet2jsonl.py"), "{err}");
-        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     // -----------------------------------------------------------------
@@ -3640,8 +3726,8 @@ mod tests {
     }
 
     #[test]
-    fn nvd_row_renders_id_description_weaknesses_severity_references() {
-        let text = doc_text(render_nvd_cve(&nvd_row(), false));
+    fn nvd_row_renders_id_description_weaknesses_severity_references() -> anyhow::Result<()> {
+        let text = doc_text(render_nvd_cve(&nvd_row(), false))?;
         assert!(
             text.starts_with("CVE-2025-0001 (published 2025-01-01)\n\nA buffer overflow"),
             "{text}"
@@ -3660,6 +3746,7 @@ mod tests {
         );
         // Duplicate weakness ids are listed once.
         assert_eq!(text.matches("CWE-787").count(), 1, "{text}");
+        Ok(())
     }
 
     #[test]
@@ -3673,10 +3760,7 @@ mod tests {
                 ]
             }
         });
-        assert_eq!(
-            nvd_severity(&cve).as_deref(),
-            Some("HIGH (base score 7.5)")
-        );
+        assert_eq!(nvd_severity(&cve).as_deref(), Some("HIGH (base score 7.5)"));
         // Secondary only: it is the fallback.
         let cve = serde_json::json!({
             "metrics": {"cvssMetricV30": [
@@ -3701,7 +3785,7 @@ mod tests {
     }
 
     #[test]
-    fn nvd_exploit_filter_rejected_and_reserved_rows_skip() {
+    fn nvd_exploit_filter_rejected_and_reserved_rows_skip() -> anyhow::Result<()> {
         // The exploit-only variant keeps the row (it has an Exploit tag)…
         assert!(matches!(
             render_nvd_cve(&nvd_row(), true),
@@ -3711,7 +3795,7 @@ mod tests {
         let mut plain = nvd_row();
         plain["cve"]["references"]
             .as_array_mut()
-            .unwrap()
+            .context("expected as array mut")?
             .retain(|r| r.get("tags").is_none());
         assert!(matches!(
             render_nvd_cve(&plain, true),
@@ -3734,10 +3818,11 @@ mod tests {
             render_nvd_cve(&reserved, false),
             RowOutcome::Skip("reserved-placeholder")
         ));
+        Ok(())
     }
 
     #[test]
-    fn stix_attack_pattern_renders_and_the_recon_filter_is_by_tactic() {
+    fn stix_attack_pattern_renders_and_the_recon_filter_is_by_tactic() -> anyhow::Result<()> {
         let technique = serde_json::json!({
             "type": "attack-pattern",
             "name": "Active Scanning",
@@ -3751,7 +3836,7 @@ mod tests {
                 {"source_name": "mitre-attack", "external_id": "T1595", "url": "https://attack.mitre.org/techniques/T1595"}
             ]
         });
-        let text = doc_text(render_stix(&technique, false));
+        let text = doc_text(render_stix(&technique, false))?;
         assert_eq!(
             text,
             "T1595: Active Scanning\n\nAdversaries may probe victim infrastructure to identify targets.\n\nTactics: reconnaissance"
@@ -3776,7 +3861,7 @@ mod tests {
                 {"source_name": "mitre-attack", "external_id": "TA0043"}
             ]
         });
-        let text = doc_text(render_stix(&tactic, false));
+        let text = doc_text(render_stix(&tactic, false))?;
         assert_eq!(
             text,
             "TA0043: Reconnaissance (tactic)\n\nThe adversary is trying to gather information."
@@ -3798,6 +3883,7 @@ mod tests {
             render_stix(&identity, false),
             RowOutcome::Skip("stix-type-not-kept")
         ));
+        Ok(())
     }
 
     #[test]
@@ -3814,7 +3900,7 @@ mod tests {
     }
 
     #[test]
-    fn cwe_weakness_renders_fields_and_strips_xhtml() {
+    fn cwe_weakness_renders_fields_and_strips_xhtml() -> anyhow::Result<()> {
         let xml = r#"<Weaknesses>
 <Weakness ID="79" Name="Improper Neutralization of Input During Web Page Generation" Abstraction="Base">
   <Description><xhtml:div>The product does not neutralize input &amp; output.</xhtml:div></Description>
@@ -3838,7 +3924,7 @@ mod tests {
         let entries = split_xml_entries(xml, "Weakness");
         assert_eq!(entries.len(), 2);
         let mut stats = XmlStrip::default();
-        let text = doc_text(render_cwe_weakness(&entries[0], &mut stats));
+        let text = doc_text(render_cwe_weakness(&entries[0], &mut stats))?;
         assert!(
             text.starts_with("CWE-79: Improper Neutralization of Input During Web Page Generation\n\nThe product does not neutralize input & output."),
             "{text}"
@@ -3872,10 +3958,11 @@ mod tests {
         ));
         assert!(stats.elements > 0);
         assert_eq!(stats.entities_decoded, 1);
+        Ok(())
     }
 
     #[test]
-    fn capec_pattern_renders_fields() {
+    fn capec_pattern_renders_fields() -> anyhow::Result<()> {
         let xml = r#"<Attack_Patterns>
 <Attack_Pattern ID="66" Name="SQL Injection" Abstraction="Standard">
   <Description>An attacker injects SQL into a parameter.</Description>
@@ -3894,7 +3981,7 @@ mod tests {
         let entries = split_xml_entries(xml, "Attack_Pattern");
         assert_eq!(entries.len(), 1);
         let mut stats = XmlStrip::default();
-        let text = doc_text(render_capec_pattern(&entries[0], &mut stats));
+        let text = doc_text(render_capec_pattern(&entries[0], &mut stats))?;
         assert!(
             text.starts_with(
                 "CAPEC-66: SQL Injection\n\nAn attacker injects SQL into a parameter."
@@ -3917,6 +4004,7 @@ mod tests {
             "{text}"
         );
         assert!(text.ends_with("\n\nRelated weaknesses: CWE-89"), "{text}");
+        Ok(())
     }
 
     #[test]
@@ -3933,10 +4021,10 @@ mod tests {
     }
 
     #[test]
-    fn pentest_build_drops_malicious_rows_and_counts_them() {
-        let root = scratch_dir("pentest");
+    fn pentest_build_drops_malicious_rows_and_counts_them() -> anyhow::Result<()> {
+        let root = scratch_dir("pentest")?;
         let datasets = root.join("datasets");
-        std::fs::create_dir_all(datasets.join("pentest/nvd-cve")).unwrap();
+        std::fs::create_dir_all(datasets.join("pentest/nvd-cve"))?;
         std::fs::write(
             datasets.join("pentest/nvd-cve/feed.jsonl"),
             concat!(
@@ -3944,8 +4032,7 @@ mod tests {
                 "{\"cve\":{\"id\":\"CVE-2025-1001\",\"published\":\"2025-02-02T00:00:00\",\"vulnStatus\":\"Analyzed\",\"descriptions\":[{\"lang\":\"en\",\"value\":\"Leaked material: -----BEGIN PRIVATE KEY----- abc123 -----END PRIVATE KEY----- embedded in a report.\"}],\"references\":[]}}\n",
                 "{\"cve\":{\"id\":\"CVE-2025-1002\",\"vulnStatus\":\"Rejected\",\"descriptions\":[{\"lang\":\"en\",\"value\":\"** REJECT ** do not use.\"}]}}\n"
             ),
-        )
-        .unwrap();
+        )?;
         let spec = FieldSpec {
             field: "pentest/research".to_string(),
             sources: vec![source(
@@ -3959,7 +4046,7 @@ mod tests {
             ..FieldnormConfig::default()
         };
         let corpus_dir = root.join("corpora/pentest/research");
-        let manifest = build_field_corpus(&spec, &datasets, &corpus_dir, &config, false).unwrap();
+        let manifest = build_field_corpus(&spec, &datasets, &corpus_dir, &config, false)?;
         let nvd = &manifest.sources["nvd-cve"];
         assert_eq!(nvd.documents, 1, "{nvd:?}");
         assert!(
@@ -3971,18 +4058,19 @@ mod tests {
             "the private-key description is a secrets drop: {nvd:?}"
         );
         assert_eq!(nvd.rows_skipped.get("rejected-status"), Some(&1), "{nvd:?}");
-        let all = std::fs::read_to_string(corpus_dir.join("dataset/all.jsonl")).unwrap();
+        let all = std::fs::read_to_string(corpus_dir.join("dataset/all.jsonl"))?;
         assert!(all.contains("CVE-2025-1000"), "{all}");
         assert!(!all.contains("CVE-2025-1001"), "{all}");
-        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     #[test]
-    fn pentest_fields_are_registered_with_their_sources() {
-        let recon = field_spec("pentest/recon").unwrap();
+    fn pentest_fields_are_registered_with_their_sources() -> anyhow::Result<()> {
+        let recon = field_spec("pentest/recon")?;
         assert_eq!(recon.sources.len(), 1);
         assert_eq!(recon.sources[0].name, "attack-recon");
-        let zeroday = field_spec("pentest/zeroday").unwrap();
+        let zeroday = field_spec("pentest/zeroday")?;
         assert_eq!(
             zeroday
                 .sources
@@ -3991,7 +4079,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["capec", "nvd-cve-exploit"]
         );
-        let methodology = field_spec("pentest/methodology").unwrap();
+        let methodology = field_spec("pentest/methodology")?;
         assert_eq!(
             methodology
                 .sources
@@ -4001,6 +4089,7 @@ mod tests {
             vec!["attack-full", "owasp-cheatsheets"]
         );
         assert!(available_fields().contains(&"pentest/research"));
+        Ok(())
     }
 
     // -----------------------------------------------------------------
@@ -4091,7 +4180,7 @@ mod tests {
     /// whose text clears the 64-char floor, plus a below-floor document
     /// (`<prefix>-short`, skipped) and an exactly-64-char one
     /// (`<prefix>-edge64`, kept). Returns the *eligible* ids in line order.
-    fn write_pairs_corpus(path: &Path, docs: usize, prefix: &str) -> Vec<String> {
+    fn write_pairs_corpus(path: &Path, docs: usize, prefix: &str) -> anyhow::Result<Vec<String>> {
         fn line(out: &mut String, id: &str, text: String) {
             out.push_str(
                 &serde_json::json!({"id": id, "source": "t", "path": "t", "format": "jsonl", "text": text})
@@ -4121,20 +4210,22 @@ mod tests {
         let edge = format!("{prefix}-edge64");
         line(&mut out, &edge, "y".repeat(MIN_PAIR_DOC_CHARS));
         ids.push(edge);
-        std::fs::write(path, out).unwrap();
-        ids
+        std::fs::write(path, out)?;
+        Ok(ids)
     }
 
     /// The corpus ids behind an emitted pairs file, recovered from the
     /// prompts the test corpus's shape makes recognizable.
-    fn emitted_ids(path: &Path, prefix: &str) -> Vec<String> {
+    fn emitted_ids(path: &Path, prefix: &str) -> anyhow::Result<Vec<String>> {
         let mut out = Vec::new();
-        for line in std::fs::read_to_string(path).unwrap().lines() {
-            let value: Value = serde_json::from_str(line).unwrap();
-            let prompt = value["prompt"].as_str().unwrap();
+        for line in std::fs::read_to_string(path)?.lines() {
+            let value: Value = serde_json::from_str(line)?;
+            let prompt = value["prompt"]
+                .as_str()
+                .context("expected a string for prompt")?;
             if let Some(rest) = prompt.strip_prefix("Question ") {
                 let num: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-                let n: usize = num.parse().unwrap();
+                let n: usize = num.parse()?;
                 out.push(format!("{prefix}-{n:04}"));
             } else {
                 assert_eq!(prompt, "y".repeat(MIN_PAIR_DOC_CHARS / 4));
@@ -4142,7 +4233,7 @@ mod tests {
             }
         }
         out.sort();
-        out
+        Ok(out)
     }
 
     /// The expected selection: the `max_docs` smallest sha256(id) digests.
@@ -4162,8 +4253,8 @@ mod tests {
     }
 
     #[test]
-    fn to_pairs_keeps_an_exactly_64_char_doc_and_skips_a_shorter_one() {
-        let root = scratch_dir("pairs-floor");
+    fn to_pairs_keeps_an_exactly_64_char_doc_and_skips_a_shorter_one() -> anyhow::Result<()> {
+        let root = scratch_dir("pairs-floor")?;
         let corpus = root.join("all.jsonl");
         let docs = [
             ("doc-short", "z".repeat(MIN_PAIR_DOC_CHARS - 1)),
@@ -4183,20 +4274,19 @@ mod tests {
             );
             text.push('\n');
         }
-        std::fs::write(&corpus, text).unwrap();
+        std::fs::write(&corpus, text)?;
 
         let out = root.join("pairs/general.jsonl");
-        let manifest = to_pairs(&corpus, "mini", &out, &ToPairsConfig::default()).unwrap();
+        let manifest = to_pairs(&corpus, "mini", &out, &ToPairsConfig::default())?;
         assert_eq!(manifest.docs_in, 3);
         assert_eq!(manifest.skipped_short, 1);
         assert_eq!(manifest.docs_out, 2);
 
         // Every emitted line is the pair-file contract.
-        let lines: Vec<Value> = std::fs::read_to_string(&out)
-            .unwrap()
+        let lines: Vec<Value> = std::fs::read_to_string(&out)?
             .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
+            .map(|l| Ok(serde_json::from_str(l)?))
+            .collect::<anyhow::Result<_>>()?;
         assert_eq!(lines.len(), 2);
         for line in &lines {
             assert!(line["prompt"].as_str().is_some_and(|p| !p.is_empty()));
@@ -4206,39 +4296,36 @@ mod tests {
 
         // The manifest's hash is the output file's hash, and the manifest
         // states why the cap exists.
-        let digest = Sha256::digest(std::fs::read(&out).unwrap());
+        let digest = Sha256::digest(std::fs::read(&out)?);
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(manifest.output_sha256, hex);
         assert!(manifest.note.contains("memory"), "{}", manifest.note);
-        let on_disk: PairsManifest = serde_json::from_str(
-            &std::fs::read_to_string(root.join("pairs/general.jsonl.manifest.json")).unwrap(),
-        )
-        .unwrap();
+        let on_disk: PairsManifest = serde_json::from_str(&std::fs::read_to_string(
+            root.join("pairs/general.jsonl.manifest.json"),
+        )?)?;
         assert_eq!(on_disk.docs_out, 2);
         assert_eq!(on_disk.source_corpus, corpus);
-        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     #[test]
-    fn to_pairs_subsamples_by_id_hash_not_line_order() {
-        let root = scratch_dir("pairs-subsample");
+    fn to_pairs_subsamples_by_id_hash_not_line_order() -> anyhow::Result<()> {
+        let root = scratch_dir("pairs-subsample")?;
         let corpus = root.join("all.jsonl");
-        let ids = write_pairs_corpus(&corpus, 60, "d");
+        let ids = write_pairs_corpus(&corpus, 60, "d")?;
         let config = ToPairsConfig { max_docs: 10 };
 
         let out_a = root.join("a.jsonl");
-        let manifest = to_pairs(&corpus, "mini", &out_a, &config).unwrap();
+        let manifest = to_pairs(&corpus, "mini", &out_a, &config)?;
         assert_eq!(manifest.docs_in, 62); // 60 docs + short + edge64
         assert_eq!(manifest.skipped_short, 1);
         assert_eq!(manifest.docs_out, 10);
 
         // A rerun over the same corpus is byte-identical.
         let out_b = root.join("b.jsonl");
-        to_pairs(&corpus, "mini", &out_b, &config).unwrap();
-        assert_eq!(
-            std::fs::read(&out_a).unwrap(),
-            std::fs::read(&out_b).unwrap()
-        );
+        to_pairs(&corpus, "mini", &out_b, &config)?;
+        assert_eq!(std::fs::read(&out_a)?, std::fs::read(&out_b)?);
 
         // The selection is exactly the 10 smallest sha256(id) digests — the
         // fixed test ids must NOT already be in hash order, or the
@@ -4249,12 +4336,12 @@ mod tests {
             ids.iter().take(10).cloned().collect::<Vec<_>>(),
             "the test ids are accidentally in hash order"
         );
-        assert_eq!(emitted_ids(&out_a, "d"), expected);
+        assert_eq!(emitted_ids(&out_a, "d")?, expected);
 
         // Corpus growth: 20 new documents appended. The new selection is the
         // 10 smallest digests over the grown set — old picks are displaced
         // only where a new id hashes lower, never by line position.
-        let mut grown = std::fs::read_to_string(&corpus).unwrap();
+        let mut grown = std::fs::read_to_string(&corpus)?;
         let mut grown_ids = ids.clone();
         for i in 60..80 {
             let id = format!("d-{i:04}");
@@ -4269,15 +4356,19 @@ mod tests {
             grown.push('\n');
             grown_ids.push(id);
         }
-        std::fs::write(&corpus, grown).unwrap();
-        to_pairs(&corpus, "mini", &out_a, &config).unwrap();
-        assert_eq!(emitted_ids(&out_a, "d"), expected_selection(&grown_ids, 10));
+        std::fs::write(&corpus, grown)?;
+        to_pairs(&corpus, "mini", &out_a, &config)?;
+        assert_eq!(
+            emitted_ids(&out_a, "d")?,
+            expected_selection(&grown_ids, 10)
+        );
 
         // And the shrunk corpus still reproduces the first selection.
-        std::fs::write(&corpus, "").unwrap();
-        let ids = write_pairs_corpus(&corpus, 60, "d");
-        to_pairs(&corpus, "mini", &out_a, &config).unwrap();
-        assert_eq!(emitted_ids(&out_a, "d"), expected_selection(&ids, 10));
-        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::write(&corpus, "")?;
+        let ids = write_pairs_corpus(&corpus, 60, "d")?;
+        to_pairs(&corpus, "mini", &out_a, &config)?;
+        assert_eq!(emitted_ids(&out_a, "d")?, expected_selection(&ids, 10));
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 }

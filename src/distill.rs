@@ -241,8 +241,8 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
     /// [`Self::distill_step`] against several weighted teachers (roadmap
     /// 29.2): the trajectory target is the weighted mean of the teachers'
     /// substep latents and the soft target is the weighted mixture of their
-    /// distributions. One teacher at any weight takes the single-teacher path
-    /// unchanged, so this is bit-identical to [`Self::distill_step`] there.
+    /// distributions. A single positively weighted teacher takes the
+    /// single-teacher path, so this matches [`Self::distill_step`] there.
     pub fn distill_step_multi<R: Rng>(
         &self,
         teachers: &[(&DblockClassifier<B>, f64)],
@@ -251,22 +251,16 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
         config: &DistillConfig,
         rng: &mut R,
     ) -> anyhow::Result<(Tensor<B, 1>, DistillMetrics)> {
-        anyhow::ensure!(
-            !teachers.is_empty(),
-            "distillation needs at least one teacher"
-        );
-        if teachers.len() == 1 {
-            return Ok(self.distill_step(teachers[0].0, pixel_values, labels, config, rng));
+        let total = teacher_weight_total(teachers)?;
+        let active = teachers.iter().filter(|(_, weight)| *weight > 0.0);
+        let mut first_two = active.clone();
+        if let (Some((teacher, _)), None) = (first_two.next(), first_two.next()) {
+            return Ok(self.distill_step(teacher, pixel_values, labels, config, rng));
         }
-        let total: f64 = teachers.iter().map(|(_, w)| w).sum();
-        anyhow::ensure!(
-            total > 0.0 && teachers.iter().all(|(_, w)| *w >= 0.0),
-            "teacher weights must be non-negative and sum to more than zero, not {total}"
-        );
-        for (teacher, _) in teachers {
-            assert_eq!(
-                self.model().label_embedding_weight().dims(),
-                teacher.model().label_embedding_weight().dims(),
+        for (teacher, _) in active.clone() {
+            anyhow::ensure!(
+                self.model().label_embedding_weight().dims()
+                    == teacher.model().label_embedding_weight().dims(),
                 "every teacher must share the student's label embedding space"
             );
         }
@@ -292,7 +286,7 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
             // see the *same* draws in every trajectory, or the averaged target
             // mixes teacher disagreement with independent solver noise.
             let solver_seed = rng.random::<u64>();
-            for (teacher, w) in teachers {
+            for (teacher, w) in active.clone() {
                 let mut z_teacher = zt.clone().detach();
                 let mut sigma = sigma_hi;
                 let mut solver = crate::solver::SolverState::new(config.solver);
@@ -344,8 +338,7 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
             let student_logits =
                 self.denoise(pixel_values.clone(), zt.clone(), &sigmas, Some(block_idx));
             if config.kl_weight > 0.0 {
-                let teacher_logits: Vec<(Tensor<B, 2>, f64)> = teachers
-                    .iter()
+                let teacher_logits: Vec<(Tensor<B, 2>, f64)> = active
                     .map(|(teacher, w)| {
                         (
                             teacher
@@ -420,23 +413,18 @@ pub fn teacher_mixture<B: Backend<FloatElem = f32>>(
     teacher_logits: &[(Tensor<B, 2>, f64)],
     temperature: f64,
 ) -> anyhow::Result<Tensor<B, 2>> {
-    anyhow::ensure!(
-        !teacher_logits.is_empty(),
-        "a teacher mixture needs at least one teacher"
-    );
+    let total = teacher_weight_total(teacher_logits)?;
     let t = temperature.max(1e-6) as f32;
-    let total: f64 = teacher_logits.iter().map(|(_, w)| w).sum();
-    anyhow::ensure!(
-        total > 0.0,
-        "teacher weights sum to {total}, which is not a mixture"
-    );
     // Seeded from the first teacher rather than accumulated through an `Option`,
     // so the summation order -- and therefore the bit pattern -- does not depend
     // on a fold that starts from nothing.
-    let (first_logits, first_w) = &teacher_logits[0];
+    let mut active = teacher_logits.iter().filter(|(_, weight)| *weight > 0.0);
+    let (first_logits, first_w) = active
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("a teacher mixture needs a positive weight"))?;
     let mut acc =
         softmax(first_logits.clone().div_scalar(t), 1).mul_scalar((*first_w / total) as f32);
-    for (logits, w) in &teacher_logits[1..] {
+    for (logits, w) in active {
         acc = acc + softmax(logits.clone().div_scalar(t), 1).mul_scalar((*w / total) as f32);
     }
     Ok(acc)
@@ -452,35 +440,18 @@ pub fn log_teacher_mixture<B: Backend<FloatElem = f32>>(
     teacher_logits: &[(Tensor<B, 2>, f64)],
     temperature: f64,
 ) -> anyhow::Result<Tensor<B, 2>> {
-    anyhow::ensure!(
-        !teacher_logits.is_empty(),
-        "a teacher mixture needs at least one teacher"
-    );
-    Ok(log_teacher_mixture_nonempty(teacher_logits, temperature))
-}
-
-/// [`log_teacher_mixture`] for a caller that has *already* established the list
-/// is non-empty -- one that matched it out of a guard, for instance. Panics on
-/// an empty list rather than returning an error, because there is no error to
-/// report to anyone: the caller decided the case could not arise, and this is
-/// the assertion that the decision held.
-pub(crate) fn log_teacher_mixture_nonempty<B: Backend<FloatElem = f32>>(
-    teacher_logits: &[(Tensor<B, 2>, f64)],
-    temperature: f64,
-) -> Tensor<B, 2> {
-    assert!(
-        !teacher_logits.is_empty() && teacher_logits.iter().map(|(_, w)| w).sum::<f64>() > 0.0,
-        "log_teacher_mixture_nonempty called with {} teachers and weights summing to {}",
-        teacher_logits.len(),
-        teacher_logits.iter().map(|(_, w)| w).sum::<f64>()
-    );
+    let total = teacher_weight_total(teacher_logits)?;
     let t = temperature.max(1e-6) as f32;
-    let total: f64 = teacher_logits.iter().map(|(_, w)| w).sum();
     let terms: Vec<Tensor<B, 3>> = teacher_logits
         .iter()
+        .filter(|(_, weight)| *weight > 0.0)
         .map(|(logits, w)| {
             let [n, v] = logits.dims();
-            let log_w = ((w / total).max(0.0)).ln() as f32; // -inf for a zero weight: exp(-inf) = 0 below
+            let log_w = if *w == total {
+                0.0
+            } else {
+                (w.ln() - total.ln()) as f32
+            };
             log_softmax(logits.clone().div_scalar(t), 1)
                 .add_scalar(log_w)
                 .reshape([1, n, v])
@@ -490,7 +461,26 @@ pub(crate) fn log_teacher_mixture_nonempty<B: Backend<FloatElem = f32>>(
     let [_, n, v] = stacked.dims();
     let max = stacked.clone().max_dim(0); // [1, n, v]
     let lse = (stacked - max.clone()).exp().sum_dim(0).log() + max;
-    lse.reshape([n, v])
+    Ok(lse.reshape([n, v]))
+}
+
+pub(crate) fn teacher_weight_total<T>(teachers: &[(T, f64)]) -> anyhow::Result<f64> {
+    anyhow::ensure!(
+        !teachers.is_empty(),
+        "a teacher mixture needs at least one teacher"
+    );
+    anyhow::ensure!(
+        teachers
+            .iter()
+            .all(|(_, weight)| weight.is_finite() && *weight >= 0.0),
+        "teacher weights must be finite and non-negative"
+    );
+    let total: f64 = teachers.iter().map(|(_, weight)| weight).sum();
+    anyhow::ensure!(
+        total.is_finite() && total > 0.0,
+        "teacher weights must have a finite positive sum, got {total}"
+    );
+    Ok(total)
 }
 
 /// `KL(p || student)` at temperature `T` from a **log-probability** target
@@ -519,25 +509,6 @@ fn accumulate<B: Backend>(acc: Option<Tensor<B, 1>>, term: Tensor<B, 1>) -> Tens
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use crate::{dblock::DblockConfig, train::DefaultTrainBackend, vit::ViTDiTConfig};
@@ -598,7 +569,7 @@ mod tests {
     }
 
     #[test]
-    fn test_distillation_of_a_model_against_itself_has_no_response_loss() {
+    fn test_distillation_of_a_model_against_itself_has_no_response_loss() -> anyhow::Result<()> {
         // A model is a perfect student of itself: with identical weights the
         // KL and latent terms of a single-substep configuration must vanish.
         // This pins that the two paths really evaluate the same function.
@@ -610,8 +581,7 @@ mod tests {
                 ..DblockConfig::default()
             },
             &device,
-        )
-        .unwrap();
+        )?;
         let pixels = Tensor::<B, 4>::zeros([2, 3, 32, 32], &device);
         let labels = Tensor::<B, 1, Int>::from_ints([1i64, 4].as_slice(), &device);
 
@@ -635,10 +605,11 @@ mod tests {
             metrics.latent_mse
         );
         assert_eq!(metrics.steps_saved, 0);
+        Ok(())
     }
 
     #[test]
-    fn test_multiple_teacher_substeps_produce_a_real_target() {
+    fn test_multiple_teacher_substeps_produce_a_real_target() -> anyhow::Result<()> {
         // With more teacher substeps the single-step student can no longer be
         // exact, so the latent term must become non-trivial -- otherwise the
         // objective would be vacuous.
@@ -650,8 +621,7 @@ mod tests {
                 ..DblockConfig::default()
             },
             &device,
-        )
-        .unwrap();
+        )?;
         let pixels = Tensor::<B, 4>::ones([2, 3, 32, 32], &device);
         let labels = Tensor::<B, 1, Int>::from_ints([1i64, 4].as_slice(), &device);
 
@@ -667,10 +637,11 @@ mod tests {
             "4 teacher substeps should not match 1 student step"
         );
         assert_eq!(metrics.steps_saved, 3);
+        Ok(())
     }
 
     #[test]
-    fn test_distillation_gradients_reach_only_the_student() {
+    fn test_distillation_gradients_reach_only_the_student() -> anyhow::Result<()> {
         use burn::optim::GradientsParams;
 
         type A = DefaultTrainBackend;
@@ -682,8 +653,7 @@ mod tests {
                 ..DblockConfig::default()
             },
             &device,
-        )
-        .unwrap();
+        )?;
         let student = DblockClassifier::<A>::new(
             &tiny_config(),
             &DblockConfig {
@@ -691,8 +661,7 @@ mod tests {
                 ..DblockConfig::default()
             },
             &device,
-        )
-        .unwrap();
+        )?;
         let pixels =
             Tensor::<A, 4>::random([2, 3, 32, 32], Distribution::Uniform(-0.5, 0.5), &device);
         let labels = Tensor::<A, 1, Int>::from_ints([0i64, 7].as_slice(), &device);
@@ -730,5 +699,6 @@ mod tests {
             teacher_grads.is_empty(),
             "no gradient may reach the frozen teacher"
         );
+        Ok(())
     }
 }

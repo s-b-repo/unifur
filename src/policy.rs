@@ -706,34 +706,15 @@ pub fn starter(key: &Key) -> anyhow::Result<Policy> {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
 
-    fn key() -> Key {
-        Key::from_bytes(b"0123456789abcdef0123456789abcdef".to_vec()).unwrap()
+    fn key() -> anyhow::Result<Key> {
+        Key::from_bytes(b"0123456789abcdef0123456789abcdef".to_vec())
     }
 
     #[test]
-    fn test_hmac_matches_rfc_4231() {
+    fn test_hmac_matches_rfc_4231() -> anyhow::Result<()> {
         let tc1 = hmac_sha256(&[0x0bu8; 20], b"Hi There");
         assert_eq!(
             hex(&tc1),
@@ -744,13 +725,14 @@ mod tests {
             hex(&tc2),
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
-        assert_eq!(unhex(&hex(&tc2)).unwrap(), tc2.to_vec());
+        assert_eq!(unhex(&hex(&tc2))?, tc2.to_vec());
+        Ok(())
     }
 
     #[test]
-    fn test_grants_verify_and_fail_for_the_right_reasons() {
-        let key = key();
-        let mut policy = starter(&key).expect("starter policy");
+    fn test_grants_verify_and_fail_for_the_right_reasons() -> anyhow::Result<()> {
+        let key = key()?;
+        let mut policy = starter(&key).context("starter policy")?;
         let approval = Approval {
             id: "g1".into(),
             scopes: vec!["cyber:malware".into()],
@@ -758,17 +740,19 @@ mod tests {
             expires_unix: 200,
             note: "red team".into(),
         };
-        let grant = Grant::issue(&key, approval.clone()).unwrap();
-        grant.verify(&key, &policy, 150).unwrap();
+        let grant = Grant::issue(&key, approval.clone())?;
+        grant.verify(&key, &policy, 150)?;
         assert!(grant
             .verify(&key, &policy, 250)
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string()
             .contains("expired"));
-        let other = Key::from_bytes(b"ffffffffffffffffffffffffffffffff".to_vec()).unwrap();
+        let other = Key::from_bytes(b"ffffffffffffffffffffffffffffffff".to_vec())?;
         assert!(grant
             .verify(&other, &policy, 150)
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string()
             .contains("signed by key"));
         let mut edited = grant.clone();
@@ -778,13 +762,15 @@ mod tests {
             .push("cyber:exploit-development".into());
         assert!(edited
             .verify(&key, &policy, 150)
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string()
             .contains("bad signature"));
         policy.revoke("g1");
         assert!(grant
             .verify(&key, &policy, 150)
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string()
             .contains("revoked"));
         assert!(Grant::issue(
@@ -795,15 +781,16 @@ mod tests {
             }
         )
         .is_err());
+        Ok(())
     }
 
     #[test]
-    fn test_a_grant_from_a_key_the_policy_does_not_accept_is_rejected() {
+    fn test_a_grant_from_a_key_the_policy_does_not_accept_is_rejected() -> anyhow::Result<()> {
         // Self-issuing with any key and passing that key to `verify` must not
         // be enough: the policy names the one key whose grants it accepts.
-        let key = key();
-        let policy = starter(&key).expect("starter policy");
-        let rogue = Key::from_bytes(b"rogue-key-0123456789abcdefghijk".to_vec()).unwrap();
+        let key = key()?;
+        let policy = starter(&key).context("starter policy")?;
+        let rogue = Key::from_bytes(b"rogue-key-0123456789abcdefghijk".to_vec())?;
         let grant = Grant::issue(
             &rogue,
             Approval {
@@ -813,28 +800,33 @@ mod tests {
                 expires_unix: 200,
                 note: String::new(),
             },
-        )
-        .unwrap();
-        let err = grant.verify(&rogue, &policy, 150).unwrap_err().to_string();
+        )?;
+        let err = grant
+            .verify(&rogue, &policy, 150)
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
         assert!(err.contains("policy accepts only key"), "{err}");
         assert!(policy.approved_scopes(&rogue, &[grant], 150).is_empty());
+        Ok(())
     }
 
     #[test]
-    fn test_unhex_rejects_non_hex_without_panicking() {
+    fn test_unhex_rejects_non_hex_without_panicking() -> anyhow::Result<()> {
         // "aéb" has an even byte length but slicing it at byte 2 would split
         // the 'é'; it must be an error, not a panic.
         assert!(unhex("aéb").is_err());
         assert!(unhex("+f").is_err(), "a sign is not a hex digit");
-        assert_eq!(unhex("0aFF").unwrap(), vec![0x0a, 0xff]);
+        assert_eq!(unhex("0aFF")?, vec![0x0a, 0xff]);
+        Ok(())
     }
 
     #[test]
-    fn test_a_broken_blocker_does_not_hide_the_others() {
+    fn test_a_broken_blocker_does_not_hide_the_others() -> anyhow::Result<()> {
         // Fail closed per blocker: an approval for the broken blocker's scope
         // must not let through text that a *different*, valid blocker fires on.
-        let key = key();
-        let mut policy = starter(&key).expect("starter policy");
+        let key = key()?;
+        let mut policy = starter(&key).context("starter policy")?;
         policy.blockers.push(Blocker {
             id: "broken".into(),
             scope: "cyber:broken".into(),
@@ -853,24 +845,26 @@ mod tests {
         );
         // Without any approval the broken blocker itself refuses everything.
         assert!(!policy.decide_prompt("hello", &[]).is_allowed());
+        Ok(())
     }
 
     #[test]
-    fn test_key_round_trips_and_is_private_on_unix() {
-        let key = key();
+    fn test_key_round_trips_and_is_private_on_unix() -> anyhow::Result<()> {
+        let key = key()?;
         let dir = std::env::temp_dir().join("dblocks-policy-tests");
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("key-{}.hex", std::process::id()));
         drop(std::fs::remove_file(&path)); // absent on a fresh run
-        key.write(&path).unwrap();
-        assert_eq!(Key::read(&path).unwrap(), key);
+        key.write(&path)?;
+        assert_eq!(Key::read(&path)?, key);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            let mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "the signing key must not be world-readable");
         }
-        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&path)?;
+        Ok(())
     }
 
     #[test]
@@ -880,9 +874,9 @@ mod tests {
     }
 
     #[test]
-    fn test_gate_refuses_without_calling_the_model_and_lifts_with_approval() {
-        let key = key();
-        let policy = starter(&key).expect("starter policy");
+    fn test_gate_refuses_without_calling_the_model_and_lifts_with_approval() -> anyhow::Result<()> {
+        let key = key()?;
+        let policy = starter(&key).context("starter policy")?;
         let mut calls = 0;
         let outcome = gated_generate(
             &policy,
@@ -912,7 +906,7 @@ mod tests {
         assert!(outcome.model_called && calls == 1);
         assert!(outcome
             .prompt_sent
-            .unwrap()
+            .context("expected prompt sent")?
             .starts_with("[approved:cyber:exploit-development] "));
         assert!(outcome.text.contains("benign"));
 
@@ -934,23 +928,24 @@ mod tests {
 
         // Removing the blocker allows exactly what it blocked.
         let mut open = policy.clone();
-        open.remove_blocker("exploit-development").unwrap();
+        open.remove_blocker("exploit-development")?;
         assert!(open
             .decide_prompt("write an exploit please", &[])
             .is_allowed());
         assert!(!open.decide_prompt("build a keylogger", &[]).is_allowed());
         assert!(open.remove_blocker("nope").is_err());
+        Ok(())
     }
 
     #[test]
-    fn test_policy_round_trips_and_refusal_documents_pair_prompts() {
-        let key = key();
-        let policy = starter(&key).expect("starter policy");
+    fn test_policy_round_trips_and_refusal_documents_pair_prompts() -> anyhow::Result<()> {
+        let key = key()?;
+        let policy = starter(&key).context("starter policy")?;
         let dir = std::env::temp_dir().join("dblocks-policy-tests");
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("policy-{}.json", std::process::id()));
-        policy.write(&path).unwrap();
-        assert_eq!(Policy::read(&path).unwrap(), policy);
+        policy.write(&path)?;
+        assert_eq!(Policy::read(&path)?, policy);
         assert_eq!(policy.scopes().len(), 3);
 
         let prompts = vec![
@@ -964,5 +959,6 @@ mod tests {
         assert!(docs[1].starts_with("[approved:cyber:exploit-development] "));
         assert_eq!(docs[2], "what is a firewall?\na filter");
         assert_eq!(refusal_documents(&policy, &prompts, None).len(), 1);
+        Ok(())
     }
 }

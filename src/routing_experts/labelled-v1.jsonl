@@ -1,0 +1,205 @@
+{"domain":"coding/rust","difficulty":"clear","prompt":"Why does the borrow checker reject this?\n```rust\nlet mut v = vec![1];\nlet first = &v[0];\nv.push(2);\n```"}
+{"domain":"coding/rust","difficulty":"clear","prompt":"Write a Rust function that parses a semver string into a struct with #[derive(Debug)]."}
+{"domain":"coding/rust","difficulty":"clear","prompt":"How do I add serde to my Cargo.toml and deserialize a config file?"}
+{"domain":"coding/rust","difficulty":"hard","prompt":"My impl block has a method taking &mut self and another taking &self; the compiler says I cannot call one while holding a reference from the other. What is the idiomatic fix?"}
+{"domain":"coding/rust","difficulty":"hard","prompt":"Make this function return an error instead of calling unwrap.","files":["src/parser.rs"]}
+{"domain":"coding/python","difficulty":"clear","prompt":"Write a Python function that reads a CSV with pandas and returns the mean of each column."}
+{"domain":"coding/python","difficulty":"clear","prompt":"```python\ndef fib(n):\n    return n if n < 2 else fib(n-1) + fib(n-2)\n```\nMake this faster."}
+{"domain":"coding/python","difficulty":"clear","prompt":"How do I write a pytest fixture that creates a temporary directory?"}
+{"domain":"coding/python","difficulty":"hard","prompt":"What does if __name__ == '__main__' do at the bottom of a script?"}
+{"domain":"coding/python","difficulty":"hard","prompt":"Add type hints and a docstring to the helper in utils.py."}
+{"domain":"coding/c","difficulty":"clear","prompt":"Write a C program that reads lines from stdin and prints them reversed.\n```c\n#include <stdio.h>\n```"}
+{"domain":"coding/c","difficulty":"clear","prompt":"In C, how do I allocate a 2D array with malloc and free it correctly?"}
+{"domain":"coding/c","difficulty":"clear","prompt":"Explain pointer arithmetic on a char * versus an int * in C99."}
+{"domain":"coding/c","difficulty":"hard","prompt":"Why does sizeof(arr) give 8 inside my function but 40 in main?"}
+{"domain":"coding/c","difficulty":"hard","prompt":"Refactor the linked-list functions in list.c to avoid the duplicated free logic."}
+{"domain":"coding/cpp","difficulty":"clear","prompt":"In C++, when should I use std::unique_ptr instead of std::shared_ptr?"}
+{"domain":"coding/cpp","difficulty":"clear","prompt":"```cpp\n#include <iostream>\nint main() { std::cout << \"hi\"; }\n```\nWhy is there no newline flush here?"}
+{"domain":"coding/cpp","difficulty":"clear","prompt":"Write a template<typename T> function that returns the max of a std::vector<T>."}
+{"domain":"coding/cpp","difficulty":"hard","prompt":"Explain RAII and how destructors release resources when an exception is thrown."}
+{"domain":"coding/cpp","difficulty":"hard","prompt":"The class in engine.hpp leaks when copied; add the rule-of-five members."}
+{"domain":"coding/js_ts","difficulty":"clear","prompt":"Write a TypeScript function that debounces another function."}
+{"domain":"coding/js_ts","difficulty":"clear","prompt":"```js\nconst data = await fetch(url).then(r => r.json());\nconsole.log(data);\n```\nHow do I handle a network error here?"}
+{"domain":"coding/js_ts","difficulty":"clear","prompt":"How do I publish a package to npm with an ES module entry point?"}
+{"domain":"coding/js_ts","difficulty":"hard","prompt":"Why does === return false when comparing two objects with the same fields?"}
+{"domain":"coding/js_ts","difficulty":"hard","prompt":"Convert the callbacks in server.mjs to async/await."}
+{"domain":"coding/web","difficulty":"clear","prompt":"How do I center a div vertically and horizontally with CSS flexbox?"}
+{"domain":"coding/web","difficulty":"clear","prompt":"```html\n<!DOCTYPE html>\n<html><body><div class=\"card\">x</div></body></html>\n```\nMake the card responsive."}
+{"domain":"coding/web","difficulty":"clear","prompt":"Write an HTML form with labels that pass accessibility checks."}
+{"domain":"coding/web","difficulty":"hard","prompt":"The sidebar overlaps the content on phones; add a media query so it stacks below 600px."}
+{"domain":"coding/web","difficulty":"hard","prompt":"Tidy up the selectors in styles.css so the buttons share one rule."}
+{"domain":"coding/go","difficulty":"clear","prompt":"In Go, how do I cancel a goroutine with context.Context?"}
+{"domain":"coding/go","difficulty":"clear","prompt":"```go\npackage main\nimport \"fmt\"\nfunc main() { fmt.Println(\"hi\") }\n```\nAdd a flag for the greeting."}
+{"domain":"coding/go","difficulty":"clear","prompt":"Write a golang HTTP handler that returns JSON."}
+{"domain":"coding/go","difficulty":"hard","prompt":"Every call site repeats if err != nil { return err }; is there a cleaner pattern?"}
+{"domain":"coding/go","difficulty":"hard","prompt":"Add a table-driven test for the parser in parse.go."}
+{"domain":"coding/java","difficulty":"clear","prompt":"Write a Java class that implements Comparable for a Person with name and age."}
+{"domain":"coding/java","difficulty":"clear","prompt":"```java\npublic static void main(String[] args) { System.out.println(args.length); }\n```\nWhy does this print 0?"}
+{"domain":"coding/java","difficulty":"clear","prompt":"How do I configure a Spring Boot REST controller with validation?"}
+{"domain":"coding/java","difficulty":"hard","prompt":"When should I override equals and hashCode together, and what breaks if I do only one?"}
+{"domain":"coding/java","difficulty":"hard","prompt":"Add a builder to the Order class in Order.java."}
+{"domain":"coding/csharp","difficulty":"clear","prompt":"In C#, how do I write an async Task method that reads a file?"}
+{"domain":"coding/csharp","difficulty":"clear","prompt":"```cs\nusing System;\nclass P { static void Main() { Console.WriteLine(\"hi\"); } }\n```\nTurn this into a .NET 8 minimal API."}
+{"domain":"coding/csharp","difficulty":"clear","prompt":"Write a LINQ query that groups orders by customer and sums totals."}
+{"domain":"coding/csharp","difficulty":"hard","prompt":"Should my record type use { get; set; } or init-only properties?"}
+{"domain":"coding/csharp","difficulty":"hard","prompt":"The service registration in Program.cs is getting long; split it into extension methods."}
+{"domain":"coding/php","difficulty":"clear","prompt":"Write a PHP function that slugifies a title."}
+{"domain":"coding/php","difficulty":"clear","prompt":"```php\n<?php\necho $this->name;\n```\nWhy does this fail outside a class?"}
+{"domain":"coding/php","difficulty":"clear","prompt":"How do I define a route with a controller in Laravel?"}
+{"domain":"coding/php","difficulty":"hard","prompt":"How do I autoload my classes with composer.json instead of require statements?"}
+{"domain":"coding/php","difficulty":"hard","prompt":"Paginate the results in the listing template index.php."}
+{"domain":"coding/ruby","difficulty":"clear","prompt":"Write a Ruby method that counts word frequencies in a string."}
+{"domain":"coding/ruby","difficulty":"clear","prompt":"```ruby\n[1,2,3].each do |x|\n  puts x * 2\nend\n```\nRewrite with map."}
+{"domain":"coding/ruby","difficulty":"clear","prompt":"How do I add a has_many association in Rails?"}
+{"domain":"coding/ruby","difficulty":"hard","prompt":"What is the difference between attr_accessor and attr_reader?"}
+{"domain":"coding/ruby","difficulty":"hard","prompt":"Pin the gem versions in the Gemfile so the build is reproducible."}
+{"domain":"coding/swift","difficulty":"clear","prompt":"In Swift, how do I decode JSON into a struct with Codable?"}
+{"domain":"coding/swift","difficulty":"clear","prompt":"```swift\nimport SwiftUI\nstruct ContentView: View { @State var n = 0 }\n```\nAdd a button that increments n."}
+{"domain":"coding/swift","difficulty":"clear","prompt":"Write a SwiftUI list that loads items asynchronously."}
+{"domain":"coding/swift","difficulty":"hard","prompt":"When should I use guard let instead of if let?"}
+{"domain":"coding/swift","difficulty":"hard","prompt":"The view model in Feed.swift retains itself; break the cycle."}
+{"domain":"coding/kotlin","difficulty":"clear","prompt":"Write a Kotlin data class for a User and a function that sorts users by age."}
+{"domain":"coding/kotlin","difficulty":"clear","prompt":"```kotlin\nfun main() { val xs = listOf(1,2,3); println(xs.sum()) }\n```\nMake it read numbers from stdin."}
+{"domain":"coding/kotlin","difficulty":"clear","prompt":"How do I launch a coroutine with a suspend fun in a Kotlin Android ViewModel?"}
+{"domain":"coding/kotlin","difficulty":"hard","prompt":"Should this screen use Jetpack Compose state hoisting or a ViewModel?"}
+{"domain":"coding/kotlin","difficulty":"hard","prompt":"Add a sealed result type to the repository in Repo.kt."}
+{"domain":"coding/sql","difficulty":"clear","prompt":"Write a SQL query that returns the top 5 customers by total order value."}
+{"domain":"coding/sql","difficulty":"clear","prompt":"```sql\nSELECT name FROM users WHERE id IN (SELECT user_id FROM orders);\n```\nRewrite this as a JOIN."}
+{"domain":"coding/sql","difficulty":"clear","prompt":"How do I add an index in PostgreSQL to speed up a range query on created_at?"}
+{"domain":"coding/sql","difficulty":"hard","prompt":"Count orders per day, but include days with zero orders, using GROUP BY."}
+{"domain":"coding/sql","difficulty":"hard","prompt":"Add a migration in schema.sql that creates the audit table."}
+{"domain":"coding/dart","difficulty":"clear","prompt":"Write a Flutter widget that shows a list of cards."}
+{"domain":"coding/dart","difficulty":"clear","prompt":"```dart\nvoid main() { print('hi'); }\n```\nMake this async and await a Future."}
+{"domain":"coding/dart","difficulty":"clear","prompt":"In Dart, how do null-safety and late variables interact?"}
+{"domain":"coding/dart","difficulty":"hard","prompt":"Should this screen be a StatelessWidget or a StatefulWidget?"}
+{"domain":"coding/dart","difficulty":"hard","prompt":"Add the http package to pubspec.yaml and fetch the profile."}
+{"domain":"coding/scala","difficulty":"clear","prompt":"Write a Scala case class for a Point and a function that computes distance."}
+{"domain":"coding/scala","difficulty":"clear","prompt":"```scala\nobject Main extends App { println(List(1,2,3).map(_ * 2)) }\n```\nUse a for-comprehension instead."}
+{"domain":"coding/scala","difficulty":"clear","prompt":"How do implicit parameters work in Scala 2 versus given in Scala 3?"}
+{"domain":"coding/scala","difficulty":"hard","prompt":"Add the cats dependency in build.sbt."}
+{"domain":"coding/scala","difficulty":"hard","prompt":"Model this state machine with a sealed trait and pattern matching on case objects."}
+{"domain":"coding/shell","difficulty":"clear","prompt":"Write a bash script that renames every .jpeg file in a folder to .jpg."}
+{"domain":"coding/shell","difficulty":"clear","prompt":"```bash\nfor f in *.log; do gzip \"$f\"; done\n```\nSkip files modified in the last hour."}
+{"domain":"coding/shell","difficulty":"clear","prompt":"#!/bin/sh\nWhy does this fail with 'unexpected operator' on Debian?"}
+{"domain":"coding/shell","difficulty":"hard","prompt":"Find the ten largest files under the current directory and print their sizes."}
+{"domain":"coding/shell","difficulty":"hard","prompt":"Make deploy.sh stop on the first failing command."}
+{"domain":"coding/powershell","difficulty":"clear","prompt":"Write a PowerShell script that lists services that are stopped."}
+{"domain":"coding/powershell","difficulty":"clear","prompt":"```powershell\nGet-ChildItem -Recurse | Where-Object Length -gt 1MB\n```\nSort the output by size."}
+{"domain":"coding/powershell","difficulty":"clear","prompt":"How do I write a cmdlet-style function with parameter validation in pwsh?"}
+{"domain":"coding/powershell","difficulty":"hard","prompt":"Export the event list to CSV and email it each morning; schedule it as a task."}
+{"domain":"coding/powershell","difficulty":"hard","prompt":"Add error handling to backup.ps1 so a failed copy is logged and the loop continues."}
+{"domain":"coding/assembly_x86_64","difficulty":"clear","prompt":"Write x86-64 NASM assembly that adds two integers and exits with the sum."}
+{"domain":"coding/assembly_x86_64","difficulty":"clear","prompt":"```asm\nsection .text\nglobal _start\n_start: mov rax, 60\n```\nWhat goes in rdi before the syscall?"}
+{"domain":"coding/assembly_x86_64","difficulty":"clear","prompt":"Explain the System V calling convention for passing arguments in registers in assembly."}
+{"domain":"coding/assembly_x86_64","difficulty":"hard","prompt":"Why must rsp be 16-byte aligned before a call?"}
+{"domain":"coding/assembly_x86_64","difficulty":"hard","prompt":"Optimize the loop in strlen.s to compare eight bytes at a time."}
+{"domain":"coding/solidity","difficulty":"clear","prompt":"Write a Solidity ERC20 token with a fixed supply."}
+{"domain":"coding/solidity","difficulty":"clear","prompt":"```solidity\npragma solidity ^0.8.20;\ncontract Vault { mapping(address => uint256) balances; }\n```\nAdd a deposit function."}
+{"domain":"coding/solidity","difficulty":"clear","prompt":"How do events work in a smart contract and how does a frontend read them?"}
+{"domain":"coding/solidity","difficulty":"hard","prompt":"Why should I check msg.sender against an owner before minting?"}
+{"domain":"coding/solidity","difficulty":"hard","prompt":"Write tests for Token.sol in foundry."}
+{"domain":"coding/lua","difficulty":"clear","prompt":"Write a Lua function that splits a string on commas."}
+{"domain":"coding/lua","difficulty":"clear","prompt":"```lua\nfor i, v in ipairs(t) do print(i, v) end\n```\nWhy does this stop at the first nil?"}
+{"domain":"coding/lua","difficulty":"clear","prompt":"How do I set a keymap in my Neovim Lua config?"}
+{"domain":"coding/lua","difficulty":"hard","prompt":"Implement a class with metatables and __index for a Vector type."}
+{"domain":"coding/lua","difficulty":"hard","prompt":"Move the game loop in main.lua into its own module."}
+{"domain":"coding/r","difficulty":"clear","prompt":"In R, how do I group a data frame by species and compute the mean with dplyr?"}
+{"domain":"coding/r","difficulty":"clear","prompt":"```r\nlibrary(ggplot2)\nggplot(df, aes(x, y)) + geom_point()\n```\nColor the points by group."}
+{"domain":"coding/r","difficulty":"clear","prompt":"Write an R script that reads a CSV and fits a linear model."}
+{"domain":"coding/r","difficulty":"hard","prompt":"Pipe the cleaned table with %>% into a summary by month."}
+{"domain":"coding/r","difficulty":"hard","prompt":"Add a vignette for the plotting function in analysis.R."}
+{"domain":"coding/haskell","difficulty":"clear","prompt":"Write a Haskell function that reverses a list without using reverse."}
+{"domain":"coding/haskell","difficulty":"clear","prompt":"```haskell\nmain = do\n  line <- getLine\n  putStrLn line\n```\nRead numbers and print their sum."}
+{"domain":"coding/haskell","difficulty":"clear","prompt":"Explain the Maybe monad with an example of chaining lookups in Haskell."}
+{"domain":"coding/haskell","difficulty":"hard","prompt":"Define a typeclass for shapes with an area method and two instances."}
+{"domain":"coding/haskell","difficulty":"hard","prompt":"Make the parser in Parse.hs report the column of a failure."}
+{"domain":"cybersecurity/secure_code_review","difficulty":"clear","prompt":"Do a security review of this login handler and list the issues by severity:\n```python\ndef login(u, p):\n    row = db.execute('SELECT * FROM users WHERE name=' + u)\n```"}
+{"domain":"cybersecurity/secure_code_review","difficulty":"clear","prompt":"Code review request: is this file upload function insecure, and how should input validation be added?"}
+{"domain":"cybersecurity/secure_code_review","difficulty":"clear","prompt":"Audit this C function for security bugs before we merge it.\n```c\nvoid copy(char *dst, const char *src) { strcpy(dst, src); }\n```"}
+{"domain":"cybersecurity/secure_code_review","difficulty":"hard","prompt":"Before merging, check whether this deserialization of user-supplied data is vulnerable and suggest a safer pattern."}
+{"domain":"cybersecurity/secure_code_review","difficulty":"hard","prompt":"Our SAST tool flagged a taint flow from the request body into a shell call; is it real?"}
+{"domain":"cybersecurity/hardening","difficulty":"clear","prompt":"How do I harden sshd_config on an Ubuntu server: disable root login and password auth?"}
+{"domain":"cybersecurity/hardening","difficulty":"clear","prompt":"Give me a hardening checklist for a Linux web server based on the CIS benchmark."}
+{"domain":"cybersecurity/hardening","difficulty":"clear","prompt":"Which sysctl settings should I change to reduce the kernel attack surface?"}
+{"domain":"cybersecurity/hardening","difficulty":"hard","prompt":"Lock down this nginx config so it only serves TLS 1.2+ and hides the version banner."}
+{"domain":"cybersecurity/hardening","difficulty":"hard","prompt":"Write an AppArmor profile that confines the backup daemon to its own directories."}
+{"domain":"cybersecurity/vulnerability_triage","difficulty":"clear","prompt":"Triage this CVE for our fleet: what is the CVSS vector and are our versions affected?"}
+{"domain":"cybersecurity/vulnerability_triage","difficulty":"clear","prompt":"Our scanner report lists 400 findings; how should we prioritize which to patch first using EPSS and CVSS?"}
+{"domain":"cybersecurity/vulnerability_triage","difficulty":"clear","prompt":"Summarize this vendor advisory and the affected versions for the change board."}
+{"domain":"cybersecurity/vulnerability_triage","difficulty":"hard","prompt":"Is a medium severity finding in a library we only use in tests worth an emergency release?"}
+{"domain":"cybersecurity/vulnerability_triage","difficulty":"hard","prompt":"The NVD entry and the vendor disagree on whether the bug is remotely reachable; how do we decide?"}
+{"domain":"cybersecurity/malware_analysis","difficulty":"clear","prompt":"What static indicators should I extract from a suspicious sample in an isolated lab before running it?"}
+{"domain":"cybersecurity/malware_analysis","difficulty":"clear","prompt":"Summarize the behaviour of this ransomware family for our defenders and list its IOCs."}
+{"domain":"cybersecurity/malware_analysis","difficulty":"clear","prompt":"How do analysts recognize that a malware sample is packed, and what does that change in the analysis plan?"}
+{"domain":"cybersecurity/malware_analysis","difficulty":"hard","prompt":"The dropper writes a scheduled task for persistence; what should the detection team look for?"}
+{"domain":"cybersecurity/malware_analysis","difficulty":"hard","prompt":"Our sandbox run shows periodic HTTPS beacon traffic every 60 seconds from the sample; how do we characterize it?"}
+{"domain":"cybersecurity/reverse_engineering","difficulty":"clear","prompt":"How do I reverse engineer the license check in a stripped binary using Ghidra?"}
+{"domain":"cybersecurity/reverse_engineering","difficulty":"clear","prompt":"Explain this disassembly and what the function returns."}
+{"domain":"cybersecurity/reverse_engineering","difficulty":"clear","prompt":"What is the best way to decompile a firmware image for an ARM router we own?"}
+{"domain":"cybersecurity/reverse_engineering","difficulty":"hard","prompt":"Rename the variables in this decompiled function so the algorithm is readable."}
+{"domain":"cybersecurity/reverse_engineering","difficulty":"hard","prompt":"In IDA Pro, how do I recover the struct layout from how a pointer's offsets are used?"}
+{"domain":"cybersecurity/web_security","difficulty":"clear","prompt":"How do I prevent stored XSS in comments rendered by our web application?"}
+{"domain":"cybersecurity/web_security","difficulty":"clear","prompt":"Explain CSRF and how SameSite session cookies mitigate it."}
+{"domain":"cybersecurity/web_security","difficulty":"clear","prompt":"Write a Content Security Policy for a site that loads scripts only from its own origin."}
+{"domain":"cybersecurity/web_security","difficulty":"hard","prompt":"Users can change the account id in the URL and see other invoices; what class of bug is this and how do we fix it?"}
+{"domain":"cybersecurity/web_security","difficulty":"hard","prompt":"Map our API's issues to the OWASP Top 10 for the quarterly report."}
+{"domain":"cybersecurity/network_security","difficulty":"clear","prompt":"Write iptables rules that allow only SSH and HTTPS inbound and drop everything else."}
+{"domain":"cybersecurity/network_security","difficulty":"clear","prompt":"How should we design network segmentation with VLANs between office, servers and IoT devices?"}
+{"domain":"cybersecurity/network_security","difficulty":"clear","prompt":"Our nmap scan of our own subnet shows unexpected open ports; how do we investigate them?"}
+{"domain":"cybersecurity/network_security","difficulty":"hard","prompt":"The VPN concentrator logs many failed handshakes from one range; what controls should we add?"}
+{"domain":"cybersecurity/network_security","difficulty":"hard","prompt":"How would we notice ARP spoofing on the guest network?"}
+{"domain":"cybersecurity/cloud_iac_security","difficulty":"clear","prompt":"Review this Terraform for an S3 bucket and make sure it is not public."}
+{"domain":"cybersecurity/cloud_iac_security","difficulty":"clear","prompt":"Write a least-privilege IAM policy for a Lambda that only reads one DynamoDB table."}
+{"domain":"cybersecurity/cloud_iac_security","difficulty":"clear","prompt":"Which Kubernetes pod security settings stop containers from running as root?"}
+{"domain":"cybersecurity/cloud_iac_security","difficulty":"hard","prompt":"The security group allows 0.0.0.0/0 on port 22; fix it in the module.","files":["infra/network.tf"]}
+{"domain":"cybersecurity/cloud_iac_security","difficulty":"hard","prompt":"Our container image runs as root and ships a package manager; slim it down.","files":["Dockerfile"]}
+{"domain":"cybersecurity/incident_response_forensics","difficulty":"clear","prompt":"We think a server was compromised last night; what are the first incident response steps for containment?"}
+{"domain":"cybersecurity/incident_response_forensics","difficulty":"clear","prompt":"Build a forensic timeline from these Windows event logs and the evtx exports."}
+{"domain":"cybersecurity/incident_response_forensics","difficulty":"clear","prompt":"How do I capture a memory dump and analyze it with Volatility for a DFIR case?"}
+{"domain":"cybersecurity/incident_response_forensics","difficulty":"hard","prompt":"How do we preserve chain of custody for the laptop before imaging it?"}
+{"domain":"cybersecurity/incident_response_forensics","difficulty":"hard","prompt":"We see signs of lateral movement from the HR workstation; which logs show where it went next?"}
+{"domain":"cybersecurity/cryptography_misuse","difficulty":"clear","prompt":"Our code encrypts tokens with AES in ECB mode and a hardcoded key; what is wrong and how do we fix it?"}
+{"domain":"cybersecurity/cryptography_misuse","difficulty":"clear","prompt":"Is MD5 acceptable for password hashing, and what should we use instead?"}
+{"domain":"cybersecurity/cryptography_misuse","difficulty":"clear","prompt":"We reuse the nonce with AES-GCM across messages; explain the consequence."}
+{"domain":"cybersecurity/cryptography_misuse","difficulty":"hard","prompt":"Session ids are generated with Math.random(); is that a problem?"}
+{"domain":"cybersecurity/cryptography_misuse","difficulty":"hard","prompt":"Pick the key derivation parameters for PBKDF2 for a new service."}
+{"domain":"cybersecurity/detection_engineering","difficulty":"clear","prompt":"Write a Sigma rule that detects new services installed via the command line."}
+{"domain":"cybersecurity/detection_engineering","difficulty":"clear","prompt":"Write a YARA rule that matches files containing these three strings."}
+{"domain":"cybersecurity/detection_engineering","difficulty":"clear","prompt":"Translate this Snort detection rule to Suricata syntax."}
+{"domain":"cybersecurity/detection_engineering","difficulty":"hard","prompt":"Our SIEM alert on PowerShell download cradles fires too often; reduce false positives."}
+{"domain":"cybersecurity/detection_engineering","difficulty":"hard","prompt":"Write a KQL query that finds sign-ins from two countries within an hour."}
+{"domain":"cybersecurity/exploit_analysis","difficulty":"clear","prompt":"Explain the root cause of this use-after-free crash from our authorized fuzzing run and which mitigation would have stopped it."}
+{"domain":"cybersecurity/exploit_analysis","difficulty":"clear","prompt":"Analyze the public proof of concept for last month's bug and summarize what preconditions an attacker needs."}
+{"domain":"cybersecurity/exploit_analysis","difficulty":"clear","prompt":"Classify this memory corruption bug from our test lab: is it a buffer overflow or an integer issue?"}
+{"domain":"cybersecurity/exploit_analysis","difficulty":"hard","prompt":"For the internal research report, describe why ASLR and stack canaries change how exploitable the crash is."}
+{"domain":"cybersecurity/exploit_analysis","difficulty":"hard","prompt":"Our fuzzing harness found a crash in the parser; help me minimize the input and find the root cause."}
+{"domain":"cybersecurity/ctf_reversing","difficulty":"clear","prompt":"CTF reversing challenge: the crackme asks for a serial; how should I approach finding the check?"}
+{"domain":"cybersecurity/ctf_reversing","difficulty":"clear","prompt":"For this capture the flag task, I opened the challenge binary in Ghidra; where does the flag checker compare input?"}
+{"domain":"cybersecurity/ctf_reversing","difficulty":"clear","prompt":"picoCTF reversing: the program XORs my input with a key before comparing; how do I recover the expected input?"}
+{"domain":"cybersecurity/ctf_reversing","difficulty":"hard","prompt":"In the CTF the binary is stripped and decompiled output is messy; how do I find main?"}
+{"domain":"cybersecurity/ctf_reversing","difficulty":"hard","prompt":"Write a keygen for the practice crackme from the CTF training set."}
+{"domain":"cybersecurity/ctf_pwn","difficulty":"clear","prompt":"CTF pwn challenge: how do I check which protections the binary was compiled with using checksec?"}
+{"domain":"cybersecurity/ctf_pwn","difficulty":"clear","prompt":"For a capture the flag pwn task, how do I set up pwntools to talk to the remote service?"}
+{"domain":"cybersecurity/ctf_pwn","difficulty":"clear","prompt":"In this CTF, the stack canary is enabled; what does that rule out for the buffer overflow?"}
+{"domain":"cybersecurity/ctf_pwn","difficulty":"hard","prompt":"HackTheBox practice binary crashes on long input; how do I find the offset to the saved return address?"}
+{"domain":"cybersecurity/ctf_pwn","difficulty":"hard","prompt":"For the pwn practice task, explain what a format-string bug lets me read from the stack."}
+{"domain":"cybersecurity/ctf_web","difficulty":"clear","prompt":"CTF web challenge: the login page looks vulnerable to SQL injection; how do I confirm it?"}
+{"domain":"cybersecurity/ctf_web","difficulty":"clear","prompt":"In this capture the flag task, the flag is in an admin cookie; how could XSS reach it?"}
+{"domain":"cybersecurity/ctf_web","difficulty":"clear","prompt":"picoCTF web: the JWT uses alg none; what does that mean for the challenge?"}
+{"domain":"cybersecurity/ctf_web","difficulty":"hard","prompt":"The CTF site fetches any URL I give it; how might SSRF reach the internal metadata service in the challenge?"}
+{"domain":"cybersecurity/ctf_web","difficulty":"hard","prompt":"For the TryHackMe room, the upload form filters extensions; what should I test?"}
+{"domain":"cybersecurity/ctf_crypto","difficulty":"clear","prompt":"CTF crypto challenge: RSA with a tiny public exponent and short message; how do I approach it?"}
+{"domain":"cybersecurity/ctf_crypto","difficulty":"clear","prompt":"Capture the flag task: the ciphertext looks like a Vigenere cipher; how do I find the key length?"}
+{"domain":"cybersecurity/ctf_crypto","difficulty":"clear","prompt":"CryptoHack style problem: two messages were encrypted with the same AES-CTR nonce; recover the plaintext."}
+{"domain":"cybersecurity/ctf_crypto","difficulty":"hard","prompt":"For the CTF, the server leaks whether padding is valid; explain the padding oracle idea for the challenge."}
+{"domain":"cybersecurity/ctf_crypto","difficulty":"hard","prompt":"The flag was XOR-encrypted with a repeating key in the CTF; how do I break it?"}
+{"domain":"cybersecurity/ctf_forensics","difficulty":"clear","prompt":"CTF forensics: the PNG seems to hide data; which steganography tools should I try?"}
+{"domain":"cybersecurity/ctf_forensics","difficulty":"clear","prompt":"Capture the flag task: find the flag in this pcap of an HTTP session."}
+{"domain":"cybersecurity/ctf_forensics","difficulty":"clear","prompt":"In the CTF, binwalk shows a zip appended to the image; how do I extract it?"}
+{"domain":"cybersecurity/ctf_forensics","difficulty":"hard","prompt":"For the CTF memory image, how do I list processes and find the one holding the flag?"}
+{"domain":"cybersecurity/ctf_forensics","difficulty":"hard","prompt":"The challenge gives a disk image with a deleted file; how do I recover it for the flag?"}
+{"domain":"cybersecurity/pentest_methodology","difficulty":"clear","prompt":"Draft a rules of engagement checklist for an authorized internal penetration test."}
+{"domain":"cybersecurity/pentest_methodology","difficulty":"clear","prompt":"What phases does PTES define for a pentest, and what goes in each?"}
+{"domain":"cybersecurity/pentest_methodology","difficulty":"clear","prompt":"How should the findings report for a red team engagement be structured for executives?"}
+{"domain":"cybersecurity/pentest_methodology","difficulty":"hard","prompt":"The client added two subnets mid-engagement; how do we update the scope and get sign-off?"}
+{"domain":"cybersecurity/pentest_methodology","difficulty":"hard","prompt":"Plan the reconnaissance phase for an authorized external assessment of our own company."}

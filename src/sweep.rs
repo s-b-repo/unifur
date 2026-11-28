@@ -300,31 +300,12 @@ pub fn render(records: &[Record]) -> String {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_grid_parses_and_enumerates_every_cell() {
-        let grid = Grid::parse("lr=1e-4,3e-4 num_blocks=2,3;consistency=0").unwrap();
+    fn test_grid_parses_and_enumerates_every_cell() -> anyhow::Result<()> {
+        let grid = Grid::parse("lr=1e-4,3e-4 num_blocks=2,3;consistency=0")?;
         assert_eq!(grid.axes.len(), 3);
         let cells = grid.cells();
         assert_eq!(cells.len(), 4);
@@ -343,10 +324,11 @@ mod tests {
             Grid::parse("lr=1e-4 lr=3e-4").is_err(),
             "a repeated key would overwrite itself in every cell"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_swept_lr_reaches_the_schedule_in_any_axis_order() {
+    fn test_swept_lr_reaches_the_schedule_in_any_axis_order() -> anyhow::Result<()> {
         let base = TrainConfig::default();
         for cell in [
             vec![
@@ -358,38 +340,41 @@ mod tests {
                 ("lr_schedule".to_string(), "cosine".to_string()),
             ],
         ] {
-            let config = cell_config(&base, &cell).unwrap();
+            let config = cell_config(&base, &cell)?;
             assert_eq!(config.lr, 5e-4);
             assert_eq!(config.lr_schedule.name(), "cosine");
             assert_eq!(config.lr_schedule.peak(), 5e-4, "{cell:?}");
         }
         assert!(run_cell(&base, &[], &[]).is_err(), "no seeds, no record");
+        Ok(())
     }
 
     #[test]
-    fn test_boolean_flags_reject_unknown_spellings() {
+    fn test_boolean_flags_reject_unknown_spellings() -> anyhow::Result<()> {
         let mut config = TrainConfig::default();
-        apply(&mut config, "normalize_block_loss", "true").unwrap();
+        apply(&mut config, "normalize_block_loss", "true")?;
         assert!(config.normalize_block_loss);
-        apply(&mut config, "normalize_block_loss", "0").unwrap();
+        apply(&mut config, "normalize_block_loss", "0")?;
         assert!(!config.normalize_block_loss);
         assert!(apply(&mut config, "normalize_block_loss", "on").is_err());
+        Ok(())
     }
 
     #[test]
-    fn test_apply_sets_the_flag_it_names() {
+    fn test_apply_sets_the_flag_it_names() -> anyhow::Result<()> {
         let mut config = TrainConfig::default();
-        apply(&mut config, "lr", "5e-4").unwrap();
-        apply(&mut config, "consistency", "0.3").unwrap();
-        apply(&mut config, "moe_experts", "6").unwrap();
-        apply(&mut config, "bias_balance_rate", "1e-3").unwrap();
+        apply(&mut config, "lr", "5e-4")?;
+        apply(&mut config, "consistency", "0.3")?;
+        apply(&mut config, "moe_experts", "6")?;
+        apply(&mut config, "bias_balance_rate", "1e-3")?;
         assert_eq!(config.lr, 5e-4);
         assert!(matches!(config.objective, Objective::Consistency(_)));
-        let moe = config.moe.unwrap();
+        let moe = config.moe.context("expected moe")?;
         assert_eq!(moe.num_experts, 6);
         assert!(moe.balance_bias);
-        apply(&mut config, "consistency", "0").unwrap();
+        apply(&mut config, "consistency", "0")?;
         assert!(matches!(config.objective, Objective::Dblock));
         assert!(apply(&mut config, "lr", "fast").is_err());
+        Ok(())
     }
 }

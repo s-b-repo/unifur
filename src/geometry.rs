@@ -1438,6 +1438,28 @@ impl<B: Backend<FloatElem = f32>> GeometricReasoner<B> {
         z_star: &Tensor<B, 3>,
         balance_weight: f64,
     ) -> anyhow::Result<GeomBlockStep<B>> {
+        let z_in = Self::corrupt_state(z_star, sigma);
+        self.block_step_with_latent(tokens_full, block_idx, sigma, z_star, z_in, balance_weight)
+    }
+
+    fn corrupt_state(z_star: &Tensor<B, 3>, sigma: f64) -> Tensor<B, 3> {
+        let noise = Tensor::<B, 3>::random(
+            z_star.dims(),
+            Distribution::Normal(0.0, 1.0),
+            &z_star.device(),
+        );
+        z_star.clone().add(noise.mul_scalar(sigma as f32))
+    }
+
+    fn block_step_with_latent(
+        &self,
+        tokens_full: Tensor<B, 2, Int>,
+        block_idx: usize,
+        sigma: f64,
+        z_star: &Tensor<B, 3>,
+        z_in: Tensor<B, 3>,
+        balance_weight: f64,
+    ) -> anyhow::Result<GeomBlockStep<B>> {
         assert!(
             block_idx < self.num_blocks,
             "block {block_idx} out of range"
@@ -1452,14 +1474,7 @@ impl<B: Backend<FloatElem = f32>> GeometricReasoner<B> {
         let answers = tokens_full
             .narrow(1, self.scene_len - 1, 1)
             .reshape([batch]);
-        let device = tokens.device();
         let h0 = self.embed(tokens);
-        let noise = Tensor::<B, 3>::random(
-            [batch, self.slots, self.dim],
-            Distribution::Normal(0.0, 1.0),
-            &device,
-        );
-        let z_in = z_star.clone().add(noise.mul_scalar(sigma as f32));
         let (h_out, z_out, trace) = self.blocks[block_idx].refine(h0, z_in.clone(), sigma, None);
         let precond = crate::sigma::EdmPreconditioning::new(sigma, self.sigma_data);
         let x0 = z_in
@@ -1529,7 +1544,7 @@ fn pad2(value: i32) -> (u8, u8) {
 
 /// One of eight compass bytes, clockwise from north: N=0, NE=1, E=2, SE=3,
 /// S=4, SW=5, W=6, NW=7.
-fn compass_byte(dx: i32, dy: i32) -> u8 {
+fn compass_byte(dx: i64, dy: i64) -> u8 {
     let angle = (dy as f64).atan2(dx as f64).to_degrees();
     let clockwise_from_north = (90.0 - angle).rem_euclid(360.0);
     b'0' + (((clockwise_from_north / 45.0).round() as i32).rem_euclid(8) as u8)
@@ -1540,13 +1555,15 @@ fn compass_byte(dx: i32, dy: i32) -> u8 {
 /// ambiguous label.
 fn extreme_point(coords: &[(i32, i32)], reference: usize, farthest: bool) -> Option<usize> {
     let (px, py) = coords[reference];
-    let mut best: Option<(usize, f64)> = None;
+    let mut best: Option<(usize, i128)> = None;
     let mut tied = false;
     for (idx, (x, y)) in coords.iter().enumerate() {
         if idx == reference {
             continue;
         }
-        let d = (((*x - px) * (*x - px)) + ((*y - py) * (*y - py))) as f64;
+        let dx = i128::from(*x) - i128::from(px);
+        let dy = i128::from(*y) - i128::from(py);
+        let d = dx * dx + dy * dy;
         match &best {
             None => best = Some((idx, d)),
             Some((_, best_d)) => {
@@ -1691,10 +1708,17 @@ pub(crate) fn non_collinear_triple(
 /// edges)? Containment is a similarity invariant, which is what the
 /// augmentation relies on.
 fn strictly_inside(a: (i32, i32), b: (i32, i32), c: (i32, i32), d: (i32, i32)) -> bool {
-    let s1 = (b.0 - a.0) * (d.1 - a.1) - (b.1 - a.1) * (d.0 - a.0);
-    let s2 = (c.0 - b.0) * (d.1 - b.1) - (c.1 - b.1) * (d.0 - b.0);
-    let s3 = (a.0 - c.0) * (d.1 - c.1) - (a.1 - c.1) * (d.0 - c.0);
+    let s1 = grid_orientation(a, b, d);
+    let s2 = grid_orientation(b, c, d);
+    let s3 = grid_orientation(c, a, d);
     (s1 > 0 && s2 > 0 && s3 > 0) || (s1 < 0 && s2 < 0 && s3 < 0)
+}
+
+fn grid_orientation(a: (i32, i32), b: (i32, i32), c: (i32, i32)) -> i128 {
+    let (ax, ay) = (i128::from(a.0), i128::from(a.1));
+    let (bx, by) = (i128::from(b.0), i128::from(b.1));
+    let (cx, cy) = (i128::from(c.0), i128::from(c.1));
+    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
 }
 
 /// A triangle plus a point strictly inside it (`desired = true`) or strictly
@@ -1790,8 +1814,8 @@ pub fn answer_for(kind: &str, coords: &[(i32, i32)], refs: &[usize]) -> Option<u
         "nearest" => Some(b'A' + extreme_point(coords, refs[0], false)? as u8),
         "farthest" => Some(b'A' + extreme_point(coords, refs[0], true)? as u8),
         "direction" => {
-            let dx = coords[refs[1]].0 - coords[refs[0]].0;
-            let dy = coords[refs[1]].1 - coords[refs[0]].1;
+            let dx = i64::from(coords[refs[1]].0) - i64::from(coords[refs[0]].0);
+            let dy = i64::from(coords[refs[1]].1) - i64::from(coords[refs[0]].1);
             Some(compass_byte(dx, dy))
         }
         "inside" => Some(
@@ -1808,7 +1832,7 @@ pub fn answer_for(kind: &str, coords: &[(i32, i32)], refs: &[usize]) -> Option<u
         ),
         "collinear" => {
             let (a, b, c) = (coords[refs[0]], coords[refs[1]], coords[refs[2]]);
-            let cross = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+            let cross = grid_orientation(a, b, c);
             Some(if cross == 0 { b'y' } else { b'n' })
         }
         _ => None,
@@ -2089,7 +2113,7 @@ pub fn generate_corpus_weighted(
                 }
                 let dx = coords[b].0 - coords[a].0;
                 let dy = coords[b].1 - coords[a].1;
-                (vec![a, b], compass_byte(dx, dy))
+                (vec![a, b], compass_byte(dx.into(), dy.into()))
             }
             "inside" => {
                 match inside_scenes(&mut rng, desired, &coords[4..]) {
@@ -2447,18 +2471,21 @@ pub fn train_geom<B: AutodiffBackend<FloatElem = f32>>(
                 let mut consistency = 0.0f32;
                 if block_idx + 1 < model.num_blocks() && config.consistency_weight > 0.0 {
                     let shared = crate::sigma::shared_boundary_sigma(&bounds, block_idx);
-                    let at_boundary = model.block_step(
+                    let latent = GeometricReasoner::<B>::corrupt_state(&z_star, shared);
+                    let at_boundary = model.block_step_with_latent(
                         tokens_full.clone(),
                         block_idx,
                         shared,
                         &z_star,
+                        latent.clone(),
                         config.moe_balance_weight,
                     )?;
-                    let next_at_boundary = model.block_step(
+                    let next_at_boundary = model.block_step_with_latent(
                         tokens_full.clone(),
                         block_idx + 1,
                         shared,
                         &z_star,
+                        latent,
                         config.moe_balance_weight,
                     )?;
                     let diff = at_boundary.x0.sub(next_at_boundary.x0);
@@ -2753,41 +2780,22 @@ pub fn evaluate_geom_answers<B: Backend<FloatElem = f32>>(
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
     use burn::backend::NdArray;
     use burn::tensor::{Shape, TensorData};
 
     type B = NdArray<f32>;
 
     #[test]
-    fn test_corpus_layout_is_fixed_width() {
+    fn test_corpus_layout_is_fixed_width() -> anyhow::Result<()> {
         let (tokens, meta) = generate_corpus(
             4,
             &["nearest", "direction", "inside", "collinear", "farthest"],
             100,
             3,
-        )
-        .unwrap();
+        )?;
         assert_eq!(meta.scene_len, 10 + 5 * 4);
         assert_eq!(tokens.len(), 100 * meta.scene_len);
         let mut answers = BTreeSet::new();
@@ -2804,29 +2812,31 @@ mod tests {
         // both binary answers appear: the generator balances the y/n tasks
         assert!(answers.contains(&u16::from(b'y')));
         assert!(answers.contains(&u16::from(b'n')));
+        Ok(())
     }
 
     #[test]
-    fn test_aligned_windows_round_trip() {
-        let (tokens, meta) = generate_corpus(4, &["nearest"], 16, 5).unwrap();
+    fn test_aligned_windows_round_trip() -> anyhow::Result<()> {
+        let (tokens, meta) = generate_corpus(4, &["nearest"], 16, 5)?;
         let dir = std::env::temp_dir().join(format!("dblocks-geom-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir)?;
         let path = dir.join("corpus.bin");
-        TokenCorpus::write(&path, &tokens).unwrap();
-        let mut corpus = TokenCorpus::in_memory(&path).unwrap();
-        let mut streaming = TokenCorpus::streaming(&path).unwrap();
+        TokenCorpus::write(&path, &tokens)?;
+        let mut corpus = TokenCorpus::in_memory(&path)?;
+        let mut streaming = TokenCorpus::streaming(&path)?;
         for scene in 0..16 {
             let start = scene * meta.scene_len;
             assert_eq!(
-                corpus.window(start, meta.scene_len).unwrap(),
-                streaming.window(start, meta.scene_len).unwrap(),
+                corpus.window(start, meta.scene_len)?,
+                streaming.window(start, meta.scene_len)?,
                 "the two readers must agree on aligned scenes"
             );
         }
         let mut rng = StdRng::seed_from_u64(9);
-        let batch = sample_aligned_batch(&mut corpus, meta.scene_len, 8, &mut rng).unwrap();
+        let batch = sample_aligned_batch(&mut corpus, meta.scene_len, 8, &mut rng)?;
         assert_eq!(batch.len(), 8);
         assert!(batch.iter().all(|row| row.len() == meta.scene_len));
+        Ok(())
     }
 
     #[test]
@@ -2888,7 +2898,7 @@ mod tests {
     }
 
     #[test]
-    fn test_the_step_is_the_gradient_of_the_reported_energy() {
+    fn test_the_step_is_the_gradient_of_the_reported_energy() -> anyhow::Result<()> {
         // The monotone-descent test above can pass by luck: a step that is
         // *not* the gradient still shrinks the energy for a while, and a
         // sufficiently small `eta` hides the difference. So check the claim the
@@ -2931,7 +2941,7 @@ mod tests {
             .into_data()
             .convert::<f32>()
             .as_slice::<f32>()
-            .expect("contiguous direction")
+            .context("contiguous direction")?
             .to_vec();
 
         let h = 1e-3f32;
@@ -2951,6 +2961,7 @@ mod tests {
             worst < 1e-2,
             "the step is not the energy's gradient: worst relative error {worst}"
         );
+        Ok(())
     }
 
     #[test]
@@ -3011,37 +3022,35 @@ mod tests {
     }
 
     #[test]
-    fn test_model_span_identity() {
+    fn test_model_span_identity() -> anyhow::Result<()> {
         let device = Default::default();
         let config = GeomConfig::tiny();
-        let model = GeometricReasoner::<B>::new(&config, &device).unwrap();
+        let model = GeometricReasoner::<B>::new(&config, &device)?;
         let scene: Vec<i64> = (0..config.scene_len - 1)
             .map(|i| i64::from(b'A' + (i % 26) as u8))
             .collect();
         let tokens = Tensor::<B, 1, Int>::from_ints(scene.as_slice(), &device)
             .reshape([1, config.scene_len - 1]);
-        let direct = model.forward(tokens.clone()).unwrap().logits;
-        let spanned = model
-            .forward_span(tokens, 0..model.num_blocks())
-            .unwrap()
-            .logits;
+        let direct = model.forward(tokens.clone())?.logits;
+        let spanned = model.forward_span(tokens, 0..model.num_blocks())?.logits;
         let diff = (direct - spanned).abs().max().into_scalar();
         assert_eq!(
             diff, 0.0,
             "a span covering every block must be the full path"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_answer_step_shapes_and_metrics() {
+    fn test_answer_step_shapes_and_metrics() -> anyhow::Result<()> {
         let device = Default::default();
         let config = GeomConfig::tiny();
-        let model = GeometricReasoner::<B>::new(&config, &device).unwrap();
-        let (tokens, meta) = generate_corpus(4, &["nearest"], 8, 17).unwrap();
+        let model = GeometricReasoner::<B>::new(&config, &device)?;
+        let (tokens, meta) = generate_corpus(4, &["nearest"], 8, 17)?;
         let flat: Vec<i64> = tokens.iter().map(|t| i64::from(*t)).collect();
         let tokens_full =
             Tensor::<B, 1, Int>::from_ints(flat.as_slice(), &device).reshape([8, meta.scene_len]);
-        let (loss, metrics) = model.answer_step(tokens_full, 0.01).unwrap();
+        let (loss, metrics) = model.answer_step(tokens_full, 0.01)?;
         assert!(loss.dims() == [1]);
         assert!(metrics.loss.is_finite());
         assert_eq!(metrics.scenes, 8);
@@ -3055,6 +3064,7 @@ mod tests {
             metrics.loss,
             (config.vocab_size as f32).ln()
         );
+        Ok(())
     }
 
     #[test]
@@ -3124,7 +3134,7 @@ mod tests {
     }
 
     #[test]
-    fn test_an_all_tied_scene_is_never_labelled() {
+    fn test_an_all_tied_scene_is_never_labelled() -> anyhow::Result<()> {
         // A lattice square: every corner's nearest other corner is tied, so
         // `extreme_query` can only return its fallback pair, whose "answer"
         // is an arbitrary point. The generator must see that as no answer.
@@ -3132,13 +3142,14 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(1);
         assert_eq!(unambiguous_extreme_query(&square, &mut rng, false), None);
         // the farthest corner (the diagonal) is unique, and is the label
-        let (reference, idx) = unambiguous_extreme_query(&square, &mut rng, true).unwrap();
+        let (reference, idx) = unambiguous_extreme_query(&square, &mut rng, true)
+            .context("expected unambiguous extreme query")?;
         assert_eq!(
             answer_for("farthest", &square, &[reference]),
             Some(b'A' + idx as u8)
         );
         // and every emitted nearest/farthest scene recomputes its own label
-        let (tokens, meta) = generate_corpus(4, &["nearest", "farthest"], 400, 11).unwrap();
+        let (tokens, meta) = generate_corpus(4, &["nearest", "farthest"], 400, 11)?;
         for scene in tokens.chunks(meta.scene_len) {
             let coords: Vec<(i32, i32)> = (0..meta.points)
                 .map(|i| {
@@ -3160,15 +3171,16 @@ mod tests {
                 "a {kind} scene stores a label its coordinates do not give"
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_yes_no_labels_alternate_within_each_kind() {
+    fn test_yes_no_labels_alternate_within_each_kind() -> anyhow::Result<()> {
         // With an even number of round-robin kinds, a parity keyed on the
         // scene index alone gave every inside scene 'y' and every collinear
         // scene 'n': the kind letter answered the question. Each binary kind
         // must carry both labels.
-        let (tokens, meta) = generate_corpus(4, &["inside", "collinear"], 40, 3).unwrap();
+        let (tokens, meta) = generate_corpus(4, &["inside", "collinear"], 40, 3)?;
         let kind_at = 3 + 5 * meta.points;
         for letter in [b'i', b'c'] {
             let answers: BTreeSet<u16> = tokens
@@ -3182,6 +3194,7 @@ mod tests {
                 char::from(letter)
             );
         }
+        Ok(())
     }
 
     #[test]

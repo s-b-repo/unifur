@@ -6,12 +6,9 @@
 # The lints catch *language-level* escapes: `unwrap`, `panic!`, `let _ =`.
 # Three classes of problem are not expressible that way and are checked here:
 #
-#   1. Suppression. A lint that can be silenced by an attribute is only as
-#      strong as the weakest `#[allow]` in the tree. `clippy::allow_attributes`
-#      is deliberately not enabled (it would flag the test grants every
-#      `#[cfg(test)]` module legitimately needs), so section C does that job
-#      here, where a grant inside a test module is distinguishable from one in
-#      production code.
+#   1. Suppression. Section C checks blanket attributes and prevents the
+#      error-handling and source-hygiene lints from being suppressed in any
+#      target, including tests.
 #
 #   2. Secrets in source. A hard-coded key is a committed credential.
 #
@@ -22,7 +19,7 @@
 # Usage
 # -----
 #   ./audit-bad-patterns.sh              # full report, informational, exit 0
-#   ./audit-bad-patterns.sh --strict     # exit 1 on any finding (the CI gate)
+#   ./audit-bad-patterns.sh --strict     # fail on findings covered by the CI gate
 #   ./audit-bad-patterns.sh --section C  # one section
 #   ./audit-bad-patterns.sh --files a.rs # restrict to these paths
 #
@@ -55,9 +52,8 @@ done
 # ---------------------------------------------------------------------------
 # Which files are in scope.
 #
-# Production code is `src/` plus `build.rs`. Tests and examples are audited too,
-# but they are the one place `unwrap` is legitimate, so section A counts them
-# separately rather than treating a passing test suite as a failure.
+# Production code is `src/` plus `build.rs`. Tests and examples are audited
+# too. Clippy checks actual calls and their types across all targets.
 # ---------------------------------------------------------------------------
 PROD_FILES=()
 TEST_FILES=()
@@ -196,8 +192,8 @@ TOTAL=0
 TOTAL_PROD=0
 FAILING_SECTIONS=()
 
-# Sections whose *production* hits fail `--strict`. Tests are reported but do not
-# gate: a test that unwraps is the test working.
+# Sections whose production hits fail `--strict`. Section C also fails on
+# suppressions of the selected Clippy lints in any target.
 # E is not in this list, and that is a deliberate decision rather than an
 # oversight. A numeric crate has ~700 `as` conversions and every one of them is
 # load-bearing arithmetic whose correctness is a question for the *code*, not the
@@ -208,38 +204,103 @@ FAILING_SECTIONS=()
 # theorem and checks it as a residual.
 STRICT_SECTIONS="C D M N L"
 
-section_a() { # panicking escapes in production
-  run_section A "Panicking error handling in production code" \
-    '\.unwrap\(\)' \
-    '\.expect\(' \
-    '\.unwrap_err\(' \
-    '\.expect_err\(' \
-    '[^a-z_]panic!\(' \
-    'todo!\(' \
-    'unimplemented!\(' \
-    'unreachable!\('
+section_a() {
+  run_section A "Panicking error handling" \
+    '\.(unwrap|unwrap_err|expect|expect_err)[[:space:]]*\(' \
+    '(^|[^[:alnum:]_])(panic|todo|unimplemented|unreachable)[[:space:]]*![[:space:]]*([({]|\[)'
 }
 
 section_c() { # lint suppression
-  # A suppression *written as Rust code*, which is why the check is anchored to
-  # `#[allow(` immediately followed by a lint name rather than to the name
-  # itself. Two consequences, both deliberate:
-  #
-  #   - A line that merely mentions the attribute inside a string or a comment
-  #     is data, not code. This tree has a module (`src/cheat.rs`) whose whole
-  #     job is scanning candidate changes for suppressions, so its fixtures name
-  #     every pattern this section looks for; without the anchor they would
-  #     drown the report.
-  #   - The baseline in that module, which records the suppressions this
-  #     repository has deliberately accepted, is likewise data.
-  #
-  # `src/cheat.rs` is the one file excluded outright, and for the reason above:
-  # it is the detector, and a detector that cannot name its own patterns cannot
-  # report them.
-  run_section C "Lint suppression" \
-    '#\[allow\((clippy::all|clippy::pedantic|unused|dead_code|unreachable_code)\)' \
-    '#\[expect\((clippy::all|clippy::pedantic)\)' \
-    '#!\[allow\('
+  printf '\nC  Lint suppression\n'
+  local lints='(unwrap_used|expect_used|panic|todo|unimplemented|unreachable|dbg_macro|let_underscore_must_use|redundant_pattern_matching|mem_forget|exit|print_stdout|print_stderr)'
+  local matches="$TMP/lint-suppressions"
+  awk -v lints="$lints" '
+    # Keep the attribute scan out of Rust snippets stored as strings.
+    function code_on_line(rest, code, token, end) {
+      while (length(rest)) {
+        if (block_depth) {
+          if (!match(rest, /\/\*|\*\//)) return code
+          block_depth += (substr(rest, RSTART, 2) == "/*" ? 1 : -1)
+          rest = substr(rest, RSTART + 2)
+        } else if (raw_end != "") {
+          end = index(rest, raw_end)
+          if (!end) return code
+          rest = substr(rest, end + length(raw_end))
+          raw_end = ""
+        } else if (quoted) {
+          if (!match(rest, /^([^"\\]|\\.)*"/)) return code
+          rest = substr(rest, RLENGTH + 1)
+          quoted = 0
+        } else {
+          if (!match(rest, /\/\/|\/\*|(br|cr|r)#*"|"|\047([^\\\047]|\\.)\047/)) return code rest
+          code = code substr(rest, 1, RSTART - 1) " "
+          token = substr(rest, RSTART, RLENGTH)
+          rest = substr(rest, RSTART + RLENGTH)
+          if (token == "//") {
+            waived = rest ~ /^[[:blank:]]*audit-allow:[[:blank:]]*[^[:blank:]]/
+            return code
+          }
+          if (token == "/*") block_depth = 1
+          else if (token == "\"") quoted = 1
+          else if (token ~ /^(br|cr|r)/) {
+            sub(/^(br|cr|r)/, "", token)
+            raw_end = "\"" substr(token, 1, length(token) - 1)
+          }
+        }
+      }
+      return code
+    }
+    FNR == 1 {
+      start = quoted = block_depth = 0
+      raw_end = ""
+    }
+    {
+      waived = 0
+      line = code_on_line($0)
+      if (start) attribute = attribute " " line
+      else attribute = line
+      while (start || match(attribute, /#[[:blank:]]*!?[[:blank:]]*\[/)) {
+        if (!start) {
+          start = FNR
+          attribute = substr(attribute, RSTART)
+          attribute_waived = waived
+        }
+        end = index(attribute, "]")
+        if (!end) break
+        body = substr(attribute, 1, end - 1)
+        if (body ~ /\[[[:space:]]*(allow|expect|cfg_attr)[[:space:]]*\(/ &&
+            body ~ ("(\\[|,)[[:space:]]*(allow|expect)[[:space:]]*\\(([[:space:]]*[[:alnum:]_:]+[[:space:]]*,)*[[:space:]]*clippy[[:space:]]*::[[:space:]]*" lints "([[:space:],)]|$)")) {
+          printf "%s\t%d\ttargeted Clippy suppression\n", FILENAME, start
+        } else if (!attribute_waived &&
+                   (body ~ /^#[[:blank:]]*![[:blank:]]*\[[[:space:]]*allow[[:space:]]*\(/ ||
+                    body ~ /\[[[:space:]]*allow[[:space:]]*\([[:space:]]*(clippy::all|clippy::pedantic|unused|dead_code|unreachable_code)[[:space:]]*\)/ ||
+                    body ~ /\[[[:space:]]*expect[[:space:]]*\([[:space:]]*(clippy::all|clippy::pedantic)[[:space:]]*\)/)) {
+          printf "%s\t%d\tblanket lint suppression\n", FILENAME, start
+        }
+        attribute = substr(attribute, end + 1)
+        start = 0
+      }
+    }
+  ' "${PROD_FILES[@]}" "${TEST_FILES[@]}" > "$matches"
+
+  local file line description
+  SECTION_HITS=0
+  SECTION_PROD=0
+  while IFS=$'\t' read -r file line description; do
+    SECTION_HITS=$((SECTION_HITS + 1))
+    if [[ "$description" == "targeted Clippy suppression" ]]; then
+      SECTION_BLOCKED=$((SECTION_BLOCKED + 1))
+    else
+      case "$file" in
+        tests/*|*/tests/*|examples/*|*/examples/*) continue ;;
+      esac
+      if ! is_prod_hit "$file" "$line" || [[ "$(in_test_module "$file" "$line")" != "prod" ]]; then
+        continue
+      fi
+      SECTION_PROD=$((SECTION_PROD + 1))
+    fi
+    printf '      %s:%s: %s\n' "$file" "$line" "$description"
+  done < "$matches"
 }
 
 section_l() { # configuration that silently lowers the floor
@@ -310,6 +371,11 @@ section_s() { # secrets
 
 section_p() { # hygiene that is not a panic
   run_section P "Source hygiene" \
+    '(^|[^[:alnum:]_])(dbg|print|println)[[:space:]]*!' \
+    '(^|[^[:alnum:]_])(mem[[:space:]]*::[[:space:]]*forget|process[[:space:]]*::[[:space:]]*exit)[[:space:]]*\(' \
+    '(^|[^[:alnum:]_])let[[:space:]]+_[[:space:]]*=' \
+    '(^|[^[:alnum:]_])(if|while)[[:space:]]+let[[:space:]]+((Some|Ok|Err)[[:space:]]*\([[:space:]]*_[[:space:]]*\)|None)[[:space:]]*=' \
+    '(^|[^[:alnum:]_])matches[[:space:]]*![[:space:]]*\(.*,[[:space:]]*((Some|Ok|Err)[[:space:]]*\([[:space:]]*_[[:space:]]*\)|None)[[:space:]]*\)' \
     '\.clone\(\)\.clone\(\)'
 }
 
@@ -328,10 +394,12 @@ ALL_SECTIONS=(a c d e l m n o s p)
 for s in "${ALL_SECTIONS[@]}"; do
   upper="$(printf '%s' "$s" | tr '[:lower:]' '[:upper:]')"
   if [[ -n "$SECTION" && "$SECTION" != "$upper" ]]; then continue; fi
+  SECTION_BLOCKED=0
   "section_$s"
   TOTAL=$((TOTAL + SECTION_HITS))
   TOTAL_PROD=$((TOTAL_PROD + SECTION_PROD))
-  if [[ "$STRICT" -eq 1 && " $STRICT_SECTIONS " == *" $upper "* && "$SECTION_PROD" -gt 0 ]]; then
+  if [[ "$STRICT" -eq 1 && " $STRICT_SECTIONS " == *" $upper "* &&
+        ( "$SECTION_PROD" -gt 0 || "$SECTION_BLOCKED" -gt 0 ) ]]; then
     FAILING_SECTIONS+=("$upper")
   fi
 done
@@ -342,11 +410,11 @@ printf '%d finding line(s); %d in production code\n' "$TOTAL" "$TOTAL_PROD"
 
 if [[ "$STRICT" -eq 1 ]]; then
   if [[ ${#FAILING_SECTIONS[@]} -gt 0 ]]; then
-    printf '\nSTRICT: failing sections with production hits: %s\n' "${FAILING_SECTIONS[*]}"
+    printf '\nSTRICT: failing sections: %s\n' "${FAILING_SECTIONS[*]}"
     exit 1
   fi
   printf '\nSTRICT: clean.\n'
   exit 0
 fi
 
-printf '\nRun with --strict to make production findings an error (the CI gate).\n'
+printf '\nRun with --strict to fail on findings covered by the CI gate.\n'

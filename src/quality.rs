@@ -500,7 +500,9 @@ pub struct BlockHealth {
     pub rejected: usize,
     loss_sum: f64,
     grad_sum: f64,
+    #[serde(default, deserialize_with = "finite_gradient_extreme")]
     pub min_grad: f32,
+    #[serde(default, deserialize_with = "finite_gradient_extreme")]
     pub max_grad: f32,
     /// Steps on which the block reported routing statistics (roadmap 23.6).
     pub routed_steps: usize,
@@ -514,6 +516,12 @@ pub struct BlockHealth {
     /// Steps whose gradient norm was not finite; same treatment as above.
     #[serde(default)]
     non_finite_grads: usize,
+}
+
+fn finite_gradient_extreme<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    Ok(Option::<f32>::deserialize(d)?
+        .filter(|value| value.is_finite())
+        .unwrap_or(0.0))
 }
 
 impl BlockHealth {
@@ -607,15 +615,15 @@ impl TrainingHealth {
         // rest of the run -- exactly when the table is being read.
         if verdict.grad_norm.is_finite() {
             block.grad_sum += verdict.grad_norm as f64;
+            if block.steps.saturating_sub(block.non_finite_grads) == 1 {
+                block.min_grad = verdict.grad_norm;
+                block.max_grad = verdict.grad_norm;
+            } else {
+                block.min_grad = block.min_grad.min(verdict.grad_norm);
+                block.max_grad = block.max_grad.max(verdict.grad_norm);
+            }
         } else {
             block.non_finite_grads += 1;
-        }
-        if block.steps == 1 {
-            block.min_grad = verdict.grad_norm;
-            block.max_grad = verdict.grad_norm;
-        } else {
-            block.min_grad = block.min_grad.min(verdict.grad_norm);
-            block.max_grad = block.max_grad.max(verdict.grad_norm);
         }
 
         self.total_steps += 1;
@@ -646,6 +654,9 @@ impl TrainingHealth {
             self.per_block.resize(block_idx + 1, BlockHealth::default());
         }
         let (load_entropy, token_entropy, _, _) = crate::moe::RoutingStats::summarize(routing);
+        if !load_entropy.is_finite() || !token_entropy.is_finite() {
+            return;
+        }
         let block = &mut self.per_block[block_idx];
         block.routed_steps += 1;
         block.load_entropy_sum += f64::from(load_entropy);
@@ -826,27 +837,9 @@ pub fn grad_norm_ok(norm: f32, min_norm: f32, max_norm: f32) -> bool {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
     use burn::backend::NdArray;
 
     type B = NdArray<f32>;
@@ -911,7 +904,7 @@ mod tests {
     }
 
     #[test]
-    fn test_confidence_check() {
+    fn test_confidence_check() -> anyhow::Result<()> {
         let device = Default::default();
         let prev = Tensor::<B, 2>::ones([2, 4], &device);
         let new = Tensor::<B, 2>::ones([2, 4], &device);
@@ -925,7 +918,12 @@ mod tests {
         };
         let report = evaluate(&cfg, &prev, &new, Some(&probs));
         assert!(report.passed[0] && !report.passed[1]);
-        assert!(close(report.mean_confidence.unwrap(), 0.575, 1e-6));
+        assert!(close(
+            report.mean_confidence.context("expected mean confidence")?,
+            0.575,
+            1e-6
+        ));
+        Ok(())
     }
 
     #[test]
@@ -1043,7 +1041,7 @@ mod tests {
     }
 
     #[test]
-    fn test_step_verdict_collects_failures_by_phase() {
+    fn test_step_verdict_collects_failures_by_phase() -> anyhow::Result<()> {
         let mut v = StepVerdict::accepted();
         assert!(v.accepted && v.reason().is_none());
 
@@ -1054,13 +1052,14 @@ mod tests {
 
         // The reason names the phase, so "loss was NaN" and "the update blew
         // up" are distinguishable in a log.
-        let reason = v.reason().unwrap();
+        let reason = v.reason().context("expected reason")?;
         assert!(reason.contains("loss: loss is NaN"), "{reason}");
         assert!(reason.contains("gradients: "), "{reason}");
+        Ok(())
     }
 
     #[test]
-    fn test_training_health_tracks_blocks_independently() {
+    fn test_training_health_tracks_blocks_independently() -> anyhow::Result<()> {
         let mut health = TrainingHealth::new(3);
 
         let mut good = StepVerdict::accepted();
@@ -1073,13 +1072,13 @@ mod tests {
         health.record(1, 0, 3.0, &good);
         health.record(2, 1, 5.0, &bad);
 
-        let b0 = health.block(0).unwrap();
+        let b0 = health.block(0).context("expected block")?;
         assert_eq!(b0.steps, 2);
         assert_eq!(b0.rejected, 0);
         assert!((b0.mean_loss() - 2.0).abs() < 1e-6);
         assert!((b0.mean_grad_norm() - 2.0).abs() < 1e-6);
 
-        let b1 = health.block(1).unwrap();
+        let b1 = health.block(1).context("expected block")?;
         assert_eq!(b1.rejected, 1);
         assert!((b1.rejection_rate() - 1.0).abs() < 1e-6);
 
@@ -1089,10 +1088,11 @@ mod tests {
         assert_eq!(health.total_steps, 3);
         assert_eq!(health.total_rejected, 1);
         assert!(health.render().contains("block"));
+        Ok(())
     }
 
     #[test]
-    fn test_non_finite_losses_are_excluded_from_the_mean() {
+    fn test_non_finite_losses_are_excluded_from_the_mean() -> anyhow::Result<()> {
         // A NaN step must not poison the recorded mean, or the per-block
         // report becomes unreadable exactly when it is most needed.
         let mut health = TrainingHealth::new(1);
@@ -1104,7 +1104,7 @@ mod tests {
         // Excluded means excluded from the denominator too: the mean of the
         // finite losses 2.0 and 4.0 is 3.0. Dividing by all three steps gave
         // 2.0, a finite but wrong number that the old `is_finite` check passed.
-        let mean = health.block(0).unwrap().mean_loss();
+        let mean = health.block(0).context("expected block")?.mean_loss();
         assert!((mean - 3.0).abs() < 1e-6, "mean loss {mean}");
 
         // The same for a non-finite gradient norm, which used to turn the
@@ -1112,8 +1112,9 @@ mod tests {
         let mut blown = StepVerdict::accepted();
         blown.grad_norm = f32::NAN;
         health.record(3, 0, 2.0, &blown);
-        let mean_grad = health.block(0).unwrap().mean_grad_norm();
+        let mean_grad = health.block(0).context("expected block")?.mean_grad_norm();
         assert!((mean_grad - 1.0).abs() < 1e-6, "mean |g| {mean_grad}");
+        Ok(())
     }
 
     #[test]
@@ -1122,7 +1123,10 @@ mod tests {
         // last block to the strict bound, or the MSE gate rejects nothing.
         let gates =
             LayerGates::tightening(4, QualityGateConfig::lenient(), QualityGateConfig::strict());
-        assert_eq!(gates.for_block(3).max_mse, QualityGateConfig::strict().max_mse);
+        assert_eq!(
+            gates.for_block(3).max_mse,
+            QualityGateConfig::strict().max_mse
+        );
         assert!(gates.for_block(0).max_mse.is_infinite());
         let device = Default::default();
         let prev = Tensor::<B, 2>::zeros([1, 4], &device);
@@ -1133,7 +1137,10 @@ mod tests {
         );
         let mut prev_mse = f32::INFINITY;
         for b in 0..4 {
-            assert!(gates.for_block(b).max_mse <= prev_mse, "mse gate must tighten");
+            assert!(
+                gates.for_block(b).max_mse <= prev_mse,
+                "mse gate must tighten"
+            );
             prev_mse = gates.for_block(b).max_mse;
         }
     }
@@ -1195,7 +1202,7 @@ mod tests {
     }
 
     #[test]
-    fn test_non_finite_parameters_detects_nan_and_infinity() {
+    fn test_non_finite_parameters_detects_nan_and_infinity() -> anyhow::Result<()> {
         use crate::dblock::{DblockClassifier, DblockConfig};
         use crate::vit::ViTDiTConfig;
         use burn::module::{Module, Param};
@@ -1208,8 +1215,7 @@ mod tests {
                 ..DblockConfig::default()
             },
             &device,
-        )
-        .unwrap();
+        )?;
         assert_eq!(non_finite_parameters(&model), 0, "a fresh model is finite");
 
         for poison in [f32::NAN, f32::INFINITY] {
@@ -1224,8 +1230,7 @@ mod tests {
                     ..DblockConfig::default()
                 },
                 &device,
-            )
-            .unwrap()
+            )?
             .load_record(record);
             assert_eq!(
                 non_finite_parameters(&broken),
@@ -1233,6 +1238,7 @@ mod tests {
                 "{poison} must be detected"
             );
         }
+        Ok(())
     }
 
     #[test]

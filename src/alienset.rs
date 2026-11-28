@@ -88,10 +88,14 @@ use std::time::Instant;
 
 use anyhow::{bail, ensure, Context, Result};
 use burn::grad_clipping::GradientClippingConfig;
-use burn::module::{AutodiffModule, Module, Param};
+use burn::module::{AutodiffModule, Module};
 use burn::nn::attention::generate_autoregressive_mask;
-use burn::nn::transformer::{TransformerEncoder, TransformerEncoderConfig, TransformerEncoderInput};
-use burn::nn::{Embedding, EmbeddingConfig, Initializer, LayerNorm, LayerNormConfig, Linear, LinearConfig};
+use burn::nn::transformer::{
+    TransformerEncoder, TransformerEncoderConfig, TransformerEncoderInput,
+};
+use burn::nn::{
+    Embedding, EmbeddingConfig, Initializer, LayerNorm, LayerNormConfig, Linear, LinearConfig,
+};
 use burn::optim::{AdamWConfig, GradientsParams, Optimizer};
 use burn::record::{FullPrecisionSettings, NamedMpkBytesRecorder, Recorder};
 use burn::tensor::activation::log_softmax;
@@ -193,12 +197,16 @@ impl AtomCatalog {
         let atoms_path = dir.join("atoms.tsv");
         let text = std::fs::read_to_string(&atoms_path)
             .with_context(|| format!("reading {}", atoms_path.display()))?;
-        let atoms = parse_atoms_tsv(&text).with_context(|| format!("parsing {}", atoms_path.display()))?;
+        let atoms =
+            parse_atoms_tsv(&text).with_context(|| format!("parsing {}", atoms_path.display()))?;
         let papers_path = dir.join("paper_atoms.jsonl");
         let papers: Vec<Paper> = read_jsonl(&papers_path)?;
         let authors_path = dir.join("author_repertoires.jsonl");
         let lines: Vec<AuthorLine> = read_jsonl(&authors_path)?;
-        let authors = lines.into_iter().map(|l| (l.author, l.papers, l.atoms)).collect();
+        let authors = lines
+            .into_iter()
+            .map(|l| (l.author, l.papers, l.atoms))
+            .collect();
         Self::from_parts(atoms, papers, authors)
     }
 
@@ -213,36 +221,71 @@ impl AtomCatalog {
         authors: Vec<(String, Vec<String>, Vec<u16>)>,
     ) -> Result<Self> {
         ensure!(!atoms.is_empty(), "an atom catalog needs at least one atom");
-        ensure!(atoms.len() <= MAX_ATOMS, "{} atoms exceed the supported {MAX_ATOMS}", atoms.len());
+        ensure!(
+            atoms.len() <= MAX_ATOMS,
+            "{} atoms exceed the supported {MAX_ATOMS}",
+            atoms.len()
+        );
         for (i, atom) in atoms.iter().enumerate() {
-            ensure!(usize::from(atom.id) == i, "atom ids must be 0..n in order: row {i} has id {}", atom.id);
-            ensure!(!atom.name.trim().is_empty(), "atom {} has an empty canonical name", atom.id);
+            ensure!(
+                usize::from(atom.id) == i,
+                "atom ids must be 0..n in order: row {i} has id {}",
+                atom.id
+            );
+            ensure!(
+                !atom.name.trim().is_empty(),
+                "atom {} has an empty canonical name",
+                atom.id
+            );
         }
         let n = atoms.len();
         let mut index: HashMap<&str, u32> = HashMap::with_capacity(papers.len());
         for (i, paper) in papers.iter().enumerate() {
             ensure!(!paper.paper_id.is_empty(), "paper row {i} has an empty id");
             let slot = u32::try_from(i).context("more than u32::MAX papers")?;
-            ensure!(index.insert(paper.paper_id.as_str(), slot).is_none(), "paper id '{}' appears twice", paper.paper_id);
-            ensure!(strictly_increasing(&paper.atoms), "paper '{}' atoms are not sorted and distinct: {:?}", paper.paper_id, paper.atoms);
+            ensure!(
+                index.insert(paper.paper_id.as_str(), slot).is_none(),
+                "paper id '{}' appears twice",
+                paper.paper_id
+            );
+            ensure!(
+                strictly_increasing(&paper.atoms),
+                "paper '{}' atoms are not sorted and distinct: {:?}",
+                paper.paper_id,
+                paper.atoms
+            );
             if let Some(&bad) = paper.atoms.iter().find(|&&a| usize::from(a) >= n) {
-                bail!("paper '{}' names atom {bad}, the catalog has {n}", paper.paper_id);
+                bail!(
+                    "paper '{}' names atom {bad}, the catalog has {n}",
+                    paper.paper_id
+                );
             }
             if let Some(year) = paper.year {
-                ensure!((1900..=2100).contains(&year), "paper '{}' has implausible year {year}", paper.paper_id);
+                ensure!(
+                    (1900..=2100).contains(&year),
+                    "paper '{}' has implausible year {year}",
+                    paper.paper_id
+                );
             }
         }
         let mut keys: HashSet<&str> = HashSet::with_capacity(authors.len());
         let mut built = Vec::with_capacity(authors.len());
         for (key, paper_ids, author_atoms) in &authors {
-            ensure!(keys.insert(key.as_str()), "author key '{key}' appears twice");
+            ensure!(
+                keys.insert(key.as_str()),
+                "author key '{key}' appears twice"
+            );
             ensure!(!paper_ids.is_empty(), "author '{key}' has no papers");
             let mut slots = Vec::with_capacity(paper_ids.len());
             let mut union: Vec<u16> = Vec::new();
             for pid in paper_ids {
-                let &slot = index.get(pid.as_str()).ok_or_else(|| anyhow::anyhow!("author '{key}' links unknown paper '{pid}'"))?;
+                let &slot = index
+                    .get(pid.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("author '{key}' links unknown paper '{pid}'"))?;
                 slots.push(slot);
-                let paper = papers.get(slot as usize).ok_or_else(|| anyhow::anyhow!("paper slot {slot} out of range"))?;
+                let paper = papers
+                    .get(slot as usize)
+                    .ok_or_else(|| anyhow::anyhow!("paper slot {slot} out of range"))?;
                 union.extend_from_slice(&paper.atoms);
             }
             union.sort_unstable();
@@ -253,9 +296,17 @@ impl AtomCatalog {
             );
             slots.sort_unstable();
             slots.dedup();
-            built.push(Author { key: key.clone(), papers: slots, atoms: union });
+            built.push(Author {
+                key: key.clone(),
+                papers: slots,
+                atoms: union,
+            });
         }
-        Ok(Self { atoms, papers, authors: built })
+        Ok(Self {
+            atoms,
+            papers,
+            authors: built,
+        })
     }
 
     pub fn n_atoms(&self) -> usize {
@@ -319,9 +370,19 @@ impl AtomCatalog {
     /// `val_permille` share of the training-eligible papers (by a hash of the
     /// paper id) is held out for early stopping.
     pub fn split(&self, rule: SplitRule, val_permille: u32, min_atoms: usize) -> Result<Split> {
-        ensure!(val_permille < 1000, "val_permille must be below 1000, got {val_permille}");
+        ensure!(
+            val_permille < 1000,
+            "val_permille must be below 1000, got {val_permille}"
+        );
         ensure!(min_atoms >= 1, "min_atoms must be at least 1");
-        let mut split = Split { rule, train: Vec::new(), val: Vec::new(), test: Vec::new(), skipped_small: 0, skipped_no_year: 0 };
+        let mut split = Split {
+            rule,
+            train: Vec::new(),
+            val: Vec::new(),
+            test: Vec::new(),
+            skipped_small: 0,
+            skipped_no_year: 0,
+        };
         for (i, paper) in self.papers.iter().enumerate() {
             if paper.atoms.len() < min_atoms {
                 split.skipped_small += 1;
@@ -345,8 +406,14 @@ impl AtomCatalog {
                 split.train.push(i);
             }
         }
-        ensure!(!split.train.is_empty(), "the split {rule:?} leaves no training papers");
-        ensure!(!split.val.is_empty(), "the split {rule:?} leaves no validation papers (val_permille {val_permille})");
+        ensure!(
+            !split.train.is_empty(),
+            "the split {rule:?} leaves no training papers"
+        );
+        ensure!(
+            !split.val.is_empty(),
+            "the split {rule:?} leaves no validation papers (val_permille {val_permille})"
+        );
         Ok(split)
     }
 
@@ -369,8 +436,13 @@ fn id_permille(id: &str) -> u64 {
 
 fn parse_atoms_tsv(text: &str) -> Result<Vec<Atom>> {
     let mut lines = text.lines();
-    let header = lines.next().ok_or_else(|| anyhow::anyhow!("empty atoms.tsv"))?;
-    ensure!(header.starts_with("atom_id\t"), "atoms.tsv must start with an atom_id header, got '{header}'");
+    let header = lines
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("empty atoms.tsv"))?;
+    ensure!(
+        header.starts_with("atom_id\t"),
+        "atoms.tsv must start with an atom_id header, got '{header}'"
+    );
     let mut atoms = Vec::new();
     for (row, line) in lines.enumerate() {
         if line.trim().is_empty() {
@@ -378,11 +450,19 @@ fn parse_atoms_tsv(text: &str) -> Result<Vec<Atom>> {
         }
         let fields: Vec<&str> = line.split('\t').collect();
         let [id, n_papers, _assignments, _confidence, name, description] = fields.as_slice() else {
-            bail!("atoms.tsv row {} has {} fields, expected 6", row + 2, fields.len());
+            bail!(
+                "atoms.tsv row {} has {} fields, expected 6",
+                row + 2,
+                fields.len()
+            );
         };
         atoms.push(Atom {
-            id: id.parse().with_context(|| format!("atoms.tsv row {}: atom id '{id}'", row + 2))?,
-            n_papers: n_papers.parse().with_context(|| format!("atoms.tsv row {}: n_papers '{n_papers}'", row + 2))?,
+            id: id
+                .parse()
+                .with_context(|| format!("atoms.tsv row {}: atom id '{id}'", row + 2))?,
+            n_papers: n_papers
+                .parse()
+                .with_context(|| format!("atoms.tsv row {}: n_papers '{n_papers}'", row + 2))?,
             name: (*name).to_string(),
             description: (*description).to_string(),
         });
@@ -391,11 +471,14 @@ fn parse_atoms_tsv(text: &str) -> Result<Vec<Atom>> {
 }
 
 fn read_jsonl<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Vec<T>> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     text.lines()
         .enumerate()
         .filter(|(_, l)| !l.trim().is_empty())
-        .map(|(i, l)| serde_json::from_str(l).with_context(|| format!("{} line {}", path.display(), i + 1)))
+        .map(|(i, l)| {
+            serde_json::from_str(l).with_context(|| format!("{} line {}", path.display(), i + 1))
+        })
         .collect()
 }
 
@@ -440,13 +523,30 @@ pub struct CoherenceConfig {
 impl CoherenceConfig {
     /// Reject a configuration that cannot build, naming the field.
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.n_atoms >= 2 && self.n_atoms <= MAX_ATOMS, "n_atoms must be in 2..={MAX_ATOMS}, got {}", self.n_atoms);
+        ensure!(
+            self.n_atoms >= 2 && self.n_atoms <= MAX_ATOMS,
+            "n_atoms must be in 2..={MAX_ATOMS}, got {}",
+            self.n_atoms
+        );
         ensure!(self.d_model >= 1, "d_model must be positive");
-        ensure!(self.n_heads >= 1 && self.d_model % self.n_heads == 0, "d_model {} must be divisible by n_heads {}", self.d_model, self.n_heads);
+        ensure!(
+            self.n_heads >= 1 && self.d_model % self.n_heads == 0,
+            "d_model {} must be divisible by n_heads {}",
+            self.d_model,
+            self.n_heads
+        );
         ensure!(self.n_layers >= 1, "n_layers must be positive");
         ensure!(self.d_ff >= 1, "d_ff must be positive");
-        ensure!(self.dropout.is_finite() && (0.0..1.0).contains(&self.dropout), "dropout must be in [0, 1), got {}", self.dropout);
-        ensure!(self.max_len >= 2, "max_len must be at least 2 (BOS plus one atom), got {}", self.max_len);
+        ensure!(
+            self.dropout.is_finite() && (0.0..1.0).contains(&self.dropout),
+            "dropout must be in [0, 1), got {}",
+            self.dropout
+        );
+        ensure!(
+            self.max_len >= 2,
+            "max_len must be at least 2 (BOS plus one atom), got {}",
+            self.max_len
+        );
         Ok(())
     }
 
@@ -468,14 +568,26 @@ impl CoherenceConfig {
     /// Build a freshly initialised model.
     pub fn init<B: Backend>(&self, device: &B::Device) -> Result<CoherenceModel<B>> {
         self.validate()?;
-        let small = Initializer::Normal { mean: 0.0, std: 0.02 };
+        let small = Initializer::Normal {
+            mean: 0.0,
+            std: 0.02,
+        };
         Ok(CoherenceModel {
-            token: EmbeddingConfig::new(self.n_atoms + 2, self.d_model).with_initializer(small.clone()).init(device),
-            position: EmbeddingConfig::new(self.max_len, self.d_model).with_initializer(small).init(device),
-            encoder: TransformerEncoderConfig::new(self.d_model, self.d_ff, self.n_heads, self.n_layers)
-                .with_dropout(self.dropout)
-                .with_norm_first(true)
+            token: EmbeddingConfig::new(self.n_atoms + 2, self.d_model)
+                .with_initializer(small.clone())
                 .init(device),
+            position: EmbeddingConfig::new(self.max_len, self.d_model)
+                .with_initializer(small)
+                .init(device),
+            encoder: TransformerEncoderConfig::new(
+                self.d_model,
+                self.d_ff,
+                self.n_heads,
+                self.n_layers,
+            )
+            .with_dropout(self.dropout)
+            .with_norm_first(true)
+            .init(device),
             norm: LayerNormConfig::new(self.d_model).init(device),
             head: LinearConfig::new(self.d_model, self.n_outputs()).init(device),
         })
@@ -503,14 +615,24 @@ impl<B: Backend> CoherenceModel<B> {
             .repeat_dim(0, batch);
         let x = self.token.forward(tokens) + self.position.forward(positions);
         let mask = generate_autoregressive_mask::<B>(batch, len, &device);
-        let h = self.encoder.forward(TransformerEncoderInput::new(x).mask_attn(mask));
+        let h = self
+            .encoder
+            .forward(TransformerEncoderInput::new(x).mask_attn(mask));
         self.head.forward(self.norm.forward(h))
     }
 
     /// Checked forward: refuses inputs longer than the position table.
-    pub fn logits(&self, config: &CoherenceConfig, tokens: Tensor<B, 2, Int>) -> Result<Tensor<B, 3>> {
+    pub fn logits(
+        &self,
+        config: &CoherenceConfig,
+        tokens: Tensor<B, 2, Int>,
+    ) -> Result<Tensor<B, 3>> {
         let [_, len] = tokens.dims();
-        ensure!(len >= 1 && len <= config.max_len, "input length {len} outside 1..={}", config.max_len);
+        ensure!(
+            len >= 1 && len <= config.max_len,
+            "input length {len} outside 1..={}",
+            config.max_len
+        );
         Ok(self.forward(tokens))
     }
 
@@ -520,16 +642,30 @@ impl<B: Backend> CoherenceModel<B> {
     /// one scores `S`, which is what the relabelling certificate checks.
     fn relabelled(&self, config: &CoherenceConfig, sigma: &[usize]) -> Result<Self> {
         let n = config.n_atoms;
-        ensure!(sigma.len() == n, "relabelling has {} entries for {n} atoms", sigma.len());
+        ensure!(
+            sigma.len() == n,
+            "relabelling has {} entries for {n} atoms",
+            sigma.len()
+        );
         let mut inverse = vec![usize::MAX; n];
         for (a, &s) in sigma.iter().enumerate() {
-            let slot = inverse.get_mut(s).ok_or_else(|| anyhow::anyhow!("relabelling maps {a} to {s}, out of range"))?;
+            let slot = inverse
+                .get_mut(s)
+                .ok_or_else(|| anyhow::anyhow!("relabelling maps {a} to {s}, out of range"))?;
             ensure!(*slot == usize::MAX, "relabelling maps two atoms to {s}");
             *slot = a;
         }
         let device = self.head.weight.val().device();
-        let rows: Vec<i64> = inverse.iter().map(|&a| a as i64).chain([n as i64, n as i64 + 1]).collect();
-        let cols: Vec<i64> = inverse.iter().map(|&a| a as i64).chain([n as i64]).collect();
+        let rows: Vec<i64> = inverse
+            .iter()
+            .map(|&a| a as i64)
+            .chain([n as i64, n as i64 + 1])
+            .collect();
+        let cols: Vec<i64> = inverse
+            .iter()
+            .map(|&a| a as i64)
+            .chain([n as i64])
+            .collect();
         let rows = Tensor::<B, 1, Int>::from_ints(rows.as_slice(), &device);
         let cols = Tensor::<B, 1, Int>::from_ints(cols.as_slice(), &device);
         let mut out = self.clone();
@@ -566,7 +702,11 @@ impl Batch {
         ensure!(!seqs.is_empty(), "an empty batch");
         let longest = seqs.iter().map(Vec::len).max().unwrap_or(0);
         let len = longest + 1;
-        ensure!(len <= config.max_len, "a sequence of {longest} atoms needs {len} positions, max_len is {}", config.max_len);
+        ensure!(
+            len <= config.max_len,
+            "a sequence of {longest} atoms needs {len} positions, max_len is {}",
+            config.max_len
+        );
         let rows = seqs.len();
         let mut batch = Batch {
             rows,
@@ -579,16 +719,30 @@ impl Batch {
         for (r, seq) in seqs.iter().enumerate() {
             ensure!(!seq.is_empty(), "row {r} is an empty sequence");
             let base = r * len;
-            let row_in = batch.inputs.get_mut(base..base + len).ok_or_else(|| anyhow::anyhow!("batch row {r} out of range"))?;
+            let row_in = batch
+                .inputs
+                .get_mut(base..base + len)
+                .ok_or_else(|| anyhow::anyhow!("batch row {r} out of range"))?;
             if let Some(first) = row_in.first_mut() {
                 *first = config.bos() as i64;
             }
             for (slot, &a) in row_in.iter_mut().skip(1).zip(seq.iter()) {
-                ensure!(usize::from(a) < config.n_atoms, "atom {a} outside the vocabulary of {}", config.n_atoms);
+                ensure!(
+                    usize::from(a) < config.n_atoms,
+                    "atom {a} outside the vocabulary of {}",
+                    config.n_atoms
+                );
                 *slot = i64::from(a);
             }
-            let row_t = batch.targets.get_mut(base..base + len).ok_or_else(|| anyhow::anyhow!("batch row {r} out of range"))?;
-            for (slot, value) in row_t.iter_mut().zip(seq.iter().map(|&a| i64::from(a)).chain([config.bos() as i64])) {
+            let row_t = batch
+                .targets
+                .get_mut(base..base + len)
+                .ok_or_else(|| anyhow::anyhow!("batch row {r} out of range"))?;
+            for (slot, value) in row_t.iter_mut().zip(
+                seq.iter()
+                    .map(|&a| i64::from(a))
+                    .chain([config.bos() as i64]),
+            ) {
                 *slot = value;
             }
             for (t, (m, am)) in batch
@@ -596,7 +750,13 @@ impl Batch {
                 .get_mut(base..base + len)
                 .into_iter()
                 .flatten()
-                .zip(batch.atom_mask.get_mut(base..base + len).into_iter().flatten())
+                .zip(
+                    batch
+                        .atom_mask
+                        .get_mut(base..base + len)
+                        .into_iter()
+                        .flatten(),
+                )
                 .enumerate()
             {
                 if t <= seq.len() {
@@ -611,11 +771,41 @@ impl Batch {
     }
 
     /// `log p(target)` at every position, `[rows, len]`.
-    fn picked<B: Backend>(&self, model: &CoherenceModel<B>, config: &CoherenceConfig, device: &B::Device) -> Result<Tensor<B, 2>> {
-        let inputs = Tensor::<B, 1, Int>::from_ints(self.inputs.as_slice(), device).reshape([self.rows, self.len]);
-        let targets = Tensor::<B, 1, Int>::from_ints(self.targets.as_slice(), device).reshape([self.rows, self.len, 1]);
+    fn picked<B: Backend>(
+        &self,
+        model: &CoherenceModel<B>,
+        config: &CoherenceConfig,
+        device: &B::Device,
+    ) -> Result<Tensor<B, 2>> {
+        let inputs = Tensor::<B, 1, Int>::from_ints(self.inputs.as_slice(), device)
+            .reshape([self.rows, self.len]);
+        let targets = Tensor::<B, 1, Int>::from_ints(self.targets.as_slice(), device)
+            .reshape([self.rows, self.len, 1]);
         let logp = log_softmax(model.logits(config, inputs)?, 2);
         Ok(logp.gather(2, targets).reshape([self.rows, self.len]))
+    }
+
+    /// `log p(target)` and `log p(EOS)` at every position, both `[rows, len]`.
+    fn picked_and_eos<B: Backend>(
+        &self,
+        model: &CoherenceModel<B>,
+        config: &CoherenceConfig,
+        device: &B::Device,
+    ) -> Result<(Tensor<B, 2>, Tensor<B, 2>)> {
+        let inputs = Tensor::<B, 1, Int>::from_ints(self.inputs.as_slice(), device)
+            .reshape([self.rows, self.len]);
+        let targets = Tensor::<B, 1, Int>::from_ints(self.targets.as_slice(), device)
+            .reshape([self.rows, self.len, 1]);
+        let logp = log_softmax(model.logits(config, inputs)?, 2);
+        let eos = config.bos();
+        let eos_logp = logp
+            .clone()
+            .slice([0..self.rows, 0..self.len, eos..eos + 1])
+            .reshape([self.rows, self.len]);
+        Ok((
+            logp.gather(2, targets).reshape([self.rows, self.len]),
+            eos_logp,
+        ))
     }
 }
 
@@ -641,7 +831,11 @@ pub struct PermutationPolicy {
 
 impl Default for PermutationPolicy {
     fn default() -> Self {
-        Self { exhaustive_max: DEFAULT_EXHAUSTIVE_MAX, samples: 24, seed: 0x00A1_1E45 }
+        Self {
+            exhaustive_max: DEFAULT_EXHAUSTIVE_MAX,
+            samples: 24,
+            seed: 0x00A1_1E45,
+        }
     }
 }
 
@@ -685,7 +879,11 @@ pub fn orderings(set: &[u16], policy: &PermutationPolicy) -> Vec<Vec<u16>> {
     if sorted.len() <= policy.exhaustive_max {
         all_permutations(sorted.len())
             .into_iter()
-            .map(|p| p.into_iter().filter_map(|i| sorted.get(i).copied()).collect())
+            .map(|p| {
+                p.into_iter()
+                    .filter_map(|i| sorted.get(i).copied())
+                    .collect()
+            })
             .collect()
     } else {
         let mut rng = ChaCha8Rng::seed_from_u64(set_seed(&sorted, policy.seed));
@@ -703,16 +901,29 @@ pub fn orderings(set: &[u16], policy: &PermutationPolicy) -> Vec<Vec<u16>> {
 const SCORE_CHUNK: usize = 4096;
 
 /// Per-row `(Σ atom log p, atoms)` for the given sequences.
-fn sequence_log_probs<B: Backend>(lm: &CoherenceLm<B>, seqs: &[Vec<u16>], device: &B::Device) -> Result<Vec<(f64, usize)>> {
+fn sequence_log_probs<B: Backend>(
+    lm: &CoherenceLm<B>,
+    seqs: &[Vec<u16>],
+    device: &B::Device,
+) -> Result<Vec<(f64, usize)>> {
     let mut out = Vec::with_capacity(seqs.len());
     for chunk in seqs.chunks(SCORE_CHUNK) {
         let batch = Batch::new(chunk, &lm.config)?;
         let picked = host_f32(batch.picked(&lm.model, &lm.config, device)?)?;
         for r in 0..batch.rows {
             let range = r * batch.len..(r + 1) * batch.len;
-            let lp = picked.get(range.clone()).ok_or_else(|| anyhow::anyhow!("score row {r} out of range"))?;
-            let am = batch.atom_mask.get(range).ok_or_else(|| anyhow::anyhow!("mask row {r} out of range"))?;
-            let total: f64 = lp.iter().zip(am).map(|(&l, &m)| f64::from(l) * f64::from(m)).sum();
+            let lp = picked
+                .get(range.clone())
+                .ok_or_else(|| anyhow::anyhow!("score row {r} out of range"))?;
+            let am = batch
+                .atom_mask
+                .get(range)
+                .ok_or_else(|| anyhow::anyhow!("mask row {r} out of range"))?;
+            let total: f64 = lp
+                .iter()
+                .zip(am)
+                .map(|(&l, &m)| f64::from(l) * f64::from(m))
+                .sum();
             let count = am.iter().filter(|&&m| m > 0.0).count();
             out.push((total, count));
         }
@@ -721,7 +932,12 @@ fn sequence_log_probs<B: Backend>(lm: &CoherenceLm<B>, seqs: &[Vec<u16>], device
 }
 
 /// `C(S)` for every set (see the module docs for the estimator).
-pub fn coherence_scores<B: Backend>(lm: &CoherenceLm<B>, sets: &[Vec<u16>], policy: &PermutationPolicy, device: &B::Device) -> Result<Vec<f64>> {
+pub fn coherence_scores<B: Backend>(
+    lm: &CoherenceLm<B>,
+    sets: &[Vec<u16>],
+    policy: &PermutationPolicy,
+    device: &B::Device,
+) -> Result<Vec<f64>> {
     let mut seqs = Vec::new();
     let mut owners = Vec::new();
     for (i, set) in sets.iter().enumerate() {
@@ -729,7 +945,10 @@ pub fn coherence_scores<B: Backend>(lm: &CoherenceLm<B>, sets: &[Vec<u16>], poli
         let mut distinct = set.clone();
         distinct.sort_unstable();
         distinct.dedup();
-        ensure!(distinct.len() == set.len(), "set {i} repeats an atom: {set:?}");
+        ensure!(
+            distinct.len() == set.len(),
+            "set {i} repeats an atom: {set:?}"
+        );
         for order in orderings(set, policy) {
             seqs.push(order);
             owners.push(i);
@@ -745,14 +964,25 @@ pub fn coherence_scores<B: Backend>(lm: &CoherenceLm<B>, sets: &[Vec<u16>], poli
             *c += 1;
         }
     }
-    Ok(sums.iter().zip(&counts).map(|(&s, &c)| s / c.max(1) as f64).collect())
+    Ok(sums
+        .iter()
+        .zip(&counts)
+        .map(|(&s, &c)| s / c.max(1) as f64)
+        .collect())
 }
 
 /// The coherence of one ordering only (no marginalisation): the
 /// order-dependent control the invariance certificate must catch.
-fn single_order_score<B: Backend>(lm: &CoherenceLm<B>, order: &[u16], device: &B::Device) -> Result<f64> {
+fn single_order_score<B: Backend>(
+    lm: &CoherenceLm<B>,
+    order: &[u16],
+    device: &B::Device,
+) -> Result<f64> {
     let scored = sequence_log_probs(lm, &[order.to_vec()], device)?;
-    let (total, k) = scored.first().copied().ok_or_else(|| anyhow::anyhow!("no score"))?;
+    let (total, k) = scored
+        .first()
+        .copied()
+        .ok_or_else(|| anyhow::anyhow!("no score"))?;
     Ok(total / k.max(1) as f64)
 }
 
@@ -770,14 +1000,28 @@ impl TripleTable {
     pub fn build<B: Backend>(lm: &CoherenceLm<B>, device: &B::Device) -> Result<Self> {
         let n = lm.config.n_atoms;
         ensure!(n >= 3, "a triple table needs at least 3 atoms, have {n}");
-        ensure!(lm.config.max_len >= 3, "max_len {} cannot hold BOS plus two atoms", lm.config.max_len);
+        ensure!(
+            lm.config.max_len >= 3,
+            "max_len {} cannot hold BOS plus two atoms",
+            lm.config.max_len
+        );
         let v = lm.config.n_outputs();
-        let mut table = Self { n, first: vec![f32::NAN; n], second: vec![f32::NAN; n * n], third: vec![f32::NAN; n * n * n] };
-        let prefixes: Vec<(usize, usize)> = (0..n).flat_map(|a| (0..n).filter(move |&b| b != a).map(move |b| (a, b))).collect();
+        let mut table = Self {
+            n,
+            first: vec![f32::NAN; n],
+            second: vec![f32::NAN; n * n],
+            third: vec![f32::NAN; n * n * n],
+        };
+        let prefixes: Vec<(usize, usize)> = (0..n)
+            .flat_map(|a| (0..n).filter(move |&b| b != a).map(move |b| (a, b)))
+            .collect();
         let chunk_rows = 1024;
         for chunk in prefixes.chunks(chunk_rows) {
             let rows = chunk.len();
-            let ids: Vec<i64> = chunk.iter().flat_map(|&(a, b)| [n as i64, a as i64, b as i64]).collect();
+            let ids: Vec<i64> = chunk
+                .iter()
+                .flat_map(|&(a, b)| [n as i64, a as i64, b as i64])
+                .collect();
             let tokens = Tensor::<B, 1, Int>::from_ints(ids.as_slice(), device).reshape([rows, 3]);
             let logp = host_f32(log_softmax(lm.model.logits(&lm.config, tokens)?, 2))?;
             for (r, &(a, b)) in chunk.iter().enumerate() {
@@ -788,8 +1032,13 @@ impl TripleTable {
                 if let Some(slot) = table.second.get_mut(a * n + b) {
                     *slot = at(1, b).ok_or_else(|| anyhow::anyhow!("table read out of range"))?;
                 }
-                let dist = logp.get((r * 3 + 2) * v..(r * 3 + 2) * v + n).ok_or_else(|| anyhow::anyhow!("table read out of range"))?;
-                let dst = table.third.get_mut((a * n + b) * n..(a * n + b + 1) * n).ok_or_else(|| anyhow::anyhow!("table write out of range"))?;
+                let dist = logp
+                    .get((r * 3 + 2) * v..(r * 3 + 2) * v + n)
+                    .ok_or_else(|| anyhow::anyhow!("table read out of range"))?;
+                let dst = table
+                    .third
+                    .get_mut((a * n + b) * n..(a * n + b + 1) * n)
+                    .ok_or_else(|| anyhow::anyhow!("table write out of range"))?;
                 dst.copy_from_slice(dist);
             }
         }
@@ -804,7 +1053,11 @@ impl TripleTable {
         let n = self.n;
         let f = self.first.get(a).copied().unwrap_or(f32::NAN);
         let s = self.second.get(a * n + b).copied().unwrap_or(f32::NAN);
-        let t = self.third.get((a * n + b) * n + c).copied().unwrap_or(f32::NAN);
+        let t = self
+            .third
+            .get((a * n + b) * n + c)
+            .copied()
+            .unwrap_or(f32::NAN);
         f64::from(f) + f64::from(s) + f64::from(t)
     }
 
@@ -828,11 +1081,26 @@ impl TripleTable {
 /// Draw `count` atom sequences of exactly `k` distinct atoms from the model
 /// at `temperature` (EOS and already-drawn atoms masked; the paper's k = 4
 /// candidate generator). Returned sorted.
-pub fn sample_sets<B: Backend>(lm: &CoherenceLm<B>, k: usize, count: usize, temperature: f64, seed: u64, device: &B::Device) -> Result<Vec<Vec<u16>>> {
+pub fn sample_sets<B: Backend>(
+    lm: &CoherenceLm<B>,
+    k: usize,
+    count: usize,
+    temperature: f64,
+    seed: u64,
+    device: &B::Device,
+) -> Result<Vec<Vec<u16>>> {
     let n = lm.config.n_atoms;
     ensure!(k >= 1 && k < n, "cannot draw {k} distinct atoms from {n}");
-    ensure!(k < lm.config.max_len, "k = {k} needs {} positions, max_len is {}", k + 1, lm.config.max_len);
-    ensure!(temperature.is_finite() && temperature > 0.0, "temperature must be positive, got {temperature}");
+    ensure!(
+        k < lm.config.max_len,
+        "k = {k} needs {} positions, max_len is {}",
+        k + 1,
+        lm.config.max_len
+    );
+    ensure!(
+        temperature.is_finite() && temperature > 0.0,
+        "temperature must be positive, got {temperature}"
+    );
     let v = lm.config.n_outputs();
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let mut out = Vec::with_capacity(count);
@@ -844,21 +1112,40 @@ pub fn sample_sets<B: Backend>(lm: &CoherenceLm<B>, k: usize, count: usize, temp
         let mut drawn: Vec<Vec<u16>> = vec![Vec::with_capacity(k); rows];
         for step in 0..k {
             let len = step + 1;
-            let ids: Vec<i64> = drawn.iter().flat_map(|d| std::iter::once(n as i64).chain(d.iter().map(|&a| i64::from(a)))).collect();
-            let tokens = Tensor::<B, 1, Int>::from_ints(ids.as_slice(), device).reshape([rows, len]);
-            let logits = lm.model.logits(&lm.config, tokens)?.slice([0..rows, step..step + 1, 0..v]).reshape([rows, v]);
+            let ids: Vec<i64> = drawn
+                .iter()
+                .flat_map(|d| std::iter::once(n as i64).chain(d.iter().map(|&a| i64::from(a))))
+                .collect();
+            let tokens =
+                Tensor::<B, 1, Int>::from_ints(ids.as_slice(), device).reshape([rows, len]);
+            let logits = lm
+                .model
+                .logits(&lm.config, tokens)?
+                .slice([0..rows, step..step + 1, 0..v])
+                .reshape([rows, v]);
             let host = host_f32(logits)?;
             for (r, row) in drawn.iter_mut().enumerate() {
-                let logits = host.get(r * v..r * v + n).ok_or_else(|| anyhow::anyhow!("sample row {r} out of range"))?;
+                let logits = host
+                    .get(r * v..r * v + n)
+                    .ok_or_else(|| anyhow::anyhow!("sample row {r} out of range"))?;
                 let scaled: Vec<f64> = logits
                     .iter()
                     .enumerate()
-                    .map(|(a, &l)| if row.iter().any(|&d| usize::from(d) == a) { f64::NEG_INFINITY } else { f64::from(l) / temperature })
+                    .map(|(a, &l)| {
+                        if row.iter().any(|&d| usize::from(d) == a) {
+                            f64::NEG_INFINITY
+                        } else {
+                            f64::from(l) / temperature
+                        }
+                    })
                     .collect();
                 let top = scaled.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                 let weights: Vec<f64> = scaled.iter().map(|&s| (s - top).exp()).collect();
                 let total: f64 = weights.iter().sum();
-                ensure!(total.is_finite() && total > 0.0, "sampling distribution degenerate at step {step}");
+                ensure!(
+                    total.is_finite() && total > 0.0,
+                    "sampling distribution degenerate at step {step}"
+                );
                 let mut u = rng.random::<f64>() * total;
                 let mut pick = weights.len().saturating_sub(1);
                 for (a, &w) in weights.iter().enumerate() {
@@ -929,19 +1216,35 @@ impl AvailabilityIndex {
     /// Index the repertoires (each sorted, distinct, non-empty, in range).
     pub fn build(n_atoms: usize, repertoires: Vec<Vec<u16>>, m: usize) -> Result<Self> {
         ensure!(m >= 1, "top-m needs m ≥ 1");
-        ensure!(repertoires.len() >= m, "{} repertoires cannot fill a top-{m}", repertoires.len());
-        ensure!(u32::try_from(repertoires.len()).is_ok(), "too many repertoires");
+        ensure!(
+            repertoires.len() >= m,
+            "{} repertoires cannot fill a top-{m}",
+            repertoires.len()
+        );
+        ensure!(
+            u32::try_from(repertoires.len()).is_ok(),
+            "too many repertoires"
+        );
         let mut df = vec![0usize; n_atoms];
         for (i, r) in repertoires.iter().enumerate() {
             ensure!(!r.is_empty(), "repertoire {i} is empty");
-            ensure!(strictly_increasing(r), "repertoire {i} is not sorted and distinct");
+            ensure!(
+                strictly_increasing(r),
+                "repertoire {i} is not sorted and distinct"
+            );
             for &a in r {
-                let slot = df.get_mut(usize::from(a)).ok_or_else(|| anyhow::anyhow!("repertoire {i} names atom {a} of {n_atoms}"))?;
+                let slot = df
+                    .get_mut(usize::from(a))
+                    .ok_or_else(|| anyhow::anyhow!("repertoire {i} names atom {a} of {n_atoms}"))?;
                 *slot += 1;
             }
         }
         let total = repertoires.len() as f64;
-        let weight_sq: Vec<f64> = df.iter().map(|&d| ((1.0 + total) / (1.0 + d as f64)).ln() + 1.0).map(|w| w * w).collect();
+        let weight_sq: Vec<f64> = df
+            .iter()
+            .map(|&d| ((1.0 + total) / (1.0 + d as f64)).ln() + 1.0)
+            .map(|w| w * w)
+            .collect();
         let mut postings = vec![Vec::new(); n_atoms];
         let mut inv_norm = Vec::with_capacity(repertoires.len());
         for (i, r) in repertoires.iter().enumerate() {
@@ -955,7 +1258,14 @@ impl AvailabilityIndex {
             }
             inv_norm.push(1.0 / norm_sq.sqrt());
         }
-        Ok(Self { n_atoms, m, weight_sq, postings, inv_norm, repertoires })
+        Ok(Self {
+            n_atoms,
+            m,
+            weight_sq,
+            postings,
+            inv_norm,
+            repertoires,
+        })
     }
 
     pub fn m(&self) -> usize {
@@ -969,7 +1279,11 @@ impl AvailabilityIndex {
     fn set_norm(&self, set: &[u16]) -> Result<f64> {
         let mut sq = 0.0;
         for &a in set {
-            sq += self.weight_sq.get(usize::from(a)).copied().ok_or_else(|| anyhow::anyhow!("atom {a} outside {}", self.n_atoms))?;
+            sq += self
+                .weight_sq
+                .get(usize::from(a))
+                .copied()
+                .ok_or_else(|| anyhow::anyhow!("atom {a} outside {}", self.n_atoms))?;
         }
         ensure!(sq > 0.0, "an empty set has no availability");
         Ok(sq.sqrt())
@@ -1012,8 +1326,15 @@ impl AvailabilityIndex {
             .repertoires
             .iter()
             .map(|r| {
-                let dot: f64 = set.iter().filter(|a| r.binary_search(a).is_ok()).map(|&a| self.weight_sq.get(usize::from(a)).copied().unwrap_or(0.0)).sum();
-                let r_sq: f64 = r.iter().map(|&a| self.weight_sq.get(usize::from(a)).copied().unwrap_or(0.0)).sum();
+                let dot: f64 = set
+                    .iter()
+                    .filter(|a| r.binary_search(a).is_ok())
+                    .map(|&a| self.weight_sq.get(usize::from(a)).copied().unwrap_or(0.0))
+                    .sum();
+                let r_sq: f64 = r
+                    .iter()
+                    .map(|&a| self.weight_sq.get(usize::from(a)).copied().unwrap_or(0.0))
+                    .sum();
                 dot / (norm * r_sq.sqrt())
             })
             .collect())
@@ -1021,7 +1342,10 @@ impl AvailabilityIndex {
 
     /// Authors whose repertoire contains every atom of `set`.
     pub fn support(&self, set: &[u16]) -> usize {
-        let mut lists: Vec<&Vec<u32>> = set.iter().filter_map(|&a| self.postings.get(usize::from(a))).collect();
+        let mut lists: Vec<&Vec<u32>> = set
+            .iter()
+            .filter_map(|&a| self.postings.get(usize::from(a)))
+            .collect();
         if lists.len() != set.len() || lists.is_empty() {
             return 0;
         }
@@ -1029,12 +1353,18 @@ impl AvailabilityIndex {
         let Some((shortest, rest)) = lists.split_first() else {
             return 0;
         };
-        shortest.iter().filter(|i| rest.iter().all(|l| l.binary_search(i).is_ok())).count()
+        shortest
+            .iter()
+            .filter(|i| rest.iter().all(|l| l.binary_search(i).is_ok()))
+            .count()
     }
 
     /// `A` for many sets on all cores.
     pub fn availability_many<S: AsRef<[u16]> + Sync>(&self, sets: &[S]) -> Result<Vec<f64>> {
-        let threads = std::thread::available_parallelism().map(usize::from).unwrap_or(1).max(1);
+        let threads = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .max(1);
         let chunk = sets.len().div_ceil(threads).max(1);
         let results: Vec<Result<Vec<f64>>> = std::thread::scope(|scope| {
             let handles: Vec<_> = sets
@@ -1042,13 +1372,18 @@ impl AvailabilityIndex {
                 .map(|part| {
                     scope.spawn(move || {
                         let mut scratch = AvailabilityScratch::default();
-                        part.iter().map(|s| self.availability(s.as_ref(), &mut scratch)).collect::<Result<Vec<f64>>>()
+                        part.iter()
+                            .map(|s| self.availability(s.as_ref(), &mut scratch))
+                            .collect::<Result<Vec<f64>>>()
                     })
                 })
                 .collect();
             handles
                 .into_iter()
-                .map(|h| h.join().map_err(|_| anyhow::anyhow!("an availability worker panicked"))?)
+                .map(|h| {
+                    h.join()
+                        .map_err(|_| anyhow::anyhow!("an availability worker panicked"))?
+                })
                 .collect()
         });
         let mut out = Vec::with_capacity(sets.len());
@@ -1064,23 +1399,41 @@ impl AvailabilityIndex {
 /// Population z-scores. Refuses a pool that is empty, non-finite or constant.
 pub fn zscores(values: &[f64]) -> Result<Vec<f64>> {
     ensure!(!values.is_empty(), "z-scores of an empty pool");
-    ensure!(values.iter().all(|v| v.is_finite()), "the pool contains a non-finite score");
+    ensure!(
+        values.iter().all(|v| v.is_finite()),
+        "the pool contains a non-finite score"
+    );
     let n = values.len() as f64;
     let mean = values.iter().sum::<f64>() / n;
     let var = values.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / n;
-    ensure!(var > 0.0, "every score in the pool is {mean}; z-scores are undefined");
+    ensure!(
+        var > 0.0,
+        "every score in the pool is {mean}; z-scores are undefined"
+    );
     let sd = var.sqrt();
     Ok(values.iter().map(|v| (v - mean) / sd).collect())
 }
 
 /// `F = (1−β)·z(C) + β·z(U)` with `U = −A`, both z-scored within the pool.
 pub fn fuse(coherence: &[f64], availability: &[f64], beta: f64) -> Result<Vec<f64>> {
-    ensure!(coherence.len() == availability.len(), "{} coherence vs {} availability scores", coherence.len(), availability.len());
-    ensure!(beta.is_finite() && (0.0..=1.0).contains(&beta), "beta must be in [0, 1], got {beta}");
+    ensure!(
+        coherence.len() == availability.len(),
+        "{} coherence vs {} availability scores",
+        coherence.len(),
+        availability.len()
+    );
+    ensure!(
+        beta.is_finite() && (0.0..=1.0).contains(&beta),
+        "beta must be in [0, 1], got {beta}"
+    );
     let zc = zscores(coherence)?;
     let unavailability: Vec<f64> = availability.iter().map(|a| -a).collect();
     let zu = zscores(&unavailability)?;
-    Ok(zc.iter().zip(&zu).map(|(c, u)| (1.0 - beta) * c + beta * u).collect())
+    Ok(zc
+        .iter()
+        .zip(&zu)
+        .map(|(c, u)| (1.0 - beta) * c + beta * u)
+        .collect())
 }
 
 /// Indices of the `top` largest values, best first (ties by index).
@@ -1116,17 +1469,29 @@ pub fn binomial(n: usize, k: usize) -> Result<u64> {
 
 /// Every 3-subset `a < b < c` of `0..n`, keeping those with at least
 /// `min_targets` atoms in `targets` (all of them when `targets` is `None`).
-pub fn enumerate_triples(n: usize, targets: Option<&[bool]>, min_targets: usize) -> Result<Vec<[u16; 3]>> {
+pub fn enumerate_triples(
+    n: usize,
+    targets: Option<&[bool]>,
+    min_targets: usize,
+) -> Result<Vec<[u16; 3]>> {
     ensure!(n <= MAX_ATOMS, "{n} atoms exceed {MAX_ATOMS}");
     if let Some(t) = targets {
-        ensure!(t.len() == n, "target mask has {} entries for {n} atoms", t.len());
+        ensure!(
+            t.len() == n,
+            "target mask has {} entries for {n} atoms",
+            t.len()
+        );
     }
     let is_t = |a: usize| usize::from(targets.is_none_or(|t| t.get(a).copied().unwrap_or(false)));
     let mut out = Vec::new();
     for a in 0..n {
         for b in a + 1..n {
             for c in b + 1..n {
-                let hits = if targets.is_some() { is_t(a) + is_t(b) + is_t(c) } else { 3 };
+                let hits = if targets.is_some() {
+                    is_t(a) + is_t(b) + is_t(c)
+                } else {
+                    3
+                };
                 if hits >= min_targets {
                     out.push([u16::try_from(a)?, u16::try_from(b)?, u16::try_from(c)?]);
                 }
@@ -1138,9 +1503,21 @@ pub fn enumerate_triples(n: usize, targets: Option<&[bool]>, min_targets: usize)
 
 /// `P(pos > neg) + ½ P(pos = neg)` (the Mann–Whitney AUC), by sorting.
 pub fn auc(pos: &[f64], neg: &[f64]) -> Result<f64> {
-    ensure!(!pos.is_empty() && !neg.is_empty(), "AUC needs both classes ({} positives, {} negatives)", pos.len(), neg.len());
-    ensure!(pos.iter().chain(neg).all(|v| v.is_finite()), "AUC over non-finite scores");
-    let mut all: Vec<(f64, bool)> = pos.iter().map(|&v| (v, true)).chain(neg.iter().map(|&v| (v, false))).collect();
+    ensure!(
+        !pos.is_empty() && !neg.is_empty(),
+        "AUC needs both classes ({} positives, {} negatives)",
+        pos.len(),
+        neg.len()
+    );
+    ensure!(
+        pos.iter().chain(neg).all(|v| v.is_finite()),
+        "AUC over non-finite scores"
+    );
+    let mut all: Vec<(f64, bool)> = pos
+        .iter()
+        .map(|&v| (v, true))
+        .chain(neg.iter().map(|&v| (v, false)))
+        .collect();
     all.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut rank_sum_pos = 0.0;
     let mut i = 0;
@@ -1150,7 +1527,10 @@ pub fn auc(pos: &[f64], neg: &[f64]) -> Result<f64> {
             j += 1;
         }
         let avg_rank = (i + j) as f64 / 2.0 + 1.0;
-        let positives = all.get(i..=j).map(|s| s.iter().filter(|x| x.1).count()).unwrap_or(0);
+        let positives = all
+            .get(i..=j)
+            .map(|s| s.iter().filter(|x| x.1).count())
+            .unwrap_or(0);
         rank_sum_pos += avg_rank * positives as f64;
         i = j + 1;
     }
@@ -1205,11 +1585,24 @@ impl TrainOptions {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.epochs >= 1, "epochs must be positive");
         ensure!(self.batch_size >= 1, "batch_size must be positive");
-        ensure!(self.lr.is_finite() && self.lr > 0.0, "lr must be positive, got {}", self.lr);
-        ensure!(self.final_lr_fraction.is_finite() && (0.0..=1.0).contains(&self.final_lr_fraction), "final_lr_fraction must be in [0, 1]");
-        ensure!(self.weight_decay.is_finite() && self.weight_decay >= 0.0, "weight_decay must be non-negative");
+        ensure!(
+            self.lr.is_finite() && self.lr > 0.0,
+            "lr must be positive, got {}",
+            self.lr
+        );
+        ensure!(
+            self.final_lr_fraction.is_finite() && (0.0..=1.0).contains(&self.final_lr_fraction),
+            "final_lr_fraction must be in [0, 1]"
+        );
+        ensure!(
+            self.weight_decay.is_finite() && self.weight_decay >= 0.0,
+            "weight_decay must be non-negative"
+        );
         ensure!(self.serialisations >= 1, "serialisations must be positive");
-        ensure!(self.eval_serialisations >= 1, "eval_serialisations must be positive");
+        ensure!(
+            self.eval_serialisations >= 1,
+            "eval_serialisations must be positive"
+        );
         ensure!(self.min_atoms >= 1, "min_atoms must be positive");
         Ok(())
     }
@@ -1240,6 +1633,25 @@ pub struct NllReport {
     /// The same unigram renormalised over atoms not yet drawn (sets never
     /// repeat an atom): the stronger baseline.
     pub unigram_without_replacement_per_atom: f64,
+    /// The model's atom NLL *given that the sequence continues*:
+    /// `−log p(a | prefix) + log(1 − p(EOS | prefix))`. This is the number
+    /// comparable with the unigram baselines, which never pay for the
+    /// stopping decision (the raw `model_per_atom` does, at every position).
+    #[serde(default)]
+    pub model_per_atom_given_continue: f64,
+    /// The baseline comparable with `model_per_target`: the
+    /// without-replacement unigram for atoms plus the training set-size
+    /// hazard `P(stop | t atoms so far)` for every continue/stop decision.
+    #[serde(default)]
+    pub unigram_with_length_per_target: f64,
+}
+
+/// The context-free baseline: atom frequencies and the set-size hazard.
+#[derive(Debug, Clone, PartialEq)]
+struct Baseline {
+    probs: Vec<f64>,
+    /// `stop[t] = P(stop | t atoms drawn)` (add-½ smoothed).
+    stop: Vec<f64>,
 }
 
 /// One epoch of the training curve.
@@ -1265,7 +1677,12 @@ pub struct TrainReport {
     pub seconds: f64,
 }
 
-fn eval_sequences(catalog: &AtomCatalog, papers: &[usize], per_paper: usize, seed: u64) -> Vec<Vec<u16>> {
+fn eval_sequences(
+    catalog: &AtomCatalog,
+    papers: &[usize],
+    per_paper: usize,
+    seed: u64,
+) -> Vec<Vec<u16>> {
     let mut out = Vec::with_capacity(papers.len() * per_paper);
     for &i in papers {
         if let Some(p) = catalog.papers().get(i) {
@@ -1284,7 +1701,12 @@ fn unigram(catalog: &AtomCatalog, train: &[usize]) -> Vec<f64> {
     let n = catalog.n_atoms();
     let mut counts = vec![1.0f64; n];
     for &i in train {
-        for &a in catalog.papers().get(i).map(|p| p.atoms.as_slice()).unwrap_or(&[]) {
+        for &a in catalog
+            .papers()
+            .get(i)
+            .map(|p| p.atoms.as_slice())
+            .unwrap_or(&[])
+        {
             if let Some(c) = counts.get_mut(usize::from(a)) {
                 *c += 1.0;
             }
@@ -1294,33 +1716,93 @@ fn unigram(catalog: &AtomCatalog, train: &[usize]) -> Vec<f64> {
     counts.iter().map(|c| c / total).collect()
 }
 
-fn nll_report<B: Backend>(lm: &CoherenceLm<B>, catalog: &AtomCatalog, papers: &[usize], probs: &[f64], options: &TrainOptions, device: &B::Device) -> Result<NllReport> {
+fn baseline(catalog: &AtomCatalog, train: &[usize]) -> Baseline {
+    let probs = unigram(catalog, train);
+    let longest = catalog
+        .papers()
+        .iter()
+        .map(|p| p.atoms.len())
+        .max()
+        .unwrap_or(0);
+    let mut lengths = vec![0.0f64; longest + 1];
+    for &i in train {
+        if let Some(slot) = catalog
+            .papers()
+            .get(i)
+            .and_then(|p| lengths.get_mut(p.atoms.len()))
+        {
+            *slot += 1.0;
+        }
+    }
+    let stop = (0..=longest)
+        .map(|t| {
+            let at_least: f64 = lengths.iter().skip(t).sum();
+            (lengths.get(t).copied().unwrap_or(0.0) + 0.5) / (at_least + 1.0)
+        })
+        .collect();
+    Baseline { probs, stop }
+}
+
+fn nll_report<B: Backend>(
+    lm: &CoherenceLm<B>,
+    catalog: &AtomCatalog,
+    papers: &[usize],
+    base: &Baseline,
+    options: &TrainOptions,
+    device: &B::Device,
+) -> Result<NllReport> {
     let seqs = eval_sequences(catalog, papers, options.eval_serialisations, options.seed);
     ensure!(!seqs.is_empty(), "no evaluation sequences");
     let mut atom_sum = 0.0;
+    let mut atom_given_continue = 0.0;
     let mut atoms = 0usize;
     let mut target_sum = 0.0;
     let mut targets = 0usize;
     for chunk in seqs.chunks(SCORE_CHUNK) {
         let batch = Batch::new(chunk, &lm.config)?;
-        let picked = host_f32(batch.picked(&lm.model, &lm.config, device)?)?;
-        for ((&lp, &m), &am) in picked.iter().zip(&batch.mask).zip(&batch.atom_mask) {
+        let (picked, eos) = batch.picked_and_eos(&lm.model, &lm.config, device)?;
+        let picked = host_f32(picked)?;
+        let eos = host_f32(eos)?;
+        for (((&lp, &le), &m), &am) in picked
+            .iter()
+            .zip(&eos)
+            .zip(&batch.mask)
+            .zip(&batch.atom_mask)
+        {
             target_sum -= f64::from(lp) * f64::from(m);
             targets += usize::from(m > 0.0);
-            atom_sum -= f64::from(lp) * f64::from(am);
-            atoms += usize::from(am > 0.0);
+            if am > 0.0 {
+                let continue_mass = (1.0 - f64::from(le).exp()).max(f64::MIN_POSITIVE);
+                atom_sum -= f64::from(lp);
+                atom_given_continue -= f64::from(lp) - continue_mass.ln();
+                atoms += 1;
+            }
         }
     }
     let mut uni = 0.0;
     let mut uni_wr = 0.0;
+    let mut uni_len = 0.0;
     for s in &seqs {
         let mut used = 0.0;
-        for &a in s {
-            let p = probs.get(usize::from(a)).copied().unwrap_or(f64::MIN_POSITIVE);
+        for (t, &a) in s.iter().enumerate() {
+            let p = base
+                .probs
+                .get(usize::from(a))
+                .copied()
+                .unwrap_or(f64::MIN_POSITIVE);
             uni -= p.ln();
             uni_wr -= (p / (1.0 - used)).ln();
+            let stop = base.stop.get(t).copied().unwrap_or(0.5);
+            uni_len -= (p / (1.0 - used)).ln() + (1.0 - stop).max(f64::MIN_POSITIVE).ln();
             used += p;
         }
+        uni_len -= base
+            .stop
+            .get(s.len())
+            .copied()
+            .unwrap_or(0.5)
+            .max(f64::MIN_POSITIVE)
+            .ln();
     }
     Ok(NllReport {
         papers: papers.len(),
@@ -1330,6 +1812,8 @@ fn nll_report<B: Backend>(lm: &CoherenceLm<B>, catalog: &AtomCatalog, papers: &[
         model_per_target: target_sum / targets.max(1) as f64,
         unigram_per_atom: uni / atoms.max(1) as f64,
         unigram_without_replacement_per_atom: uni_wr / atoms.max(1) as f64,
+        model_per_atom_given_continue: atom_given_continue / atoms.max(1) as f64,
+        unigram_with_length_per_target: uni_len / targets.max(1) as f64,
     })
 }
 
@@ -1345,9 +1829,23 @@ pub fn train_coherence(
 ) -> Result<(CoherenceLm<Cpu>, TrainReport)> {
     config.validate()?;
     options.validate()?;
-    ensure!(config.n_atoms == catalog.n_atoms(), "config has {} atoms, the catalog {}", config.n_atoms, catalog.n_atoms());
-    let longest = catalog.papers().iter().map(|p| p.atoms.len()).max().unwrap_or(0);
-    ensure!(longest < config.max_len, "the longest paper has {longest} atoms; max_len {} must exceed it", config.max_len);
+    ensure!(
+        config.n_atoms == catalog.n_atoms(),
+        "config has {} atoms, the catalog {}",
+        config.n_atoms,
+        catalog.n_atoms()
+    );
+    let longest = catalog
+        .papers()
+        .iter()
+        .map(|p| p.atoms.len())
+        .max()
+        .unwrap_or(0);
+    ensure!(
+        longest < config.max_len,
+        "the longest paper has {longest} atoms; max_len {} must exceed it",
+        config.max_len
+    );
     let start = Instant::now();
     let device = Default::default();
     <CpuTrain as Backend>::seed(&device, options.seed);
@@ -1358,10 +1856,15 @@ pub fn train_coherence(
         .with_weight_decay(options.weight_decay as f32)
         .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
         .init::<CpuTrain, CoherenceModel<CpuTrain>>();
-    let train_sets: Vec<&Vec<u16>> = split.train.iter().filter_map(|&i| catalog.papers().get(i)).map(|p| &p.atoms).collect();
+    let train_sets: Vec<&Vec<u16>> = split
+        .train
+        .iter()
+        .filter_map(|&i| catalog.papers().get(i))
+        .map(|p| &p.atoms)
+        .collect();
     let steps_per_epoch = (train_sets.len() * options.serialisations).div_ceil(options.batch_size);
     let total_steps = steps_per_epoch * options.epochs;
-    let probs = unigram(catalog, &split.train);
+    let base = baseline(catalog, &split.train);
     let mut step = 0usize;
     let mut best: Option<(f64, usize, CoherenceModel<Cpu>)> = None;
     let mut epochs = Vec::new();
@@ -1389,19 +1892,26 @@ pub fn train_coherence(
             let batch = Batch::new(chunk, config)?;
             lr = options.lr_at(step, total_steps);
             let picked = batch.picked(&model, config, &device)?;
-            let mask = Tensor::<CpuTrain, 1>::from_floats(batch.mask.as_slice(), &device).reshape([batch.rows, batch.len]);
+            let mask = Tensor::<CpuTrain, 1>::from_floats(batch.mask.as_slice(), &device)
+                .reshape([batch.rows, batch.len]);
             let count: f32 = batch.mask.iter().sum();
             let loss = (picked * mask).sum().neg() / count.max(1.0);
             let value = f64::from(loss.clone().into_scalar());
-            ensure!(value.is_finite(), "training loss became {value} at step {step}");
+            ensure!(
+                value.is_finite(),
+                "training loss became {value} at step {step}"
+            );
             loss_sum += value;
             loss_n += 1;
             let grads = GradientsParams::from_grads(loss.backward(), &model);
             model = optim.step(lr, model, grads);
             step += 1;
         }
-        let inner = CoherenceLm { config: config.clone(), model: model.valid() };
-        let val = nll_report(&inner, catalog, &split.val, &probs, options, &device)?;
+        let inner = CoherenceLm {
+            config: config.clone(),
+            model: model.valid(),
+        };
+        let val = nll_report(&inner, catalog, &split.val, &base, options, &device)?;
         let log = EpochLog {
             epoch: epoch + 1,
             steps: step,
@@ -1415,18 +1925,41 @@ pub fn train_coherence(
             log.epoch, log.train_loss, val.model_per_atom, val.unigram_per_atom, val.unigram_without_replacement_per_atom, lr, log.seconds
         ));
         epochs.push(log);
-        let improved = best.as_ref().is_none_or(|(b, _, _)| val.model_per_atom < *b);
+        let improved = best
+            .as_ref()
+            .is_none_or(|(b, _, _)| val.model_per_atom < *b);
         if improved {
             best = Some((val.model_per_atom, epoch + 1, inner.model));
-        } else if best.as_ref().is_some_and(|(_, e, _)| epoch + 1 >= e + options.patience) {
-            progress(&format!("early stop: no validation improvement for {} epochs", options.patience));
+        } else if best
+            .as_ref()
+            .is_some_and(|(_, e, _)| epoch + 1 >= e + options.patience)
+        {
+            progress(&format!(
+                "early stop: no validation improvement for {} epochs",
+                options.patience
+            ));
             break;
         }
     }
-    let (_, best_epoch, best_model) = best.ok_or_else(|| anyhow::anyhow!("training ran no epochs"))?;
-    let lm = CoherenceLm { config: config.clone(), model: best_model };
-    let val = nll_report(&lm, catalog, &split.val, &probs, options, &device)?;
-    let test = if split.test.is_empty() { None } else { Some(nll_report(&lm, catalog, &split.test, &probs, options, &device)?) };
+    let (_, best_epoch, best_model) =
+        best.ok_or_else(|| anyhow::anyhow!("training ran no epochs"))?;
+    let lm = CoherenceLm {
+        config: config.clone(),
+        model: best_model,
+    };
+    let val = nll_report(&lm, catalog, &split.val, &base, options, &device)?;
+    let test = if split.test.is_empty() {
+        None
+    } else {
+        Some(nll_report(
+            &lm,
+            catalog,
+            &split.test,
+            &base,
+            options,
+            &device,
+        )?)
+    };
     let report = TrainReport {
         params,
         split_sizes: [split.train.len(), split.val.len(), split.test.len()],
@@ -1463,7 +1996,10 @@ fn file_sha256(path: &Path) -> Result<String> {
 }
 
 fn export_hashes(dir: &Path) -> Result<BTreeMap<String, String>> {
-    EXPORT_FILES.iter().map(|f| Ok(((*f).to_string(), file_sha256(&dir.join(f))?))).collect()
+    EXPORT_FILES
+        .iter()
+        .map(|f| Ok(((*f).to_string(), file_sha256(&dir.join(f))?)))
+        .collect()
 }
 
 /// Save weights (`model.mpk`) and the card (`model.json`) atomically.
@@ -1473,21 +2009,36 @@ pub fn save_model(dir: &Path, lm: &CoherenceLm<Cpu>, card: &ModelCard) -> Result
         .record(lm.model.clone().into_record(), ())
         .map_err(|err| anyhow::anyhow!("serialising the coherence model: {err}"))?;
     write_atomic(&dir.join("model.mpk"), &bytes)?;
-    write_atomic(&dir.join("model.json"), serde_json::to_string_pretty(card)?.as_bytes())
+    write_atomic(
+        &dir.join("model.json"),
+        serde_json::to_string_pretty(card)?.as_bytes(),
+    )
 }
 
 /// Load a model directory written by [`save_model`].
 pub fn load_model(dir: &Path) -> Result<(CoherenceLm<Cpu>, ModelCard)> {
     let card_path = dir.join("model.json");
-    let card: ModelCard = serde_json::from_str(&std::fs::read_to_string(&card_path).with_context(|| format!("reading {}", card_path.display()))?)
-        .with_context(|| format!("parsing {}", card_path.display()))?;
+    let card: ModelCard = serde_json::from_str(
+        &std::fs::read_to_string(&card_path)
+            .with_context(|| format!("reading {}", card_path.display()))?,
+    )
+    .with_context(|| format!("parsing {}", card_path.display()))?;
     let device = Default::default();
     let weights_path = dir.join("model.mpk");
-    let bytes = std::fs::read(&weights_path).with_context(|| format!("reading {}", weights_path.display()))?;
+    let bytes = std::fs::read(&weights_path)
+        .with_context(|| format!("reading {}", weights_path.display()))?;
     let recorder = NamedMpkBytesRecorder::<FullPrecisionSettings>::default();
-    let record = recorder.load(bytes, &device).map_err(|err| anyhow::anyhow!("loading {}: {err}", weights_path.display()))?;
+    let record = recorder
+        .load(bytes, &device)
+        .map_err(|err| anyhow::anyhow!("loading {}: {err}", weights_path.display()))?;
     let model = card.config.init::<Cpu>(&device)?.load_record(record);
-    Ok((CoherenceLm { config: card.config.clone(), model }, card))
+    Ok((
+        CoherenceLm {
+            config: card.config.clone(),
+            model,
+        },
+        card,
+    ))
 }
 
 // ----------------------------------------------------------------- ranking --
@@ -1537,13 +2088,19 @@ pub struct RankSummary {
 pub fn paper_subsets(catalog: &AtomCatalog, papers: &[usize], k: usize) -> HashSet<Vec<u16>> {
     let mut out = HashSet::new();
     for &i in papers {
-        let Some(p) = catalog.papers().get(i) else { continue };
+        let Some(p) = catalog.papers().get(i) else {
+            continue;
+        };
         if p.atoms.len() < k {
             continue;
         }
         let mut idx: Vec<usize> = (0..k).collect();
         loop {
-            out.insert(idx.iter().filter_map(|&j| p.atoms.get(j).copied()).collect());
+            out.insert(
+                idx.iter()
+                    .filter_map(|&j| p.atoms.get(j).copied())
+                    .collect(),
+            );
             let mut pos = k;
             let mut advanced = false;
             while pos > 0 {
@@ -1569,20 +2126,34 @@ pub fn paper_subsets(catalog: &AtomCatalog, papers: &[usize], k: usize) -> HashS
     out
 }
 
-/// Score a pool of sets (coherence already computed) and keep the top.
-#[allow(clippy::too_many_arguments)]
-fn finish_ranking(
-    catalog: &AtomCatalog,
-    index: &AvailabilityIndex,
-    inside: &HashSet<Vec<u16>>,
-    target_mask: Option<&[bool]>,
-    pool: Vec<Vec<u16>>,
-    coherence: Vec<f64>,
+/// What [`finish_ranking`] needs besides the pool itself.
+struct RankContext<'a> {
+    catalog: &'a AtomCatalog,
+    index: &'a AvailabilityIndex,
+    /// Sets already inside a training paper's atom set.
+    inside: &'a HashSet<Vec<u16>>,
+    target_mask: Option<&'a [bool]>,
+    min_targets: usize,
     beta: f64,
     top: usize,
+}
+
+/// Score a pool of sets (coherence already computed) and keep the top.
+fn finish_ranking(
+    ctx: &RankContext<'_>,
+    pool: Vec<Vec<u16>>,
+    coherence: Vec<f64>,
     coherence_seconds: f64,
-    min_targets: usize,
 ) -> Result<(Vec<RankedSet>, RankSummary)> {
+    let RankContext {
+        catalog,
+        index,
+        inside,
+        target_mask,
+        min_targets,
+        beta,
+        top,
+    } = *ctx;
     let k = pool.first().map(Vec::len).unwrap_or(0);
     let t0 = Instant::now();
     let availability = index.availability_many(&pool)?;
@@ -1595,14 +2166,26 @@ fn finish_ranking(
     let fusion_seconds = t1.elapsed().as_secs_f64();
     let mut rows = Vec::with_capacity(best.len());
     for (rank, &i) in best.iter().enumerate() {
-        let atoms = pool.get(i).cloned().ok_or_else(|| anyhow::anyhow!("pool index {i} out of range"))?;
+        let atoms = pool
+            .get(i)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("pool index {i} out of range"))?;
         let targets = match target_mask {
             None => atoms.len(),
-            Some(mask) => atoms.iter().filter(|&&a| mask.get(usize::from(a)).copied().unwrap_or(false)).count(),
+            Some(mask) => atoms
+                .iter()
+                .filter(|&&a| mask.get(usize::from(a)).copied().unwrap_or(false))
+                .count(),
         };
         let names = atoms
             .iter()
-            .map(|&a| catalog.atoms().get(usize::from(a)).map(|x| x.name.chars().take(160).collect()).unwrap_or_default())
+            .map(|&a| {
+                catalog
+                    .atoms()
+                    .get(usize::from(a))
+                    .map(|x| x.name.chars().take(160).collect())
+                    .unwrap_or_default()
+            })
             .collect();
         rows.push(RankedSet {
             rank: rank + 1,
@@ -1655,7 +2238,13 @@ pub struct Separation {
 
 fn separation(pos: &[f64], neg: &[f64]) -> Result<Separation> {
     let mean = |xs: &[f64]| xs.iter().sum::<f64>() / xs.len().max(1) as f64;
-    Ok(Separation { positives: pos.len(), negatives: neg.len(), auc: auc(pos, neg)?, mean_positive: mean(pos), mean_negative: mean(neg) })
+    Ok(Separation {
+        positives: pos.len(),
+        negatives: neg.len(),
+        auc: auc(pos, neg)?,
+        mean_positive: mean(pos),
+        mean_negative: mean(neg),
+    })
 }
 
 /// The paper's three-way coherence diagnostic for one set size.
@@ -1709,27 +2298,73 @@ pub struct ValidationReport {
     pub beta_behaviour: Vec<BetaBehaviour>,
     pub seconds_table: f64,
     pub seconds_availability_full_pool: f64,
+    /// Validation-split NLL against the baselines (recomputed here).
+    pub nll_val: NllReport,
+    /// Held-out (test) NLL; `None` for a split without a test set.
+    pub nll_test: Option<NllReport>,
 }
 
 fn random_set<R: Rng>(rng: &mut R, n: usize, k: usize) -> Result<Vec<u16>> {
     let mut idx = rand::seq::index::sample(rng, n, k).into_vec();
     idx.sort_unstable();
-    idx.into_iter().map(|i| u16::try_from(i).context("atom id exceeds u16")).collect()
+    idx.into_iter()
+        .map(|i| u16::try_from(i).context("atom id exceeds u16"))
+        .collect()
 }
 
 /// Run the diagnostics. The held-out papers are the split's test papers
 /// (validation papers for a split without a test set).
-pub fn validate(lm: &CoherenceLm<Cpu>, catalog: &AtomCatalog, rule: SplitRule, options: &TrainOptions, samples: usize, progress: &mut dyn FnMut(&str)) -> Result<ValidationReport> {
+pub fn validate(
+    lm: &CoherenceLm<Cpu>,
+    catalog: &AtomCatalog,
+    rule: SplitRule,
+    options: &TrainOptions,
+    samples: usize,
+    progress: &mut dyn FnMut(&str),
+) -> Result<ValidationReport> {
     let device = Default::default();
     let split = catalog.split(rule, options.val_permille, options.min_atoms)?;
+    let base = baseline(catalog, &split.train);
+    let nll_val = nll_report(lm, catalog, &split.val, &base, options, &device)?;
+    let nll_test = if split.test.is_empty() {
+        None
+    } else {
+        Some(nll_report(
+            lm,
+            catalog,
+            &split.test,
+            &base,
+            options,
+            &device,
+        )?)
+    };
+    for (name, r) in std::iter::once(("val", &nll_val)).chain(nll_test.iter().map(|t| ("test", t)))
+    {
+        progress(&format!(
+            "{name}: per atom {:.4} raw, {:.4} given continue (unigram {:.4}, w/o repl. {:.4}); \
+             per target {:.4} (unigram+length {:.4})",
+            r.model_per_atom,
+            r.model_per_atom_given_continue,
+            r.unigram_per_atom,
+            r.unigram_without_replacement_per_atom,
+            r.model_per_target,
+            r.unigram_with_length_per_target
+        ));
+    }
     let train_papers: Vec<usize> = split.train.iter().chain(&split.val).copied().collect();
-    let held_out = if split.test.is_empty() { split.val.clone() } else { split.test.clone() };
+    let held_out = if split.test.is_empty() {
+        split.val.clone()
+    } else {
+        split.test.clone()
+    };
     let n = catalog.n_atoms();
     let policy = PermutationPolicy::default();
     let mut rng = ChaCha8Rng::seed_from_u64(options.seed ^ 0xD1A6);
     let mut co = vec![false; n * n];
     for &i in &train_papers {
-        let Some(p) = catalog.papers().get(i) else { continue };
+        let Some(p) = catalog.papers().get(i) else {
+            continue;
+        };
         for &a in &p.atoms {
             for &b in &p.atoms {
                 if let Some(slot) = co.get_mut(usize::from(a) * n + usize::from(b)) {
@@ -1740,19 +2375,37 @@ pub fn validate(lm: &CoherenceLm<Cpu>, catalog: &AtomCatalog, rule: SplitRule, o
     }
     let mut diagnostics = Vec::new();
     for k in [3usize, 4] {
-        let real: Vec<Vec<u16>> = held_out.iter().filter_map(|&i| catalog.papers().get(i)).filter(|p| p.atoms.len() == k).map(|p| p.atoms.clone()).collect();
-        let random: Vec<Vec<u16>> = (0..samples).map(|_| random_set(&mut rng, n, k)).collect::<Result<_>>()?;
+        let real: Vec<Vec<u16>> = held_out
+            .iter()
+            .filter_map(|&i| catalog.papers().get(i))
+            .filter(|p| p.atoms.len() == k)
+            .map(|p| p.atoms.clone())
+            .collect();
+        let random: Vec<Vec<u16>> = (0..samples)
+            .map(|_| random_set(&mut rng, n, k))
+            .collect::<Result<_>>()?;
         let mut disjoint = Vec::new();
         let mut attempts = 0usize;
         while disjoint.len() < samples && attempts < 200 * samples.max(1) {
             attempts += 1;
             let s = random_set(&mut rng, n, k)?;
-            let clean = s.iter().enumerate().all(|(x, &a)| s.iter().skip(x + 1).all(|&b| !co.get(usize::from(a) * n + usize::from(b)).copied().unwrap_or(true)));
+            let clean = s.iter().enumerate().all(|(x, &a)| {
+                s.iter().skip(x + 1).all(|&b| {
+                    !co.get(usize::from(a) * n + usize::from(b))
+                        .copied()
+                        .unwrap_or(true)
+                })
+            });
             if clean {
                 disjoint.push(s);
             }
         }
-        progress(&format!("coherence diagnostic k={k}: {} real, {} random, {} disjoint ({attempts} draws)", real.len(), random.len(), disjoint.len()));
+        progress(&format!(
+            "coherence diagnostic k={k}: {} real, {} random, {} disjoint ({attempts} draws)",
+            real.len(),
+            random.len(),
+            disjoint.len()
+        ));
         let c_real = coherence_scores(lm, &real, &policy, &device)?;
         let c_random = coherence_scores(lm, &random, &policy, &device)?;
         let c_disjoint = coherence_scores(lm, &disjoint, &policy, &device)?;
@@ -1794,8 +2447,15 @@ pub fn validate(lm: &CoherenceLm<Cpu>, catalog: &AtomCatalog, rule: SplitRule, o
     }
     let a_high = index.availability_many(&high)?;
     let a_zero = index.availability_many(&zero)?;
-    let real3: Vec<Vec<u16>> = held_out.iter().filter_map(|&i| catalog.papers().get(i)).filter(|p| p.atoms.len() == 3).map(|p| p.atoms.clone()).collect();
-    let random3: Vec<Vec<u16>> = (0..samples).map(|_| random_set(&mut rng, n, 3)).collect::<Result<_>>()?;
+    let real3: Vec<Vec<u16>> = held_out
+        .iter()
+        .filter_map(|&i| catalog.papers().get(i))
+        .filter(|p| p.atoms.len() == 3)
+        .map(|p| p.atoms.clone())
+        .collect();
+    let random3: Vec<Vec<u16>> = (0..samples)
+        .map(|_| random_set(&mut rng, n, 3))
+        .collect::<Result<_>>()?;
     let a_real = index.availability_many(&real3)?;
     let a_random = index.availability_many(&random3)?;
     let availability_high_vs_zero_support = separation(&a_high, &a_zero)?;
@@ -1816,8 +2476,15 @@ pub fn validate(lm: &CoherenceLm<Cpu>, catalog: &AtomCatalog, rule: SplitRule, o
     let seconds_availability_full_pool = t1.elapsed().as_secs_f64();
     progress(&format!("full pool: {} triples, table {seconds_table:.1}s, availability {seconds_availability_full_pool:.1}s", pool.len()));
     let inside_train = paper_subsets(catalog, &train_papers, 3);
-    let held: HashSet<[u16; 3]> = real3.iter().filter_map(|s| <[u16; 3]>::try_from(s.as_slice()).ok()).collect();
-    let novel: HashSet<[u16; 3]> = held.iter().filter(|s| !inside_train.contains(&s.to_vec())).copied().collect();
+    let held: HashSet<[u16; 3]> = real3
+        .iter()
+        .filter_map(|s| <[u16; 3]>::try_from(s.as_slice()).ok())
+        .collect();
+    let novel: HashSet<[u16; 3]> = held
+        .iter()
+        .filter(|s| !inside_train.contains(s.as_slice()))
+        .copied()
+        .collect();
     let total = pool.len() as f64;
     let mut recall = Vec::new();
     let mut beta_behaviour = Vec::new();
@@ -1825,8 +2492,14 @@ pub fn validate(lm: &CoherenceLm<Cpu>, catalog: &AtomCatalog, rule: SplitRule, o
         let fused = fuse(&coherence, &availability, beta)?;
         for top_k in [100usize, 1000, 10000] {
             let best = top_indices(&fused, top_k);
-            let hits = best.iter().filter(|&&i| pool.get(i).is_some_and(|s| held.contains(s))).count();
-            let hits_novel = best.iter().filter(|&&i| pool.get(i).is_some_and(|s| novel.contains(s))).count();
+            let hits = best
+                .iter()
+                .filter(|&&i| pool.get(i).is_some_and(|s| held.contains(s)))
+                .count();
+            let hits_novel = best
+                .iter()
+                .filter(|&&i| pool.get(i).is_some_and(|s| novel.contains(s)))
+                .count();
             let expected_random = top_k as f64 * held.len() as f64 / total;
             recall.push(RecallRow {
                 beta,
@@ -1841,14 +2514,19 @@ pub fn validate(lm: &CoherenceLm<Cpu>, catalog: &AtomCatalog, rule: SplitRule, o
         let best = top_indices(&fused, 300);
         let sets: Vec<[u16; 3]> = best.iter().filter_map(|&i| pool.get(i).copied()).collect();
         let supports: Vec<usize> = sets.iter().map(|s| index.support(s)).collect();
-        let mean = |f: &dyn Fn(usize) -> f64| best.iter().map(|&i| f(i)).sum::<f64>() / best.len().max(1) as f64;
+        let mean = |f: &dyn Fn(usize) -> f64| {
+            best.iter().map(|&i| f(i)).sum::<f64>() / best.len().max(1) as f64
+        };
         beta_behaviour.push(BetaBehaviour {
             beta,
             top: best.len(),
             mean_coherence: mean(&|i| coherence.get(i).copied().unwrap_or(f64::NAN)),
             mean_availability: mean(&|i| availability.get(i).copied().unwrap_or(f64::NAN)),
             mean_support: supports.iter().sum::<usize>() as f64 / supports.len().max(1) as f64,
-            inside_a_training_paper: sets.iter().filter(|s| inside_train.contains(&s.to_vec())).count(),
+            inside_a_training_paper: sets
+                .iter()
+                .filter(|s| inside_train.contains(s.as_slice()))
+                .count(),
             zero_support: supports.iter().filter(|&&s| s == 0).count(),
             examples: sets.iter().take(5).map(|s| s.to_vec()).collect(),
         });
@@ -1865,6 +2543,8 @@ pub fn validate(lm: &CoherenceLm<Cpu>, catalog: &AtomCatalog, rule: SplitRule, o
         beta_behaviour,
         seconds_table,
         seconds_availability_full_pool,
+        nll_val,
+        nll_test,
     })
 }
 
@@ -1971,18 +2651,36 @@ pub struct SetsValidateArgs {
 
 /// Read target atom ids from a TSV (first column).
 pub fn read_targets(path: &Path, n_atoms: usize) -> Result<Vec<bool>> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let mut mask = vec![false; n_atoms];
     for (i, line) in text.lines().enumerate() {
         let first = line.split('\t').next().unwrap_or("").trim();
-        if first.is_empty() || first.starts_with('#') || (i == 0 && first.parse::<usize>().is_err()) {
+        if first.is_empty() || first.starts_with('#') || (i == 0 && first.parse::<usize>().is_err())
+        {
             continue;
         }
-        let id: usize = first.parse().with_context(|| format!("{} line {}: '{first}' is not an atom id", path.display(), i + 1))?;
-        let slot = mask.get_mut(id).ok_or_else(|| anyhow::anyhow!("{} line {}: atom {id} outside {n_atoms}", path.display(), i + 1))?;
+        let id: usize = first.parse().with_context(|| {
+            format!(
+                "{} line {}: '{first}' is not an atom id",
+                path.display(),
+                i + 1
+            )
+        })?;
+        let slot = mask.get_mut(id).ok_or_else(|| {
+            anyhow::anyhow!(
+                "{} line {}: atom {id} outside {n_atoms}",
+                path.display(),
+                i + 1
+            )
+        })?;
         *slot = true;
     }
-    ensure!(mask.iter().any(|&m| m), "{} names no target atoms", path.display());
+    ensure!(
+        mask.iter().any(|&m| m),
+        "{} names no target atoms",
+        path.display()
+    );
     Ok(mask)
 }
 
@@ -1994,7 +2692,9 @@ pub fn run_cli(action: SetsAction, progress: &mut dyn FnMut(&str)) -> Result<()>
             let counts = catalog.counts();
             progress(&format!("catalog: {}", serde_json::to_string(&counts)?));
             let rule = match args.split.as_str() {
-                "temporal" => SplitRule::Temporal { last_train_year: args.last_train_year },
+                "temporal" => SplitRule::Temporal {
+                    last_train_year: args.last_train_year,
+                },
                 "all" => SplitRule::All,
                 other => bail!("--split must be 'temporal' or 'all', got '{other}'"),
             };
@@ -2027,7 +2727,12 @@ pub fn run_cli(action: SetsAction, progress: &mut dyn FnMut(&str)) -> Result<()>
                 report
                     .test
                     .as_ref()
-                    .map(|t| format!("; test/atom {:.4} (unigram {:.4}, w/o repl. {:.4})", t.model_per_atom, t.unigram_per_atom, t.unigram_without_replacement_per_atom))
+                    .map(|t| format!(
+                        "; test/atom {:.4} (unigram {:.4}, w/o repl. {:.4})",
+                        t.model_per_atom,
+                        t.unigram_per_atom,
+                        t.unigram_without_replacement_per_atom
+                    ))
                     .unwrap_or_default(),
                 report.seconds
             ));
@@ -2047,13 +2752,33 @@ pub fn run_cli(action: SetsAction, progress: &mut dyn FnMut(&str)) -> Result<()>
         }
         SetsAction::Rank(args) => {
             let (lm, card) = load_model(&args.model)?;
-            let export = args.export.clone().unwrap_or_else(|| card.export_dir.clone());
+            let export = args
+                .export
+                .clone()
+                .unwrap_or_else(|| card.export_dir.clone());
             let catalog = AtomCatalog::load(&export)?;
-            ensure!(catalog.n_atoms() == lm.config.n_atoms, "the export has {} atoms, the model {}", catalog.n_atoms(), lm.config.n_atoms);
-            let mask = args.target_atoms.as_deref().map(|p| read_targets(p, catalog.n_atoms())).transpose()?;
+            ensure!(
+                catalog.n_atoms() == lm.config.n_atoms,
+                "the export has {} atoms, the model {}",
+                catalog.n_atoms(),
+                lm.config.n_atoms
+            );
+            let mask = args
+                .target_atoms
+                .as_deref()
+                .map(|p| read_targets(p, catalog.n_atoms()))
+                .transpose()?;
             let year_limit = AtomCatalog::train_year_limit(card.split);
-            let index = AvailabilityIndex::build(catalog.n_atoms(), catalog.repertoires(year_limit), DEFAULT_TOP_M)?;
-            let split = catalog.split(card.split, card.options.val_permille, card.options.min_atoms)?;
+            let index = AvailabilityIndex::build(
+                catalog.n_atoms(),
+                catalog.repertoires(year_limit),
+                DEFAULT_TOP_M,
+            )?;
+            let split = catalog.split(
+                card.split,
+                card.options.val_permille,
+                card.options.min_atoms,
+            )?;
             let train_papers: Vec<usize> = split.train.iter().chain(&split.val).copied().collect();
             let inside = paper_subsets(&catalog, &train_papers, args.k);
             let device = Default::default();
@@ -2061,25 +2786,50 @@ pub fn run_cli(action: SetsAction, progress: &mut dyn FnMut(&str)) -> Result<()>
             let (pool, coherence) = match args.k {
                 3 => {
                     let table = TripleTable::build(&lm, &device)?;
-                    let triples = enumerate_triples(catalog.n_atoms(), mask.as_deref(), if mask.is_some() { args.min_targets } else { 0 })?;
+                    let triples = enumerate_triples(
+                        catalog.n_atoms(),
+                        mask.as_deref(),
+                        if mask.is_some() { args.min_targets } else { 0 },
+                    )?;
                     let c: Vec<f64> = triples.iter().map(|&s| table.coherence(s)).collect();
-                    (triples.into_iter().map(|s| s.to_vec()).collect::<Vec<_>>(), c)
+                    (
+                        triples.into_iter().map(|s| s.to_vec()).collect::<Vec<_>>(),
+                        c,
+                    )
                 }
                 4 => {
                     let mut sets = sample_sets(&lm, 4, args.samples, 1.0, args.seed, &device)?;
                     sets.sort();
                     sets.dedup();
                     if let Some(m) = &mask {
-                        sets.retain(|s| s.iter().filter(|&&a| m.get(usize::from(a)).copied().unwrap_or(false)).count() >= args.min_targets);
+                        sets.retain(|s| {
+                            s.iter()
+                                .filter(|&&a| m.get(usize::from(a)).copied().unwrap_or(false))
+                                .count()
+                                >= args.min_targets
+                        });
                     }
                     let c = coherence_scores(&lm, &sets, &PermutationPolicy::default(), &device)?;
                     (sets, c)
                 }
                 other => bail!("--k must be 3 (exhaustive) or 4 (sampled), got {other}"),
             };
-            ensure!(pool.len() >= 2, "the candidate pool has {} sets; nothing to rank", pool.len());
+            ensure!(
+                pool.len() >= 2,
+                "the candidate pool has {} sets; nothing to rank",
+                pool.len()
+            );
             let coherence_seconds = t0.elapsed().as_secs_f64();
-            let (rows, summary) = finish_ranking(&catalog, &index, &inside, mask.as_deref(), pool, coherence, args.beta, args.top, coherence_seconds, args.min_targets)?;
+            let ctx = RankContext {
+                catalog: &catalog,
+                index: &index,
+                inside: &inside,
+                target_mask: mask.as_deref(),
+                min_targets: args.min_targets,
+                beta: args.beta,
+                top: args.top,
+            };
+            let (rows, summary) = finish_ranking(&ctx, pool, coherence, coherence_seconds)?;
             let mut text = String::new();
             for row in &rows {
                 text.push_str(&serde_json::to_string(row)?);
@@ -2087,7 +2837,10 @@ pub fn run_cli(action: SetsAction, progress: &mut dyn FnMut(&str)) -> Result<()>
             }
             write_atomic(&args.out, text.as_bytes())?;
             let summary_path = PathBuf::from(format!("{}.summary.json", args.out.display()));
-            write_atomic(&summary_path, serde_json::to_string_pretty(&summary)?.as_bytes())?;
+            write_atomic(
+                &summary_path,
+                serde_json::to_string_pretty(&summary)?.as_bytes(),
+            )?;
             progress(&format!(
                 "ranked {} sets (k={}, beta={}): coherence {:.1}s, availability {:.1}s, fusion {:.2}s; top {} written to {}",
                 summary.pool, summary.k, summary.beta, summary.coherence_seconds, summary.availability_seconds, summary.fusion_seconds, summary.top, args.out.display()
@@ -2096,9 +2849,19 @@ pub fn run_cli(action: SetsAction, progress: &mut dyn FnMut(&str)) -> Result<()>
         }
         SetsAction::Validate(args) => {
             let (lm, card) = load_model(&args.model)?;
-            let export = args.export.clone().unwrap_or_else(|| card.export_dir.clone());
+            let export = args
+                .export
+                .clone()
+                .unwrap_or_else(|| card.export_dir.clone());
             let catalog = AtomCatalog::load(&export)?;
-            let report = validate(&lm, &catalog, card.split, &card.options, args.samples, progress)?;
+            let report = validate(
+                &lm,
+                &catalog,
+                card.split,
+                &card.options,
+                args.samples,
+                progress,
+            )?;
             write_atomic(&args.out, serde_json::to_string_pretty(&report)?.as_bytes())?;
             for d in &report.coherence {
                 progress(&format!(
@@ -2114,8 +2877,19 @@ pub fn run_cli(action: SetsAction, progress: &mut dyn FnMut(&str)) -> Result<()>
 
 // ------------------------------------------------------------ certificates --
 
-fn alienset_cert(name: &'static str, theorem: &'static str, residual: f64, tolerance: f64) -> Certificate {
-    Certificate { group: "alienset", name, theorem, residual, tolerance }
+fn alienset_cert(
+    name: &'static str,
+    theorem: &'static str,
+    residual: f64,
+    tolerance: f64,
+) -> Certificate {
+    Certificate {
+        group: "alienset",
+        name,
+        theorem,
+        residual,
+        tolerance,
+    }
 }
 
 /// Fusion on a fixed pool against the formula written out by hand.
@@ -2132,16 +2906,36 @@ fn fusion_residual() -> Result<f64> {
     };
     let (mc, sc) = stats(&c);
     let (ma, sa) = stats(&a);
-    let expected: Vec<f64> = c.iter().zip(&a).map(|(ci, ai)| (1.0 - beta) * (ci - mc) / sc + beta * (-(ai - ma) / sa)).collect();
-    let residual = fused.iter().zip(&expected).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max);
+    let expected: Vec<f64> = c
+        .iter()
+        .zip(&a)
+        .map(|(ci, ai)| (1.0 - beta) * (ci - mc) / sc + beta * (-(ai - ma) / sa))
+        .collect();
+    let residual = fused
+        .iter()
+        .zip(&expected)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f64::max);
     // Controls: un-negated availability and sample (n − 1) deviation differ.
-    let wrong_sign: Vec<f64> = c.iter().zip(&a).map(|(ci, ai)| (1.0 - beta) * (ci - mc) / sc + beta * (ai - ma) / sa).collect();
-    let control = fused.iter().zip(&wrong_sign).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max);
+    let wrong_sign: Vec<f64> = c
+        .iter()
+        .zip(&a)
+        .map(|(ci, ai)| (1.0 - beta) * (ci - mc) / sc + beta * (ai - ma) / sa)
+        .collect();
+    let control = fused
+        .iter()
+        .zip(&wrong_sign)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f64::max);
     let control_fails = if control > 1e-3 { 0.0 } else { 1.0 };
     // β = 0 is z(C) exactly and β = 1 is −z(A) exactly.
     let z0 = fuse(&c, &a, 0.0)?;
     let zc = zscores(&c)?;
-    let ends = z0.iter().zip(&zc).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max);
+    let ends = z0
+        .iter()
+        .zip(&zc)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f64::max);
     Ok(residual.max(control_fails).max(ends))
 }
 
@@ -2166,7 +2960,8 @@ fn availability_residual() -> Result<f64> {
             let mut dense = index.similarities_dense(&s)?;
             dense.sort_by(|a, b| b.total_cmp(a));
             let top: Vec<f64> = dense.iter().take(DEFAULT_TOP_M).copied().collect();
-            let median = 0.5 * (top.get(4).copied().unwrap_or(0.0) + top.get(5).copied().unwrap_or(0.0));
+            let median =
+                0.5 * (top.get(4).copied().unwrap_or(0.0) + top.get(5).copied().unwrap_or(0.0));
             worst = worst.max((fast - median).abs());
             let mean = top.iter().sum::<f64>() / top.len().max(1) as f64;
             control_gap = control_gap.max((fast - mean).abs());
@@ -2184,35 +2979,94 @@ fn availability_residual() -> Result<f64> {
 fn coherence_identity_residual() -> Result<f64> {
     let device = Default::default();
     <Cpu as Backend>::seed(&device, 11);
-    let config = CoherenceConfig { n_atoms: 9, d_model: 16, n_heads: 2, n_layers: 2, d_ff: 32, dropout: 0.0, max_len: 8 };
-    let lm = CoherenceLm { config: config.clone(), model: config.init::<Cpu>(&device)? };
+    let config = CoherenceConfig {
+        n_atoms: 9,
+        d_model: 16,
+        n_heads: 2,
+        n_layers: 2,
+        d_ff: 32,
+        dropout: 0.0,
+        max_len: 8,
+    };
+    let lm = CoherenceLm {
+        config: config.clone(),
+        model: config.init::<Cpu>(&device)?,
+    };
     let policy = PermutationPolicy::default();
-    let sets: Vec<Vec<u16>> = vec![vec![0, 3, 7], vec![1, 2, 4, 8], vec![5, 6], vec![0, 1, 2, 3, 4, 5]];
+    let sets: Vec<Vec<u16>> = vec![
+        vec![0, 3, 7],
+        vec![1, 2, 4, 8],
+        vec![5, 6],
+        vec![0, 1, 2, 3, 4, 5],
+    ];
     let base = coherence_scores(&lm, &sets, &policy, &device)?;
     // Order invariance: the same sets given in another order score the same.
-    let reordered: Vec<Vec<u16>> = sets.iter().map(|s| s.iter().rev().copied().collect()).collect();
+    let reordered: Vec<Vec<u16>> = sets
+        .iter()
+        .map(|s| s.iter().rev().copied().collect())
+        .collect();
     let again = coherence_scores(&lm, &reordered, &policy, &device)?;
-    let mut residual = base.iter().zip(&again).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    let mut residual = base
+        .iter()
+        .zip(&again)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f64::max);
     // Relabelling: σ applied to both the model and the sets.
     let sigma = [4usize, 7, 0, 8, 2, 5, 1, 3, 6];
-    let relabelled = CoherenceLm { config: config.clone(), model: lm.model.relabelled(&config, &sigma)? };
-    let mapped: Vec<Vec<u16>> = sets.iter().map(|s| s.iter().map(|&a| sigma.get(usize::from(a)).map(|&x| x as u16).unwrap_or(0)).collect()).collect();
+    let relabelled = CoherenceLm {
+        config: config.clone(),
+        model: lm.model.relabelled(&config, &sigma)?,
+    };
+    let mapped: Vec<Vec<u16>> = sets
+        .iter()
+        .map(|s| {
+            s.iter()
+                .map(|&a| sigma.get(usize::from(a)).map(|&x| x as u16).unwrap_or(0))
+                .collect()
+        })
+        .collect();
     let moved = coherence_scores(&relabelled, &mapped, &policy, &device)?;
-    residual = residual.max(base.iter().zip(&moved).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max));
+    // Exact only under exhaustive marginalisation: sampled orderings are
+    // seeded by the atom ids, which the relabelling changes, so the 6-set
+    // (sampled) is held to order invariance above but not to this identity.
+    residual = residual.max(
+        base.iter()
+            .zip(&moved)
+            .zip(&sets)
+            .filter(|(_, set)| set.len() <= policy.exhaustive_max)
+            .map(|((a, b), _)| (a - b).abs())
+            .fold(0.0, f64::max),
+    );
     // The exhaustive table is the same estimator.
     let table = TripleTable::build(&lm, &device)?;
-    for s in enumerate_triples(config.n_atoms, None, 3)?.iter().step_by(7) {
+    for s in enumerate_triples(config.n_atoms, None, 3)?
+        .iter()
+        .step_by(7)
+    {
         let direct = coherence_scores(&lm, &[s.to_vec()], &policy, &device)?;
-        residual = residual.max((table.coherence(*s) - direct.first().copied().unwrap_or(f64::NAN)).abs());
+        residual =
+            residual.max((table.coherence(*s) - direct.first().copied().unwrap_or(f64::NAN)).abs());
     }
     // Controls: the relabelled model on the *unmapped* sets, and a single
     // ordering instead of the marginal, must both differ.
     let unmapped = coherence_scores(&relabelled, &sets, &policy, &device)?;
-    let relabel_gap = base.iter().zip(&unmapped).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    let relabel_gap = base
+        .iter()
+        .zip(&unmapped)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f64::max);
     let first = sets.first().cloned().unwrap_or_default();
     let forward = single_order_score(&lm, &first, &device)?;
-    let backward = single_order_score(&lm, &first.iter().rev().copied().collect::<Vec<_>>(), &device)?;
-    let controls_fail = if relabel_gap > 1e-4 && (forward - backward).abs() > 1e-5 { 0.0 } else { 1.0 };
+    let backward = single_order_score(
+        &lm,
+        &first.iter().rev().copied().collect::<Vec<_>>(),
+        &device,
+    )?;
+    let controls_fail = if relabel_gap > 1e-4 && (forward - backward).abs() > 1e-5 {
+        0.0
+    } else {
+        1.0
+    };
     Ok(residual.max(controls_fail))
 }
 
@@ -2222,8 +3076,11 @@ fn enumeration_residual() -> Result<f64> {
     let n = 14;
     let all = enumerate_triples(n, None, 3)?;
     let distinct: HashSet<[u16; 3]> = all.iter().copied().collect();
-    let sorted = all.iter().all(|s| matches!(s, [a, b, c] if a < b && b < c && usize::from(*c) < n));
-    let mut residual = (all.len() as f64 - binomial(n, 3)? as f64).abs() + (distinct.len() as f64 - all.len() as f64).abs();
+    let sorted = all
+        .iter()
+        .all(|s| matches!(s, [a, b, c] if a < b && b < c && usize::from(*c) < n));
+    let mut residual = (all.len() as f64 - binomial(n, 3)? as f64).abs()
+        + (distinct.len() as f64 - all.len() as f64).abs();
     if !sorted {
         residual += 1.0;
     }
@@ -2232,7 +3089,12 @@ fn enumeration_residual() -> Result<f64> {
     let restricted = enumerate_triples(n, Some(&mask), 2)?;
     let expected = binomial(t, 2)? * (n - t) as u64 + binomial(t, 3)?;
     residual += (restricted.len() as f64 - expected as f64).abs();
-    let ok_targets = restricted.iter().all(|s| s.iter().filter(|&&a| mask.get(usize::from(a)).copied().unwrap_or(false)).count() >= 2);
+    let ok_targets = restricted.iter().all(|s| {
+        s.iter()
+            .filter(|&&a| mask.get(usize::from(a)).copied().unwrap_or(false))
+            .count()
+            >= 2
+    });
     if !ok_targets {
         residual += 1.0;
     }
@@ -2269,8 +3131,9 @@ pub fn certificate_checks() -> Result<Vec<Certificate>> {
         ),
         alienset_cert(
             "coherence_is_order_and_relabel_invariant",
-            "C(S) of a random 9-atom model is unchanged when S is given in another order and when \
-             atom ids are relabelled in both the model and S, and the exhaustive triple table \
+            "C(S) of a random 9-atom model is unchanged when S is given in another order (sizes \
+             2-6, sampled orderings included) and, for exhaustively marginalised sets (k <= 4), \
+             when atom ids are relabelled in both the model and S; the exhaustive triple table \
              equals the direct estimator (controls: the relabelled model on unmapped sets, and a \
              single ordering forward vs backward, both differ).",
             coherence_identity_residual()?,
@@ -2290,60 +3153,166 @@ pub fn certificate_checks() -> Result<Vec<Certificate>> {
 // ------------------------------------------------------------------- tests --
 
 #[cfg(test)]
-// Tests unwrap and index: a failure here is the test failing, with its value.
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
 
-    fn tiny_catalog() -> AtomCatalog {
-        let atoms = (0..6u16).map(|i| Atom { id: i, n_papers: 0, name: format!("atom {i}"), description: String::new() }).collect();
+    fn tiny_catalog() -> anyhow::Result<AtomCatalog> {
+        let atoms = (0..6u16)
+            .map(|i| Atom {
+                id: i,
+                n_papers: 0,
+                name: format!("atom {i}"),
+                description: String::new(),
+            })
+            .collect();
         let papers = vec![
-            Paper { paper_id: "p1".into(), year: Some(2023), atoms: vec![0, 1, 2] },
-            Paper { paper_id: "p2".into(), year: Some(2024), atoms: vec![1, 2] },
-            Paper { paper_id: "p3".into(), year: Some(2025), atoms: vec![3, 4, 5] },
-            Paper { paper_id: "p4".into(), year: Some(2024), atoms: vec![] },
+            Paper {
+                paper_id: "p1".into(),
+                year: Some(2023),
+                atoms: vec![0, 1, 2],
+            },
+            Paper {
+                paper_id: "p2".into(),
+                year: Some(2024),
+                atoms: vec![1, 2],
+            },
+            Paper {
+                paper_id: "p3".into(),
+                year: Some(2025),
+                atoms: vec![3, 4, 5],
+            },
+            Paper {
+                paper_id: "p4".into(),
+                year: Some(2024),
+                atoms: vec![],
+            },
         ];
         let authors = vec![
-            ("a1".to_string(), vec!["p1".to_string(), "p3".to_string()], vec![0, 1, 2, 3, 4, 5]),
+            (
+                "a1".to_string(),
+                vec!["p1".to_string(), "p3".to_string()],
+                vec![0, 1, 2, 3, 4, 5],
+            ),
             ("a2".to_string(), vec!["p2".to_string()], vec![1, 2]),
         ];
-        AtomCatalog::from_parts(atoms, papers, authors).unwrap()
+        AtomCatalog::from_parts(atoms, papers, authors)
     }
 
     #[test]
-    fn catalog_validates_and_builds_year_bounded_repertoires() {
-        let c = tiny_catalog();
+    fn catalog_validates_and_builds_year_bounded_repertoires() -> anyhow::Result<()> {
+        let c = tiny_catalog()?;
         assert_eq!(c.counts().papers_with_two_or_more, 3);
         assert_eq!(c.repertoires(Some(2024)), vec![vec![0, 1, 2], vec![1, 2]]);
-        assert_eq!(c.repertoires(None).first().unwrap().len(), 6);
+        assert_eq!(
+            c.repertoires(None)
+                .first()
+                .context("expected a first item")?
+                .len(),
+            6
+        );
+        Ok(())
     }
 
     #[test]
-    fn catalog_rejects_a_wrong_author_union() {
-        let atoms = (0..3u16).map(|i| Atom { id: i, n_papers: 0, name: "x".into(), description: String::new() }).collect();
-        let papers = vec![Paper { paper_id: "p".into(), year: None, atoms: vec![0, 1] }];
-        let err = AtomCatalog::from_parts(atoms, papers, vec![("a".into(), vec!["p".into()], vec![0])]).unwrap_err();
+    fn catalog_rejects_a_wrong_author_union() -> anyhow::Result<()> {
+        let atoms = (0..3u16)
+            .map(|i| Atom {
+                id: i,
+                n_papers: 0,
+                name: "x".into(),
+                description: String::new(),
+            })
+            .collect();
+        let papers = vec![Paper {
+            paper_id: "p".into(),
+            year: None,
+            atoms: vec![0, 1],
+        }];
+        let err =
+            AtomCatalog::from_parts(atoms, papers, vec![("a".into(), vec!["p".into()], vec![0])])
+                .err()
+                .context("expected the operation to fail")?;
         assert!(format!("{err}").contains("union"), "{err}");
+        Ok(())
     }
 
     #[test]
     fn catalog_rejects_unsorted_atoms_and_unknown_papers() {
-        let atoms: Vec<Atom> = (0..3u16).map(|i| Atom { id: i, n_papers: 0, name: "x".into(), description: String::new() }).collect();
-        let bad = vec![Paper { paper_id: "p".into(), year: None, atoms: vec![1, 0] }];
+        let atoms: Vec<Atom> = (0..3u16)
+            .map(|i| Atom {
+                id: i,
+                n_papers: 0,
+                name: "x".into(),
+                description: String::new(),
+            })
+            .collect();
+        let bad = vec![Paper {
+            paper_id: "p".into(),
+            year: None,
+            atoms: vec![1, 0],
+        }];
         assert!(AtomCatalog::from_parts(atoms.clone(), bad, vec![]).is_err());
-        let ok = vec![Paper { paper_id: "p".into(), year: None, atoms: vec![0] }];
-        assert!(AtomCatalog::from_parts(atoms, ok, vec![("a".into(), vec!["q".into()], vec![0])]).is_err());
+        let ok = vec![Paper {
+            paper_id: "p".into(),
+            year: None,
+            atoms: vec![0],
+        }];
+        assert!(
+            AtomCatalog::from_parts(atoms, ok, vec![("a".into(), vec!["q".into()], vec![0])])
+                .is_err()
+        );
     }
 
     #[test]
-    fn temporal_split_holds_out_later_years() {
-        let c = tiny_catalog();
-        let s = c.split(SplitRule::Temporal { last_train_year: 2024 }, 0, 2);
+    fn temporal_split_holds_out_later_years() -> anyhow::Result<()> {
+        let c = tiny_catalog()?;
+        let s = c.split(
+            SplitRule::Temporal {
+                last_train_year: 2024,
+            },
+            0,
+            2,
+        );
         // val_permille 0 leaves no validation papers: refused.
         assert!(s.is_err());
-        let s = c.split(SplitRule::Temporal { last_train_year: 2024 }, 999, 2).unwrap();
-        assert_eq!(s.test, vec![2]);
-        assert_eq!(s.skipped_small, 1);
+        // A larger catalog: 30 papers up to 2024, 10 in 2025, 5 too small.
+        let atoms: Vec<Atom> = (0..4u16)
+            .map(|i| Atom {
+                id: i,
+                n_papers: 0,
+                name: "x".into(),
+                description: String::new(),
+            })
+            .collect();
+        let papers: Vec<Paper> = (0..45)
+            .map(|i| Paper {
+                paper_id: format!("p{i}"),
+                year: Some(if i < 30 { 2024 } else { 2025 }),
+                atoms: if i >= 40 { vec![0] } else { vec![0, 1] },
+            })
+            .collect();
+        let c = AtomCatalog::from_parts(atoms, papers, vec![])?;
+        let s = c.split(
+            SplitRule::Temporal {
+                last_train_year: 2024,
+            },
+            500,
+            2,
+        )?;
+        assert_eq!(s.test, (30..40).collect::<Vec<_>>());
+        assert_eq!(s.skipped_small, 5);
+        assert_eq!(s.train.len() + s.val.len(), 30);
+        assert!(!s.train.is_empty() && !s.val.is_empty());
+        // The partition is a function of the id: the same split twice.
+        let again = c.split(
+            SplitRule::Temporal {
+                last_train_year: 2024,
+            },
+            500,
+            2,
+        )?;
+        assert_eq!(s, again);
+        Ok(())
     }
 
     #[test]
@@ -2367,10 +3336,11 @@ mod tests {
     }
 
     #[test]
-    fn auc_matches_hand_counts() {
-        assert_eq!(auc(&[3.0, 4.0], &[1.0, 2.0]).unwrap(), 1.0);
-        assert_eq!(auc(&[1.0], &[1.0]).unwrap(), 0.5);
-        assert!((auc(&[1.0, 3.0], &[2.0]).unwrap() - 0.5).abs() < 1e-12);
+    fn auc_matches_hand_counts() -> anyhow::Result<()> {
+        assert_eq!(auc(&[3.0, 4.0], &[1.0, 2.0])?, 1.0);
+        assert_eq!(auc(&[1.0], &[1.0])?, 0.5);
+        assert!((auc(&[1.0, 3.0], &[2.0])? - 0.5).abs() < 1e-12);
+        Ok(())
     }
 
     #[test]
@@ -2380,44 +3350,91 @@ mod tests {
     }
 
     #[test]
-    fn paper_subsets_enumerates_every_triple() {
-        let c = tiny_catalog();
+    fn paper_subsets_enumerates_every_triple() -> anyhow::Result<()> {
+        let c = tiny_catalog()?;
         let s = paper_subsets(&c, &[0, 1, 2], 3);
         assert_eq!(s.len(), 2);
         assert!(s.contains(&vec![0, 1, 2]));
         let s2 = paper_subsets(&c, &[0], 2);
         assert_eq!(s2.len(), 3);
+        Ok(())
     }
 
     #[test]
-    fn certificates_hold() {
-        for c in certificate_checks().unwrap() {
-            assert!(c.passed(), "{} residual {} > {}", c.name, c.residual, c.tolerance);
+    fn certificates_hold() -> anyhow::Result<()> {
+        for c in certificate_checks()? {
+            assert!(
+                c.passed(),
+                "{} residual {} > {}",
+                c.name,
+                c.residual,
+                c.tolerance
+            );
         }
+        Ok(())
     }
 
     #[test]
-    fn training_reduces_validation_nll_on_a_planted_corpus() {
+    fn training_reduces_validation_nll_on_a_planted_corpus() -> anyhow::Result<()> {
         // Two planted "fields": atoms 0..4 co-occur, atoms 4..8 co-occur.
-        let atoms: Vec<Atom> = (0..8u16).map(|i| Atom { id: i, n_papers: 0, name: format!("a{i}"), description: String::new() }).collect();
+        let atoms: Vec<Atom> = (0..8u16)
+            .map(|i| Atom {
+                id: i,
+                n_papers: 0,
+                name: format!("a{i}"),
+                description: String::new(),
+            })
+            .collect();
         let mut papers = Vec::new();
         let mut rng = ChaCha8Rng::seed_from_u64(3);
         for i in 0..400 {
             let base: u16 = if i % 2 == 0 { 0 } else { 4 };
-            let mut s = random_set(&mut rng, 4, 3).unwrap();
+            let mut s = random_set(&mut rng, 4, 3)?;
             for a in &mut s {
                 *a += base;
             }
-            papers.push(Paper { paper_id: format!("p{i}"), year: Some(2024), atoms: s });
+            papers.push(Paper {
+                paper_id: format!("p{i}"),
+                year: Some(2024),
+                atoms: s,
+            });
         }
-        let catalog = AtomCatalog::from_parts(atoms, papers, vec![]).unwrap();
-        let split = catalog.split(SplitRule::All, 100, 2).unwrap();
-        let config = CoherenceConfig { n_atoms: 8, d_model: 16, n_heads: 2, n_layers: 1, d_ff: 32, dropout: 0.0, max_len: 6 };
-        let options = TrainOptions { epochs: 6, batch_size: 32, lr: 3e-3, warmup_steps: 5, patience: 6, ..TrainOptions::default() };
-        let (lm, report) = train_coherence(&catalog, &split, &config, &options, &mut |_| {}).unwrap();
-        assert!(report.val.model_per_atom < report.val.unigram_without_replacement_per_atom, "{report:?}");
+        let catalog = AtomCatalog::from_parts(atoms, papers, vec![])?;
+        let split = catalog.split(SplitRule::All, 100, 2)?;
+        let config = CoherenceConfig {
+            n_atoms: 8,
+            d_model: 16,
+            n_heads: 2,
+            n_layers: 1,
+            d_ff: 32,
+            dropout: 0.0,
+            max_len: 6,
+        };
+        let options = TrainOptions {
+            epochs: 6,
+            batch_size: 32,
+            lr: 3e-3,
+            warmup_steps: 5,
+            patience: 6,
+            ..TrainOptions::default()
+        };
+        let (lm, report) = train_coherence(&catalog, &split, &config, &options, &mut |_| {})?;
+        assert!(
+            report.val.model_per_atom < report.val.unigram_without_replacement_per_atom,
+            "{report:?}"
+        );
         let device = Default::default();
-        let c = coherence_scores(&lm, &[vec![0, 1, 2], vec![0, 5, 6]], &PermutationPolicy::default(), &device).unwrap();
-        assert!(c.first().unwrap() > c.get(1).unwrap(), "{c:?}");
+        let c = coherence_scores(
+            &lm,
+            &[vec![0, 1, 2], vec![0, 5, 6]],
+            &PermutationPolicy::default(),
+            &device,
+        )?;
+        assert!(
+            c.first().context("expected a first item")?
+                > c.get(1).context("expected the requested entry")?,
+            "{c:?}"
+        );
+        Ok(())
     }
 }

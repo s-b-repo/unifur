@@ -510,25 +510,6 @@ where
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
 
@@ -536,19 +517,19 @@ mod tests {
     /// in the same order. Run on an item count that does not divide the worker
     /// count, so a mode that quietly left items unexecuted would show up.
     #[test]
-    fn all_modes_agree_on_the_same_batch() {
+    fn all_modes_agree_on_the_same_batch() -> anyhow::Result<()> {
         for items in [1usize, 2, 3, 7, 16, 33] {
-            BlockExecMode::verify_equivalent(items, |i| Ok(i * i)).unwrap_or_else(|e| {
-                panic!("modes disagreed on {items} items: {e:#}");
-            });
+            BlockExecMode::verify_equivalent(items, |i| Ok(i * i))
+                .with_context(|| format!("modes disagreed on {items} items"))?;
         }
+        Ok(())
     }
 
     /// Results come back in *submission* order even though the work finishes
     /// out of order. An early item deliberately sleeps longest, so a mode that
     /// appended on completion would return a reversed-ish result.
     #[test]
-    fn results_are_returned_in_submission_order() {
+    fn results_are_returned_in_submission_order() -> anyhow::Result<()> {
         let items = 8;
         let slow_first = |i: usize| {
             if i == 0 {
@@ -561,17 +542,18 @@ mod tests {
             BlockExecMode::MultiThread,
             BlockExecMode::Parallel,
         ] {
-            let got = mode.map(items, slow_first).expect("map");
+            let got = mode.map(items, slow_first).context("map")?;
             let want: Vec<usize> = (0..items).collect();
             assert_eq!(got, want, "{} returned out of order", mode.as_str());
         }
+        Ok(())
     }
 
     /// Every item runs exactly once. A mode that dropped or double-ran an item
     /// would still pass an order test if the dropped one happened to be the
     /// last, so this counts.
     #[test]
-    fn every_item_runs_exactly_once() {
+    fn every_item_runs_exactly_once() -> anyhow::Result<()> {
         let items = 64;
         for mode in [
             BlockExecMode::Sync,
@@ -585,7 +567,7 @@ mod tests {
                     observer.fetch_add(1, Ordering::SeqCst);
                     Ok(())
                 })
-                .expect("map");
+                .context("map")?;
             assert_eq!(
                 out.len(),
                 items,
@@ -599,12 +581,13 @@ mod tests {
                 mode.as_str()
             );
         }
+        Ok(())
     }
 
     /// A failing item becomes an error, not a silent shorter result, and the
     /// error names the item.
     #[test]
-    fn a_failing_item_is_an_error_naming_its_index() {
+    fn a_failing_item_is_an_error_naming_its_index() -> anyhow::Result<()> {
         for mode in [
             BlockExecMode::Sync,
             BlockExecMode::MultiThread,
@@ -618,7 +601,8 @@ mod tests {
                         Ok(i)
                     }
                 })
-                .expect_err("a failing item must not be swallowed");
+                .err()
+                .context("a failing item must not be swallowed")?;
             let text = format!("{err:#}");
             assert!(
                 text.contains("item 3"),
@@ -631,13 +615,14 @@ mod tests {
                 mode.as_str()
             );
         }
+        Ok(())
     }
 
     /// A panicking item is captured as an error. A mode that let the panic
     /// escape would take the run down; one that swallowed it would report
     /// success having done less work than it claimed.
     #[test]
-    fn a_panicking_item_becomes_an_error() {
+    fn a_panicking_item_becomes_an_error() -> anyhow::Result<()> {
         // The panic message is printed by the default hook; the assertion is
         // that `map` returns rather than unwinding.
         //
@@ -654,18 +639,19 @@ mod tests {
         .map(|mode| {
             let result = std::panic::catch_unwind(|| {
                 mode.map(4, |i| {
-                    if i == 2 {
-                        panic!("worker panic");
-                    }
+                    assert_ne!(i, 2, "worker assertion");
                     Ok(i)
                 })
             });
-            (mode, result.unwrap_or_else(|_| Err(anyhow::anyhow!("map itself unwound"))))
+            (
+                mode,
+                result.unwrap_or_else(|_| Err(anyhow::anyhow!("map itself unwound"))),
+            )
         })
         .collect();
         std::panic::set_hook(previous);
         for (mode, result) in results {
-            let err = result.expect_err("a panicking item must surface");
+            let err = result.err().context("a panicking item must surface")?;
             let text = format!("{err:#}");
             assert!(
                 text.contains("item 2") && text.contains("panicked"),
@@ -673,23 +659,28 @@ mod tests {
                 mode.as_str()
             );
         }
+        Ok(())
     }
 
     /// An empty batch is refused rather than returning an empty vector that a
     /// caller might mistake for "nothing to do".
     #[test]
-    fn an_empty_batch_is_refused() {
+    fn an_empty_batch_is_refused() -> anyhow::Result<()> {
         for mode in [
             BlockExecMode::Sync,
             BlockExecMode::MultiThread,
             BlockExecMode::Parallel,
         ] {
-            let err = mode.map(0, Ok).expect_err("an empty batch must be refused");
+            let err = mode
+                .map(0, Ok)
+                .err()
+                .context("an empty batch must be refused")?;
             assert!(
                 format!("{err}").contains("at least one item"),
                 "unhelpful: {err}"
             );
         }
+        Ok(())
     }
 
     /// The pool is a real, *reused* pool: work runs on threads the pool owns,
@@ -701,11 +692,11 @@ mod tests {
     /// corrupt such a counter. A name is a direct observation: the work really
     /// executed on a pool worker.
     #[test]
-    fn the_pool_is_reused_across_batches() {
+    fn the_pool_is_reused_across_batches() -> anyhow::Result<()> {
         // Each item reports whether it ran on a pool worker and on which
         // thread. (An earlier version or-ed the name check with `i == i`,
         // which made every item "on the pool" and the test unfalsifiable.)
-        let run = |batch: usize| -> Vec<(bool, String)> {
+        let run = |batch: usize| -> anyhow::Result<Vec<(bool, String)>> {
             BlockExecMode::Parallel
                 .map(batch, |_| {
                     let current = std::thread::current();
@@ -714,10 +705,10 @@ mod tests {
                         format!("{:?}", current.id()),
                     ))
                 })
-                .expect("batch")
+                .context("batch")
         };
-        let first = run(16);
-        let second = run(16);
+        let first = run(16)?;
+        let second = run(16)?;
         assert!(
             first.iter().all(|(on_pool, _)| *on_pool),
             "work ran off the pool: the pool was bypassed"
@@ -741,16 +732,17 @@ mod tests {
             "the pool should exist on a normal machine"
         );
         assert_eq!(
-            pool().expect("pool").senders.len(),
-            pool().expect("pool").threads
+            pool().context("pool")?.senders.len(),
+            pool().context("pool")?.threads
         );
+        Ok(())
     }
 
     /// The concurrent modes really do use more than one thread. A "parallel"
     /// mode that ran everything on the calling thread would be a lie in the
     /// name only, and this is what catches that.
     #[test]
-    fn concurrent_modes_actually_use_several_threads() {
+    fn concurrent_modes_actually_use_several_threads() -> anyhow::Result<()> {
         let peak = std::sync::Arc::new(AtomicUsize::new(0));
         let live = std::sync::Arc::new(AtomicUsize::new(0));
         for mode in [BlockExecMode::MultiThread, BlockExecMode::Parallel] {
@@ -766,7 +758,7 @@ mod tests {
                     live.fetch_sub(1, Ordering::SeqCst);
                     Ok(())
                 })
-                .expect("map");
+                .context("map")?;
             assert_eq!(out.len(), items);
             assert!(
                 peak.load(Ordering::SeqCst) > 1,
@@ -774,11 +766,12 @@ mod tests {
                 mode.as_str()
             );
         }
+        Ok(())
     }
 
     /// `Sync` is exactly one thread and never more.
     #[test]
-    fn sync_never_leaves_the_calling_thread() {
+    fn sync_never_leaves_the_calling_thread() -> anyhow::Result<()> {
         // `ThreadId` is not `'static`, and a pooled job must be, so the
         // comparison is made on its `Debug` rendering instead.
         let calling = format!("{:?}", std::thread::current().id());
@@ -786,16 +779,17 @@ mod tests {
             .map(8, move |i| {
                 Ok(format!("{:?}", std::thread::current().id()) == calling && i == i)
             })
-            .expect("map");
+            .context("map")?;
         assert!(
             out.into_iter().all(|same| same),
             "Sync moved work off the caller's thread"
         );
+        Ok(())
     }
 
     /// Mode names round-trip through the string forms a config or CLI uses.
     #[test]
-    fn mode_names_parse_and_print() {
+    fn mode_names_parse_and_print() -> anyhow::Result<()> {
         for (text, mode) in [
             ("sync", BlockExecMode::Sync),
             ("SERIAL", BlockExecMode::Sync),
@@ -804,35 +798,37 @@ mod tests {
             ("par", BlockExecMode::Parallel),
             (" parallel ", BlockExecMode::Parallel),
         ] {
-            assert_eq!(text.trim().parse::<BlockExecMode>().expect("parse"), mode);
+            assert_eq!(text.trim().parse::<BlockExecMode>().context("parse")?, mode);
         }
         assert!(
             "turbo".parse::<BlockExecMode>().is_err(),
             "an unknown mode must not parse"
         );
         assert_eq!(BlockExecMode::default().as_str(), "par");
+        Ok(())
     }
 
     /// Modes round-trip through serde, because a run's configuration is
     /// serialized into its experiment record.
     #[test]
-    fn modes_round_trip_through_serde() {
+    fn modes_round_trip_through_serde() -> anyhow::Result<()> {
         for mode in [
             BlockExecMode::Sync,
             BlockExecMode::MultiThread,
             BlockExecMode::Parallel,
         ] {
-            let json = serde_json::to_string(&mode).expect("serialize");
+            let json = serde_json::to_string(&mode).context("serialize")?;
             assert_eq!(json, format!("\"{}\"", mode.as_str()));
-            let back: BlockExecMode = serde_json::from_str(&json).expect("deserialize");
+            let back: BlockExecMode = serde_json::from_str(&json).context("deserialize")?;
             assert_eq!(back, mode);
         }
+        Ok(())
     }
 
     /// Timing is reported for every mode, and the throughput is positive for a
     /// batch that did work.
     #[test]
-    fn timing_is_reported_for_every_mode() {
+    fn timing_is_reported_for_every_mode() -> anyhow::Result<()> {
         for mode in [
             BlockExecMode::Sync,
             BlockExecMode::MultiThread,
@@ -840,13 +836,14 @@ mod tests {
         ] {
             let (out, timing) = mode
                 .map_timed(8, |i| Ok(i * 2))
-                .unwrap_or_else(|e| panic!("{} failed: {e:#}", mode.as_str()));
+                .map_err(|e| anyhow::anyhow!("{} failed: {e:#}", mode.as_str()))?;
             assert_eq!(out, (0..8).map(|i| i * 2).collect::<Vec<_>>());
             assert_eq!(timing.items, 8);
             assert_eq!(timing.mode, mode);
             assert_eq!(timing.threads, mode.effective_threads(8));
             assert!(timing.threads >= 1, "{} reported no threads", mode.as_str());
         }
+        Ok(())
     }
 
     /// The declared concurrency matches reality: Sync is 1, MultiThread is one

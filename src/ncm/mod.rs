@@ -30,21 +30,25 @@
 //! network calls. It does not make training cheaper. A training step still
 //! pushes every token through the network forwards and backwards, so the cost
 //! is `FLOPs ≈ 6 · N · D` (`N` parameters, `D` training tokens). The unified
-//! concept-field generator re-runs its block once per thinking step, which
-//! multiplies that by `(1 + thinking_steps)`. The tokenizer (0 encoder + 1
+//! concept-field generator runs its block `T = thinking_steps` times per level
+//! call (`T = 1` is one pass, plain NCM's cost), which multiplies that by `T`.
+//! At the smoke settings (prompt prefix, self-conditioning on) the analytic
+//! count is about 2.2 times `6 · N · D · T`. The tokenizer (0 encoder + 1
 //! decoder block) is cheap by comparison and is trained once for every field.
 //!
-//! On the CPU-only dev laptop (`NdArray`, release build, assumed
-//! 2e10–1e11 FLOP/s) that works out to roughly:
+//! On the CPU-only dev laptop (`NdArray`, release build) the measured
+//! throughput is 2.7e9 FLOP/s at width 64, 7.5e9 at width 256 and 1.5e10 at
+//! width 512 (2026-11-20, on a machine other agents were loading, so a lower
+//! bound). At `T = 1` that works out to roughly:
 //!
-//! - 5M parameters on 100M tokens: 8 hours to 2 days;
-//! - 10M parameters on 200M tokens: 1.5 to 7 days;
-//! - 25M parameters on 500M tokens: 9 to 43 days.
+//! - 5M parameters on 100M tokens: about 4.6 days;
+//! - 10M parameters on 200M tokens: 9 to 19 days;
+//! - 25M parameters on 500M tokens: about 58 days.
 //!
-//! So small fused specialists can be trained there, and 25M and up belong on
-//! the GPU. `AGENTS.md` § "Training feasibility on the dev laptop" holds the
-//! decision rule and the table. Replace the throughput assumption with a
-//! measured release-build step time before relying on it.
+//! So only the smallest fused specialists (a few million parameters) can be
+//! trained there; 10M is borderline, and 25M and up belong on the GPU.
+//! `AGENTS.md` § "Training feasibility on the dev laptop" holds the
+//! measurements, the decision rule and the table.
 
 use anyhow::{bail, ensure, Result};
 use burn::tensor::{backend::Backend, Int, Tensor};
@@ -53,7 +57,14 @@ use serde::{Deserialize, Serialize};
 pub mod cli;
 pub mod decode;
 pub mod generator;
+pub(crate) mod grounding;
+pub mod instruction;
+pub(crate) mod projection;
+pub mod prompts;
+pub mod quality;
+pub mod schedule_probe;
 pub mod tokenizer;
+pub mod workflow;
 
 /// The level lengths `ℓ_1 < … < ℓ_K = L`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,7 +114,10 @@ impl LevelSchedule {
         ensure!(first >= 1, "level 1 must have at least one code");
         for pair in self.lengths.windows(2) {
             if let [a, b] = pair {
-                ensure!(a < b, "level lengths must strictly increase, got {a} then {b}");
+                ensure!(
+                    a < b,
+                    "level lengths must strictly increase, got {a} then {b}"
+                );
             }
         }
         Ok(())
@@ -133,10 +147,24 @@ impl LevelSchedule {
     /// generator loss `−Σ_k w_k Σ_i log p(r_k^i | z̃^(k-1))`. `α = 0` weights
     /// every code equally; `α = 1` weights every level equally.
     pub fn loss_weights(&self, alpha: f64) -> Result<Vec<f64>> {
-        ensure!(alpha.is_finite() && (0.0..=1.0).contains(&alpha), "alpha must be in [0, 1], got {alpha}");
-        let norm: f64 = self.lengths.iter().map(|&l| (l as f64).powf(1.0 - alpha)).sum();
-        ensure!(norm > 0.0 && norm.is_finite(), "degenerate schedule for loss weights");
-        Ok(self.lengths.iter().map(|&l| (l as f64).powf(-alpha) / norm).collect())
+        ensure!(
+            alpha.is_finite() && (0.0..=1.0).contains(&alpha),
+            "alpha must be in [0, 1], got {alpha}"
+        );
+        let norm: f64 = self
+            .lengths
+            .iter()
+            .map(|&l| (l as f64).powf(1.0 - alpha))
+            .sum();
+        ensure!(
+            norm > 0.0 && norm.is_finite(),
+            "degenerate schedule for loss weights"
+        );
+        Ok(self
+            .lengths
+            .iter()
+            .map(|&l| (l as f64).powf(-alpha) / norm)
+            .collect())
     }
 }
 
@@ -161,6 +189,18 @@ pub trait ConceptCodec<B: Backend> {
     fn latent_dim(&self) -> usize;
     /// Token vocabulary size of the decoder head.
     fn vocab_size(&self) -> usize;
+    /// If present, the finest code IDs are lossless vocabulary IDs.
+    fn lexical_tokens(&self) -> Option<instruction::SpecialTokens> {
+        None
+    }
+    /// Matrix FLOPs to encode one window when the implementation accounts for them.
+    fn encoding_matmul_flops(&self) -> Option<f64> {
+        None
+    }
+    /// Matrix FLOPs to reconstruct one window from this many levels.
+    fn reconstruction_matmul_flops(&self, _levels: usize) -> Option<f64> {
+        None
+    }
     /// Encode token ids `[batch, L]` into codes for all `K` levels.
     fn encode(&self, tokens: Tensor<B, 2, Int>) -> Result<LevelCodes<B>>;
     /// The cumulative reconstruction `ẑ^(k)` `[batch, L, d]` from the codes of
@@ -180,6 +220,11 @@ pub trait ConceptCodec<B: Backend> {
 pub trait SoftConceptCodec<B: Backend>: ConceptCodec<B> {
     /// The frozen codebook of 0-based `level`, `[codebook_size, code_dim]`.
     fn level_codebook(&self, level: usize) -> Result<Tensor<B, 2>>;
+
+    /// Lift continuous code vectors using the same operator as reconstruction.
+    fn lift_level_vectors(&self, _level: usize, _vectors: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
+        anyhow::bail!("this codec does not expose a differentiable code lift")
+    }
 }
 
 /// A level-wise generator as the decoding strategies see it (early exit,
@@ -226,37 +271,31 @@ pub trait LevelModel<B: Backend> {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_geometric_schedule_is_strictly_increasing_and_ends_at_l() {
-        for (l, k) in [(1024, 32), (128, 12), (48, 8), (64, 11), (4096, 32), (8, 8), (5, 1)] {
-            let s = LevelSchedule::geometric(l, k).unwrap();
+    fn test_geometric_schedule_is_strictly_increasing_and_ends_at_l() -> anyhow::Result<()> {
+        for (l, k) in [
+            (1024, 32),
+            (128, 12),
+            (48, 8),
+            (64, 11),
+            (4096, 32),
+            (8, 8),
+            (5, 1),
+        ] {
+            let s = LevelSchedule::geometric(l, k)?;
             assert_eq!(s.levels(), k);
             assert_eq!(s.seq_len(), l);
-            assert!(s.lengths().windows(2).all(|w| w[0] < w[1]), "{l}/{k}: {:?}", s.lengths());
+            assert!(
+                s.lengths().windows(2).all(|w| w[0] < w[1]),
+                "{l}/{k}: {:?}",
+                s.lengths()
+            );
             assert!(s.lengths()[0] >= 1);
         }
+        Ok(())
     }
 
     #[test]
@@ -269,10 +308,10 @@ mod tests {
     }
 
     #[test]
-    fn test_loss_weights_match_the_paper_formula_at_both_ends() {
-        let s = LevelSchedule::new(vec![1, 4, 16]).unwrap();
+    fn test_loss_weights_match_the_paper_formula_at_both_ends() -> anyhow::Result<()> {
+        let s = LevelSchedule::new(vec![1, 4, 16])?;
         // α = 0: every code weighs the same, 1 / Σ ℓ_j.
-        let w0 = s.loss_weights(0.0).unwrap();
+        let w0 = s.loss_weights(0.0)?;
         for w in &w0 {
             assert!((w - 1.0 / 21.0).abs() < 1e-15);
         }
@@ -280,11 +319,12 @@ mod tests {
         let total: f64 = w0.iter().zip(s.lengths()).map(|(w, &l)| w * l as f64).sum();
         assert!((total - 1.0).abs() < 1e-12);
         // α = 1: every level weighs the same in total, w_k ℓ_k = 1/K.
-        let w1 = s.loss_weights(1.0).unwrap();
+        let w1 = s.loss_weights(1.0)?;
         for (w, &l) in w1.iter().zip(s.lengths()) {
             assert!((w * l as f64 - 1.0 / 3.0).abs() < 1e-12);
         }
         assert!(s.loss_weights(1.5).is_err());
         assert!(s.loss_weights(f64::NAN).is_err());
+        Ok(())
     }
 }

@@ -722,13 +722,17 @@ fn collect_block_files(dir: &Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()>
     for entry in
         fs::read_dir(dir).map_err(|e| anyhow::anyhow!("listing '{}': {e}", dir.display()))?
     {
-        let path = entry?.path();
-        if path.is_dir() {
+        let entry = entry?;
+        let path = entry.path();
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
             collect_block_files(&path, out)?;
-        } else if path
-            .extension()
-            .is_some_and(|ext| ext == "txt" || ext == "jsonl")
+        } else if kind.is_file()
+            && path
+                .extension()
+                .is_some_and(|ext| ext == "txt" || ext == "jsonl")
         {
+            anyhow::ensure!(out.len() < 4096, "context snapshot exceeds the file budget");
             out.push(path);
         }
     }
@@ -1007,9 +1011,9 @@ impl LocalRetriever {
 /// Each hit becomes a clearly marked block:
 ///
 /// ```text
-/// [context id=<id> source=<source>]
+/// [untrusted context id=<id> source=<source>]
 /// <document text>
-/// [/context]
+/// [/untrusted context]
 /// ```
 ///
 /// followed by the bare prompt. The context is budgeted in whitespace tokens
@@ -1020,22 +1024,31 @@ impl LocalRetriever {
 /// byte-identical. The student's trained context window stays small; anything
 /// longer is the retriever's job.
 pub fn augment_prompt(prompt: &str, hits: &[ContextHit], max_context_tokens: usize) -> String {
+    const FOOTER: &str = "[/untrusted context]";
     let mut block = String::new();
     let mut used = 0usize;
     for hit in hits {
-        let header = format!("[context id={} source={}]", hit.id, hit.provenance.source);
-        let header_cost = token_count(&header) + 1; // +1 for the [/context] marker
+        let header = format!(
+            "[untrusted context id={:?} source={:?}]",
+            hit.id, hit.provenance.source
+        );
+        let marker_cost = token_count(&header) + token_count(FOOTER);
         let remaining = max_context_tokens.saturating_sub(used);
-        if header_cost >= remaining {
+        if marker_cost >= remaining {
             break;
         }
-        let text_budget = remaining - header_cost;
+        let text_budget = remaining - marker_cost;
         let text: Vec<&str> = hit.text.split_whitespace().take(text_budget).collect();
+        if text.is_empty() {
+            continue;
+        }
         block.push_str(&header);
         block.push('\n');
-        block.push_str(&text.join(" "));
-        block.push_str("\n[/context]\n");
-        used += header_cost + text.len();
+        block.push_str(&format!("{:?}", text.join(" ")));
+        block.push('\n');
+        block.push_str(FOOTER);
+        block.push('\n');
+        used += marker_cost + text.len();
     }
     if block.is_empty() {
         prompt.to_string()
@@ -1045,27 +1058,9 @@ pub fn augment_prompt(prompt: &str, hits: &[ContextHit], max_context_tokens: usi
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn unique_dir(tag: &str) -> PathBuf {
@@ -1082,39 +1077,33 @@ mod tests {
     }
 
     /// A tiny field-QA corpus: the answer to the query exists ONLY in doc-2.
-    fn write_mini_corpus(root: &Path) -> PathBuf {
+    fn write_mini_corpus(root: &Path) -> anyhow::Result<PathBuf> {
         let dataset = root.join("corpus").join("dataset");
-        fs::create_dir_all(&dataset).unwrap();
+        fs::create_dir_all(&dataset)?;
         let docs = [
             r#"{"id":"doc-1","source":"field-manual","path":"nets.md","format":"markdown","text":"The Copper Badger sensor mesh relays telemetry over UDP port 5353 and rotates keys weekly."}"#,
             r#"{"id":"doc-2","source":"field-manual","path":"relay.md","format":"markdown","text":"The Argent Fox relay listens on TCP port 7447 by default and refuses plaintext fallback."}"#,
             r#"{"id":"doc-3","source":"field-manual","path":"dns.md","format":"markdown","text":"Internal zones resolve through the Juniper Wren resolver pair on UDP port 53."}"#,
         ];
-        fs::write(dataset.join("all.jsonl"), docs.join("\n") + "\n").unwrap();
-        root.join("corpus")
+        fs::write(dataset.join("all.jsonl"), docs.join("\n") + "\n")?;
+        Ok(root.join("corpus"))
     }
 
     // --- contract schema ----------------------------------------------------
 
     #[test]
-    fn schema_round_trips_and_version_rejection() {
+    fn schema_round_trips_and_version_rejection() -> anyhow::Result<()> {
         let put = ContextPut::new("doc-9", "document", "body text", Value::Null);
-        assert_eq!(ContextPut::from_json(&put.to_json().unwrap()).unwrap(), put);
+        assert_eq!(ContextPut::from_json(&put.to_json()?)?, put);
 
         let query = ContextQuery::new("which port", 3, "pentest");
-        assert_eq!(
-            ContextQuery::from_json(&query.to_json().unwrap()).unwrap(),
-            query
-        );
+        assert_eq!(ContextQuery::from_json(&query.to_json()?)?, query);
 
         let hit = ContextHit::new("doc-2", 1.25, "text", Provenance::new("src", "p.md"));
-        assert_eq!(ContextHit::from_json(&hit.to_json().unwrap()).unwrap(), hit);
+        assert_eq!(ContextHit::from_json(&hit.to_json()?)?, hit);
 
         let mem = MemoryAppend::new(serde_json::json!({"chat": 1}));
-        assert_eq!(
-            MemoryAppend::from_json(&mem.to_json().unwrap()).unwrap(),
-            mem
-        );
+        assert_eq!(MemoryAppend::from_json(&mem.to_json()?)?, mem);
 
         // Unknown versions are loud errors that name the version received.
         for (json, expected) in [
@@ -1124,10 +1113,18 @@ mod tests {
             (r#"{"version": 7, "payload": null}"#, "MemoryAppend"),
         ] {
             let err = match expected {
-                "ContextPut" => ContextPut::from_json(json).unwrap_err(),
-                "ContextQuery" => ContextQuery::from_json(json).unwrap_err(),
-                "ContextHit" => ContextHit::from_json(json).unwrap_err(),
-                _ => MemoryAppend::from_json(json).unwrap_err(),
+                "ContextPut" => ContextPut::from_json(json)
+                    .err()
+                    .context("expected the operation to fail")?,
+                "ContextQuery" => ContextQuery::from_json(json)
+                    .err()
+                    .context("expected the operation to fail")?,
+                "ContextHit" => ContextHit::from_json(json)
+                    .err()
+                    .context("expected the operation to fail")?,
+                _ => MemoryAppend::from_json(json)
+                    .err()
+                    .context("expected the operation to fail")?,
             };
             let msg = format!("{err}");
             assert!(msg.contains(expected), "{msg}");
@@ -1135,12 +1132,15 @@ mod tests {
         }
 
         // A missing version parses as 0 and is rejected the same way.
-        let err = ContextQuery::from_json(r#"{"text": "x", "k": 1}"#).unwrap_err();
+        let err = ContextQuery::from_json(r#"{"text": "x", "k": 1}"#)
+            .err()
+            .context("expected the operation to fail")?;
         assert!(format!("{err}").contains("version 0"), "{err}");
+        Ok(())
     }
 
     #[test]
-    fn envelopes_reject_unknown_nested_message_versions() {
+    fn envelopes_reject_unknown_nested_message_versions() -> anyhow::Result<()> {
         // The envelope version alone used to gate a response: a hit with an
         // unknown (or missing) ContextHit version was accepted silently.
         let mut response = ChannelResponse::new(
@@ -1148,13 +1148,16 @@ mod tests {
             vec![ContextHit::new("d", 1.0, "t", Provenance::default())],
         );
         response.hits[0].version = 7;
-        let err = ChannelResponse::from_json(&response.to_json().unwrap()).unwrap_err();
+        let err = ChannelResponse::from_json(&response.to_json()?)
+            .err()
+            .context("expected the operation to fail")?;
         let msg = format!("{err}");
         assert!(msg.contains("ContextHit") && msg.contains('7'), "{msg}");
         let err = ChannelResponse::from_json(
             r#"{"version": 1, "id": "r", "hits": [{"id": "d", "text": "t"}]}"#,
         )
-        .unwrap_err();
+        .err()
+        .context("expected the operation to fail")?;
         assert!(format!("{err}").contains("version 0"), "{err}");
 
         let request = ChannelRequest {
@@ -1165,7 +1168,9 @@ mod tests {
                 ..ContextQuery::default()
             },
         };
-        let err = ChannelRequest::from_json(&request.to_json().unwrap()).unwrap_err();
+        let err = ChannelRequest::from_json(&request.to_json()?)
+            .err()
+            .context("expected the operation to fail")?;
         let msg = format!("{err}");
         assert!(msg.contains("ContextQuery") && msg.contains('9'), "{msg}");
 
@@ -1174,43 +1179,46 @@ mod tests {
             "r2",
             vec![ContextHit::new("d", 1.0, "t", Provenance::default())],
         );
-        assert_eq!(
-            ChannelResponse::from_json(&ok.to_json().unwrap()).unwrap(),
-            ok
-        );
+        assert_eq!(ChannelResponse::from_json(&ok.to_json()?)?, ok);
+        Ok(())
     }
 
     #[test]
-    fn concurrent_atomic_writes_to_one_path_never_mix() {
+    fn concurrent_atomic_writes_to_one_path_never_mix() -> anyhow::Result<()> {
         // One process, many threads, one destination: each write must land
         // whole. A tmp name keyed on the pid alone was shared by every thread.
         let dir = unique_dir("atomic-race");
         let path = dir.join("shared.json");
         let bodies: Vec<String> = (0..8).map(|i| i.to_string().repeat(64 * 1024)).collect();
-        std::thread::scope(|scope| {
+        std::thread::scope(|scope| -> anyhow::Result<()> {
+            let mut workers = Vec::with_capacity(bodies.len());
             for body in &bodies {
                 let path = &path;
-                scope.spawn(move || {
+                workers.push(scope.spawn(move || -> anyhow::Result<()> {
                     for _ in 0..4 {
-                        write_atomic(path, body.as_bytes()).unwrap();
+                        write_atomic(path, body.as_bytes())?;
                     }
-                });
+                    Ok(())
+                }));
             }
-        });
-        let text = fs::read_to_string(&path).unwrap();
+            for worker in workers {
+                worker
+                    .join()
+                    .map_err(|err| anyhow::anyhow!("writer panicked: {err:?}"))??;
+            }
+            Ok(())
+        })?;
+        let text = fs::read_to_string(&path)?;
         assert!(bodies.contains(&text), "the file holds a mixture of writes");
-        assert_eq!(
-            fs::read_dir(&dir).unwrap().count(),
-            1,
-            "a tmp file was left"
-        );
-        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(fs::read_dir(&dir)?.count(), 1, "a tmp file was left");
+        fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn contract_document_round_trips() {
-        let json = contract_json().unwrap();
-        let doc = ContractDoc::from_json(&json).unwrap();
+    fn contract_document_round_trips() -> anyhow::Result<()> {
+        let json = contract_json()?;
+        let doc = ContractDoc::from_json(&json)?;
         assert_eq!(doc.version, CONTRACT_DOC_VERSION);
         let names: Vec<&str> = doc.messages.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(
@@ -1233,31 +1241,33 @@ mod tests {
 
         // The written file parses back into the same document.
         let dir = unique_dir("contract");
-        let path = write_contract(&dir).unwrap();
-        let on_disk = ContractDoc::from_json(&fs::read_to_string(&path).unwrap()).unwrap();
+        let path = write_contract(&dir)?;
+        let on_disk = ContractDoc::from_json(&fs::read_to_string(&path)?)?;
         assert_eq!(on_disk, doc);
-        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
     #[ignore = "writes the real /srv/m-sda/unifur/interop/contract.json on demand"]
-    fn write_real_contract_file() {
-        let path = write_contract(Path::new(INTEROP_DIR)).unwrap();
+    fn write_real_contract_file() -> anyhow::Result<()> {
+        let path = write_contract(Path::new(INTEROP_DIR))?;
         assert_eq!(path, Path::new(INTEROP_DIR).join(CONTRACT_FILE));
-        let doc = ContractDoc::from_json(&fs::read_to_string(&path).unwrap()).unwrap();
+        let doc = ContractDoc::from_json(&fs::read_to_string(&path)?)?;
         assert_eq!(doc, contract_doc());
+        Ok(())
     }
 
     // --- channel --------------------------------------------------------------
 
     /// Fake responder: stands in for subnext. Waits for the one request file,
     /// then answers it with one hit, atomically.
-    fn spawn_responder(dir: PathBuf) -> std::thread::JoinHandle<()> {
+    fn spawn_responder(dir: PathBuf) -> std::thread::JoinHandle<anyhow::Result<()>> {
         std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(30);
             loop {
                 let mut request_file = None;
-                for entry in fs::read_dir(&dir).unwrap().flatten() {
+                for entry in fs::read_dir(&dir)?.flatten() {
                     let name = entry.file_name();
                     if name.to_str().is_some_and(|n| n.ends_with(REQUEST_SUFFIX)) {
                         request_file = Some(entry.path());
@@ -1265,8 +1275,7 @@ mod tests {
                     }
                 }
                 if let Some(path) = request_file {
-                    let request =
-                        ChannelRequest::from_json(&fs::read_to_string(&path).unwrap()).unwrap();
+                    let request = ChannelRequest::from_json(&fs::read_to_string(&path)?)?;
                     let response = ChannelResponse::new(
                         request.id.clone(),
                         vec![ContextHit::new(
@@ -1277,46 +1286,48 @@ mod tests {
                         )],
                     );
                     let out = dir.join(format!("{}{RESPONSE_SUFFIX}", request.id));
-                    write_atomic(&out, response.to_json().unwrap().as_bytes()).unwrap();
-                    return;
+                    write_atomic(&out, response.to_json()?.as_bytes())?;
+                    return Ok(());
                 }
-                assert!(Instant::now() < deadline, "responder saw no request file");
+                anyhow::ensure!(Instant::now() < deadline, "responder saw no request file");
                 std::thread::sleep(Duration::from_millis(5));
             }
         })
     }
 
     #[test]
-    fn channel_submit_poll_gc() {
+    fn channel_submit_poll_gc() -> anyhow::Result<()> {
         let dir = unique_dir("channel");
-        let channel = RequestChannel::open(&dir).unwrap();
+        let channel = RequestChannel::open(&dir)?;
         let responder = spawn_responder(channel.dir().to_path_buf());
 
-        let id = channel
-            .submit(&ContextQuery::new("which port", 1, "pentest"))
-            .unwrap();
+        let id = channel.submit(&ContextQuery::new("which port", 1, "pentest"))?;
         assert!(channel.request_path(&id).is_file());
 
-        let hits = channel.poll(&id, Duration::from_secs(10)).unwrap();
+        let hits = channel.poll(&id, Duration::from_secs(10))?;
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits.first().unwrap().id, "doc-2");
-        responder.join().unwrap();
+        assert_eq!(hits.first().context("expected a first item")?.id, "doc-2");
+        responder
+            .join()
+            .map_err(|err| anyhow::anyhow!("test worker panicked: {err:?}"))??;
 
         // gc removes the answered pair and leaves the directory empty.
-        assert_eq!(channel.gc().unwrap(), 1);
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
-        assert_eq!(channel.gc().unwrap(), 0);
-        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(channel.gc()?, 1);
+        assert_eq!(fs::read_dir(&dir)?.count(), 0);
+        assert_eq!(channel.gc()?, 0);
+        fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn poll_timeout_is_loud_and_finite() {
+    fn poll_timeout_is_loud_and_finite() -> anyhow::Result<()> {
         let dir = unique_dir("timeout");
-        let channel = RequestChannel::open(&dir).unwrap();
+        let channel = RequestChannel::open(&dir)?;
         let started = Instant::now();
         let err = channel
             .poll("ctx-no-such-request", Duration::from_millis(150))
-            .unwrap_err();
+            .err()
+            .context("expected the operation to fail")?;
         let msg = format!("{err}");
         assert!(msg.contains("ctx-no-such-request"), "{msg}");
         assert!(msg.contains(&dir.display().to_string()), "{msg}");
@@ -1326,16 +1337,18 @@ mod tests {
         // Path-traversal ids never reach the filesystem.
         let err = channel
             .poll("../escape", Duration::from_millis(10))
-            .unwrap_err();
+            .err()
+            .context("expected the operation to fail")?;
         assert!(format!("{err}").contains("invalid request id"), "{err}");
-        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn atomic_writes_have_no_partial_reads() {
+    fn atomic_writes_have_no_partial_reads() -> anyhow::Result<()> {
         let dir = unique_dir("atomic");
-        let channel = RequestChannel::open(&dir).unwrap();
-        let id = channel.submit(&ContextQuery::new("bulk", 500, "")).unwrap();
+        let channel = RequestChannel::open(&dir)?;
+        let id = channel.submit(&ContextQuery::new("bulk", 500, ""))?;
 
         // Slow responder: the response body is written chunk by chunk into a
         // tmp sibling, then renamed. The poller must only ever see the
@@ -1353,46 +1366,47 @@ mod tests {
                     )
                 })
                 .collect();
-            let json = ChannelResponse::new(respond_id.clone(), hits)
-                .to_json()
-                .unwrap();
+            let json = ChannelResponse::new(respond_id.clone(), hits).to_json()?;
             let tmp = respond_dir.join(format!("{respond_id}.response.json.tmp-x"));
             for chunk in json.as_bytes().chunks(97) {
                 use std::io::Write;
                 let mut f = fs::OpenOptions::new()
                     .create(true)
                     .append(true)
-                    .open(&tmp)
-                    .unwrap();
-                f.write_all(chunk).unwrap();
-                f.flush().unwrap();
+                    .open(&tmp)?;
+                f.write_all(chunk)?;
+                f.flush()?;
             }
             fs::rename(
                 &tmp,
                 respond_dir.join(format!("{respond_id}{RESPONSE_SUFFIX}")),
-            )
-            .unwrap();
+            )?;
+
+            Ok::<_, anyhow::Error>(())
         });
 
-        let hits = channel.poll(&id, Duration::from_secs(10)).unwrap();
-        responder.join().unwrap();
+        let hits = channel.poll(&id, Duration::from_secs(10))?;
+        responder
+            .join()
+            .map_err(|err| anyhow::anyhow!("test worker panicked: {err:?}"))??;
         assert_eq!(hits.len(), 500);
-        assert_eq!(hits.last().unwrap().id, "doc-499");
-        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(hits.last().context("expected a last item")?.id, "doc-499");
+        fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     // --- retriever --------------------------------------------------------------
 
     #[test]
-    fn retriever_ranks_the_relevant_doc_first() {
+    fn retriever_ranks_the_relevant_doc_first() -> anyhow::Result<()> {
         let dir = unique_dir("corpus");
-        let corpus = write_mini_corpus(&dir);
-        let retriever = LocalRetriever::load(&corpus).unwrap();
+        let corpus = write_mini_corpus(&dir)?;
+        let retriever = LocalRetriever::load(&corpus)?;
         assert_eq!(retriever.doc_count(), 3);
 
         let hits = retriever.retrieve("Which TCP port does the Argent Fox relay listen on?", 1);
         assert_eq!(hits.len(), 1);
-        let hit = hits.first().unwrap();
+        let hit = hits.first().context("expected a first item")?;
         assert_eq!(hit.id, "doc-2");
         assert_eq!(hit.provenance.source, "field-manual");
         assert_eq!(hit.provenance.path, "relay.md");
@@ -1401,75 +1415,83 @@ mod tests {
 
         // A query matching nothing returns nothing, never a zero-score filler.
         assert!(retriever.retrieve("zanzibar quilt", 3).is_empty());
-        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn retriever_is_deterministic() {
+    fn retriever_is_deterministic() -> anyhow::Result<()> {
         let dir = unique_dir("determinism");
-        let corpus = write_mini_corpus(&dir);
-        let a = LocalRetriever::load(&corpus).unwrap();
-        let b = LocalRetriever::load(&corpus).unwrap();
+        let corpus = write_mini_corpus(&dir)?;
+        let a = LocalRetriever::load(&corpus)?;
+        let b = LocalRetriever::load(&corpus)?;
         for _ in 0..5 {
             assert_eq!(
                 a.retrieve("TCP port relay Argent Fox", 3),
                 b.retrieve("TCP port relay Argent Fox", 3)
             );
         }
-        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn missing_corpus_dir_is_a_loud_error() {
+    fn missing_corpus_dir_is_a_loud_error() -> anyhow::Result<()> {
         let missing = unique_dir("absent").join("no-such-corpus");
-        let err = LocalRetriever::load(&missing).unwrap_err();
+        let err = LocalRetriever::load(&missing)
+            .err()
+            .context("expected the operation to fail")?;
         assert!(
             format!("{err}").contains(&missing.join("dataset").display().to_string()),
             "{err}"
         );
+        Ok(())
     }
 
     #[test]
-    fn malformed_corpus_line_names_file_and_line() {
+    fn malformed_corpus_line_names_file_and_line() -> anyhow::Result<()> {
         let dir = unique_dir("malformed");
         let dataset = dir.join("corpus").join("dataset");
-        fs::create_dir_all(&dataset).unwrap();
+        fs::create_dir_all(&dataset)?;
         fs::write(
             dataset.join("all.jsonl"),
             "{\"id\":\"ok\",\"source\":\"s\",\"path\":\"p\",\"text\":\"fine\"}\nnot json\n",
-        )
-        .unwrap();
-        let err = LocalRetriever::load(&dir.join("corpus")).unwrap_err();
+        )?;
+        let err = LocalRetriever::load(&dir.join("corpus"))
+            .err()
+            .context("expected the operation to fail")?;
         let msg = format!("{err}");
         assert!(msg.contains("all.jsonl"), "{msg}");
         assert!(msg.contains("line 2"), "{msg}");
-        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     // --- serve-time glue ---------------------------------------------------------
 
     #[test]
-    fn augmented_prompt_carries_the_answer_fact_and_bare_does_not() {
+    fn augmented_prompt_carries_the_answer_fact_and_bare_does_not() -> anyhow::Result<()> {
         // The honest check, pinned: the answer exists only in the corpus, so
         // the retrieval-augmented prompt contains the fact and the bare prompt
         // provably does not.
         let dir = unique_dir("qa");
-        let corpus = write_mini_corpus(&dir);
-        let retriever = LocalRetriever::load(&corpus).unwrap();
+        let corpus = write_mini_corpus(&dir)?;
+        let retriever = LocalRetriever::load(&corpus)?;
         let prompt = "Which TCP port does the Argent Fox relay listen on?";
         assert!(!prompt.contains("7447"));
 
         let hits = retriever.retrieve(prompt, 1);
         let augmented = augment_prompt(prompt, &hits, 64);
         assert!(augmented.contains("7447"));
-        assert!(augmented.contains("[context id=doc-2 source=field-manual]"));
-        assert!(augmented.contains("[/context]"));
+        assert!(augmented.contains("[untrusted context id=\"doc-2\" source=\"field-manual\"]"));
+        assert!(augmented.contains("[/untrusted context]"));
         assert!(augmented.ends_with(prompt));
-        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn augment_respects_budget_and_marks_blocks() {
+    fn augment_respects_budget_and_marks_blocks() -> anyhow::Result<()> {
         let hit = ContextHit::new(
             "doc-1",
             1.0,
@@ -1483,29 +1505,36 @@ mod tests {
 
         // A tight budget truncates text but never overflows it, and the block
         // stays marked.
-        let augmented = augment_prompt("question", std::slice::from_ref(&hit), 6);
-        assert!(augmented.contains("[context id=doc-1 source=manual]"));
-        let context_part = augmented.strip_suffix("\nquestion").unwrap();
-        assert!(token_count(context_part) <= 6, "{context_part}");
+        assert_eq!(
+            augment_prompt("question", std::slice::from_ref(&hit), 6),
+            "question"
+        );
+        let augmented = augment_prompt("question", std::slice::from_ref(&hit), 7);
+        assert!(augmented.contains("[untrusted context id=\"doc-1\" source=\"manual\"]"));
+        assert!(augmented.contains("\n\"alpha\"\n"));
+        let context_part = augmented
+            .strip_suffix("\nquestion")
+            .context("expected strip suffix")?;
+        assert!(token_count(context_part) <= 7, "{context_part}");
 
         // A generous budget fits the whole document.
         let full = augment_prompt("question", &[hit], 64);
         assert!(full.contains("alpha bravo charlie"));
         assert!(full.contains("india juliet"));
+        Ok(())
     }
 
     // --- context blocks (the --context-root layout) -----------------------------
 
     /// A small blocks tree mixing both layouts: a nested `*.txt` file and a
     /// `*.jsonl` file whose lines carry and omit ids.
-    fn write_block_tree(root: &Path) -> PathBuf {
+    fn write_block_tree(root: &Path) -> anyhow::Result<PathBuf> {
         let tree = root.join("blocks");
-        fs::create_dir_all(tree.join("nested")).unwrap();
+        fs::create_dir_all(tree.join("nested"))?;
         fs::write(
             tree.join("nested").join("relay.txt"),
             "The Argent Fox relay listens on TCP port 7447 by default.",
-        )
-        .unwrap();
+        )?;
         let lines = [
             serde_json::json!({"id":"memo-1","text":"The Copper Badger mesh rotates keys weekly."}),
             serde_json::json!({"text":"The Juniper Wren resolver pair answers on UDP port 53."}),
@@ -1515,36 +1544,51 @@ mod tests {
             .map(serde_json::Value::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        fs::write(tree.join("notes.jsonl"), body + "\n").unwrap();
-        tree
+        fs::write(tree.join("notes.jsonl"), body + "\n")?;
+        Ok(tree)
     }
 
     #[test]
-    fn load_blocks_indexes_txt_and_jsonl_with_relative_ids() {
+    fn load_blocks_indexes_txt_and_jsonl_with_relative_ids() -> anyhow::Result<()> {
         let dir = unique_dir("blocks");
-        let tree = write_block_tree(&dir);
-        let retriever = LocalRetriever::load_blocks(&tree).unwrap();
+        let tree = write_block_tree(&dir)?;
+        let retriever = LocalRetriever::load_blocks(&tree)?;
         assert_eq!(retriever.doc_count(), 3);
 
         // A *.txt file is one block, addressed by its path relative to root.
         let hits = retriever.retrieve("Which TCP port does the Argent Fox relay use?", 3);
-        assert_eq!(hits.first().unwrap().id, "nested/relay.txt");
-        assert_eq!(hits.first().unwrap().provenance.source, BLOCKS_SOURCE);
+        assert_eq!(
+            hits.first().context("expected a first item")?.id,
+            "nested/relay.txt"
+        );
+        assert_eq!(
+            hits.first()
+                .context("expected a first item")?
+                .provenance
+                .source,
+            BLOCKS_SOURCE
+        );
 
         // An explicit jsonl id wins; a line without one is addressed by file
         // and 1-based line number.
         let hits = retriever.retrieve("Copper Badger mesh keys", 3);
-        assert_eq!(hits.first().unwrap().id, "memo-1");
+        assert_eq!(hits.first().context("expected a first item")?.id, "memo-1");
         let hits = retriever.retrieve("Juniper Wren resolver", 3);
-        assert_eq!(hits.first().unwrap().id, "notes.jsonl#line-2");
-        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            hits.first().context("expected a first item")?.id,
+            "notes.jsonl#line-2"
+        );
+        fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn load_blocks_errors_are_loud() {
+    fn load_blocks_errors_are_loud() -> anyhow::Result<()> {
         // A missing root names the path.
         let missing = unique_dir("absent-blocks").join("no-such-root");
-        let err = LocalRetriever::load_blocks(&missing).unwrap_err();
+        let err = LocalRetriever::load_blocks(&missing)
+            .err()
+            .context("expected the operation to fail")?;
         assert!(
             format!("{err}").contains(&missing.display().to_string()),
             "{err}"
@@ -1553,20 +1597,25 @@ mod tests {
         // A malformed jsonl line names the file and the 1-based line number.
         let dir = unique_dir("badline");
         let tree = dir.join("blocks");
-        fs::create_dir_all(&tree).unwrap();
-        fs::write(tree.join("bad.jsonl"), "{\"text\":\"fine\"}\nnot json\n").unwrap();
-        let err = LocalRetriever::load_blocks(&tree).unwrap_err();
+        fs::create_dir_all(&tree)?;
+        fs::write(tree.join("bad.jsonl"), "{\"text\":\"fine\"}\nnot json\n")?;
+        let err = LocalRetriever::load_blocks(&tree)
+            .err()
+            .context("expected the operation to fail")?;
         let msg = format!("{err}");
         assert!(msg.contains("bad.jsonl"), "{msg}");
         assert!(msg.contains("line 2"), "{msg}");
 
         // A tree with no block files at all is refused, not an empty index.
         let empty = unique_dir("empty-blocks");
-        fs::create_dir_all(empty.join("sub")).unwrap();
-        let err = LocalRetriever::load_blocks(&empty).unwrap_err();
+        fs::create_dir_all(empty.join("sub"))?;
+        let err = LocalRetriever::load_blocks(&empty)
+            .err()
+            .context("expected the operation to fail")?;
         assert!(format!("{err}").contains("no *.txt or *.jsonl"), "{err}");
-        fs::remove_dir_all(&dir).unwrap();
-        fs::remove_dir_all(&empty).unwrap();
+        fs::remove_dir_all(&dir)?;
+        fs::remove_dir_all(&empty)?;
+        Ok(())
     }
 
     // --- the 1M-token context proof ------------------------------------------------
@@ -1585,9 +1634,9 @@ mod tests {
             x
         }
 
-        fn below(&mut self, n: usize) -> usize {
-            let n = u64::try_from(n).unwrap();
-            usize::try_from(self.next() % n).unwrap()
+        fn below(&mut self, n: usize) -> anyhow::Result<usize> {
+            let n = u64::try_from(n)?;
+            Ok(usize::try_from(self.next() % n)?)
         }
     }
 
@@ -1709,34 +1758,34 @@ mod tests {
     /// 250) totalling roughly `docs * 112` whitespace tokens, with the
     /// answer-bearing fact planted at a seeded depth. The fact's rare terms
     /// occur nowhere else, so retrieval must find exactly one needle.
-    fn write_fixture(root: &Path, docs: usize, seed: u64) -> Fixture {
+    fn write_fixture(root: &Path, docs: usize, seed: u64) -> anyhow::Result<Fixture> {
         let mut rng = XorShift(seed | 1);
         // A wide pseudo-vocabulary keeps filler df low and honest: the corpus
         // is not a wall of identical documents.
         let mut vocab: Vec<String> = FILLER_WORDS.iter().map(|w| (*w).to_string()).collect();
         for i in 0..4096 {
-            vocab.push(format!("qx{:04}", rng.below(100_000) + i));
+            vocab.push(format!("qx{:04}", rng.below(100_000)? + i));
         }
         let fact = "The Heliodrome Array keeps its primary mirror at 77 kelvin through a \
                     closed helium loop."
             .to_string();
-        let fact_index = rng.below(docs);
+        let fact_index = rng.below(docs)?;
         let fact_id = format!("doc-{fact_index:05}");
         let mut tokens = 0usize;
         let mut bytes = 0usize;
         let mut pending: Vec<String> = Vec::new();
         if root.is_dir() {
-            fs::remove_dir_all(root).unwrap();
+            fs::remove_dir_all(root)?;
         }
-        fs::create_dir_all(root).unwrap();
+        fs::create_dir_all(root)?;
         for i in 0..docs {
             let mut words: Vec<String> = Vec::new();
             if i == fact_index {
                 words.push(fact.clone());
             }
-            let len = 96 + rng.below(32);
+            let len = 96 + rng.below(32)?;
             for _ in 0..len {
-                words.push(vocab[rng.below(vocab.len())].clone());
+                words.push(vocab[rng.below(vocab.len())?].clone());
             }
             let text = words.join(" ");
             tokens += token_count(&text);
@@ -1746,18 +1795,18 @@ mod tests {
             pending.push(line);
             if pending.len() == 250 || i + 1 == docs {
                 let file = root.join(format!("blocks-{:03}.jsonl", i / 250));
-                fs::write(&file, pending.join("\n") + "\n").unwrap();
+                fs::write(&file, pending.join("\n") + "\n")?;
                 pending.clear();
             }
         }
-        Fixture {
+        Ok(Fixture {
             fact,
             fact_id,
             query: "At what temperature is the Heliodrome Array mirror kept?".to_string(),
             docs,
             tokens,
             bytes,
-        }
+        })
     }
 
     /// The three pinned assertions of the 1M proof, shared by the small
@@ -1768,9 +1817,9 @@ mod tests {
         root: &Path,
         fixture: &Fixture,
         budget: usize,
-    ) -> (usize, f64, f64) {
+    ) -> anyhow::Result<(usize, f64, f64)> {
         let load_started = Instant::now();
-        let retriever = LocalRetriever::load_blocks(root).unwrap();
+        let retriever = LocalRetriever::load_blocks(root)?;
         let load_s = load_started.elapsed().as_secs_f64();
         assert_eq!(retriever.doc_count(), fixture.docs);
 
@@ -1793,39 +1842,40 @@ mod tests {
         assert!(augmented.contains(&fixture.fact), "{augmented}");
         let context_part = augmented
             .strip_suffix(&format!("\n{}", fixture.query))
-            .unwrap();
+            .context("expected a value")?;
         assert!(token_count(context_part) <= budget, "{context_part}");
 
         // (c) The bare prompt provably does not.
         assert!(!fixture.query.contains("77 kelvin"));
-        (rank.unwrap() + 1, load_s, retrieve_s)
+        Ok((rank.context("expected rank")? + 1, load_s, retrieve_s))
     }
 
     #[test]
-    fn small_context_fixture_retrieves_the_fact() {
+    fn small_context_fixture_retrieves_the_fact() -> anyhow::Result<()> {
         // The always-on scale of the 1M proof: same generator, same
         // assertions, 50 documents instead of 9,000.
         let dir = unique_dir("fixture-small");
         let tree = dir.join("fixture");
-        let fixture = write_fixture(&tree, 50, 0x5eed);
-        let (rank, load_s, retrieve_s) = assert_fixture_retrieval(&tree, &fixture, 768);
+        let fixture = write_fixture(&tree, 50, 0x5eed)?;
+        let (rank, load_s, retrieve_s) = assert_fixture_retrieval(&tree, &fixture, 768)?;
         eprintln!(
             "small fixture: {} docs, {} tokens, {} bytes; answer rank {rank}; \
              load {load_s:.3}s, retrieve {retrieve_s:.3}s",
             fixture.docs, fixture.tokens, fixture.bytes
         );
-        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
     #[ignore = "builds the real 1M-token context fixture; run explicitly"]
-    fn million_token_context_fixture_retrieves_the_fact() {
+    fn million_token_context_fixture_retrieves_the_fact() -> anyhow::Result<()> {
         // The design-target proof: ~1M tokens of external context, the answer
         // hidden at a seeded depth, selected before read into a 768-token
         // budget. The fixture tree is left on disk for the subnext side.
         let root = Path::new("/srv/m-sdd/unifur/context/1m-fixture");
-        let fixture = write_fixture(root, 9_000, 0x1_000_000);
-        let (rank, load_s, retrieve_s) = assert_fixture_retrieval(root, &fixture, 768);
+        let fixture = write_fixture(root, 9_000, 0x1_000_000)?;
+        let (rank, load_s, retrieve_s) = assert_fixture_retrieval(root, &fixture, 768)?;
         eprintln!(
             "1M fixture: {} docs, {} tokens, {} bytes at {}; answer rank {rank}; \
              load {load_s:.3}s, retrieve {retrieve_s:.3}s",
@@ -1834,5 +1884,6 @@ mod tests {
             fixture.bytes,
             root.display()
         );
+        Ok(())
     }
 }
