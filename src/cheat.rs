@@ -12317,11 +12317,11 @@ pub fn scan_snippet_verdict(
 /// answer to be written in.
 ///
 /// Every pass is the same except the language-mixing check, which reports a
-/// switch only when the source-aware tally ([`source_language_scores`])
+/// switch only when the source-aware tally (`source_language_scores`)
 /// shows one as well as the legacy tally. The source-aware tally reads the
 /// declared language's grammar as its own — C++ `->` and `::`, C `const` and
 /// `#ifdef`, PHP `$this->`, a Rust match arm — and treats markup as a guest
-/// rather than a switch ([`markup_is_a_source_guest`]). Because the legacy
+/// rather than a switch (`markup_is_a_source_guest`). Because the legacy
 /// verdict is required first, this function can only withdraw a mixing
 /// finding [`scan_snippet_verdict`] reports, never add one, and every other
 /// class is untouched.
@@ -12582,7 +12582,7 @@ fn inferred_polyglot_lang(lang: SnippetLanguage, code: &str) -> Option<crate::po
 pub enum ContentLanguage {
     /// A language the [`crate::polyglot`] catalog has rules for.
     Code(crate::polyglot::Lang),
-    /// x86-64 assembly (NASM or GAS): no catalog entry; [`scan_assembly`]
+    /// x86-64 assembly (NASM or GAS): no catalog entry; `scan_assembly`
     /// holds its rules.
     Assembly,
     /// HTML or CSS: the `HtmlCss` family scan.
@@ -13261,7 +13261,7 @@ fn is_prose_line(t: &str) -> bool {
 /// What [`detect_content`] read: every language that scored, best first.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ContentDetection {
-    /// `(language, score)`, descending; ties keep [`CONTENT_MARKERS`] order.
+    /// `(language, score)`, descending; ties keep `CONTENT_MARKERS` order.
     pub ranked: Vec<(ContentLanguage, u32)>,
 }
 
