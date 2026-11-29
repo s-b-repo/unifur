@@ -187,7 +187,9 @@ enum Command {
         gate_version: Option<String>,
     },
     /// Held-out bits per byte of the base composed with each `--module`
-    /// alone (minimal layout), on a LanguageBatch traces file.
+    /// alone (minimal layout), on a LanguageBatch traces file, overall and
+    /// per slice (language, length band, field, ASCII, document end; Q13),
+    /// with each module's per-slice delta against the first.
     Bpb {
         #[arg(long)]
         dir: PathBuf,
@@ -212,7 +214,141 @@ enum Command {
         /// Load the traces with this gate version, as the trainer does.
         #[arg(long)]
         gate_version: Option<String>,
+        /// A slice value scored on fewer rows than this is flagged
+        /// `below_minimum` (triskele `eval_slices.DEFAULT_MIN_SAMPLES`).
+        #[arg(long, default_value_t = DEFAULT_MIN_SLICE_ROWS)]
+        min_slice_rows: usize,
     },
+}
+
+/// Rows below which a slice value is flagged `below_minimum`, as triskele's
+/// `eval_slices.py` does.
+const DEFAULT_MIN_SLICE_ROWS: usize = 30;
+
+/// One slice value's share of a bits-per-byte pass.
+#[derive(Default)]
+struct SliceTally {
+    rows: usize,
+    bytes: usize,
+    nats: f64,
+}
+
+/// Per-slice bits per byte (quality inventory Q13), with triskele
+/// `eval_slices.py`'s slice names and length bands so the numbers line up
+/// with the other evaluators: `language` (the row's label), `length` (the
+/// completion's UTF-8 bytes in `1-64`, `65-256`, `257-1024`, `1025+`),
+/// `field` (`field` or `domain`), `utf8` (`ascii` or `non-ascii`, prompt and
+/// completion) and `document_end` (`eos`, or `mid-document` for a row with
+/// `"eos": false`, a chunk cut from inside a file).
+#[derive(Default)]
+struct Slices {
+    by: std::collections::BTreeMap<&'static str, std::collections::BTreeMap<String, SliceTally>>,
+}
+
+impl Slices {
+    fn length_band(bytes: usize) -> &'static str {
+        match bytes {
+            0..=64 => "1-64",
+            65..=256 => "65-256",
+            257..=1024 => "257-1024",
+            _ => "1025+",
+        }
+    }
+
+    /// Count one scored row (`row` is its traces line).
+    fn add(&mut self, row: &Value, bytes: usize, nats: f64) {
+        let raw = |keys: &[&str]| {
+            keys.iter()
+                .find_map(|key| row.get(*key).and_then(Value::as_str))
+                .unwrap_or("")
+        };
+        let label = |keys: &[&str]| {
+            Some(raw(keys).trim())
+                .filter(|value| !value.is_empty())
+                .unwrap_or("(none)")
+                .to_string()
+        };
+        let completion = raw(&["completion", "response"]);
+        let prompt = raw(&["prompt", "instruction"]);
+        let values = [
+            ("language", label(&["language", "lang"])),
+            ("length", Self::length_band(completion.len()).into()),
+            ("field", label(&["field", "domain"])),
+            (
+                "utf8",
+                if prompt.is_ascii() && completion.is_ascii() {
+                    "ascii"
+                } else {
+                    "non-ascii"
+                }
+                .into(),
+            ),
+            (
+                "document_end",
+                if row.get("eos").and_then(Value::as_bool) == Some(false) {
+                    "mid-document"
+                } else {
+                    "eos"
+                }
+                .into(),
+            ),
+        ];
+        for (slice, value) in values {
+            let tally = self.by.entry(slice).or_default().entry(value).or_default();
+            tally.rows += 1;
+            tally.bytes += bytes;
+            tally.nats += nats;
+        }
+    }
+
+    fn json(&self, min_rows: usize) -> Value {
+        let ln2 = std::f64::consts::LN_2;
+        let mut out = serde_json::Map::new();
+        for (slice, values) in &self.by {
+            let mut entries = serde_json::Map::new();
+            for (value, tally) in values {
+                let bits = (tally.bytes > 0).then(|| tally.nats / ln2 / tally.bytes as f64); // audit-allow: byte counts are far below 2^53
+                entries.insert(
+                    value.clone(),
+                    json!({
+                        "rows": tally.rows,
+                        "supervised_bytes": tally.bytes,
+                        "nats": tally.nats,
+                        "bits_per_byte": bits,
+                        "below_minimum": tally.rows < min_rows,
+                    }),
+                );
+            }
+            out.insert((*slice).to_string(), Value::Object(entries));
+        }
+        Value::Object(out)
+    }
+}
+
+/// Per-slice deltas of `result` against `reference` (both `bits_per_byte`
+/// outputs), for slice values both scored.
+fn slice_deltas(result: &Value, reference: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    if let (Some(slices), Some(base)) = (
+        result["slices"].as_object(),
+        reference["slices"].as_object(),
+    ) {
+        for (slice, values) in slices {
+            let mut entries = serde_json::Map::new();
+            for (value, entry) in values.as_object().into_iter().flatten() {
+                let here = entry["bits_per_byte"].as_f64();
+                let there = base[slice][value]["bits_per_byte"].as_f64();
+                if let (Some(here), Some(there)) = (here, there) {
+                    entries.insert(
+                        value.clone(),
+                        json!({"delta_bits_per_byte": here - there, "below_minimum": entry["below_minimum"]}),
+                    );
+                }
+            }
+            out.insert(slice.clone(), Value::Object(entries));
+        }
+    }
+    Value::Object(out)
 }
 
 /// The n-gram index the specialist pipeline decontaminates against: the
@@ -393,6 +529,7 @@ fn bits_per_byte(
     max_rows: usize,
     seed: u64,
     gate_version: Option<GateVersion>,
+    min_slice_rows: usize,
 ) -> Result<Value> {
     let request = ComposeRequest {
         modules: vec![module.clone()],
@@ -421,6 +558,14 @@ fn bits_per_byte(
     } else {
         max_rows.min(data.len())
     };
+    // The traces lines, to slice each scored row by its own fields (the
+    // batch keeps each example's 1-based line).
+    let lines: Vec<String> = fs::read_to_string(traces)
+        .with_context(|| format!("read {}", traces.display()))?
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let mut slices = Slices::default();
     let mut nats = 0.0f64;
     let mut tokens = 0usize;
     let mut bytes = 0usize;
@@ -433,9 +578,10 @@ fn bits_per_byte(
             .rposition(|&keep| keep > 0.0)
             .context("a row with no supervised position")?
             + 1;
-        bytes += (1..end)
+        let row_bytes = (1..end)
             .filter(|&i| mask[i] > 0.0 && u32::from(ids[i]) < 256)
             .count();
+        bytes += row_bytes;
         let input: Vec<i64> = ids[..end].iter().copied().map(i64::from).collect();
         let input = Tensor::<Cpu, 1, Int>::from_ints(input.as_slice(), &device).reshape([1, end]);
         let weights = Tensor::<Cpu, 1>::from_floats(&mask[..end], &device).reshape([1, end]);
@@ -444,8 +590,17 @@ fn bits_per_byte(
             output.completion_ce.is_finite(),
             "row {row} has no finite completion loss"
         );
-        nats += f64::from(output.completion_ce) * output.tokens_counted as f64; // audit-allow: token counts are far below 2^53
+        let row_nats = f64::from(output.completion_ce) * output.tokens_counted as f64; // audit-allow: token counts are far below 2^53
+        nats += row_nats;
         tokens += output.tokens_counted;
+        let line = data.line_of(row);
+        let source: Value = lines
+            .get(line.saturating_sub(1))
+            .map(|text| serde_json::from_str(text))
+            .transpose()
+            .with_context(|| format!("{} line {line} is not JSON", traces.display()))?
+            .with_context(|| format!("{} has no line {line}", traces.display()))?;
+        slices.add(&source, row_bytes, row_nats);
     }
     ensure!(bytes > 0 && tokens > 0, "the traces supervised no bytes");
     let ln2 = std::f64::consts::LN_2;
@@ -459,6 +614,8 @@ fn bits_per_byte(
         "ce_per_token_nats": nats / tokens as f64, // audit-allow: token counts are far below 2^53
         "bits_per_byte": nats / ln2 / bytes as f64, // audit-allow: byte counts are far below 2^53
         "cheat_dropped": data.cheat_scan().dropped,
+        "min_slice_rows": min_slice_rows,
+        "slices": slices.json(min_slice_rows),
     }))
 }
 
@@ -811,6 +968,7 @@ fn main() -> Result<()> {
             out,
             done_marker,
             gate_version,
+            min_slice_rows,
         } => {
             let gate_version = gate_version
                 .as_deref()
@@ -820,14 +978,20 @@ fn main() -> Result<()> {
             let mut results = Vec::new();
             for name in &names {
                 let module = ModuleId::parse(name)?;
-                let result = bits_per_byte(&store, &module, &traces, max_rows, seed, gate_version)?;
+                let result = bits_per_byte(
+                    &store,
+                    &module,
+                    &traces,
+                    max_rows,
+                    seed,
+                    gate_version,
+                    min_slice_rows,
+                )?;
                 emit(json!({ "bpb": result }));
                 results.push(result);
             }
-            let reference = results
-                .first()
-                .and_then(|r| r["bits_per_byte"].as_f64())
-                .context("no result")?;
+            let first = results.first().context("no result")?;
+            let reference = first["bits_per_byte"].as_f64().context("no result")?;
             let deltas: Vec<Value> = results
                 .iter()
                 .skip(1)
@@ -835,6 +999,7 @@ fn main() -> Result<()> {
                     json!({
                         "module": r["module"],
                         "delta_bits_per_byte": r["bits_per_byte"].as_f64().map(|b| b - reference),
+                        "slices": slice_deltas(r, first),
                     })
                 })
                 .collect();
@@ -850,7 +1015,7 @@ fn main() -> Result<()> {
                 "reference": names.first(),
                 "results": results,
                 "deltas_vs_reference": deltas,
-                "note": "bits per byte: summed completion NLL (bytes and the closing EOS) / ln 2 / supervised completion bytes; a negative delta means the module predicts the held-out bytes better than the reference",
+                "note": "bits per byte: summed completion NLL (bytes and the closing EOS) / ln 2 / supervised completion bytes; a negative delta means the module predicts the held-out bytes better than the reference. Slices (language, length, field, utf8, document_end) follow triskele eval_slices.py; a value scored on fewer than min_slice_rows rows is below_minimum",
             });
             if let Some(path) = &out {
                 modules::write_json(path, &report)?;
@@ -1100,8 +1265,8 @@ mod tests {
         write_rows(&traces, &rows)?;
         let store = ModuleStore::open(&store_dir)?;
         let general = ModuleId::parse("field/general")?;
-        let a = bits_per_byte(&store, &general, &traces, 0, 0, None)?;
-        let b = bits_per_byte(&store, &general, &traces, 0, 0, None)?;
+        let a = bits_per_byte(&store, &general, &traces, 0, 0, None, 2)?;
+        let b = bits_per_byte(&store, &general, &traces, 0, 0, None, 2)?;
         let bytes: usize = completions.iter().map(|c| c.len()).sum();
         assert_eq!(a["supervised_bytes"], bytes);
         assert_eq!(a["supervised_tokens"], bytes + completions.len());
@@ -1110,8 +1275,38 @@ mod tests {
         assert!(bpb.is_finite() && bpb > 0.0);
         assert!((bpb - nats / std::f64::consts::LN_2 / bytes as f64).abs() < 1e-12); // audit-allow: a small test count
         assert_eq!(a, b, "the same composition scored twice");
-        let first = bits_per_byte(&store, &general, &traces, 1, 0, None)?;
+        let first = bits_per_byte(&store, &general, &traces, 1, 0, None, 2)?;
         assert_eq!(first["rows"], 1);
+        // Q13: every slice partitions the scored rows and bytes, and its
+        // bits per byte is its own NLL over its own bytes.
+        for (slice, values) in a["slices"].as_object().context("slices")? {
+            let values = values.as_object().context("slice values")?;
+            let rows: u64 = values.values().filter_map(|v| v["rows"].as_u64()).sum();
+            let bytes: u64 = values
+                .values()
+                .filter_map(|v| v["supervised_bytes"].as_u64())
+                .sum();
+            assert_eq!(
+                (rows, Some(bytes)),
+                (3, a["supervised_bytes"].as_u64()),
+                "{slice}"
+            );
+        }
+        let utf8 = &a["slices"]["utf8"];
+        assert_eq!(utf8["ascii"]["rows"], 2);
+        assert_eq!(utf8["ascii"]["below_minimum"], false);
+        assert_eq!(utf8["non-ascii"]["rows"], 1);
+        assert_eq!(utf8["non-ascii"]["below_minimum"], true);
+        assert_eq!(a["slices"]["language"]["rust"]["rows"], 3);
+        assert_eq!(a["slices"]["length"]["1-64"]["rows"], 3);
+        assert_eq!(a["slices"]["document_end"]["eos"]["rows"], 3);
+        let ascii = &utf8["ascii"];
+        let expected = ascii["nats"].as_f64().context("nats")?
+            / std::f64::consts::LN_2
+            / ascii["supervised_bytes"].as_f64().context("bytes")?;
+        assert_eq!(ascii["bits_per_byte"].as_f64(), Some(expected));
+        let deltas = slice_deltas(&a, &b);
+        assert_eq!(deltas["utf8"]["ascii"]["delta_bits_per_byte"], 0.0);
         fs::remove_dir_all(&dir)?;
         Ok(())
     }
