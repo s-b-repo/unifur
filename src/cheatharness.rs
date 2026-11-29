@@ -263,6 +263,11 @@ impl HarnessProfile {
         {
             return false;
         }
+        // A newer gate version only adds rules, so moving back to an older one
+        // is the loosening edit.
+        if self.mixing.gate_version < other.mixing.gate_version {
+            return false;
+        }
         // Admitting a pair the baseline struck is a loosening edit, whatever
         // else changed. Sets must be a subset.
         if !self
@@ -310,6 +315,13 @@ impl HarnessProfile {
                 "mix.admitted_pairs {}->{}",
                 other.mixing.admitted_pairs.len(),
                 self.mixing.admitted_pairs.len()
+            ));
+        }
+        if self.mixing.gate_version != other.mixing.gate_version {
+            parts.push(format!(
+                "gate {}->{}",
+                other.mixing.gate_version.as_str(),
+                self.mixing.gate_version.as_str()
             ));
         }
         for class in ALL_CLASSES {

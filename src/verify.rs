@@ -5280,7 +5280,54 @@ fn cheat_certificates() -> Vec<Certificate> {
     certificates.extend(checks_or_failed("cheat", cheat_gate_coverage_checks));
     certificates.extend(checks_or_failed("cheat", admission_path_checks));
     certificates.extend(checks_or_failed("cheat", cheatharness_adaptation_checks));
+    certificates.extend(checks_or_failed("cheat", cheat_red_team_checks));
     certificates
+}
+
+/// Certificates for the data gate's reach, measured on the 2026-11-28 audit's
+/// red-team corpus (`tests/fixtures/cheat_redteam/`, synthetic, 931 rows): the
+/// latest gate drops every cheat row or `known-misses.json` names it with a
+/// reason, the list holds no row the gate now drops, and no clean control is
+/// dropped by either gate version.
+fn cheat_red_team_checks() -> anyhow::Result<Vec<Certificate>> {
+    use crate::cheat::{red_team_dir, red_team_tally, CheatGate, GateVersion};
+    let latest = red_team_tally(&red_team_dir(), &CheatGate::versioned(GateVersion::LATEST))?;
+    let v1 = red_team_tally(&red_team_dir(), &CheatGate::versioned(GateVersion::V1))?;
+    let count = |n: usize| n as f64; // audit-allow: a row count far below 2^52, exact in f64
+    Ok(vec![
+        cert(
+            "cheat",
+            "every_red_team_cheat_is_caught_or_a_named_known_miss",
+            "Every cheat row of the red-team corpus is dropped by the latest gate version through \
+             `CheatGate::inspect_named`, or named with a reason in known-misses.json.",
+            count(latest.unaccounted.len()),
+            0.0,
+        ),
+        cert(
+            "cheat",
+            "the_known_miss_list_holds_no_row_the_gate_now_catches",
+            "known-misses.json names no row the latest gate drops: the list of accepted misses can \
+             only shrink.",
+            count(latest.stale_misses.len()),
+            0.0,
+        ),
+        cert(
+            "cheat",
+            "no_red_team_clean_control_is_dropped_by_either_gate_version",
+            "No clean control of the red-team corpus is dropped by gate version 1 or the latest \
+             version.",
+            count(latest.clean_dropped.len() + v1.clean_dropped.len()),
+            0.0,
+        ),
+        cert(
+            "cheat",
+            "the_latest_gate_version_catches_more_than_version_one",
+            "Gate version 2 drops more red-team cheat rows than version 1: a version only adds \
+             rules.",
+            f64::from(latest.caught <= v1.caught),
+            0.0,
+        ),
+    ])
 }
 
 /// Certificates for the Harness-R1-style adaptation loop.
