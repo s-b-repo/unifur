@@ -311,6 +311,15 @@ pub struct LowMemoryTrainerDefaults {
     /// when off.
     #[serde(skip_serializing_if = "is_false")]
     pub freeze_degenerate_routers: bool,
+    /// `--disk-guard`: before each checkpoint write, check the free space of
+    /// the `--out` filesystem and, below three times the last checkpoint's
+    /// size plus 1 GiB, stop with the job queue's pause (exit 75 and
+    /// `paused_until_unix`) instead of writing (Q08). Q1: on. Evidence: a
+    /// full disk mid-write leaves a staging directory and no checkpoint, and
+    /// the queue counts the crash as a failure; a pause loses nothing (the
+    /// last published checkpoint resumes). Omitted from the JSON when off.
+    #[serde(skip_serializing_if = "is_false")]
+    pub disk_guard: bool,
 }
 
 /// `skip_serializing_if` for a flag that is off at its legacy value.
@@ -433,6 +442,7 @@ pub fn defaults(profile: QualityProfile) -> Defaults {
             from_scratch_lr: q1.then_some(Q1_FROM_SCRATCH_LR),
             divergence_guard: q1.then_some(DivergenceGuardDefaults::Q1),
             freeze_degenerate_routers: q1,
+            disk_guard: q1,
         },
     }
 }

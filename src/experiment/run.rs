@@ -912,6 +912,42 @@ pub fn mem_available_kib() -> Result<u64> {
     parse_kib(&text, "MemAvailable").context("/proc/meminfo has no MemAvailable line")
 }
 
+/// Bytes an unprivileged process can still write on the filesystem that
+/// holds `path` (`statvfs`: available blocks times the fragment size).
+#[cfg(unix)]
+pub fn disk_available_bytes(path: &Path) -> Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .with_context(|| format!("{} contains a NUL byte", path.display()))?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `c_path` is NUL-terminated and outlives the call; `stat` points
+    // to writable memory of the struct's size, which statvfs fills when it
+    // returns 0 and which is not read otherwise.
+    let code = unsafe { libc::statvfs(c_path.as_ptr(), stat.as_mut_ptr()) };
+    if code != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("statvfs {}", path.display()));
+    }
+    // SAFETY: statvfs returned 0, so it initialized `stat`.
+    let stat = unsafe { stat.assume_init() };
+    Ok(widen(stat.f_bavail).saturating_mul(widen(stat.f_frsize)))
+}
+
+/// No free-space query off Unix: the caller is told so, not misled.
+#[cfg(not(unix))]
+pub fn disk_available_bytes(path: &Path) -> Result<u64> {
+    bail!(
+        "free disk space of {} is only measured on Unix",
+        path.display()
+    )
+}
+
+/// A platform block count or size as `u64` (it is `u64` or narrower).
+#[cfg(unix)]
+fn widen<T: Into<u64>>(value: T) -> u64 {
+    value.into()
+}
+
 /// Refuse to start when less than `min_available_mib` MiB is available.
 pub fn check_memory_budget(min_available_mib: u64, available_kib: u64) -> Result<()> {
     let available_mib = available_kib / 1024;
@@ -1843,6 +1879,19 @@ mod tests {
             assert_eq!(status.state, RunState::Running, "{}", status.reason);
         }
         fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_disk_available_bytes_reads_the_filesystem() -> Result<()> {
+        let here = disk_available_bytes(Path::new("."))?;
+        assert!(
+            here > 0,
+            "the working directory's filesystem reports no space"
+        );
+        assert!(disk_available_bytes(Path::new("/no/such/dir/for/statvfs")).is_err());
+        assert!(disk_available_bytes(Path::new("bad\0path")).is_err());
         Ok(())
     }
 

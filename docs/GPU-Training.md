@@ -75,10 +75,32 @@ back.
   The equivalence ends at the optimizer. N Adafactor steps on single rows are not one step on
   their mean: the update normalizes by second moments and rescales per tensor. The batch-N and
   batch-1 trajectories differ by design, not by rounding.
+- **The divergence guard** (`--divergence-guard`, a q1 default) sees one completion CE and one
+  gradient norm per update. At N rows these are the mean of the rows' CEs and the norm of the
+  averaged gradient. Both are less noisy than at batch 1, and the guard's rules are relative to
+  the run's own rolling statistics, so they apply unchanged. A rollback reloads the weights and
+  the Adafactor moments from the checkpoint onto the run's device. On a GPU the guard reads the
+  gradient norm with one host transfer (f32) rather than one per tensor (f64). The WGPU drill
+  test checks a rollback against the same drill on ndarray.
 - **Step accounting.** `--steps` counts updates, so a budget of R rows is `--steps ceil(R/N)`.
   `--checkpoint-every`, `--early-stop-window` and the WSD decay (a fraction of `--steps`) count
   updates too. `tools/gpu/relocate_jobs.py` rescales all of them. For example, the base job's
   201 016 rows are 6 282 updates at N = 32, and the 23 experts' 609 626 rows are 19 058.
+
+### VRAM
+
+Activation memory grows linearly with N at the 1,024-byte context. Two terms dominate:
+
+- the dense-attention layers' scores and softmax, `[N, 8 heads, L, L]` floats each (one of every
+  four trunk layers, by the `3:1` schedule);
+- the geometric stream's causal context, whose saved softmax blocks hold about
+  `N * L * 16 slots * L / 2` floats.
+
+At `L = 1024`, a rough estimate is 0.15-0.3 GB per row, on top of under 0.5 GB of weights,
+moments and workspace. That makes N = 32 about 5-10 GB and N = 64 about 10-20 GB. Expect a
+12 GB card to stop at about N = 32 and a 24 GB card at N = 64. The preflight measures the real
+peak per N; use the largest N whose peak stays about 2 GB under the card's memory. Rows shorter
+than the context use less, because a batch pads only to its own longest row.
 
 ### Learning rate and batch size
 

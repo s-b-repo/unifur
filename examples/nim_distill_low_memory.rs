@@ -451,6 +451,17 @@ struct Args {
     /// Saved in the recipe when above 1.
     #[arg(long, default_value_t = 1)]
     batch_rows: usize,
+    /// Before each checkpoint write, check the free space of the --out
+    /// filesystem: below three times the last checkpoint's size plus the
+    /// reserve, print `{"paused_until_unix": ...}` and exit 75 (the job
+    /// queue's pause) instead of writing (`--disk-guard false` turns the q1
+    /// default off). Saved in the recipe. Unset: a resume keeps what its
+    /// recipe recorded (absent = off); a new run takes the profile's.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    disk_guard: Option<bool>,
+    /// With the disk guard: the fixed reserve, MiB (default 1024).
+    #[arg(long)]
+    disk_guard_reserve_mib: Option<u64>,
 }
 
 /// Every control a quality profile can default, resolved: an explicit flag,
@@ -469,6 +480,8 @@ struct Settings {
     /// `--divergence-guard`: the rules, when on.
     guard: Option<GuardRules>,
     freeze_degenerate_routers: bool,
+    /// `--disk-guard`: the free-space rule, when on.
+    disk_guard: Option<DiskGuard>,
     heldout_bits_per_byte: bool,
     heldout_rows: usize,
     keep_checkpoints: Option<usize>,
@@ -578,6 +591,26 @@ impl Settings {
         let guard = guard
             .map(|rules| guard_with_overrides(rules, args))
             .transpose()?;
+        let recorded_disk = saved_recipe
+            .and_then(|recipe| recipe.get("disk_guard"))
+            .map(DiskGuard::of_record)
+            .transpose()?;
+        let disk_guard = match (args.disk_guard, saved_recipe.is_some()) {
+            (Some(false), _) => None,
+            // A resume keeps the recorded rule; asking for one on a recipe
+            // without it is refused by the recipe comparison.
+            (on, true) => recorded_disk.or_else(|| on.is_some().then(DiskGuard::default)),
+            (Some(true), false) => Some(DiskGuard::default()),
+            (None, false) => table.disk_guard.then(DiskGuard::default),
+        };
+        let disk_guard = match (disk_guard, args.disk_guard_reserve_mib) {
+            (Some(rule), Some(reserve_mib)) => Some(DiskGuard {
+                reserve_mib,
+                ..rule
+            }),
+            (None, Some(_)) => anyhow::bail!("--disk-guard-reserve-mib needs --disk-guard"),
+            (rule, None) => rule,
+        };
         Ok(Self {
             profile,
             resumed: args.resume.is_some(),
@@ -590,6 +623,7 @@ impl Settings {
             relative_step,
             guard,
             freeze_degenerate_routers,
+            disk_guard,
             heldout_bits_per_byte: args.heldout_traces.is_some()
                 && args
                     .heldout_bits_per_byte
@@ -645,6 +679,9 @@ impl Settings {
         }
         if self.freeze_degenerate_routers {
             resolved["freeze_degenerate_routers"] = json!(true);
+        }
+        if let Some(rule) = &self.disk_guard {
+            resolved["disk_guard"] = rule.json();
         }
         resolved
     }
@@ -1426,6 +1463,79 @@ const DRILL_LOSS_SCALE: f64 = 1e6;
 #[derive(Debug)]
 struct Diverged(String);
 
+/// `--disk-guard` (Q08): before a checkpoint write, the `--out` filesystem
+/// must have `checkpoint_factor` times the last checkpoint's size (before
+/// the first, the parameters' and moments' f32 bytes) plus `reserve_mib`
+/// free, or the run pauses instead of writing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DiskGuard {
+    checkpoint_factor: u64,
+    reserve_mib: u64,
+}
+
+impl Default for DiskGuard {
+    fn default() -> Self {
+        Self {
+            checkpoint_factor: 3,
+            reserve_mib: 1024,
+        }
+    }
+}
+
+/// The disk guard's rule, as the recipe records it.
+const DISK_GUARD_RULE: &str =
+    "statvfs(out).available >= checkpoint_factor x last checkpoint bytes + reserve_mib MiB \
+     before each checkpoint write, else exit 75 with paused_until_unix";
+
+/// Seconds the queue waits before retrying a run the disk guard paused.
+const DISK_WAIT_SECS: u64 = 1800;
+
+impl DiskGuard {
+    fn json(&self) -> Value {
+        json!({
+            "rule": DISK_GUARD_RULE,
+            "checkpoint_factor": self.checkpoint_factor,
+            "reserve_mib": self.reserve_mib,
+        })
+    }
+
+    fn of_record(value: &Value) -> Result<Self> {
+        let field = |name: &str| {
+            value
+                .get(name)
+                .and_then(Value::as_u64)
+                .with_context(|| format!("the recorded disk_guard has no {name}"))
+        };
+        Ok(Self {
+            checkpoint_factor: field("checkpoint_factor")?,
+            reserve_mib: field("reserve_mib")?,
+        })
+    }
+
+    /// Free bytes the next checkpoint needs, given the last one's size.
+    fn needed_bytes(&self, checkpoint_bytes: u64) -> u64 {
+        checkpoint_bytes
+            .saturating_mul(self.checkpoint_factor)
+            .saturating_add(self.reserve_mib.saturating_mul(1 << 20))
+    }
+}
+
+/// The disk guard stopped the run before a checkpoint write: the queue's
+/// pause (exit 75), not a failure.
+#[derive(Debug)]
+struct DiskLow {
+    paused_until_unix: u64,
+    message: String,
+}
+
+impl std::fmt::Display for DiskLow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "disk guard: {}", self.message)
+    }
+}
+
+impl std::error::Error for DiskLow {}
+
 impl std::fmt::Display for Diverged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "diverged: {}", self.0)
@@ -1800,14 +1910,21 @@ fn main() -> Result<std::process::ExitCode> {
     }
     match run(args) {
         Ok(_) => Ok(std::process::ExitCode::SUCCESS),
-        Err(err) => match err.downcast_ref::<Diverged>() {
-            Some(diverged) => {
-                println!("{}", json!({ "diverged": diverged.0 }));
+        Err(err) => {
+            if let Some(low) = err.downcast_ref::<DiskLow>() {
                 eprintln!("Error: {err:#}");
-                Ok(std::process::ExitCode::from(DIVERGED_EXIT))
+                println!("{}", json!({ "paused_until_unix": low.paused_until_unix }));
+                return Ok(std::process::ExitCode::from(75));
             }
-            None => Err(err),
-        },
+            match err.downcast_ref::<Diverged>() {
+                Some(diverged) => {
+                    println!("{}", json!({ "diverged": diverged.0 }));
+                    eprintln!("Error: {err:#}");
+                    Ok(std::process::ExitCode::from(DIVERGED_EXIT))
+                }
+                None => Err(err),
+            }
+        }
     }
 }
 
@@ -2124,6 +2241,9 @@ fn run_on<Training: AutodiffBackend<FloatElem = f32>>(
     if args.batch_rows > 1 {
         recipe["batch_rows"] = json!(args.batch_rows);
     }
+    if let Some(rule) = &settings.disk_guard {
+        recipe["disk_guard"] = rule.json();
+    }
 
     // A GPU backend builds the model on the CPU backend, from the same seed
     // and loads, and moves the result over: the weights a CPU run starts
@@ -2432,6 +2552,12 @@ fn run_on<Training: AutodiffBackend<FloatElem = f32>>(
         .max()
         .context("no groups")?;
     let moments: usize = groups.iter().map(|group| group.moment_values).sum();
+    // The disk guard's measure of a checkpoint: the resumed one's size, else
+    // the f32 bytes of the parameters and their factored moments.
+    let mut last_checkpoint_bytes = match args.resume.as_deref().and_then(Path::parent) {
+        Some(dir) => runs::dir_bytes(dir)?,
+        None => u64::try_from(4 * (values + moments))?,
+    };
     out.emit(json!({
         "parameters": values, "selected_parameters_at_most": peak_group,
         "fp32_resident_weight_bytes": 4 * values,
@@ -3034,6 +3160,29 @@ fn run_on<Training: AutodiffBackend<FloatElem = f32>>(
                     wrote_checkpoint = true;
                     let write_timer = Instant::now();
                     fs::create_dir_all(out_dir)?;
+                    if let Some(rule) = &settings.disk_guard {
+                        let needed = rule.needed_bytes(last_checkpoint_bytes);
+                        let free = runs::disk_available_bytes(out_dir)?;
+                        if free < needed {
+                            let paused_until_unix = checkpoint::unix_now() + DISK_WAIT_SECS;
+                            out.emit(json!({"disk_guard": {
+                                "step": completed,
+                                "out": out_dir,
+                                "free_bytes": free,
+                                "needed_bytes": needed,
+                                "last_checkpoint_bytes": last_checkpoint_bytes,
+                                "paused_until_unix": paused_until_unix,
+                            }}));
+                            return Err(anyhow::Error::new(DiskLow {
+                                paused_until_unix,
+                                message: format!(
+                                    "{} has {free} bytes free, the step {completed} checkpoint \
+                                     needs {needed}; pausing instead of writing",
+                                    out_dir.display()
+                                ),
+                            }));
+                        }
+                    }
                     let final_dir = out_dir.join(format!("step-{completed:08}"));
                     ensure!(
                         !final_dir.exists(),
@@ -3128,6 +3277,7 @@ fn run_on<Training: AutodiffBackend<FloatElem = f32>>(
                     let mut line = json!({"checkpoint": final_dir.join("student.mpk")});
                     let write_secs = write_timer.elapsed().as_secs_f64();
                     let bytes = runs::dir_bytes(&final_dir)?;
+                    last_checkpoint_bytes = bytes;
                     let mem_available_kib = runs::mem_available_kib().ok();
                     if args.telemetry {
                         if let Some(fields) = line.as_object_mut() {
@@ -3347,7 +3497,12 @@ fn run_on<Training: AutodiffBackend<FloatElem = f32>>(
         (Ok(_), None) => {}
         (Err(err), Some(life)) => {
             let reason = format!("error: {err:#}");
-            if let Err(record_err) = life.finish(RunState::Failed, reason, early_report) {
+            // A disk-guard pause is the queue's to retry, not a failure.
+            let state = match err.downcast_ref::<DiskLow>() {
+                Some(_) => RunState::Interrupted,
+                None => RunState::Failed,
+            };
+            if let Err(record_err) = life.finish(state, reason, early_report) {
                 return Err(err.context(format!(
                     "the run record could not be updated either: {record_err:#}"
                 )));
@@ -5941,6 +6096,92 @@ mod tests {
     }
 
     #[test]
+    fn test_disk_guard_pauses_instead_of_writing_a_checkpoint_the_disk_cannot_hold() -> Result<()> {
+        let _guard = serial();
+        let dir = scratch("disk-guard")?;
+        let config = tiny_config(&dir)?;
+        let traces = traces(&dir, "t.jsonl", 8, false)?;
+        let out = dir.join("out");
+        let out_text = out.display().to_string();
+        let run_dir = dir.join("run");
+        let run_text = run_dir.display().to_string();
+        // A reserve no disk holds: the first checkpoint pauses the run.
+        let err = run(args(
+            &config,
+            &traces,
+            &[
+                "--steps",
+                "2",
+                "--out",
+                &out_text,
+                "--checkpoint-every",
+                "1",
+                "--run-dir",
+                &run_text,
+                "--disk-guard",
+                "--disk-guard-reserve-mib",
+                "1000000000000",
+            ],
+        )?)
+        .err()
+        .context("the disk guard pauses the run")?;
+        let low = err.downcast_ref::<DiskLow>().context("a disk pause")?;
+        assert!(low.paused_until_unix > checkpoint::unix_now());
+        assert!(
+            fs::read_dir(&out)?.next().is_none(),
+            "nothing is staged or published"
+        );
+        let record = RunRecord::read(&RunRecord::path(&run_dir))?;
+        assert_eq!(record.state, RunState::Interrupted);
+        // The default reserve fits; the recipe records the rule.
+        run(args(
+            &config,
+            &traces,
+            &[
+                "--steps",
+                "2",
+                "--out",
+                &out_text,
+                "--checkpoint-every",
+                "1",
+                "--disk-guard",
+            ],
+        )?)?;
+        let state =
+            TrainState::for_model(&out.join("step-00000002/student.mpk"))?.context("state")?;
+        assert_eq!(state.config["disk_guard"]["reserve_mib"], 1024);
+        assert_eq!(state.config["disk_guard"]["checkpoint_factor"], 3);
+        // A resume keeps the recorded rule without the flag.
+        let parent = out.join("step-00000001/student.mpk").display().to_string();
+        let resumed = dir.join("resumed").display().to_string();
+        run(args(
+            &config,
+            &traces,
+            &["--steps", "2", "--out", &resumed, "--resume", &parent],
+        )?)?;
+        // Legacy without the flag: no rule, the historical recipe.
+        let plain = dir.join("plain").display().to_string();
+        run(args(&config, &traces, &["--steps", "1", "--out", &plain])?)?;
+        let state = TrainState::for_model(&dir.join("plain/step-00000001/student.mpk"))?
+            .context("state")?;
+        assert!(state.config.get("disk_guard").is_none());
+        // q1 turns it on.
+        let q1 = dir.join("q1").display().to_string();
+        run(raw_args(&config, &traces, &["--steps", "5", "--out", &q1])?)?;
+        let state =
+            TrainState::for_model(&dir.join("q1/step-00000005/student.mpk"))?.context("state")?;
+        assert_eq!(state.config["disk_guard"]["reserve_mib"], 1024);
+        assert!(run(args(
+            &config,
+            &traces,
+            &["--steps", "1", "--disk-guard-reserve-mib", "1"]
+        )?)
+        .is_err());
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn test_heldout_metric_does_not_depend_on_batch_rows() -> Result<()> {
         let _guard = serial();
         let dir = scratch("batch-heldout")?;
@@ -6158,6 +6399,98 @@ mod tests {
         assert!(loss < 1e-3, "step loss {loss}");
         assert!(norm < 1e-2, "gradient norm {norm}");
         assert!(rel < 1e-2, "parameters {rel} of a tensor's RMS");
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// The divergence guard's drill on WGPU (`NIM_WGPU_DEVICE`, default
+    /// `discrete:0`) against the same drill on ndarray: the planted spike is
+    /// detected at the same step and rolled back to the same checkpoint at
+    /// the same rate, and every update after the rollback (GPU-resident
+    /// weights and optimizer state reloaded from that checkpoint) stays
+    /// within the parity bounds of the CPU run. A second WGPU run reports
+    /// whether WGPU reproduced itself bit for bit.
+    #[cfg(feature = "wgpu")]
+    #[test]
+    #[ignore = "needs a WGPU adapter; run with --features wgpu -- --ignored"]
+    fn test_wgpu_guard_drill_rolls_back_like_ndarray() -> Result<()> {
+        let _guard = serial();
+        let dir = scratch("wgpu-guard")?;
+        let config = tiny_config(&dir)?;
+        let traces = traces(&dir, "t.jsonl", 12, false)?;
+        let device = std::env::var("NIM_WGPU_DEVICE").unwrap_or_else(|_| "discrete:0".into());
+        let train = |name: &str, extra: &[&str]| -> Result<Vec<Value>> {
+            let out = dir.join(name).display().to_string();
+            let mut all = vec![
+                "--steps",
+                "40",
+                "--all-groups",
+                "--out",
+                &out,
+                "--checkpoint-every",
+                "4",
+                "--divergence-guard",
+                "--guard-warmup",
+                "4",
+                "--divergence-drill",
+                "14",
+            ];
+            all.extend_from_slice(extra);
+            parsed(&run(args(&config, &traces, &all)?)?)
+        };
+        let gpu_flags = ["--backend", "wgpu", "--device", device.as_str()];
+        let cpu = train("cpu", &[])?;
+        let gpu = train("gpu", &gpu_flags)?;
+        let rollback = |lines: &[Value]| -> Vec<Value> {
+            lines
+                .iter()
+                .filter_map(|l| l.get("rollback"))
+                .cloned()
+                .collect()
+        };
+        let (cpu_rollbacks, gpu_rollbacks) = (rollback(&cpu), rollback(&gpu));
+        assert_eq!(cpu_rollbacks.len(), 1, "{cpu:?}");
+        assert_eq!(gpu_rollbacks.len(), 1, "{gpu:?}");
+        for key in ["detected_at_step", "to_step", "rule", "lr_scale"] {
+            assert_eq!(cpu_rollbacks[0][key], gpu_rollbacks[0][key], "{key}");
+        }
+        let (cpu_steps, gpu_steps) = (steps_of(&cpu), steps_of(&gpu));
+        assert_eq!(cpu_steps.len(), gpu_steps.len());
+        let to = gpu_rollbacks[0]["to_step"].as_u64().context("to_step")?;
+        let mut worst_after = 0.0f64;
+        for (a, b) in cpu_steps.iter().zip(&gpu_steps) {
+            assert_eq!(a["step"], b["step"]);
+            assert_eq!(a["lr"], b["lr"], "the rate after the rollback");
+            let (x, y) = (
+                a["completion_ce"].as_f64().context("ce")?,
+                b["completion_ce"].as_f64().context("ce")?,
+            );
+            if a["step"].as_u64().is_some_and(|step| step > to) {
+                worst_after = worst_after.max((x - y).abs() / x.abs().max(1e-12));
+            }
+        }
+        let last = "step-00000040/student.mpk";
+        let (abs, rel) = checkpoint_gap(
+            &config,
+            &dir.join("cpu").join(last),
+            &dir.join("gpu").join(last),
+        )?;
+        let again = train("gpu-again", &gpu_flags)?;
+        let reproduced = weights_digest(&config, &dir.join("gpu").join(last))?
+            == weights_digest(&config, &dir.join("gpu-again").join(last))?;
+        println!(
+            "{}",
+            json!({"wgpu_guard_drill": {
+                "device": device, "rollback": gpu_rollbacks[0],
+                "max_step_loss_rel_after_rollback": worst_after,
+                "final_param_max_abs": abs, "final_param_max_rel_to_tensor_rms": rel,
+                "wgpu_reproduced_itself_bit_for_bit": reproduced,
+                "again_rollbacks": rollback(&again).len(),
+            }})
+        );
+        assert!(worst_after < 1e-3, "post-rollback loss gap {worst_after}");
+        assert!(rel < 1e-2, "parameters {rel} of a tensor's RMS");
+        assert_eq!(rollback(&again).len(), 1);
         fs::remove_dir_all(&dir)?;
         Ok(())
     }
