@@ -268,6 +268,22 @@ impl HarnessProfile {
         if self.mixing.gate_version < other.mixing.gate_version {
             return false;
         }
+        // The learned layer drops a row at or above its threshold, so raising
+        // one is the loosening edit; so is naming fewer families, since a
+        // calibrated profile turns the layer off for a family it leaves out.
+        // An empty map means the gate's own threshold for every family, which
+        // a named one cannot be ranked against.
+        let (mine, theirs) = (
+            &self.mixing.learned_quarantine_ppm,
+            &other.mixing.learned_quarantine_ppm,
+        );
+        if mine.is_empty() != theirs.is_empty()
+            || theirs
+                .iter()
+                .any(|(family, t)| mine.get(family).is_none_or(|m| m > t))
+        {
+            return false;
+        }
         // Admitting a pair the baseline struck is a loosening edit, whatever
         // else changed. Sets must be a subset.
         if !self
@@ -322,6 +338,12 @@ impl HarnessProfile {
                 "gate {}->{}",
                 other.mixing.gate_version.as_str(),
                 self.mixing.gate_version.as_str()
+            ));
+        }
+        if self.mixing.learned_quarantine_ppm != other.mixing.learned_quarantine_ppm {
+            parts.push(format!(
+                "learned {:?}->{:?}",
+                other.mixing.learned_quarantine_ppm, self.mixing.learned_quarantine_ppm
             ));
         }
         for class in ALL_CLASSES {
@@ -1386,6 +1408,40 @@ mod tests {
             !removed.is_monotone_over(&base),
             "dropping the gate returns reasoned suppressions to Note: a loosening"
         );
+    }
+
+    /// A learned operating point is a threshold: raising it, or leaving a
+    /// family out of a calibrated profile, is a loosening; lowering one, or
+    /// naming a new family, is not.
+    #[test]
+    fn monotone_rejects_raising_or_dropping_a_learned_threshold() {
+        let mut base = HarnessProfile::default();
+        for family in ["rust", "python"] {
+            base.mixing
+                .learned_quarantine_ppm
+                .insert(family.to_string(), 900_000);
+        }
+        let mut raised = base.clone();
+        raised
+            .mixing
+            .learned_quarantine_ppm
+            .insert("rust".to_string(), 950_000);
+        assert!(!raised.is_monotone_over(&base));
+        let mut dropped = base.clone();
+        dropped.mixing.learned_quarantine_ppm.remove("python");
+        assert!(!dropped.is_monotone_over(&base));
+        assert!(!HarnessProfile::default().is_monotone_over(&base));
+        let mut lowered = base.clone();
+        lowered
+            .mixing
+            .learned_quarantine_ppm
+            .insert("rust".to_string(), 850_000);
+        lowered
+            .mixing
+            .learned_quarantine_ppm
+            .insert("c".to_string(), 990_000);
+        assert!(lowered.is_monotone_over(&base));
+        assert!(lowered.diff_summary(&base).contains("learned"));
     }
 
     /// A gate is a floor: `Some(Note)` over a class the scanner grades higher
