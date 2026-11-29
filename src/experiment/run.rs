@@ -1149,6 +1149,13 @@ pub struct ResourceRecord {
     /// inventory Q19/Q58). Absent in records written before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<HostRecord>,
+    /// The compute backend and device of a run off the CPU backend: the
+    /// backend name a checkpoint's `extras.host.backend` records, and the
+    /// GPU's name, memory and driver as far as the platform reports them.
+    /// Absent for the CPU backend, whose class [`Self::host`] already names,
+    /// and in records written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute: Option<Value>,
 }
 
 /// What decides a CPU run's bits beyond its inputs: the CPU model, its

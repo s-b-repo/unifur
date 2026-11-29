@@ -280,6 +280,126 @@ impl<B: Backend> HierarchicalGates<B> {
             total,
         }
     }
+
+    /// [`Self::balance_loss`] for a right-padded batch: each row's terms over
+    /// that row's real tokens alone, averaged over the rows.
+    ///
+    /// `valid` is `[b, n]`, 1.0 for a real token and 0.0 for padding, and the
+    /// gates' `T = b * n` tokens are laid out row-major. Row `r`'s box and
+    /// expert Switch terms, box traffic and z-losses are the ones
+    /// [`Self::balance_loss`] computes on the gates of that row's real tokens
+    /// alone (a batch of one unpadded row), so every term returned is the mean
+    /// over rows of those per-row terms, and the gradient of a loss built from
+    /// them is the mean of the rows' gradients. Padding contributes nothing:
+    /// every per-row mean is weighted by `valid`.
+    pub fn balance_loss_rows(
+        &self,
+        weights: BalanceWeights,
+        valid: &Tensor<B, 2>,
+    ) -> BalanceBreakdown<B> {
+        let [b, n] = valid.dims();
+        let device = self.box_gates.device();
+        let [_, num_boxes] = self.box_gates.dims();
+        let valid = valid.clone().reshape([b, n, 1]);
+        // Per-row token counts, `[b, 1, 1]`, clamped like the Switch mass.
+        let tokens = valid.clone().sum_dim(1).clamp_min(1e-12);
+        let rows3 = |t: Tensor<B, 2>| -> Tensor<B, 3> {
+            let width = t.dims()[1];
+            t.reshape([b, n, width])
+        };
+
+        let box_loss = switch_loss_rows(
+            rows3(self.box_probs.clone()),
+            onehot_rows(&self.top_box_idx, num_boxes, b, n),
+            valid.clone(),
+            num_boxes,
+        );
+        // `[b, 1, K]`: each row's share of traffic per box.
+        let traffic = (rows3(self.box_gates.clone()) * valid.clone()).sum_dim(1) / tokens.clone();
+        let share = |i: usize| traffic.clone().narrow(2, i, 1).reshape([b]);
+
+        let mut per_box = Vec::with_capacity(num_boxes);
+        let mut expert_loss = Tensor::<B, 1>::zeros([b], &device);
+        let mut z_loss = router_z_rows(&self.box_logits, &valid, b, n);
+        for i in 0..num_boxes {
+            let gate = rows3(self.box_gates.clone().narrow(1, i, 1)) * valid.clone();
+            let width = self.expert_probs[i].dims()[1];
+            let l = switch_loss_rows(
+                rows3(self.expert_probs[i].clone()),
+                onehot_rows(&self.top_expert_idx[i], width, b, n),
+                gate,
+                width,
+            );
+            expert_loss = expert_loss + l.clone() * share(i);
+            z_loss = z_loss + router_z_rows(&self.expert_logits[i], &valid, b, n) * share(i);
+            per_box.push(l.mean());
+        }
+
+        let box_loss = box_loss.mean();
+        let expert_loss = expert_loss.mean();
+        let z_loss = z_loss.mean();
+        let total = box_loss.clone().mul_scalar(weights.box_level as f32)
+            + expert_loss.clone().mul_scalar(weights.expert_level as f32);
+        BalanceBreakdown {
+            box_loss,
+            expert_loss,
+            per_box,
+            z_loss,
+            total,
+        }
+    }
+}
+
+/// `[T, 1]` top-1 indices as a `[b, n, E]` one-hot.
+fn onehot_rows<B: Backend>(
+    top1: &Tensor<B, 2, Int>,
+    num_experts: usize,
+    b: usize,
+    n: usize,
+) -> Tensor<B, 3> {
+    let ids = Tensor::<B, 1, Int>::arange(0..num_experts as i64, &top1.device())
+        .reshape([1, num_experts])
+        .repeat_dim(0, b * n); // [T, E]
+    top1.clone().equal(ids).float().reshape([b, n, num_experts])
+}
+
+/// Each row's Switch loss `E * sum_e f_re p_re`, `[b]`, from `[b, n, E]`
+/// probabilities and top-1 one-hots under `[b, n, 1]` token weights: the
+/// per-row form of [`crate::moe::switch_loss_parts`] followed by
+/// [`crate::moe::switch_loss_from_parts`].
+fn switch_loss_rows<B: Backend>(
+    probs: Tensor<B, 3>,
+    onehot: Tensor<B, 3>,
+    weights: Tensor<B, 3>,
+    num_experts: usize,
+) -> Tensor<B, 1> {
+    let b = probs.dims()[0];
+    let mass = weights.clone().sum_dim(1).clamp_min(1e-12); // [b, 1, 1]
+    let f = (onehot * weights.clone()).sum_dim(1) / mass.clone(); // [b, 1, E]
+    let p = (probs * weights).sum_dim(1) / mass; // [b, 1, E]
+    (f * p)
+        .sum_dim(2)
+        .reshape([b])
+        .mul_scalar(num_experts as f32)
+}
+
+/// Each row's router z-loss, `[b]`: [`crate::moe::router_z_loss`] over the
+/// row's real tokens (`valid` is `[b, n, 1]`), zero for a single-column
+/// router exactly as there.
+fn router_z_rows<B: Backend>(
+    logits: &Tensor<B, 2>,
+    valid: &Tensor<B, 3>,
+    b: usize,
+    n: usize,
+) -> Tensor<B, 1> {
+    let [_, width] = logits.dims();
+    if width <= 1 {
+        return Tensor::zeros([b], &logits.device());
+    }
+    let max = logits.clone().max_dim(1); // [T, 1]
+    let lse = (logits.clone() - max.clone()).exp().sum_dim(1).log() + max; // [T, 1]
+    let tokens = valid.clone().sum_dim(1).clamp_min(1e-12); // [b, 1, 1]
+    ((lse.powf_scalar(2.0).reshape([b, n, 1]) * valid.clone()).sum_dim(1) / tokens).reshape([b])
 }
 
 /// Balance loss, kept per level so each can be bounded independently.
@@ -799,6 +919,12 @@ impl<B: Backend> MosmeFeedForward<B> {
     /// Configured router z-loss weight.
     pub fn z_level(&self) -> f64 {
         self.balance.z_level
+    }
+
+    /// Configured balance weights, as [`HierarchicalGates::balance_loss`]
+    /// takes them.
+    pub fn balance_weights(&self) -> BalanceWeights {
+        self.balance
     }
 
     pub fn router_mut(&mut self) -> &mut HierarchicalRouter<B> {

@@ -137,6 +137,7 @@ pub mod alien;
 pub mod alienset;
 pub mod antipattern;
 pub mod audit;
+pub mod batchrows;
 pub mod blockexec;
 pub mod bpe;
 pub mod character;

@@ -52,6 +52,7 @@
 //! | `router` | The three-layer hierarchical router ([`crate::hrouter`], [`crate::taxonomy`]): every layer of a routed plan is a distribution (a planted NaN is refused); every chosen specialist sits in a chosen category carrying exactly its weight within top-k bounds (a planted orphan is refused); routing is byte-for-byte deterministic and the comparison sees a one-ULP change; the taxonomy and a legacy expert index round-trip, and an unknown leaf id is refused |
 //! | `alien` | The ALIEN-FINDER between-space math ([`crate::alien`]): an affine combination (extrapolation included) reconstructs to itself on a rank-deficient hull and a known orthogonal offset comes back as exactly that residual; complement points score coherence ~0 while hull points score 1, and a hull that fills the space is refused; known vectors score as obvious while farthest-interior betweens do not; between-cluster midpoints outrank within-cluster ones by the likelihood term; the Poincare geodesic hits its endpoints, stays in the ball and is distance-additive (a chord is not); and the survival predictor refuses tiny samples without refusing everything |
 //! | `integrity` | The chained integrity pipeline ([`crate::integrity`]): adding a detector never lowers a decision on a planted corpus (a weakest-finding combiner fails it); a base64-encoded suppression is caught only because the layer is decoded, and an encoded ordinary payload is kept; the pre-tokenize calibration's clean Unicode is kept and its reject cases rejected; the corpus stage quarantines every planted reject-category document, keeps clean documents byte-identical and is idempotent on its own output; the batch report is byte-for-byte deterministic and sees a one-character change |
+//! | `student` | Padded row batches of the specialist objective ([`crate::batchrows`]): inside a right-padded batch each row keeps its batch-1 completion CE, the padding's content changes no bit of the loss (tolerance 0.0) and the gradients only to f32 rounding, the batch loss and gradient are the mean of the rows' batch-1 losses and gradients (control: the token-weighted objective over the padded batch is not), and one row is the batch-1 step |
 
 use crate::{
     dblock::{DblockClassifier, DblockConfig},
@@ -415,6 +416,10 @@ pub fn run_all() -> Report {
         crate::integrity::second_opinion_certificate_checks,
     ));
     certificates.extend(checks_or_failed("defaults", defaults_checks));
+    certificates.extend(checks_or_failed(
+        "student",
+        crate::batchrows::certificate_checks,
+    ));
     Report { certificates }
 }
 

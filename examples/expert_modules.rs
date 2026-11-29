@@ -218,7 +218,96 @@ enum Command {
         /// `below_minimum` (triskele `eval_slices.DEFAULT_MIN_SAMPLES`).
         #[arg(long, default_value_t = DEFAULT_MIN_SLICE_ROWS)]
         min_slice_rows: usize,
+        /// Score on this backend: `ndarray` (the CPU), or `wgpu` / `cuda` in
+        /// a binary built with that feature. A GPU backend scores the same
+        /// rows the same way; its bits agree with the CPU's to float rounding.
+        #[arg(long, value_enum, default_value_t = BpbBackend::Ndarray)]
+        backend: BpbBackend,
+        /// The GPU: `discrete:N` / `integrated:N` for wgpu (default
+        /// `discrete:0`), the CUDA ordinal for cuda (default 0).
+        #[arg(long)]
+        device: Option<String>,
     },
+}
+
+/// The backends `bpb --backend` names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum BpbBackend {
+    Ndarray,
+    Wgpu,
+    Cuda,
+}
+
+/// What a `bpb` pass scores, apart from the module and the device.
+struct BpbRequest<'a> {
+    store: &'a ModuleStore,
+    traces: &'a Path,
+    max_rows: usize,
+    seed: u64,
+    gate_version: Option<GateVersion>,
+    min_slice_rows: usize,
+}
+
+/// [`bits_per_byte`] of every module on `backend`.
+fn bpb_on(
+    backend: BpbBackend,
+    device: Option<&str>,
+    modules: &[ModuleId],
+    request: &BpbRequest<'_>,
+) -> Result<Vec<Value>> {
+    match backend {
+        BpbBackend::Ndarray => {
+            ensure!(device.is_none(), "--backend ndarray takes no --device");
+            let device = Default::default();
+            modules
+                .iter()
+                .map(|module| bits_per_byte::<Cpu>(module, request, &device))
+                .collect()
+        }
+        #[cfg(feature = "wgpu")]
+        BpbBackend::Wgpu => {
+            use burn_wgpu::{graphics::AutoGraphicsApi, init_setup, Wgpu, WgpuDevice};
+            let selector = device.unwrap_or("discrete:0");
+            let (class, index) = selector
+                .split_once(':')
+                .context("--device for wgpu is discrete:N or integrated:N")?;
+            let index: usize = index
+                .parse()
+                .context("--device: the index is not a number")?;
+            let device = match class {
+                "discrete" => WgpuDevice::DiscreteGpu(index),
+                "integrated" => WgpuDevice::IntegratedGpu(index),
+                other => anyhow::bail!("--device {selector}: unknown adapter class {other}"),
+            };
+            let setup = std::panic::catch_unwind(|| {
+                init_setup::<AutoGraphicsApi>(&device, Default::default())
+            })
+            .map_err(|_| anyhow::anyhow!("WGPU initialization failed for {selector}"))?;
+            let adapter = setup.adapter.get_info().name;
+            emit(json!({"bpb_backend": {"backend": "wgpu", "adapter": adapter}}));
+            modules
+                .iter()
+                .map(|module| bits_per_byte::<Wgpu<f32, i32>>(module, request, &device))
+                .collect()
+        }
+        #[cfg(feature = "cuda")]
+        BpbBackend::Cuda => {
+            let index: usize = device
+                .unwrap_or("0")
+                .parse()
+                .context("--device for cuda is the CUDA ordinal")?;
+            let device = burn_cuda::CudaDevice { index };
+            emit(json!({"bpb_backend": {"backend": "cuda", "ordinal": index}}));
+            modules
+                .iter()
+                .map(|module| bits_per_byte::<burn_cuda::Cuda<f32, i32>>(module, request, &device))
+                .collect()
+        }
+        #[cfg(not(feature = "wgpu"))]
+        BpbBackend::Wgpu => anyhow::bail!("this binary was built without --features wgpu"),
+        #[cfg(not(feature = "cuda"))]
+        BpbBackend::Cuda => anyhow::bail!("this binary was built without --features cuda"),
+    }
 }
 
 /// Rows below which a slice value is flagged `below_minimum`, as triskele's
@@ -522,21 +611,25 @@ fn screen_traces(
 /// supervised targets (completion bytes and the closing EOS). Bits per byte
 /// divides the summed negative log-likelihood (EOS included) by ln 2 and by
 /// the number of supervised completion bytes.
-fn bits_per_byte(
-    store: &ModuleStore,
+fn bits_per_byte<Cpu: Backend<FloatElem = f32>>(
     module: &ModuleId,
-    traces: &Path,
-    max_rows: usize,
-    seed: u64,
-    gate_version: Option<GateVersion>,
-    min_slice_rows: usize,
+    scored: &BpbRequest<'_>,
+    device: &Cpu::Device,
 ) -> Result<Value> {
+    let BpbRequest {
+        store,
+        traces,
+        max_rows,
+        seed,
+        gate_version,
+        min_slice_rows,
+    } = *scored;
     let request = ComposeRequest {
         modules: vec![module.clone()],
         grow: None,
         layout: LayoutPolicy::Minimal,
     };
-    let device = Default::default();
+    let device = device.clone();
     let (model, config) = store.compose::<Cpu>(&request, &device)?;
     let data = match gate_version {
         // As the trainer's `--gate-version --scan-prompt-secrets` loads it.
@@ -969,26 +1062,33 @@ fn main() -> Result<()> {
             done_marker,
             gate_version,
             min_slice_rows,
+            backend,
+            device,
         } => {
             let gate_version = gate_version
                 .as_deref()
                 .map(|name| GateVersion::from_record(Some(name)))
                 .transpose()?;
             let store = ModuleStore::open(&dir)?;
-            let mut results = Vec::new();
-            for name in &names {
-                let module = ModuleId::parse(name)?;
-                let result = bits_per_byte(
-                    &store,
-                    &module,
-                    &traces,
+            let modules = names
+                .iter()
+                .map(|name| ModuleId::parse(name))
+                .collect::<Result<Vec<_>>>()?;
+            let results = bpb_on(
+                backend,
+                device.as_deref(),
+                &modules,
+                &BpbRequest {
+                    store: &store,
+                    traces: &traces,
                     max_rows,
                     seed,
                     gate_version,
                     min_slice_rows,
-                )?;
+                },
+            )?;
+            for result in &results {
                 emit(json!({ "bpb": result }));
-                results.push(result);
             }
             let first = results.first().context("no result")?;
             let reference = first["bits_per_byte"].as_f64().context("no result")?;
@@ -1265,8 +1365,16 @@ mod tests {
         write_rows(&traces, &rows)?;
         let store = ModuleStore::open(&store_dir)?;
         let general = ModuleId::parse("field/general")?;
-        let a = bits_per_byte(&store, &general, &traces, 0, 0, None, 2)?;
-        let b = bits_per_byte(&store, &general, &traces, 0, 0, None, 2)?;
+        let request = |max_rows| BpbRequest {
+            store: &store,
+            traces: &traces,
+            max_rows,
+            seed: 0,
+            gate_version: None,
+            min_slice_rows: 2,
+        };
+        let a = bits_per_byte::<Cpu>(&general, &request(0), &device)?;
+        let b = bits_per_byte::<Cpu>(&general, &request(0), &device)?;
         let bytes: usize = completions.iter().map(|c| c.len()).sum();
         assert_eq!(a["supervised_bytes"], bytes);
         assert_eq!(a["supervised_tokens"], bytes + completions.len());
@@ -1275,7 +1383,7 @@ mod tests {
         assert!(bpb.is_finite() && bpb > 0.0);
         assert!((bpb - nats / std::f64::consts::LN_2 / bytes as f64).abs() < 1e-12); // audit-allow: a small test count
         assert_eq!(a, b, "the same composition scored twice");
-        let first = bits_per_byte(&store, &general, &traces, 1, 0, None, 2)?;
+        let first = bits_per_byte::<Cpu>(&general, &request(1), &device)?;
         assert_eq!(first["rows"], 1);
         // Q13: every slice partitions the scored rows and bytes, and its
         // bits per byte is its own NLL over its own bytes.

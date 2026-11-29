@@ -1896,6 +1896,97 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
             energy: refine.energy,
         })
     }
+
+    /// One update's objective over a right-padded batch of rows with no box
+    /// targets: the mean over rows of each row's
+    /// [`Self::specialist_step_boxes`] objective on that row alone.
+    ///
+    /// - `tokens` and `mask` are `[b, n]`; `lengths[r]` is row `r`'s real
+    ///   length, and its positions from there on are padding whatever their
+    ///   token (the mask is zeroed there, so they supervise nothing).
+    /// - Row `r`'s terms are those the batch-1 step computes on its first
+    ///   `lengths[r]` tokens: the masked completion CE (the completion and its
+    ///   closing `<eos>`, never `<pad>` targets), the trunk's MoSME balance
+    ///   term at 0.01 and its z term, each over the row's real tokens only
+    ///   ([`LanguageModel::forward_span_states_rows`]). The loss is their mean
+    ///   over the rows, so its gradient is the mean of the rows' batch-1
+    ///   gradients up to float summation order (certificate
+    ///   `student/padded_rows_match_the_row_mean`).
+    ///
+    /// Returns the device-side loss and per-row CE, `[b]`, without a host
+    /// sync, so a trainer reads the CE once with whatever else it reads.
+    pub fn specialist_step_rows(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        mask: Tensor<B, 2>,
+        lengths: &[usize],
+    ) -> anyhow::Result<RowsStep<B>> {
+        let [b, n] = tokens.dims();
+        anyhow::ensure!(n >= 2, "next-token loss needs at least two positions");
+        anyhow::ensure!(
+            mask.dims() == [b, n],
+            "the loss mask must be shaped like the tokens"
+        );
+        anyhow::ensure!(
+            lengths.len() == b,
+            "lengths holds {} rows for a batch of {b}",
+            lengths.len()
+        );
+        anyhow::ensure!(
+            lengths.iter().all(|&len| (2..=n).contains(&len)),
+            "every row needs 2..={n} real positions, got {lengths:?}"
+        );
+        let device = tokens.device();
+        let valid: Vec<f32> = lengths
+            .iter()
+            .flat_map(|&len| (0..n).map(move |i| if i < len { 1.0 } else { 0.0 }))
+            .collect();
+        let valid = Tensor::<B, 1>::from_floats(valid.as_slice(), &device).reshape([b, n]);
+        let (out, states) = self.trunk.forward_span_states_rows(
+            tokens.clone(),
+            0..self.trunk.num_layers(),
+            &valid,
+        )?;
+        let trunk_hidden = states.last().cloned().ok_or_else(|| {
+            anyhow::anyhow!("the trunk produced no hidden states for an empty span")
+        })?;
+        let (hidden, _, _) = self.geometric_pass(&trunk_hidden, None)?;
+        let logits = self.trunk.logits_from_hidden(hidden);
+
+        // Each row's masked completion CE, as `specialist_step_boxes` takes it.
+        let flat_logits = logits
+            .narrow(1, 0, n - 1)
+            .reshape([b * (n - 1), self.config.vocab_size]);
+        let next_tokens = tokens.narrow(1, 1, n - 1).reshape([b * (n - 1), 1]);
+        let nll = -log_softmax(flat_logits, 1)
+            .gather(1, next_tokens.clone())
+            .reshape([b, n - 1]);
+        let pad = Tensor::<B, 1, Int>::full([b * (n - 1)], i64::from(Special::Pad.id()), &device);
+        let pad_keep = next_tokens
+            .reshape([b * (n - 1)])
+            .equal(pad)
+            .bool_not()
+            .float()
+            .reshape([b, n - 1]);
+        let keep = mask.narrow(1, 1, n - 1).clamp_min(0.0) * pad_keep * valid.narrow(1, 1, n - 1);
+        let counted = keep.clone().sum_dim(1).reshape([b]);
+        let row_ce = (nll * keep).sum_dim(1).reshape([b]) / counted.clamp_min(1.0);
+        let mut loss = row_ce.clone().mean();
+        if let Some(aux) = out.balance_loss {
+            loss = loss + aux.balance.mul_scalar(0.01) + aux.z;
+        }
+        Ok(RowsStep { loss, row_ce })
+    }
+}
+
+/// What one [`GeometricStudent::specialist_step_rows`] computed, on the
+/// device.
+#[derive(Debug)]
+pub struct RowsStep<B: Backend> {
+    /// The backward root: the mean over rows of each row's batch-1 objective.
+    pub loss: Tensor<B, 1>,
+    /// `[b]`: each row's masked completion CE.
+    pub row_ce: Tensor<B, 1>,
 }
 
 // ------------------------------------------------- per-language training --

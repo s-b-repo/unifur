@@ -1131,6 +1131,43 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         self.forward_span_states_with(tokens, span, ablate, None)
     }
 
+    /// [`Self::forward_span_states`] over a right-padded batch of rows.
+    ///
+    /// `valid` is `[b, n]` like `tokens`: 1.0 for a real token, 0.0 for
+    /// padding after a row's last real token. Every layer is causal (checked),
+    /// so no real position reads a pad and the hidden states and logits at the
+    /// real positions are those of each row run alone. The sparse layers'
+    /// routing regularizers become the mean over rows of each row's terms
+    /// over its real tokens
+    /// ([`crate::mosme::HierarchicalGates::balance_loss_rows`]), so the
+    /// padding contributes nothing to them either. Refused for a trunk with a
+    /// flat sparse layer (no per-row form) or a bidirectional layer.
+    pub fn forward_span_states_rows(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        span: std::ops::Range<usize>,
+        valid: &Tensor<B, 2>,
+    ) -> anyhow::Result<(LmOutput<B>, Vec<Tensor<B, 3>>)> {
+        anyhow::ensure!(
+            valid.dims() == tokens.dims(),
+            "the row mask is {:?}, the tokens {:?}",
+            valid.dims(),
+            tokens.dims()
+        );
+        anyhow::ensure!(
+            self.layers.iter().all(|layer| layer.is_causal()),
+            "a padded batch needs causal layers: a bidirectional layer lets real positions read \
+             the padding"
+        );
+        anyhow::ensure!(
+            !self.layers.iter().any(|layer| layer.is_flat_sparse()),
+            "a flat sparse layer has no per-row routing regularizer; pad-free rows are needed"
+        );
+        let mut carry = LayerCarry::at(0);
+        carry.token_rows = Some(valid.clone());
+        Ok(self.forward_span_states_carry(tokens, span, None, carry))
+    }
+
     fn forward_span_states_with(
         &self,
         tokens: Tensor<B, 2, Int>,
@@ -1138,8 +1175,21 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         ablate: Option<&Tensor<B, 1>>,
         specialist: Option<(usize, usize)>,
     ) -> (LmOutput<B>, Vec<Tensor<B, 3>>) {
+        let mut carry = LayerCarry::at(0);
+        carry.specialist = specialist;
+        self.forward_span_states_carry(tokens, span, ablate, carry)
+    }
+
+    fn forward_span_states_carry(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        span: std::ops::Range<usize>,
+        ablate: Option<&Tensor<B, 1>>,
+        mut carry: LayerCarry<B>,
+    ) -> (LmOutput<B>, Vec<Tensor<B, 3>>) {
         let device = tokens.device();
         let b = tokens.dims()[0];
+        let specialist = carry.specialist;
 
         // A plain LM has no noise level; timestep zero keeps the conditioning
         // path identical to the image trunk's rather than special-casing it.
@@ -1151,8 +1201,6 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         }
         let mut states = Vec::with_capacity(self.layers.len());
         let mut balance: Option<crate::vit::RouterAux<B>> = None;
-        let mut carry = LayerCarry::at(0);
-        carry.specialist = specialist;
         for i in span.start..span.end.min(self.layers.len()) {
             let (mut next, aux) = self.layers[i].forward(hidden, &cond, &mut carry);
             if let Some(d) = ablate {

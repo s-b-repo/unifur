@@ -1385,6 +1385,7 @@ impl<B: Backend> FeedForward<B> {
         conditioning: &Tensor<B, 2>,
         state: &Tensor<B, 3>,
         specialist: Option<(usize, usize)>,
+        token_rows: Option<&Tensor<B, 2>>,
     ) -> (Tensor<B, 3>, Option<RouterAux<B>>) {
         let [b, n, _] = x.dims();
         match self {
@@ -1407,16 +1408,16 @@ impl<B: Backend> FeedForward<B> {
                     return (mosme.forward_specialist(x, bi, ei), None);
                 }
                 let out = mosme.forward_with_state(x, conditioning.clone(), state);
-                let z = out
-                    .balance
-                    .z_loss
-                    .clone()
-                    .mul_scalar(mosme.z_level() as f32);
+                let balance = match token_rows {
+                    Some(valid) => out.gates.balance_loss_rows(mosme.balance_weights(), valid),
+                    None => out.balance,
+                };
+                let z = balance.z_loss.clone().mul_scalar(mosme.z_level() as f32);
                 let routing = out.gates.layer_routing().with_sequence(b, n);
                 (
                     out.output,
                     Some(RouterAux {
-                        balance: out.balance.total.clone(),
+                        balance: balance.total,
                         z,
                         layers: vec![routing],
                     }),
@@ -1437,6 +1438,14 @@ pub(crate) struct LayerCarry<B: Backend> {
     /// Absolute position of the first token of this pass.
     pub offset: usize,
     pub specialist: Option<(usize, usize)>,
+    /// `[b, n]`, 1.0 for a real token and 0.0 for right padding, when the
+    /// pass is a padded batch of rows: the hierarchical sparse layers then
+    /// compute their routing regularizers per row over its real tokens and
+    /// average them over the rows
+    /// ([`crate::mosme::HierarchicalGates::balance_loss_rows`]). Set only by
+    /// [`crate::lm::LanguageModel::forward_span_states_rows`], which refuses a
+    /// trunk with flat sparse layers.
+    pub token_rows: Option<Tensor<B, 2>>,
 }
 
 impl<B: Backend> Default for LayerCarry<B> {
@@ -1445,6 +1454,7 @@ impl<B: Backend> Default for LayerCarry<B> {
             routing_state: None,
             offset: 0,
             specialist: None,
+            token_rows: None,
         }
     }
 }
@@ -1455,6 +1465,7 @@ impl<B: Backend> LayerCarry<B> {
             routing_state: None,
             offset,
             specialist: None,
+            token_rows: None,
         }
     }
 }
@@ -1808,6 +1819,17 @@ impl<B: Backend> DbLayer<B> {
         (mods.clone().narrow(1, 2 * h, h), mods.narrow(1, 5 * h, h))
     }
 
+    /// Whether this layer's feed-forward is a flat (single-level) sparse
+    /// layer, whose routing regularizers have no per-row form.
+    pub(crate) fn is_flat_sparse(&self) -> bool {
+        matches!(self.mlp, FeedForward::Sparse(_))
+    }
+
+    /// Whether this layer attends causally: no position reads a later one.
+    pub(crate) fn is_causal(&self) -> bool {
+        self.causal
+    }
+
     /// The sparse feed-forward, if this layer has one.
     pub(crate) fn sparse_mut(&mut self) -> Option<SparseLayerMut<'_, B>> {
         match &mut self.mlp {
@@ -1911,9 +1933,13 @@ impl<B: Backend> DbLayer<B> {
             shift_mlp,
             scale_mlp,
         );
-        let (layer_output, balance_loss) =
-            self.mlp
-                .forward(layer_output, conditioning, &routing_state, carry.specialist);
+        let (layer_output, balance_loss) = self.mlp.forward(
+            layer_output,
+            conditioning,
+            &routing_state,
+            carry.specialist,
+            carry.token_rows.as_ref(),
+        );
         (layer_output * gate_mlp + hidden_states, balance_loss)
     }
 }

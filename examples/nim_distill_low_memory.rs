@@ -82,6 +82,23 @@
 //! only that flag); the change is recorded in `extras.host_changes` and the
 //! run record. A different thread count alone is reported and recorded, not
 //! refused.
+//!
+//! Compute (`docs/GPU-Training.md`):
+//!
+//! - `--backend ndarray|wgpu|cuda` (with `--device`): the CPU backend is the
+//!   default and computes exactly what it always did. A GPU backend needs the
+//!   binary built with `--features wgpu` or `--features cuda`; a new run
+//!   builds the model on the CPU from the seed and moves it over, so it starts
+//!   from the weights the CPU run would. The checkpoints' `extras.host` and the
+//!   run record (`resources.compute`) name the backend and the GPU. On a GPU
+//!   the optimizer's step scale is computed on the device (f32, not the host's
+//!   f64) and its statistics and the gradient norm are read once per update.
+//! - `--batch-rows N`: each update trains on the next N rows of the sampler's
+//!   order (sampler slots `step * N .. step * N + N`), right-padded to the
+//!   longest, and minimizes the mean over the rows of each row's batch-1
+//!   objective (`GeometricStudent::specialist_step_rows`). Steps count
+//!   updates: a budget of R rows is `--steps R / N`. Saved in the recipe when
+//!   above 1; the held-out metric is scored row by row whatever N is.
 
 use std::{
     collections::BTreeMap,
@@ -96,7 +113,10 @@ use anyhow::{ensure, Context, Result};
 use burn::{
     module::{AutodiffModule, Module, ModuleVisitor, Param, ParamId},
     record::Record,
-    tensor::{backend::Backend, Int, Tensor},
+    tensor::{
+        backend::{AutodiffBackend, Backend},
+        Int, Tensor,
+    },
 };
 use burn_autodiff::Autodiff;
 use burn_ndarray::NdArray;
@@ -124,7 +144,12 @@ use sha2::{Digest, Sha256};
 
 type Cpu = NdArray<f32>;
 type Training = Autodiff<Cpu>;
+#[cfg(test)]
 type Student = GeometricStudent<Training>;
+
+#[path = "nim_distill_low_memory/compute.rs"]
+mod compute;
+use compute::{BackendKind, Compute, RowBatch};
 
 /// Makes two runs with the same seed, inputs and thread count compute the
 /// same bits: without it the backend's reciprocal depends on where each
@@ -135,6 +160,10 @@ static ALLOCATOR: runs::SimdAlignedAllocator = runs::SimdAlignedAllocator;
 /// This trainer's own source, so a run record names the exact trainer code
 /// even when the library's source digest predates an edit to this file.
 const TRAINER_SOURCE: &[u8] = include_bytes!("nim_distill_low_memory.rs");
+
+/// The trainer's compute module (`nim_distill_low_memory/compute.rs`), digested
+/// after [`TRAINER_SOURCE`] into `trainer_source_sha256`.
+const COMPUTE_SOURCE: &[u8] = include_bytes!("nim_distill_low_memory/compute.rs");
 
 /// Mixed into the held-out evaluation seed so it never equals a training
 /// step's seed.
@@ -408,6 +437,20 @@ struct Args {
     /// run record.
     #[arg(long, requires = "resume")]
     allow_host_change: bool,
+    /// The compute backend: `ndarray` (the CPU, every recipe so far), or
+    /// `wgpu` / `cuda` in a binary built with that Cargo feature.
+    #[arg(long, value_enum, default_value_t = BackendKind::Ndarray)]
+    backend: BackendKind,
+    /// The GPU of `--backend wgpu` (`discrete:N`, default `discrete:0`, or
+    /// `integrated:N`) or `--backend cuda` (the CUDA ordinal, default 0).
+    #[arg(long)]
+    device: Option<String>,
+    /// Rows per update: the next N rows of the sampler's order, right-padded
+    /// to the longest, minimizing the mean over rows of each row's batch-1
+    /// objective. Steps count updates (a budget of R rows is --steps R / N).
+    /// Saved in the recipe when above 1.
+    #[arg(long, default_value_t = 1)]
+    batch_rows: usize,
 }
 
 /// Every control a quality profile can default, resolved: an explicit flag,
@@ -633,16 +676,20 @@ fn value_name<T: clap::ValueEnum>(value: &T) -> String {
         .unwrap_or_default()
 }
 
-/// The compute backend a checkpoint's `extras.host` names. A host record
-/// from another backend is a different class: resuming on it needs
-/// `--allow-host-change`.
+/// The CPU backend's name in a checkpoint's `extras.host` (absent there
+/// means this). A host record from another backend is a different class:
+/// resuming on it needs `--allow-host-change`.
 const BACKEND: &str = "ndarray-cpu";
 
-/// This process's host, as a checkpoint records it.
-fn host_json(host: &HostRecord) -> Result<Value> {
+/// This process's host, as a checkpoint records it: the CPU, the backend,
+/// and on a GPU backend the device.
+fn host_json(host: &HostRecord, compute: &Compute) -> Result<Value> {
     let mut value = serde_json::to_value(host)?;
     if let Some(fields) = value.as_object_mut() {
-        fields.insert("backend".into(), json!(BACKEND));
+        fields.insert("backend".into(), json!(compute.backend));
+        if let Some(device) = &compute.device {
+            fields.insert("device".into(), device.clone());
+        }
     }
     Ok(value)
 }
@@ -654,6 +701,7 @@ fn host_json(host: &HostRecord) -> Result<Value> {
 fn host_change(
     recorded: Option<&Value>,
     here: &HostRecord,
+    compute: &Compute,
     at_step: usize,
     allow: bool,
 ) -> Result<Option<Value>> {
@@ -667,7 +715,18 @@ fn host_change(
     let previous: HostRecord = serde_json::from_value(recorded.clone())
         .context("the checkpoint's extras.host is not a host record")?;
     let mut differences = previous.determinism_differences(here);
-    if backend != BACKEND {
+    // On a GPU backend the GPU decides the bits, as the CPU class does on
+    // the CPU backend.
+    let device = |host: &Value| {
+        host.get("device")
+            .and_then(|device| device.get("name"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    if device(recorded).as_deref() != compute.device_name() {
+        differences.insert(0, "device");
+    }
+    if backend != compute.backend {
         differences.insert(0, "backend");
     }
     if differences.is_empty() {
@@ -676,15 +735,16 @@ fn host_change(
     let class_change = differences.iter().any(|field| *field != "compute_threads");
     ensure!(
         !class_change || allow,
-        "refusing to resume on a different {} ({backend} {} -> {BACKEND} {}): the run is          bit-reproducible only on the class it was computed on. Pass --allow-host-change to          continue anyway (recorded in the checkpoints and the run record)",
+        "refusing to resume on a different {} ({backend} {} -> {} {}): the run is          bit-reproducible only on the class it was computed on. Pass --allow-host-change to          continue anyway (recorded in the checkpoints and the run record)",
         differences.join(", "),
-        previous.cpu_model,
-        here.cpu_model,
+        device(recorded).unwrap_or_else(|| previous.cpu_model.clone()),
+        compute.backend,
+        compute.device_name().unwrap_or(&here.cpu_model),
     );
     Ok(Some(json!({
         "at_step": at_step,
         "from": recorded,
-        "to": host_json(here)?,
+        "to": host_json(here, compute)?,
         "differences": differences,
         "allowed_by": class_change.then_some("--allow-host-change"),
     })))
@@ -743,6 +803,11 @@ enum LrSchedule {
 /// `runs::SAMPLER_VERSION` is.
 const EPOCH_SAMPLER_VERSION: &str =
     "chacha12-shuffle(seed)+chacha12-permutation(splitmix64(seed^salt,epoch))[step%rows]-v2";
+
+/// How `--batch-rows N` reads the sampler: update `step` trains on the rows
+/// the sampler draws for slots `step * N .. step * N + N`, each slot drawn
+/// exactly as a batch-1 step of that index would be.
+const BATCH_SLOTS: &str = "slot(step,j)=step*batch_rows+j";
 
 /// Mixed into the epoch seed so an epoch's order never reuses a step's seed.
 const EPOCH_SEED_SALT: u64 = 0x6570_6f63_682d_7065;
@@ -838,6 +903,29 @@ fn prune_checkpoints(out_dir: &Path, keep: usize) -> Result<Vec<PathBuf>> {
     Ok(removed)
 }
 
+/// The model a run starts from before any checkpoint loads: the seeded
+/// constructor's weights and, for a new expert run, the base (and a stored or
+/// upcycled expert) from the module store.
+fn build_student<B: Backend<FloatElem = f32>>(
+    config: &StudentConfig,
+    expert: Option<&ExpertRun>,
+    args: &Args,
+    device: &B::Device,
+) -> Result<GeometricStudent<B>> {
+    B::seed(device, args.seed);
+    let mut model = GeometricStudent::<B>::new(config, device)?;
+    if let (Some(run), None) = (expert, &args.resume) {
+        // The base (and a stored expert) from the module files; a grown
+        // expert keeps the seeded constructor's weights unless it is
+        // upcycled from another stored module.
+        model = run.store.load_into(model, &run.request)?;
+        if let (Some(source), Some(_)) = (&run.init_from, &run.request.grow) {
+            model = upcycle(model, run, source, device)?;
+        }
+    }
+    Ok(model)
+}
+
 /// Seconds a job waits before the queue retries it when its base is missing.
 const BASE_WAIT_SECS: u64 = 1800;
 
@@ -859,7 +947,12 @@ struct ExpertRun {
 /// assumed: the base must still digest to the store's base, and the expert
 /// must digest to the source's stored module (module digests are over
 /// box-relative tensor names, so an exact copy digests the same).
-fn upcycle(model: Student, run: &ExpertRun, source: &ModuleId) -> Result<Student> {
+fn upcycle<Training: Backend<FloatElem = f32>>(
+    model: GeometricStudent<Training>,
+    run: &ExpertRun,
+    source: &ModuleId,
+    device: &Training::Device,
+) -> Result<GeometricStudent<Training>> {
     let part =
         run.store.experts.get(source).with_context(|| {
             format!("--init-expert-from {source}: the store holds no such module")
@@ -869,8 +962,7 @@ fn upcycle(model: Student, run: &ExpertRun, source: &ModuleId) -> Result<Student
         grow: None,
         layout: LayoutPolicy::Minimal,
     };
-    let device = Default::default();
-    let (donor, donor_config) = run.store.compose::<Training>(&request, &device)?;
+    let (donor, donor_config) = run.store.compose::<Training>(&request, device)?;
     let config = model.config().clone();
     ensure!(
         config.box_ids().len() == 1 && donor_config.box_ids().len() == 1,
@@ -922,6 +1014,10 @@ struct Factored {
     /// Also reduce the second moments for `--tensor-telemetry` (read-only:
     /// the update itself is the same either way).
     moment_stats: bool,
+    /// A GPU backend's update (`compute::device_update`): the step size on
+    /// the device and the statistics (when `stats` is on) left there for one
+    /// read per update. `None` is the CPU backend's historical update.
+    device: Option<compute::PendingUpdates>,
 }
 
 #[derive(Clone, Record)]
@@ -964,6 +1060,24 @@ impl<B: Backend<FloatElem = f32>> SimpleOptimizer<B> for Factored {
         let row_scale = normalized_rows.sqrt().recip().reshape([rows, 1]);
         let column_scale = column_moment.clone().sqrt().recip().reshape([1, columns]);
         let update = gradient * row_scale * column_scale;
+        if let Some(pending) = &self.device {
+            let pending = self.stats.as_ref().map(|_| pending);
+            let moments = self.moment_stats.then_some((&row_moment, &column_moment));
+            let updated = compute::device_update(
+                lr,
+                tensor,
+                update.reshape(shape),
+                rows * columns,
+                pending,
+                moments,
+            );
+            let moments = Moments {
+                rows: row_moment,
+                columns: column_moment,
+                updates,
+            };
+            return (updated, Some(moments));
+        }
         let rms: f32 = update.clone().square().mean().sqrt().into_scalar();
         let parameter_rms: f32 = tensor.clone().square().mean().sqrt().into_scalar();
         let scale = lr * f64::from(parameter_rms.max(1e-3)) / f64::from(rms.max(1.0));
@@ -1114,7 +1228,7 @@ fn verified_extension(
     Ok(prefix.ends_with(b"\n") && fs::read(traces)?.starts_with(&prefix))
 }
 
-impl ModuleVisitor<Training> for Groups {
+impl<B: Backend> ModuleVisitor<B> for Groups {
     fn enter_module(&mut self, name: &str, _container_type: &str) {
         self.path.push(name.to_owned());
     }
@@ -1123,7 +1237,7 @@ impl ModuleVisitor<Training> for Groups {
         self.path.truncate(self.path.len().saturating_sub(1));
     }
 
-    fn visit_float<const D: usize>(&mut self, parameter: &Param<Tensor<Training, D>>) {
+    fn visit_float<const D: usize>(&mut self, parameter: &Param<Tensor<B, D>>) {
         let group = match self.path.as_slice() {
             [trunk, layers, index, ..] if trunk == "trunk" && layers == "layers" => {
                 match index.parse() {
@@ -1153,7 +1267,7 @@ struct DegenerateRouters {
     found: Vec<(ParamId, String, usize, usize)>,
 }
 
-impl ModuleVisitor<Training> for DegenerateRouters {
+impl<B: Backend> ModuleVisitor<B> for DegenerateRouters {
     fn enter_module(&mut self, name: &str, _container_type: &str) {
         self.path.push(name.to_owned());
     }
@@ -1162,7 +1276,7 @@ impl ModuleVisitor<Training> for DegenerateRouters {
         self.path.truncate(self.path.len().saturating_sub(1));
     }
 
-    fn visit_float<const D: usize>(&mut self, parameter: &Param<Tensor<Training, D>>) {
+    fn visit_float<const D: usize>(&mut self, parameter: &Param<Tensor<B, D>>) {
         let shape = parameter.lazy_shape();
         let columns = shape.as_slice().last().copied().unwrap_or(1);
         let router = self.path.iter().any(|part| part.contains("router"));
@@ -1215,7 +1329,7 @@ struct TensorProbe<'a> {
     unreadable: usize,
 }
 
-impl ModuleVisitor<Training> for TensorProbe<'_> {
+impl<B: AutodiffBackend> ModuleVisitor<B> for TensorProbe<'_> {
     fn enter_module(&mut self, name: &str, _container_type: &str) {
         self.path.push(name.to_owned());
     }
@@ -1224,11 +1338,11 @@ impl ModuleVisitor<Training> for TensorProbe<'_> {
         self.path.truncate(self.path.len().saturating_sub(1));
     }
 
-    fn visit_float<const D: usize>(&mut self, parameter: &Param<Tensor<Training, D>>) {
-        let Some(gradient) = self.grads.get::<Cpu, D>(parameter.id) else {
+    fn visit_float<const D: usize>(&mut self, parameter: &Param<Tensor<B, D>>) {
+        let Some(gradient) = self.grads.get::<B::InnerBackend, D>(parameter.id) else {
             return;
         };
-        let read = |tensor: Tensor<Cpu, D>| tensor.into_data().to_vec::<f32>();
+        let read = |tensor: Tensor<B::InnerBackend, D>| tensor.into_data().to_vec::<f32>();
         match (read(parameter.val().inner()), read(gradient)) {
             (Ok(weights), Ok(gradient)) => {
                 let (parameter_rms, parameter_absmax, subnormal_parameters) = value_stats(&weights);
@@ -1613,17 +1727,19 @@ enum MetricSource {
 }
 
 /// Token-weighted completion CE of the first `rows` held-out rows, on the
-/// inner backend (no gradient graph) and a reseeded RNG.
-fn heldout_ce(
-    model: &Student,
+/// inner backend (`model.valid()`: no gradient graph) and a reseeded RNG.
+/// Row by row, whatever `--batch-rows` is, so the metric of the same weights
+/// is the same number at every batch size.
+fn heldout_ce<Cpu: Backend<FloatElem = f32>>(
+    model: &GeometricStudent<Cpu>,
     data: &LanguageBatch,
     rows: usize,
     seed: u64,
     step: usize,
     bits_per_byte: bool,
+    device: &Cpu::Device,
 ) -> Result<f64> {
-    let model = model.valid();
-    let device = Default::default();
+    let device = device.clone();
     Cpu::seed(&device, step_seed(seed ^ HELDOUT_SEED_SALT, step));
     let mut total = 0.0f64;
     let mut weight = 0usize;
@@ -1702,12 +1818,35 @@ fn base_pause(args: &Args, now: u64) -> Option<u64> {
     (args.wait_for_base && !modules::has_base(dir)).then_some(now + BASE_WAIT_SECS)
 }
 
+/// Train on the backend `--backend` names.
 fn run(args: Args) -> Result<Vec<String>> {
+    match args.backend {
+        BackendKind::Ndarray => {
+            ensure!(
+                args.device.as_deref().is_none_or(|device| device == "cpu"),
+                "--backend ndarray takes no --device (or `cpu`)"
+            );
+            run_on::<Training>(args, Default::default(), Compute::ndarray())
+        }
+        BackendKind::Wgpu => compute::run_wgpu(args),
+        BackendKind::Cuda => compute::run_cuda(args),
+    }
+}
+
+/// The run on `device` of the autodiff backend `Training` (which shadows the
+/// module's ndarray alias of that name: on the CPU backend they are the
+/// same type).
+fn run_on<Training: AutodiffBackend<FloatElem = f32>>(
+    args: Args,
+    device: Training::Device,
+    compute: Compute,
+) -> Result<Vec<String>> {
     let mut out = Emitter::default();
     ensure!(
         args.steps > 0 && args.steps_per_group > 0,
         "step counts must be positive"
     );
+    ensure!(args.batch_rows > 0, "--batch-rows must be positive");
     ensure!(
         args.checkpoint_every != Some(0),
         "checkpoint interval must be positive"
@@ -1982,19 +2121,24 @@ fn run(args: Args) -> Result<Vec<String>> {
     if args.all_groups {
         recipe["all_groups"] = json!(true);
     }
-
-    let device = Default::default();
-    Training::seed(&device, args.seed);
-    let mut model = Student::new(&config, &device)?;
-    if let (Some(run), None) = (&expert, &args.resume) {
-        // The base (and a stored expert) from the module files; a grown
-        // expert keeps the seeded constructor's weights unless it is
-        // upcycled from another stored module.
-        model = run.store.load_into(model, &run.request)?;
-        if let (Some(source), Some(_)) = (&run.init_from, &run.request.grow) {
-            model = upcycle(model, run, source)?;
-        }
+    if args.batch_rows > 1 {
+        recipe["batch_rows"] = json!(args.batch_rows);
     }
+
+    // A GPU backend builds the model on the CPU backend, from the same seed
+    // and loads, and moves the result over: the weights a CPU run starts
+    // from. The CPU backend builds it where it trains, as it always has.
+    let mut model = if compute.builds_on_cpu() {
+        let cpu = Default::default();
+        let mut groups = Groups::default();
+        let model = build_student::<self::Training>(&config, expert.as_ref(), &args, &cpu)?;
+        // Force what the loads left lazy in the order the trainer's own
+        // visit below would.
+        model.visit(&mut groups);
+        compute::transfer::<self::Training, Training>(model, &config, &device)?
+    } else {
+        build_student::<Training>(&config, expert.as_ref(), &args, &device)?
+    };
     // Single-option routers to leave out of training; named in the recipe
     // (before a resume compares it), their ids taken after every load.
     if settings.freeze_degenerate_routers {
@@ -2008,10 +2152,15 @@ fn run(args: Args) -> Result<Vec<String>> {
         || settings.check_finite_updates
         || args.tensor_telemetry.is_some())
     .then(Arc::default);
-    let mut optimizer = OptimizerAdaptor::<Factored, Student, Training>::from(Factored {
-        stats: stats.clone(),
-        moment_stats: args.tensor_telemetry.is_some(),
-    });
+    let device_updates = compute
+        .builds_on_cpu()
+        .then(compute::PendingUpdates::default);
+    let mut optimizer =
+        OptimizerAdaptor::<Factored, GeometricStudent<Training>, Training>::from(Factored {
+            stats: stats.clone(),
+            moment_stats: args.tensor_telemetry.is_some(),
+            device: device_updates.clone(),
+        });
     let mut start = 0;
     let group_count = config.num_layers + 1;
     let mut group_offset = args.group_offset.unwrap_or(0);
@@ -2072,6 +2221,7 @@ fn run(args: Args) -> Result<Vec<String>> {
             resumed_host_change = host_change(
                 state.extras.get("host"),
                 &host,
+                &compute,
                 state.step,
                 args.allow_host_change,
             )?;
@@ -2311,7 +2461,7 @@ fn run(args: Args) -> Result<Vec<String>> {
         .map(|group| TrainableSet::from_ids(group.ids))
         .collect();
 
-    let trainer_source_sha256 = sha256_hex(TRAINER_SOURCE);
+    let trainer_source_sha256 = sha256_hex(&[TRAINER_SOURCE, COMPUTE_SOURCE].concat());
     let build = BuildProvenance::current();
     let mut early_stop = early_stop;
     let metric_source = match (&args.heldout_traces, &args.early_stop_metric_file) {
@@ -2396,6 +2546,7 @@ fn run(args: Args) -> Result<Vec<String>> {
                     mem_available_kib_at_start: mem_available_at_start,
                     min_available_mib: args.min_available_mib,
                     host: Some(host.clone()),
+                    compute: compute.record(),
                     ..ResourceRecord::default()
                 },
                 last_metrics: Value::Null,
@@ -2425,12 +2576,13 @@ fn run(args: Args) -> Result<Vec<String>> {
         if let (Some(stop), Some(source)) = (early_stop.as_mut(), metric_source.as_ref()) {
             let incumbent = match source {
                 MetricSource::Heldout(heldout) => Some(heldout_ce(
-                    &model,
+                    &model.valid(),
                     heldout,
                     settings.heldout_rows,
                     args.seed,
                     start,
                     settings.heldout_bits_per_byte,
+                    &device,
                 )?),
                 MetricSource::File(path) => runs::metric_at_step(path, start)?,
             };
@@ -2505,28 +2657,49 @@ fn run(args: Args) -> Result<Vec<String>> {
             }
             let seed = step_seed(args.seed, step);
             Training::seed(&device, seed);
-            let row = match settings.sampler {
-                Sampler::WithReplacement => usize::try_from(seed % rows)?,
-                Sampler::EpochPermutation => {
-                    epoch_row(args.seed, step, data.len(), &mut epoch_order)?
-                }
-            };
-            let mask = data.mask(row);
-            let target_bytes = mask.iter().filter(|&&keep| keep > 0.0).count();
-            let end = mask
-                .iter()
-                .rposition(|&keep| keep > 0.0)
-                .context("empty completion mask")?
-                + 1;
-            let ids: Vec<_> = data.tokens(row)[..end]
-                .iter()
-                .copied()
-                .map(i64::from)
-                .collect();
+            // The update's rows are sampler slots `step * N .. step * N + N`;
+            // with one row the slot is the step, the historical draw.
+            let picked = (0..args.batch_rows)
+                .map(|j| {
+                    let slot = step * args.batch_rows + j;
+                    Ok(match settings.sampler {
+                        Sampler::WithReplacement => {
+                            usize::try_from(step_seed(args.seed, slot) % rows)?
+                        }
+                        Sampler::EpochPermutation => {
+                            epoch_row(args.seed, slot, data.len(), &mut epoch_order)?
+                        }
+                    })
+                })
+                .collect::<Result<Vec<usize>>>()?;
+            let batch = RowBatch::gather(&data, &picked)?;
+            let shape = [batch.rows(), batch.width];
             let input =
-                Tensor::<Training, 1, Int>::from_ints(ids.as_slice(), &device).reshape([1, end]);
-            let mask = Tensor::<Training, 1>::from_floats(&mask[..end], &device).reshape([1, end]);
-            let output = model.specialist_step_boxes(input, mask, &[None], 0.0)?;
+                Tensor::<Training, 1, Int>::from_ints(batch.ids.as_slice(), &device).reshape(shape);
+            let mask =
+                Tensor::<Training, 1>::from_floats(batch.mask.as_slice(), &device).reshape(shape);
+            // The update's loss, its completion CE (with several rows, the
+            // mean of theirs), each row's CE, and whether every row
+            // supervised a target.
+            let (output_loss, completion_ce, row_ce, supervised) = if batch.rows() == 1 {
+                // The historical batch-1 step, op for op.
+                let output = model.specialist_step_boxes(input, mask, &[None], 0.0)?;
+                let ce = output.completion_ce;
+                (output.loss, ce, vec![ce], output.tokens_counted > 0)
+            } else {
+                let output = model.specialist_step_rows(input, mask, &batch.lengths)?;
+                let row_ce: Vec<f32> = output
+                    .row_ce
+                    .into_data()
+                    .convert::<f32>()
+                    .iter::<f32>()
+                    .collect();
+                // audit-allow: a batch holds far fewer than 2^24 rows
+                let mean =
+                    row_ce.iter().map(|&ce| f64::from(ce)).sum::<f64>() / row_ce.len() as f64;
+                let supervised = batch.supervised.iter().all(|&targets| targets > 0);
+                (output.loss, mean as f32, row_ce, supervised) // audit-allow: a CE is far inside f32
+            };
             let completed = step + 1;
             let lr_scale = settings
                 .guard
@@ -2535,8 +2708,7 @@ fn run(args: Args) -> Result<Vec<String>> {
             // Every way an update can go wrong under the guard ends this block
             // with the divergence; without the guard it is an error, as before.
             let diverged: Option<Divergence> = 'update: {
-                let completion_ce = output.completion_ce;
-                if !(completion_ce.is_finite() && output.tokens_counted > 0) {
+                if !(completion_ce.is_finite() && supervised) {
                     ensure!(
                         settings.guard.is_some(),
                         "step {} has no finite completion loss",
@@ -2550,15 +2722,18 @@ fn run(args: Args) -> Result<Vec<String>> {
                 }
                 let loss = match drill {
                     Some((at, passes)) if completed >= at && rollbacks.len() < passes => {
-                        output.loss * DRILL_LOSS_SCALE
+                        output_loss * DRILL_LOSS_SCALE
                     }
-                    _ => output.loss,
+                    _ => output_loss,
                 };
                 let mut grads = trainable.gradients::<Training, _>(&mut loss.backward(), &model);
                 if let Some(plan) = &expert_plan {
                     plan.mask_gradients::<Training>(&mut grads);
                 }
-                let norm = quality::global_grad_norm(&model, &grads);
+                let norm = match &device_updates {
+                    Some(_) => compute::grad_norm::<Training, _>(&model, &grads),
+                    None => quality::global_grad_norm(&model, &grads),
+                };
                 if !(norm.is_finite() && norm > 0.0) {
                     ensure!(
                         settings.guard.is_some(),
@@ -2601,6 +2776,13 @@ fn run(args: Args) -> Result<Vec<String>> {
                     None => None,
                 };
                 model = optimizer.step(lr, model, grads);
+                if let (Some(pending), Some(stats)) = (&device_updates, &stats) {
+                    let drained = compute::drain_updates::<Training::InnerBackend>(pending)?;
+                    stats
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("the update statistics lock was poisoned"))?
+                        .extend(drained);
+                }
                 if let (Some(plan), Some(frozen)) = (&expert_plan, &frozen) {
                     model = plan.restore_frozen(model, frozen)?;
                 }
@@ -2639,8 +2821,17 @@ fn run(args: Args) -> Result<Vec<String>> {
                 let memory = runs::process_memory();
                 let mut line = json!({
                     "step": completed, "group": index, "completion_ce": completion_ce,
-                    "gradient_norm": norm, "sequence_bytes_and_markers": end,
+                    "gradient_norm": norm,
+                    "sequence_bytes_and_markers": batch.lengths.iter().sum::<usize>(),
                 });
+                if let (true, Some(fields)) = (batch.rows() > 1, line.as_object_mut()) {
+                    fields.insert("rows".into(), json!(batch.rows()));
+                    fields.insert("padded_length".into(), json!(batch.width));
+                    fields.insert(
+                        "supervised_targets".into(),
+                        json!(batch.supervised.iter().sum::<usize>()),
+                    );
+                }
                 if let (true, Some(fields)) = (
                     lr_schedule.is_some() || settings.relative_step || settings.guard.is_some(),
                     line.as_object_mut(),
@@ -2661,15 +2852,29 @@ fn run(args: Args) -> Result<Vec<String>> {
                 }
                 out.emit(line);
                 if let Some(life) = life.as_mut() {
-                    let mut exposure =
-                        Exposure::new(completed, row, table_row(row)?, target_bytes, index);
-                    exposure.sampler_version = sampler_version.into();
                     if let Some(fields) = telemetry.as_object_mut() {
                         fields.insert("completion_ce".into(), json!(completion_ce));
                         fields.insert("gradient_norm".into(), json!(norm));
                     }
-                    exposure.telemetry = telemetry.clone();
-                    life.exposure(&exposure)?;
+                    // One exposure per row; a row of a batch carries its own CE.
+                    for (j, &row) in picked.iter().enumerate() {
+                        let mut exposure = Exposure::new(
+                            completed,
+                            row,
+                            table_row(row)?,
+                            batch.target_bytes[j],
+                            index,
+                        );
+                        exposure.sampler_version = sampler_version.into();
+                        exposure.telemetry = telemetry.clone();
+                        if let (true, Some(fields)) =
+                            (batch.rows() > 1, exposure.telemetry.as_object_mut())
+                        {
+                            fields.insert("row_completion_ce".into(), json!(row_ce[j]));
+                            fields.insert("batch_slot".into(), json!(j));
+                        }
+                        life.exposure(&exposure)?;
+                    }
                     life.record.resources.updates_timed = resources.updates_timed;
                     life.record.resources.step_secs_mean = resources.step_secs_mean;
                     life.record.resources.step_secs_max = resources.step_secs_max;
@@ -2747,6 +2952,7 @@ fn run(args: Args) -> Result<Vec<String>> {
                         optimizer = OptimizerAdaptor::from(Factored {
                             stats: stats.clone(),
                             moment_stats: args.tensor_telemetry.is_some(),
+                            device: device_updates.clone(),
                         })
                         .load_record(checkpoint::load_record(&state_dir, page, &device)?);
                     }
@@ -2757,8 +2963,14 @@ fn run(args: Args) -> Result<Vec<String>> {
                         optimizer = OptimizerAdaptor::from(Factored {
                             stats: stats.clone(),
                             moment_stats: args.tensor_telemetry.is_some(),
+                            device: device_updates.clone(),
                         });
                     }
+                }
+                // Nothing of the abandoned update may reach the next one's
+                // statistics.
+                if let Some(pending) = &device_updates {
+                    compute::drain_updates::<Training::InnerBackend>(pending)?;
                 }
                 guard_state = Some(restored);
                 let record = json!({
@@ -2859,7 +3071,7 @@ fn run(args: Args) -> Result<Vec<String>> {
                         "dataset_events": dataset_events,
                         "build_provenance": build,
                         "trainer_source_sha256": trainer_source_sha256,
-                        "host": host_json(&host)?,
+                        "host": host_json(&host, &compute)?,
                     });
                     if !host_changes.is_empty() {
                         extras["host_changes"] = json!(host_changes);
@@ -2871,6 +3083,10 @@ fn run(args: Args) -> Result<Vec<String>> {
                             "rollbacks": rollbacks,
                             "lr_scale": rules.lr_scale(rollbacks.len()),
                         });
+                    }
+                    if args.batch_rows > 1 {
+                        extras["sampler"]["batch_rows"] = json!(args.batch_rows);
+                        extras["sampler"]["slots"] = json!(BATCH_SLOTS);
                     }
                     let release_id =
                         runs::release_id(&model_file.sha256, parent_digest.as_deref(), &label);
@@ -2956,12 +3172,13 @@ fn run(args: Args) -> Result<Vec<String>> {
                 if completed % window == 0 || final_heldout {
                     let value = match source {
                         MetricSource::Heldout(heldout) => heldout_ce(
-                            &model,
+                            &model.valid(),
                             heldout,
                             settings.heldout_rows,
                             args.seed,
                             completed,
                             settings.heldout_bits_per_byte,
+                            &device,
                         )?,
                         MetricSource::File(path) => {
                             wait_for_metric(path, completed, args.early_stop_wait_secs)?
@@ -3012,7 +3229,11 @@ fn run(args: Args) -> Result<Vec<String>> {
         if let (Some(run), Some(dir)) = (&expert, &args.export_expert) {
             let (export_model, exported_step) = match &best {
                 Some((at, _, path)) => (
-                    checkpoint::load(Student::new(&config, &device)?, path, &device)?,
+                    checkpoint::load(
+                        GeometricStudent::<Training>::new(&config, &device)?,
+                        path,
+                        &device,
+                    )?,
                     *at,
                 ),
                 None => (model.clone(), progress.0),
@@ -3530,7 +3751,7 @@ mod tests {
         assert!(record.build.source_diff_digest.len() > 4);
         assert_eq!(
             record.trainer_source_sha256.as_deref(),
-            Some(sha256_hex(TRAINER_SOURCE).as_str())
+            Some(sha256_hex(&[TRAINER_SOURCE, COMPUTE_SOURCE].concat()).as_str())
         );
         let ledger = fs::read_to_string(run_dir.join("exposure.jsonl"))?;
         let entries: Vec<Exposure> = ledger
@@ -4347,7 +4568,7 @@ mod tests {
         let train_config = store.composed_config(&request)?;
         Training::seed(&device, 9);
         let grown = store.load_into(Student::new(&train_config, &device)?, &request)?;
-        let upcycled = upcycle(grown, &expert_run, &general)?;
+        let upcycled = upcycle(grown, &expert_run, &general, &device)?;
         let (donor, _) = store.compose::<Training>(
             &ComposeRequest {
                 modules: vec![general.clone()],
@@ -5606,6 +5827,337 @@ mod tests {
             .find_map(|l| l.get("frozen_degenerate_routers"))
             .context("the expert run's frozen routers line")?;
         assert!(frozen["values"].as_u64().is_some_and(|v| v > 0), "{frozen}");
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// The rows each update of a run trained on, from its exposure ledger.
+    fn ledger_rows(run_dir: &Path) -> Result<Vec<(u64, u64)>> {
+        fs::read_to_string(run_dir.join("exposure.jsonl"))?
+            .lines()
+            .map(|line| {
+                let value: Value = serde_json::from_str(line)?;
+                Ok((
+                    value["step"].as_u64().context("step")?,
+                    value["row"].as_u64().context("row")?,
+                ))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_batch_rows_read_the_sampler_in_groups_and_resume_exactly() -> Result<()> {
+        let _guard = serial();
+        let dir = scratch("batch")?;
+        let config = tiny_config(&dir)?;
+        let traces = traces(&dir, "t.jsonl", 5, false)?;
+        let train = |name: &str, extra: &[&str]| -> Result<Vec<Value>> {
+            let out = dir.join(name).display().to_string();
+            let run_dir = dir.join(format!("{name}-run")).display().to_string();
+            let mut all = vec![
+                "--sampler",
+                "epoch-permutation",
+                "--out",
+                &out,
+                "--run-dir",
+                &run_dir,
+            ];
+            all.extend_from_slice(extra);
+            parsed(&run(args(&config, &traces, &all)?)?)
+        };
+        // Batch 1 over 12 slots, batch 3 over the same 12 slots in 4 updates.
+        train("one", &["--steps", "12"])?;
+        let lines = train(
+            "three",
+            &[
+                "--steps",
+                "4",
+                "--batch-rows",
+                "3",
+                "--checkpoint-every",
+                "2",
+            ],
+        )?;
+        let one = ledger_rows(&dir.join("one-run"))?;
+        let three = ledger_rows(&dir.join("three-run"))?;
+        assert_eq!(
+            one.iter().map(|(_, row)| *row).collect::<Vec<_>>(),
+            three.iter().map(|(_, row)| *row).collect::<Vec<_>>(),
+            "the batches read the batch-1 order, three slots per update"
+        );
+        let steps: Vec<u64> = three.iter().map(|(step, _)| *step).collect();
+        assert_eq!(steps, [1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4]);
+        let updates = steps_of(&lines);
+        assert_eq!(updates.len(), 4);
+        for update in &updates {
+            assert_eq!(update["rows"], 3);
+            assert!(update["completion_ce"].as_f64().is_some_and(f64::is_finite));
+            assert!(
+                update["padded_length"].as_u64() <= update["sequence_bytes_and_markers"].as_u64()
+            );
+        }
+        let state = TrainState::for_model(&dir.join("three/step-00000004/student.mpk"))?
+            .context("state")?;
+        assert_eq!(state.config["batch_rows"], 3);
+        assert_eq!(state.extras["sampler"]["batch_rows"], 3);
+        assert_eq!(state.extras["sampler"]["slots"], BATCH_SLOTS);
+        // A one-row run's recipe and checkpoint name no batch.
+        let plain =
+            TrainState::for_model(&dir.join("one/step-00000012/student.mpk"))?.context("state")?;
+        assert!(plain.config.get("batch_rows").is_none());
+        assert!(plain.extras["sampler"].get("batch_rows").is_none());
+
+        // Resume from step 2: the same updates and weights as uninterrupted.
+        let parent = dir
+            .join("three/step-00000002/student.mpk")
+            .display()
+            .to_string();
+        let resumed = train(
+            "resumed",
+            &[
+                "--steps",
+                "4",
+                "--batch-rows",
+                "3",
+                "--checkpoint-every",
+                "2",
+                "--resume",
+                &parent,
+            ],
+        )?;
+        assert_same_updates(&steps_of(&resumed), updates.get(2..).context("updates")?);
+        assert_eq!(
+            weights_digest(&config, &dir.join("resumed/step-00000004/student.mpk"))?,
+            weights_digest(&config, &dir.join("three/step-00000004/student.mpk"))?
+        );
+        // Another batch size is another recipe.
+        let refused = train(
+            "other",
+            &["--steps", "4", "--batch-rows", "2", "--resume", &parent],
+        );
+        assert!(refused.is_err());
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_heldout_metric_does_not_depend_on_batch_rows() -> Result<()> {
+        let _guard = serial();
+        let dir = scratch("batch-heldout")?;
+        let config = tiny_config(&dir)?;
+        let traces = traces(&dir, "t.jsonl", 6, false)?;
+        let heldout = traces_named(&dir, "h.jsonl", 3)?;
+        let heldout = heldout.display().to_string();
+        let baseline = |rows: &str| -> Result<Value> {
+            let lines = parsed(&run(args(
+                &config,
+                &traces,
+                &[
+                    "--steps",
+                    "2",
+                    "--batch-rows",
+                    rows,
+                    "--early-stop-window",
+                    "1",
+                    "--heldout-traces",
+                    &heldout,
+                    "--heldout-bits-per-byte",
+                ],
+            )?)?)?;
+            lines
+                .iter()
+                .find_map(|line| line["early_stop"].get("baseline").cloned())
+                .context("a baseline line")
+        };
+        // The same weights scored at batch 1 and batch 4: the same bits.
+        assert_eq!(baseline("1")?, baseline("4")?);
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// Lessons distinct from [`traces`]' (held-out rows).
+    fn traces_named(dir: &Path, name: &str, rows: usize) -> Result<PathBuf> {
+        let mut text = String::new();
+        for k in 0..rows {
+            let prompt = format!("Held {k}?\nA. x{k}\nB. y\nC. z\nD. w\nAnswer:\n");
+            let letter = ['A', 'B', 'C', 'D'][(k + 1) % 4].to_string();
+            text.push_str(
+                &json!({"id": format!("h{k}"), "prompt": prompt, "completion": letter, "source": "unit"})
+                    .to_string(),
+            );
+            text.push('\n');
+        }
+        let path = dir.join(name);
+        fs::write(&path, text)?;
+        Ok(path)
+    }
+
+    #[test]
+    fn test_gpu_backends_without_their_feature_are_refused_and_ndarray_takes_no_device(
+    ) -> Result<()> {
+        let _guard = serial();
+        let dir = scratch("backend-flags")?;
+        let config = tiny_config(&dir)?;
+        let traces = traces(&dir, "t.jsonl", 4, false)?;
+        let refused = run(args(
+            &config,
+            &traces,
+            &["--steps", "1", "--device", "discrete:0"],
+        )?);
+        assert!(refused.is_err(), "ndarray with a GPU --device");
+        #[cfg(not(feature = "wgpu"))]
+        {
+            let err = run(args(
+                &config,
+                &traces,
+                &["--steps", "1", "--backend", "wgpu"],
+            )?)
+            .err()
+            .context("wgpu without the feature")?;
+            assert!(format!("{err:#}").contains("--features wgpu"), "{err:#}");
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let err = run(args(
+                &config,
+                &traces,
+                &["--steps", "1", "--backend", "cuda"],
+            )?)
+            .err()
+            .context("cuda without the feature")?;
+            assert!(format!("{err:#}").contains("--features cuda"), "{err:#}");
+        }
+        assert!(run(args(
+            &config,
+            &traces,
+            &["--steps", "1", "--batch-rows", "0"]
+        )?)
+        .is_err());
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// Every parameter of two checkpoints of `config`, compared: `(largest
+    /// absolute difference, largest difference over its tensor's RMS)`.
+    #[cfg(feature = "wgpu")]
+    fn checkpoint_gap(config: &Path, a: &Path, b: &Path) -> Result<(f64, f64)> {
+        struct Values(Vec<Vec<f32>>);
+        impl ModuleVisitor<Training> for Values {
+            fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<Training, D>>) {
+                self.0.push(
+                    param
+                        .val()
+                        .into_data()
+                        .convert::<f32>()
+                        .iter::<f32>()
+                        .collect(),
+                );
+            }
+        }
+        let config: StudentConfig = serde_json::from_slice(&fs::read(config)?)?;
+        let device = Default::default();
+        let mut values = Vec::new();
+        for path in [a, b] {
+            let model = checkpoint::load(Student::new(&config, &device)?, path, &device)?;
+            let mut visitor = Values(Vec::new());
+            model.visit(&mut visitor);
+            values.push(visitor.0);
+        }
+        let (mut abs, mut rel) = (0.0f64, 0.0f64);
+        for (x, y) in values[0].iter().zip(&values[1]) {
+            let rms = (x.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>()
+                / x.len().max(1) as f64)
+                .sqrt();
+            for (p, q) in x.iter().zip(y) {
+                let gap = (f64::from(*p) - f64::from(*q)).abs();
+                abs = abs.max(gap);
+                rel = rel.max(gap / rms.max(1e-12));
+            }
+        }
+        Ok((abs, rel))
+    }
+
+    /// The same run on ndarray and on the WGPU adapter `NIM_WGPU_DEVICE`
+    /// (default `discrete:0`; `integrated:0` on a laptop): the same init (the
+    /// GPU run builds it on the CPU), then `NIM_PARITY_STEPS` (default 30)
+    /// all-group updates at `NIM_PARITY_BATCH` rows (default 1). Prints the
+    /// gaps; the tolerances are the stated parity bounds.
+    #[cfg(feature = "wgpu")]
+    #[test]
+    #[ignore = "needs a WGPU adapter; run with --features wgpu -- --ignored"]
+    fn test_wgpu_matches_ndarray_within_the_parity_bounds() -> Result<()> {
+        let _guard = serial();
+        let dir = scratch("wgpu-parity")?;
+        let config = tiny_config(&dir)?;
+        let traces = traces(&dir, "t.jsonl", 16, false)?;
+        let device = std::env::var("NIM_WGPU_DEVICE").unwrap_or_else(|_| "discrete:0".into());
+        let steps = std::env::var("NIM_PARITY_STEPS").unwrap_or_else(|_| "30".into());
+        let batch = std::env::var("NIM_PARITY_BATCH").unwrap_or_else(|_| "1".into());
+        let train = |name: &str, extra: &[&str]| -> Result<Vec<Value>> {
+            let out = dir.join(name).display().to_string();
+            let mut all = vec![
+                "--steps",
+                &steps,
+                "--batch-rows",
+                &batch,
+                "--all-groups",
+                "--sampler",
+                "epoch-permutation",
+                "--out",
+                &out,
+            ];
+            all.extend_from_slice(extra);
+            Ok(steps_of(&parsed(&run(args(&config, &traces, &all)?)?)?))
+        };
+        let timer = Instant::now();
+        let cpu = train("cpu", &[])?;
+        let cpu_secs = timer.elapsed().as_secs_f64();
+        let timer = Instant::now();
+        let gpu = train("gpu", &["--backend", "wgpu", "--device", &device])?;
+        let gpu_secs = timer.elapsed().as_secs_f64();
+        assert_eq!(cpu.len(), gpu.len());
+        let relative = |key: &str| -> f64 {
+            cpu.iter()
+                .zip(&gpu)
+                .map(|(a, b)| {
+                    let (x, y) = (
+                        a[key].as_f64().unwrap_or(f64::NAN),
+                        b[key].as_f64().unwrap_or(f64::NAN),
+                    );
+                    (x - y).abs() / x.abs().max(1e-12)
+                })
+                .fold(0.0, f64::max)
+        };
+        let first_loss = cpu
+            .first()
+            .zip(gpu.first())
+            .map(|(a, b)| {
+                let x = a["completion_ce"].as_f64().unwrap_or(f64::NAN);
+                (x - b["completion_ce"].as_f64().unwrap_or(f64::NAN)).abs() / x.abs()
+            })
+            .context("a first step")?;
+        let loss = relative("completion_ce");
+        let norm = relative("gradient_norm");
+        let last = format!("step-{:08}/student.mpk", cpu.len());
+        let (abs, rel) = checkpoint_gap(
+            &config,
+            &dir.join("cpu").join(&last),
+            &dir.join("gpu").join(&last),
+        )?;
+        println!(
+            "{}",
+            json!({"wgpu_parity": {
+                "device": device, "steps": cpu.len(), "batch_rows": batch,
+                "first_step_loss_rel": first_loss, "max_step_loss_rel": loss,
+                "max_step_grad_norm_rel": norm,
+                "final_param_max_abs": abs, "final_param_max_rel_to_tensor_rms": rel,
+                "ndarray_secs": cpu_secs, "wgpu_secs": gpu_secs,
+            }})
+        );
+        assert!(first_loss < 1e-5, "first-step loss {first_loss}");
+        assert!(loss < 1e-3, "step loss {loss}");
+        assert!(norm < 1e-2, "gradient norm {norm}");
+        assert!(rel < 1e-2, "parameters {rel} of a tensor's RMS");
         fs::remove_dir_all(&dir)?;
         Ok(())
     }
