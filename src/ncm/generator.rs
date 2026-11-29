@@ -3495,6 +3495,119 @@ fn mbr_select(samples: &[Vec<Vec<u32>>], batch: usize) -> Result<MbrChoice> {
     })
 }
 
+/// The prompt and stopping rule of [`generate_windows`].
+#[derive(Debug, Clone, Copy)]
+pub struct WindowPlan<'a> {
+    /// The prompt tokens (any length; each window sees the last
+    /// `prompt_len` tokens of prompt plus answer so far).
+    pub prompt: &'a [u16],
+    /// The generator's prompt width `P`.
+    pub prompt_len: usize,
+    /// The padding id (left padding of a short prompt; a PAD inside a
+    /// window ends the answer).
+    pub pad: usize,
+    /// The end-of-sequence id that ends the answer.
+    pub eos: u32,
+    /// The most windows to generate.
+    pub max_windows: usize,
+}
+
+/// What [`generate_windows`] produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowedGeneration {
+    /// The answer: every window's tokens before the first EOS or PAD.
+    pub tokens: Vec<u32>,
+    /// Windows generated.
+    pub windows: usize,
+    /// `true` when an EOS ended the answer; `false` when a PAD did or
+    /// `max_windows` ran out first.
+    pub terminated: bool,
+    /// Level calls over every window.
+    pub nfe_total: usize,
+}
+
+/// The answer part of one generated window: its tokens before the first
+/// `eos` or `pad`, and whether `eos` was that token.
+pub fn window_answer(row: &[u32], eos: u32, pad: usize) -> (&[u32], Option<bool>) {
+    match row
+        .iter()
+        .position(|&t| t == eos || usize::try_from(t).is_ok_and(|t| t == pad))
+    {
+        Some(end) => (&row[..end], Some(row[end] == eos)),
+        None => (row, None),
+    }
+}
+
+/// Multi-window generation (quality inventory Q15, first step): window `k`
+/// is one [`generate`] call whose prompt is the last `P` tokens of the
+/// prompt followed by windows `1..k`, so an answer longer than one codec
+/// window `L` can be generated. Window 1 is exactly the single-window
+/// [`generate`] (same prompt, same `options.seed`); window `k > 1` draws
+/// with `step_seed(options.seed, k - 1)`. Generation stops at the first
+/// EOS or PAD, or after `max_windows`.
+///
+/// Qualification is open: the generators trained so far never saw an
+/// earlier answer window as their prompt (training prompts are questions),
+/// so continuation windows are out of their training distribution until a
+/// generator is trained on such pairs. Nothing calls this by default.
+pub fn generate_windows<B: Backend<FloatElem = f32>, C: SoftConceptCodec<B>>(
+    model: &NcmGenerator<B>,
+    codec: &C,
+    plan: &WindowPlan<'_>,
+    options: &GenerateOptions,
+    device: &B::Device,
+) -> Result<WindowedGeneration> {
+    ensure!(plan.max_windows >= 1, "generate at least one window");
+    ensure!(
+        plan.prompt_len > 0,
+        "multi-window generation continues from the previous window as prompt; an \
+         unconditional generator (prompt_len 0) cannot"
+    );
+    let mut context = plan.prompt.to_vec();
+    let mut tokens = Vec::new();
+    let mut nfe_total = 0;
+    for window in 0..plan.max_windows {
+        let window_options = GenerateOptions {
+            seed: if window == 0 {
+                options.seed
+            } else {
+                crate::train::step_seed(options.seed, window)
+            },
+            ..*options
+        };
+        let prompt = prompt_tensor::<B>(&context, plan.prompt_len, plan.pad, 1, device);
+        let generation = generate(model, codec, Some(prompt), 1, &window_options)?;
+        nfe_total += generation.nfe_total;
+        let row = generation
+            .tokens
+            .first()
+            .context("generation returned no sequence")?;
+        let (answer, ended) = window_answer(row, plan.eos, plan.pad);
+        for &token in answer {
+            context.push(
+                u16::try_from(token).with_context(|| {
+                    format!("generated token {token} does not fit a u16 prompt")
+                })?,
+            );
+        }
+        tokens.extend_from_slice(answer);
+        if let Some(terminated) = ended {
+            return Ok(WindowedGeneration {
+                tokens,
+                windows: window + 1,
+                terminated,
+                nfe_total,
+            });
+        }
+    }
+    Ok(WindowedGeneration {
+        tokens,
+        windows: plan.max_windows,
+        terminated: false,
+        nfe_total,
+    })
+}
+
 /// A prompt `[rows, P]`: the last `P` tokens of `tokens`, left-padded with
 /// `pad`, repeated for every row.
 pub fn prompt_tensor<B: Backend>(
@@ -9248,6 +9361,105 @@ mod tests {
         let a = generate(&model, &codec, None, 1, &greedy)?;
         let b = generate(&model, &codec, None, 1, &greedy)?;
         assert_eq!(a.tokens, b.tokens);
+        Ok(())
+    }
+
+    #[test]
+    fn windowed_generation_continues_from_the_previous_window() -> anyhow::Result<()> {
+        let config = cert_config();
+        let (codec, model) = cert_fixture(&config)?;
+        let device = Default::default();
+        let options = GenerateOptions {
+            codes: CodeSampling::greedy(),
+            token_temperature: 0.0,
+            mbr_samples: 1,
+            seed: 5,
+            relax: config.relax(),
+            record_thoughts: false,
+        };
+        let prompt = [72u16, 101, 108];
+        // An EOS id no window produces: only PAD or the cap ends the answer.
+        let plan = WindowPlan {
+            prompt: &prompt,
+            prompt_len: config.prompt_len,
+            pad: config.pad_id,
+            eos: u32::MAX,
+            max_windows: 3,
+        };
+        let windowed = generate_windows(&model, &codec, &plan, &options, &device)?;
+        // The reference: the same calls made by hand.
+        let mut context = prompt.to_vec();
+        let mut expected = Vec::new();
+        let mut windows = 0;
+        for window in 0..plan.max_windows {
+            let seed = if window == 0 {
+                options.seed
+            } else {
+                crate::train::step_seed(options.seed, window)
+            };
+            let one = generate(
+                &model,
+                &codec,
+                Some(prompt_tensor::<CertBackend>(
+                    &context,
+                    config.prompt_len,
+                    config.pad_id,
+                    1,
+                    &device,
+                )),
+                1,
+                &GenerateOptions { seed, ..options },
+            )?;
+            windows += 1;
+            let (answer, ended) = window_answer(&one.tokens[0], plan.eos, plan.pad);
+            expected.extend_from_slice(answer);
+            context.extend(answer.iter().filter_map(|&t| u16::try_from(t).ok()));
+            if ended.is_some() {
+                break;
+            }
+        }
+        assert_eq!(windowed.tokens, expected);
+        assert_eq!(windowed.windows, windows);
+        assert!(!windowed.terminated);
+        // One window is the single-window generator, token for token.
+        let single = generate_windows(
+            &model,
+            &codec,
+            &WindowPlan {
+                max_windows: 1,
+                ..plan
+            },
+            &options,
+            &device,
+        )?;
+        let plain = generate(
+            &model,
+            &codec,
+            Some(prompt_tensor::<CertBackend>(
+                &prompt,
+                config.prompt_len,
+                config.pad_id,
+                1,
+                &device,
+            )),
+            1,
+            &options,
+        )?;
+        assert_eq!(
+            single.tokens,
+            window_answer(&plain.tokens[0], plan.eos, plan.pad).0
+        );
+        assert!(generate_windows(
+            &model,
+            &codec,
+            &WindowPlan {
+                prompt_len: 0,
+                ..plan
+            },
+            &options,
+            &device
+        )
+        .is_err());
         Ok(())
     }
 
