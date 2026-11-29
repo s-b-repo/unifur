@@ -955,6 +955,63 @@ normalization and dropout all on. What makes it possible is that the
 backend's random stream is a process-wide global, and snapshotting the host
 RNG alone would have left it at a different position.
 
+### Quality profiles (`--profile legacy|q1`)
+
+A quality profile is a named, frozen table of defaults (`src/defaults.rs`).
+New runs get the newest profile, `q1`; `--profile legacy` gives every
+historical default back. A run records the profile it resolved to as
+`quality_profile` in its training state (LM, codec and generator configs), and
+records nothing when it is legacy, so a legacy record is byte for byte a
+pre-profile record. A resume uses the recorded profile, a record without the
+key is legacy, and an explicit `--profile` that differs from the recorded one
+is refused. A warm start (`--base-weights`, `--warm-start`) is a new run and
+gets the newest profile. Explicit flags always win: a profile only fills
+values the command line leaves unset. `dblocks verify --group defaults`
+certifies that the legacy table is unchanged (frozen JSON, tolerance 0), that
+an absent key reads as legacy, the resume rule, and that the `q1` LM schedule
+is exactly the measured as-01 arm.
+
+What `q1` changes, with the evidence for each value:
+
+| Consumer | `q1` default (legacy) | Evidence |
+|---|---|---|
+| `lm train --lr-schedule` | `wsd`, decay over the last 20% to 0.1x (`constant`) | as-01, 3 seeds: test NLL 2.141/2.138/2.165 against cosine 2.376/2.376/2.397. No arm compared WSD with constant. Clipping stays off: the WSD arm ran without it. |
+| `ncm train --lr-schedule` | `wsd` from 80% of the steps; a run whose decay would start inside the warmup keeps `cosine` (`cosine`) | Generator, 600 steps, 3 seeds: CE 4.676 and code accuracy 6.15% against 4.890 and 3.39%. |
+| `ncm train --ordered-records` | on when `--aligned-records`/`--aligned-windows` (off) | Every packed response trained intact once per pass; a non-finite ordered batch is an error. No accuracy measurement. |
+| `ncm train` codec qualification | refuses a codec without a separate `--val-corpus` and a held-out evaluation in its state; lexical codecs pass (off) | Grounding pilot: codec 60/72 targets reproduced while the generator scored 0/36. `--unqualified-codec` waives it (recorded). |
+| `ncm tokenizer train` padding loss | PAD weight 0.05, balanced, when the corpus's pack `manifest.json` names a PAD id and no `--recon-pad-id` is given (none) | 675 against 501 of 1,334 exact; 13 against 0 of 331 at 65-256 bytes (confounded with a larger codebook). `ncm recipe` already used it. |
+| `ncm tokenizer reconstruct` | stitches rows that are not one window long with the codec's recorded PAD id (refuses them) | Rows of exactly L are certified ID-for-ID identical either way. |
+| `nina_science_eval prepare` | `--layouts all-positions --controls` (canonical, no controls) | Canonical scores are identical in both layout sets, so pinned canonical results (16/48, 43/122) still reproduce; the debiased score is added beside them (v2 dev: canonical 16/48, debiased 10/48). A resumed plan keeps its recorded layouts. |
+| `nina_science_eval audit-splits` / `audit-data` | fail on overlap / skew (report only) | R03: 115 stems in training; A01: 947/1,434 'A' targets. |
+| `lm tokenize`, `tblock train` | text screened by the training gate, offending blocks or lines dropped and counted (unscreened) | AntiCheat audit AC-04. |
+| `lm train`, `ncm tokenizer train`, `ncm train` | refuse a training corpus without a matching `<corpus>.admission.json` (no check) | AntiCheat audit AC-04. `--unadmitted-corpus` waives it (recorded). |
+
+**Admission records (AntiCheat AC-04).** `LanguageBatch::load` gates every
+trace row; the token corpora other trainers read never met a gate. Under `q1`:
+
+```bash
+# Text: lm tokenize screens the file in blocks and writes the record itself.
+dblocks lm tokenize --input notes.txt --out notes.corpus.bin
+# Packers: screen JSONL rows (one verdict per row; the gate's summary on stdout).
+dblocks cheat screen --input rows.jsonl --out verdicts.jsonl
+# An existing byte-level pack: gate every record; refused if any offends.
+dblocks cheat admit --corpus pack/train.aligned.bin --record-width 768 --prompt-width 512 --eos 257
+```
+
+The triskele packers (`pack_training.py`, `pack_full.py`, `pack_lessons.py`,
+`train_byte_codec.py`, `train_chat.py`) call `cheat screen` and write the
+records. A record binds the corpus's sha256: a corpus changed after admission
+is refused.
+
+The table also specifies the `q1` defaults of `examples/nim_distill_low_memory.rs`
+(sampler `epoch-permutation`, WSD with a 20% decay to 0.1x, held-out bits per
+byte on 512 rows, at least 12 kept checkpoints, run directory under `--out`,
+an always-on finite-update check, the answer-letter preflight, warm-start LR
+0.001 and full rotation cycles) in
+`diffusionblocks::defaults::defaults(profile).low_memory_trainer`. That
+trainer does not read the table yet: until it does, pass those flags
+explicitly.
+
 ### Low-memory trainer run controls
 
 `examples/nim_distill_low_memory.rs` trains one group per update: trunk layers

@@ -2042,6 +2042,20 @@ pub struct LmTrainConfig {
     /// the rank whose factors hold `keep` of its parameters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spectral_truncation: Option<crate::lowrank::SpectralTruncation>,
+    /// The quality profile the run's CLI defaults came from
+    /// ([`crate::defaults`]). Left out of the record when legacy, so a
+    /// legacy run records what a pre-profile build did, and a record
+    /// without it reads as legacy. Training itself never reads it: every
+    /// default it chose is already explicit in the fields above.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::defaults::QualityProfile::is_legacy"
+    )]
+    pub quality_profile: crate::defaults::QualityProfile,
+    /// The run trained on corpora without admission records although its
+    /// profile requires them (`--unadmitted-corpus`, AntiCheat AC-04).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unadmitted_corpus: bool,
 }
 
 /// Held-out evaluation inside an LM run: the first `windows` sequential
@@ -2088,6 +2102,8 @@ impl Default for LmTrainConfig {
             decay_sensor: None,
             heldout: None,
             spectral_truncation: None,
+            quality_profile: crate::defaults::QualityProfile::Legacy,
+            unadmitted_corpus: false,
         }
     }
 }

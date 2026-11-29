@@ -81,9 +81,13 @@ pub struct TokenizerTrainArgs {
     /// none, the corpus tail (`--val-fraction`, cut at a BOS) is held out.
     #[arg(long = "val-corpus")]
     pub val_corpus: Vec<PathBuf>,
-    /// Read whole pre-shuffled response records in order rather than slicing random windows.
-    #[arg(long)]
-    pub ordered_records: bool,
+    /// Read whole pre-shuffled response records in order rather than slicing
+    /// random windows. Unset, the quality profile decides: on under `q1`
+    /// for `--aligned-records` runs with a `--val-corpus` and no
+    /// `--field-corpus`, off under `legacy`; `--ordered-records false` turns
+    /// it off explicitly.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub ordered_records: Option<bool>,
     /// `tiny` (CPU minutes), `paper-owt`, `nina-4k` (GPU), or a JSON file of
     /// `NcmTokenizerConfig` fields.
     #[arg(long, default_value = "tiny")]
@@ -188,6 +192,17 @@ pub struct TokenizerTrainArgs {
     /// rows of the field with the largest excess.
     #[arg(long)]
     pub field_dro_uniform_restarts: bool,
+    /// Quality profile of a new run (`legacy` or `q1`, the default); a
+    /// resume uses the one its state records (absent means legacy). Under
+    /// `q1`, a corpus whose pack `manifest.json` names a PAD id gets the
+    /// recipe's padding loss (weight 0.05, balanced) unless `--recon-pad-id`
+    /// is given, and the training corpora need admission records.
+    #[arg(long, value_enum)]
+    pub profile: Option<crate::defaults::QualityProfile>,
+    /// Train on corpora without admission records although the profile
+    /// requires them (AntiCheat AC-04). Recorded in the state.
+    #[arg(long)]
+    pub unadmitted_corpus: bool,
 }
 
 /// Flags of `ncm tokenizer eval`.
@@ -224,9 +239,33 @@ pub struct TokenizerReconstructArgs {
     /// Accept rows of any positive length: cut each into codec windows (the
     /// last one padded with this ID), reconstruct every window, and write
     /// each row back at its own length. Absent, every row must be exactly
-    /// one window long.
+    /// one window long. Unset under the `q1` quality profile (the default),
+    /// rows are stitched with the PAD id the codec's training state records
+    /// (its lexical specials or its padding loss); rows of exactly one
+    /// window reconstruct ID-for-ID as on the fixed-window path either way.
     #[arg(long)]
     pub stitch_pad: Option<u16>,
+    /// Quality profile (`legacy` or `q1`, the default): `legacy` requires
+    /// every row to be one window unless `--stitch-pad` is given.
+    #[arg(long, value_enum)]
+    pub profile: Option<crate::defaults::QualityProfile>,
+}
+
+/// The PAD id a codec's training state records: its lexical specials, or
+/// the PAD id of its padding loss. `None` when it records neither.
+pub fn codec_pad_id(checkpoint: &std::path::Path) -> Result<Option<u16>> {
+    use anyhow::Context as _;
+    let Some(state) = crate::checkpoint::TrainState::for_model(checkpoint)? else {
+        return Ok(None);
+    };
+    let pad = state.config["tokenizer"]["lexical"]["pad"]
+        .as_u64()
+        .or_else(|| state.config["padding_loss"]["pad_id"].as_u64());
+    pad.map(|pad| {
+        u16::try_from(pad)
+            .with_context(|| format!("{} records PAD id {pad}, beyond u16", checkpoint.display()))
+    })
+    .transpose()
 }
 
 #[derive(Args, Debug, Clone)]
@@ -274,7 +313,91 @@ impl NcmReport {
     }
 }
 
+/// The PAD id a pack's `manifest.json` next to `corpus` names
+/// (`special_ids.pad`), when there is one.
+fn manifest_pad_id(corpus: &std::path::Path) -> Result<Option<u16>> {
+    use anyhow::Context as _;
+    let Some(manifest) = corpus.parent().map(|dir| dir.join("manifest.json")) else {
+        return Ok(None);
+    };
+    if !manifest.try_exists()? {
+        return Ok(None);
+    }
+    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)
+        .with_context(|| format!("parse {}", manifest.display()))?;
+    value["special_ids"]["pad"]
+        .as_u64()
+        .map(|pad| {
+            u16::try_from(pad)
+                .with_context(|| format!("{} names PAD id {pad}, beyond u16", manifest.display()))
+        })
+        .transpose()
+}
+
+/// The profile a codec or generator run resolves to: `--profile`, else the
+/// one the resumed state records (absent: legacy), else the newest.
+fn resolve_profile(
+    requested: Option<crate::defaults::QualityProfile>,
+    resume: Option<&std::path::Path>,
+) -> Result<(
+    crate::defaults::QualityProfile,
+    Option<crate::checkpoint::TrainState>,
+)> {
+    use anyhow::Context as _;
+    let state = resume
+        .map(|path| {
+            crate::checkpoint::TrainState::for_model(path)?
+                .with_context(|| format!("missing training state for {}", path.display()))
+        })
+        .transpose()?;
+    let saved = state
+        .as_ref()
+        .map(|state| crate::defaults::QualityProfile::of_record(&state.config))
+        .transpose()?;
+    Ok((crate::defaults::resolve(requested, saved)?, state))
+}
+
+/// Refuse corpora without a matching admission record when `required`.
+fn require_admitted<'a>(
+    required: bool,
+    corpora: impl IntoIterator<Item = &'a std::path::Path>,
+    progress: &mut dyn FnMut(&str),
+) -> Result<()> {
+    if !required {
+        return Ok(());
+    }
+    for corpus in corpora {
+        let record = crate::admission::require_admitted(corpus)?;
+        progress(&format!(
+            "admitted ({}): {} {} screened, {} dropped, by {}",
+            corpus.display(),
+            record.summary.scanned,
+            record.unit,
+            record.summary.dropped,
+            record.tool
+        ));
+    }
+    Ok(())
+}
+
 fn train_config(args: TokenizerTrainArgs) -> Result<TokenizerTrainConfig> {
+    let (quality_profile, saved) = resolve_profile(args.profile, args.resume.as_deref())?;
+    let unadmitted_corpus = args.unadmitted_corpus
+        || saved
+            .as_ref()
+            .is_some_and(|state| state.config["unadmitted_corpus"] == true);
+    let table = crate::defaults::defaults(quality_profile);
+    let manifest_padding = match (
+        args.recon_pad_id,
+        table.ncm_codec.recon_pad_weight_from_manifest,
+    ) {
+        (None, Some(weight)) => manifest_pad_id(&args.corpus)?.map(|pad_id| PaddingLoss {
+            pad_id,
+            weight,
+            balanced: table.ncm_codec.balance_recon_padding,
+        }),
+        _ => None,
+    };
     let tokenizer = NcmTokenizerConfig::resolve(&args.config)?;
     let levels = tokenizer.schedule.levels();
     let mut config = TokenizerTrainConfig::new(tokenizer, args.corpus);
@@ -321,9 +444,15 @@ fn train_config(args: TokenizerTrainArgs) -> Result<TokenizerTrainConfig> {
             ..FieldDroConfig::new(fields)
         })
     };
+    let ordered_records = args.ordered_records.unwrap_or(
+        table.ncm_codec.ordered_records_when_aligned
+            && args.aligned_records
+            && !args.val_corpus.is_empty()
+            && args.field_corpus.is_empty(),
+    );
     Ok(TokenizerTrainConfig {
         val_corpora: args.val_corpus,
-        ordered_records: args.ordered_records,
+        ordered_records,
         val_fraction: args.val_fraction,
         steps: args.steps,
         stop_at: args.stop_at,
@@ -347,8 +476,11 @@ fn train_config(args: TokenizerTrainArgs) -> Result<TokenizerTrainConfig> {
                 pad_id,
                 weight,
                 balanced: args.balance_recon_padding,
-            }),
+            })
+            .or(manifest_padding),
         loss_chunk_rows: args.loss_chunk_rows,
+        quality_profile,
+        unadmitted_corpus,
         ..config
     })
 }
@@ -424,6 +556,25 @@ pub fn run_native<B: Backend<FloatElem = f32>>(
                 let reader_config = args.intent_reader_config.clone();
                 let report_json = args.report_json.clone();
                 let config = train_config(*args)?;
+                if !config.quality_profile.is_legacy() {
+                    progress(&crate::defaults::describe(
+                        config.quality_profile,
+                        config.resume.is_some(),
+                    ));
+                }
+                let fields: Vec<&std::path::Path> = config
+                    .field_dro
+                    .iter()
+                    .flat_map(|dro| dro.fields.iter().map(|field| field.path.as_path()))
+                    .collect();
+                require_admitted(
+                    crate::defaults::defaults(config.quality_profile)
+                        .admission
+                        .require_admitted_corpora
+                        && !config.unadmitted_corpus,
+                    std::iter::once(config.corpus.as_path()).chain(fields),
+                    progress,
+                )?;
                 let reader = match (&config.intent, reader_path) {
                     (Some(intent), Some(path)) if intent.is_active() => {
                         Some(load_student_reader::<B>(
@@ -501,7 +652,18 @@ fn reconstruct_tokenizer(
     let rows: Vec<Vec<u16>> =
         serde_json::from_slice(&raw).context("read target token ID windows")?;
     let len = codec.schedule().seq_len();
-    let Some(pad) = args.stitch_pad else {
+    let profile = crate::defaults::resolve(args.profile, None)?;
+    let stitch_pad = match args.stitch_pad {
+        Some(pad) => Some(pad),
+        None if crate::defaults::defaults(profile)
+            .ncm_reconstruct
+            .stitch_long_rows =>
+        {
+            codec_pad_id(&args.checkpoint)?
+        }
+        None => None,
+    };
+    let Some(pad) = stitch_pad else {
         let decoded = stitch::reconstruct_windows(&codec, &rows, device)?;
         crate::interop::write_atomic(&args.out, &serde_json::to_vec(&decoded)?)?;
         return Ok(format!(
@@ -671,9 +833,11 @@ pub struct GeneratorTrainArgs {
     #[arg(long)]
     pub aligned_windows: bool,
     /// Visit each pre-shuffled prompt/target record before starting the next
-    /// pass. Needs `--aligned-windows` or `--aligned-records`.
-    #[arg(long)]
-    pub ordered_records: bool,
+    /// pass. Needs `--aligned-windows` or `--aligned-records`. Unset, the
+    /// quality profile decides: on for aligned runs under `q1`, off under
+    /// `legacy`; `--ordered-records false` turns it off explicitly.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub ordered_records: Option<bool>,
     /// Weight of the deep-supervision term on intermediate states.
     #[arg(long)]
     pub deep_supervision: Option<f64>,
@@ -730,9 +894,11 @@ pub struct GeneratorTrainArgs {
     #[arg(long, default_value_t = 0.0)]
     pub exact_fraction: f64,
     /// `cosine` (warmup + cosine) or `wsd` (warmup, peak, then linear decay
-    /// from `--wsd-decay-start`).
-    #[arg(long, default_value = "cosine", value_parser = ["cosine", "wsd"])]
-    pub lr_schedule: String,
+    /// from `--wsd-decay-start`). Unset, the quality profile decides: `wsd`
+    /// under `q1`, `cosine` under `legacy` (and for every resume of a run
+    /// recorded before profiles).
+    #[arg(long, value_parser = ["cosine", "wsd"])]
+    pub lr_schedule: Option<String>,
     /// First step of the WSD decay (default: the exact-phase switch when
     /// `--exact-fraction` is set, else 80% of the steps).
     #[arg(long)]
@@ -773,6 +939,19 @@ pub struct GeneratorTrainArgs {
     /// Also write the full train report as JSON to this file.
     #[arg(long)]
     pub report_json: Option<PathBuf>,
+    /// Quality profile of a new run (`legacy` or `q1`, the default); a
+    /// resume uses the one its state records (absent means legacy) and
+    /// refuses a different explicit one.
+    #[arg(long, value_enum)]
+    pub profile: Option<crate::defaults::QualityProfile>,
+    /// Train on a corpus without an admission record although the profile
+    /// requires one (AntiCheat AC-04). Recorded in the state.
+    #[arg(long)]
+    pub unadmitted_corpus: bool,
+    /// Train on a codec whose training recorded no held-out qualification
+    /// although the profile requires one. Recorded in the state.
+    #[arg(long)]
+    pub unqualified_codec: bool,
 }
 
 /// Flags of `ncm generate`.
@@ -1223,17 +1402,48 @@ fn generator_config(args: &GeneratorTrainArgs) -> Result<crate::ncm::generator::
         other => anyhow::bail!("unknown estimator {other:?} (sampled, all)"),
     };
     let relax_grad = RelaxGrad::parse(&args.relax_grad)?;
+    let saved = args
+        .resume
+        .as_deref()
+        .map(|path| {
+            let state = crate::checkpoint::TrainState::for_model(path)?
+                .with_context(|| format!("missing training state for {}", path.display()))?;
+            serde_json::from_value::<NcmTrainConfig>(state.config)
+                .context("parse saved generator update settings")
+        })
+        .transpose()?;
+    // A resume keeps the profile (and the waivers) its state records; a
+    // record without a profile is a legacy run and keeps legacy defaults.
+    let quality_profile = crate::defaults::resolve(
+        args.profile,
+        saved.as_ref().map(|config| config.quality_profile),
+    )?;
+    let table = crate::defaults::defaults(quality_profile).ncm_generator;
     let switch = ((1.0 - args.exact_fraction) * args.steps as f64).round() as usize;
-    let lr_shape = match args.lr_schedule.as_str() {
+    let default_decay_start = if args.exact_fraction > 0.0 {
+        switch
+    } else {
+        (0.8 * args.steps as f64).round() as usize
+    };
+    let lr_schedule = match &args.lr_schedule {
+        Some(schedule) => schedule.clone(),
+        // The profile's WSD needs room for its decay after the warmup; a run
+        // too short for one keeps the cosine shape (an explicit
+        // `--lr-schedule wsd` is still refused there, as before).
+        None if table.lr_schedule == "wsd"
+            && args.wsd_decay_start.unwrap_or(default_decay_start) < args.warmup =>
+        {
+            "cosine".to_string()
+        }
+        None => table.lr_schedule.to_string(),
+    };
+    let ordered_records = args.ordered_records.unwrap_or(
+        table.ordered_records_when_aligned && (args.aligned_windows || args.aligned_records),
+    );
+    let lr_shape = match lr_schedule.as_str() {
         "cosine" => LrShape::WarmupCosine,
         "wsd" => LrShape::WarmupStableDecay {
-            decay_start: args
-                .wsd_decay_start
-                .unwrap_or(if args.exact_fraction > 0.0 {
-                    switch
-                } else {
-                    (0.8 * args.steps as f64).round() as usize
-                }),
+            decay_start: args.wsd_decay_start.unwrap_or(default_decay_start),
         },
         other => anyhow::bail!("unknown learning-rate schedule {other:?} (cosine, wsd)"),
     };
@@ -1292,16 +1502,6 @@ fn generator_config(args: &GeneratorTrainArgs) -> Result<crate::ncm::generator::
         adapter_only: args.adapter_only,
         cache_feature_windows: args.cache_feature_windows,
     };
-    let saved = args
-        .resume
-        .as_deref()
-        .map(|path| {
-            let state = crate::checkpoint::TrainState::for_model(path)?
-                .with_context(|| format!("missing training state for {}", path.display()))?;
-            serde_json::from_value::<NcmTrainConfig>(state.config)
-                .context("parse saved generator update settings")
-        })
-        .transpose()?;
     let saved_policy = saved.as_ref().and_then(|config| config.verified_updates);
     let verify_updates = args
         .verify_updates
@@ -1338,7 +1538,7 @@ fn generator_config(args: &GeneratorTrainArgs) -> Result<crate::ncm::generator::
         seed: args.seed,
         estimator,
         aligned_windows: args.aligned_windows,
-        ordered_records: args.ordered_records,
+        ordered_records,
         val_every: args.val_every,
         val_windows: args.val_windows,
         checkpoint_every: args.checkpoint_every,
@@ -1355,9 +1555,44 @@ fn generator_config(args: &GeneratorTrainArgs) -> Result<crate::ncm::generator::
         level_dro,
         compute_schedule: (compute_schedule != defaults).then_some(compute_schedule),
         detection_eval: args.detection_eval,
+        quality_profile,
+        unadmitted_corpus: args.unadmitted_corpus
+            || saved
+                .as_ref()
+                .is_some_and(|config| config.unadmitted_corpus),
+        unqualified_codec: args.unqualified_codec
+            || saved
+                .as_ref()
+                .is_some_and(|config| config.unqualified_codec),
     };
     config.validate()?;
     Ok(config)
+}
+
+/// Whether the codec at `tokenizer` is qualified for generator training: a
+/// lexical codec reconstructs exactly by construction; a trained one must
+/// have recorded a separate held-out validation corpus and at least one
+/// held-out evaluation in its training state.
+pub fn codec_qualification(tokenizer: &std::path::Path) -> Result<String> {
+    use anyhow::Context as _;
+    let state = crate::checkpoint::TrainState::for_model(tokenizer)?
+        .with_context(|| format!("no training state next to {}", tokenizer.display()))?;
+    if state.config["tokenizer"]["lexical"].is_object() {
+        return Ok("lexical codec: exact reconstruction by construction".into());
+    }
+    let validation = state.config["val_corpora"].as_array().map_or(0, Vec::len);
+    let evaluations = state.extras["evals"].as_array().map_or(0, Vec::len);
+    anyhow::ensure!(
+        validation > 0 && evaluations > 0,
+        "{} is not qualified for generator training: its training recorded {validation} \
+         separate held-out validation corpora and {evaluations} held-out evaluations (both must \
+         be positive). Retrain or resume the codec with --val-corpus, lexicalize it, or pass \
+         --unqualified-codec (recorded) or --profile legacy",
+        tokenizer.display()
+    );
+    Ok(format!(
+        "trained codec: {validation} held-out corpora, {evaluations} evaluations recorded"
+    ))
 }
 
 fn train_generator_cli<B: Backend<FloatElem = f32>>(
@@ -1372,6 +1607,24 @@ fn train_generator_cli<B: Backend<FloatElem = f32>>(
     use crate::ncm::ConceptCodec as _;
     use burn::module::Module as _;
     let config = generator_config(&args)?;
+    let table = crate::defaults::defaults(config.quality_profile);
+    if !config.quality_profile.is_legacy() {
+        progress(&crate::defaults::describe(
+            config.quality_profile,
+            args.resume.is_some(),
+        ));
+    }
+    if table.ncm_generator.require_codec_qualification && !config.unqualified_codec {
+        progress(&format!(
+            "codec qualified: {}",
+            codec_qualification(&args.tokenizer)?
+        ));
+    }
+    require_admitted(
+        table.admission.require_admitted_corpora && !config.unadmitted_corpus,
+        [args.corpus.as_path()],
+        progress,
+    )?;
     let tokenizer = load_tokenizer::<Autodiff<B>>(&args.tokenizer, device)?;
     let tokenizer = if config.decoded_token_weight.unwrap_or(0.0) > 0.0 {
         tokenizer.no_grad()
@@ -2068,4 +2321,231 @@ fn calibrate_exit_cli(
         }
     }
     Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::defaults::QualityProfile;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Generator {
+        #[command(flatten)]
+        args: GeneratorTrainArgs,
+    }
+
+    #[derive(Parser)]
+    struct Codec {
+        #[command(flatten)]
+        args: TokenizerTrainArgs,
+    }
+
+    fn generator(flags: &[&str]) -> Result<crate::ncm::generator::NcmTrainConfig> {
+        let base = [
+            "t",
+            "--tokenizer",
+            "codec.mpk",
+            "--corpus",
+            "train.aligned.bin",
+            "--out",
+            "run",
+        ];
+        let parsed = Generator::try_parse_from(base.iter().copied().chain(flags.iter().copied()))?;
+        generator_config(&parsed.args)
+    }
+
+    fn scratch(label: &str) -> Result<std::path::PathBuf> {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ncm-cli-{label}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn generator_defaults_follow_the_profile() -> Result<()> {
+        use crate::ncm::generator::LrShape;
+        let q1 = generator(&[])?;
+        assert_eq!(q1.quality_profile, QualityProfile::Q1);
+        assert_eq!(
+            q1.lr_shape,
+            LrShape::WarmupStableDecay { decay_start: 240 },
+            "q1: WSD from 80% of the 300 default steps"
+        );
+        assert!(!q1.ordered_records, "random windows: nothing to order");
+        let legacy = generator(&["--profile", "legacy"])?;
+        assert_eq!(legacy.quality_profile, QualityProfile::Legacy);
+        assert_eq!(legacy.lr_shape, LrShape::WarmupCosine);
+        // A legacy record is a pre-profile record: no profile key, no waivers.
+        let record = serde_json::to_value(&legacy)?;
+        for key in [
+            "quality_profile",
+            "lr_shape",
+            "ordered_records",
+            "unadmitted_corpus",
+            "unqualified_codec",
+        ] {
+            assert!(record.get(key).is_none(), "{key} in the legacy record");
+        }
+        assert_eq!(serde_json::to_value(&q1)?["quality_profile"], "q1");
+        // Aligned records are ordered under q1 unless turned off.
+        assert!(generator(&["--aligned-records", "--prompt-len", "4"])?.ordered_records);
+        assert!(
+            !generator(&[
+                "--aligned-records",
+                "--prompt-len",
+                "4",
+                "--ordered-records",
+                "false"
+            ])?
+            .ordered_records
+        );
+        assert!(
+            !generator(&[
+                "--aligned-records",
+                "--prompt-len",
+                "4",
+                "--profile",
+                "legacy"
+            ])?
+            .ordered_records
+        );
+        // An explicit schedule wins over the profile.
+        assert_eq!(
+            generator(&["--lr-schedule", "cosine"])?.lr_shape,
+            LrShape::WarmupCosine
+        );
+        // A run with no room for a decay after its 20 warmup steps keeps
+        // the cosine shape under q1; asked for explicitly, WSD is refused.
+        assert_eq!(
+            generator(&["--steps", "10"])?.lr_shape,
+            LrShape::WarmupCosine
+        );
+        assert!(generator(&["--steps", "10", "--lr-schedule", "wsd"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn codec_padding_comes_from_the_pack_manifest_under_q1() -> Result<()> {
+        let dir = scratch("codec")?;
+        let corpus = dir.join("train.codec.bin");
+        std::fs::write(&corpus, [0u8; 4])?;
+        std::fs::write(
+            dir.join("manifest.json"),
+            r#"{"special_ids":{"bos":256,"eos":257,"pad":258}}"#,
+        )?;
+        let corpus_arg = corpus.display().to_string();
+        let config = |flags: &[&str]| -> Result<TokenizerTrainConfig> {
+            let base = ["t", "--corpus", corpus_arg.as_str(), "--out", "run"];
+            train_config(
+                Codec::try_parse_from(base.iter().copied().chain(flags.iter().copied()))?.args,
+            )
+        };
+        let q1 = config(&[])?;
+        assert_eq!(q1.quality_profile, QualityProfile::Q1);
+        assert_eq!(
+            q1.padding_loss,
+            Some(PaddingLoss {
+                pad_id: 258,
+                weight: 0.05,
+                balanced: true
+            })
+        );
+        let legacy = config(&["--profile", "legacy"])?;
+        assert_eq!(legacy.padding_loss, None);
+        assert!(serde_json::to_value(&legacy)?
+            .get("quality_profile")
+            .is_none());
+        let explicit = config(&["--recon-pad-id", "2", "--recon-pad-weight", "0.5"])?;
+        assert_eq!(
+            explicit.padding_loss,
+            Some(PaddingLoss {
+                pad_id: 2,
+                weight: 0.5,
+                balanced: false
+            })
+        );
+        // Ordered codec records need aligned records and a separate
+        // validation corpus.
+        assert!(!q1.ordered_records);
+        let val = dir.join("validation.codec.bin").display().to_string();
+        assert!(config(&["--aligned-records", "--val-corpus", val.as_str()])?.ordered_records);
+        assert!(
+            !config(&[
+                "--aligned-records",
+                "--val-corpus",
+                val.as_str(),
+                "--profile",
+                "legacy"
+            ])?
+            .ordered_records
+        );
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    fn write_state(
+        model: &std::path::Path,
+        config: serde_json::Value,
+        extras: serde_json::Value,
+    ) -> Result<()> {
+        std::fs::write(model, b"weights")?;
+        let state = crate::checkpoint::TrainState {
+            format_version: crate::checkpoint::STATE_FORMAT_VERSION,
+            kind: crate::ncm::tokenizer::train::STATE_KIND.into(),
+            step: 1,
+            seed: 0,
+            host_rng: serde_json::Value::Null,
+            config,
+            build: crate::checkpoint::BuildInfo::current(),
+            datasets: Vec::new(),
+            model: crate::checkpoint::StateFile {
+                path: model.display().to_string(),
+                sha256: crate::checkpoint::file_sha256_hex(model)?,
+            },
+            optimizer: None,
+            ema: None,
+            head: None,
+            head_optimizer: None,
+            extras,
+            saved_unix_secs: 0,
+        };
+        state.write(&crate::checkpoint::TrainState::dir_for(model))?;
+        Ok(())
+    }
+
+    #[test]
+    fn generator_training_needs_a_qualified_codec() -> Result<()> {
+        let dir = scratch("qualify")?;
+        let tail_only = dir.join("ncm-tokenizer-a.mpk");
+        write_state(
+            &tail_only,
+            serde_json::json!({"tokenizer": {}, "val_corpora": []}),
+            serde_json::json!({"evals": [{"step": 1}]}),
+        )?;
+        assert!(codec_qualification(&tail_only).is_err());
+        let held_out = dir.join("ncm-tokenizer-b.mpk");
+        write_state(
+            &held_out,
+            serde_json::json!({"tokenizer": {}, "val_corpora": ["v.bin"], "padding_loss": {"pad_id": 258, "weight": 0.05}}),
+            serde_json::json!({"evals": [{"step": 1}]}),
+        )?;
+        assert!(codec_qualification(&held_out).is_ok());
+        assert_eq!(codec_pad_id(&held_out)?, Some(258));
+        let lexical = dir.join("ncm-tokenizer-c.mpk");
+        write_state(
+            &lexical,
+            serde_json::json!({"tokenizer": {"lexical": {"bos": 256, "eos": 257, "pad": 258}}}),
+            serde_json::json!({}),
+        )?;
+        assert!(codec_qualification(&lexical).is_ok());
+        assert_eq!(codec_pad_id(&lexical)?, Some(258));
+        assert_eq!(codec_pad_id(&tail_only)?, None);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
 }

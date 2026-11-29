@@ -642,6 +642,18 @@ pub struct TokenizerTrainConfig {
     /// Maximum vocabulary projection rows held during codec loss computation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loss_chunk_rows: Option<usize>,
+    /// The quality profile the run's CLI defaults came from
+    /// ([`crate::defaults`]); omitted when legacy, so a legacy record equals
+    /// a pre-profile one and an old record reads as legacy.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::defaults::QualityProfile::is_legacy"
+    )]
+    pub quality_profile: crate::defaults::QualityProfile,
+    /// Trained on corpora without admission records although the profile
+    /// requires them (`--unadmitted-corpus`, AntiCheat AC-04).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unadmitted_corpus: bool,
 }
 
 impl TokenizerTrainConfig {
@@ -679,6 +691,8 @@ impl TokenizerTrainConfig {
             aligned_records: false,
             padding_loss: None,
             loss_chunk_rows: None,
+            quality_profile: crate::defaults::QualityProfile::Legacy,
+            unadmitted_corpus: false,
         }
     }
 

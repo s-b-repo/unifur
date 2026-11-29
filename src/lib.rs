@@ -123,11 +123,16 @@
 //!   specialist vectors (affine-hull coherence x KDE unlikelihood), with
 //!   pilot-outcome records and a survival predictor that refuses tiny samples
 //! - [`logging`]: JSONL metrics logger
+//! - [`defaults`]: quality profiles -- the recorded table of defaults a new
+//!   run gets (`--profile legacy|q1`; absent in a record means legacy)
+//! - [`admission`]: AntiCheat admission for text and token corpora that
+//!   reach a tokenizer outside the trace loader (AC-04)
 //! - [`verify`]: numerical certificate suite (the quality gate)
 
 pub mod ablation;
 pub mod accuracy;
 pub mod adaptive;
+pub mod admission;
 pub mod alien;
 pub mod alienset;
 pub mod antipattern;
@@ -148,6 +153,7 @@ pub mod cost;
 pub mod data;
 pub mod datasel;
 pub mod dblock;
+pub mod defaults;
 pub mod deltanet;
 pub mod distill;
 pub mod experiment;

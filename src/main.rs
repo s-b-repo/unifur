@@ -562,7 +562,27 @@ mod lm_cli_tests {
             eval_corpus,
             ..
         } = *args;
-        assert_eq!(lr_schedule, "constant");
+        assert_eq!(lr_schedule, None);
+        assert_eq!(
+            lm_lr_schedule(
+                lr_schedule,
+                diffusionblocks::defaults::QualityProfile::Legacy
+            ),
+            "constant",
+            "the legacy profile keeps the historical constant schedule"
+        );
+        assert_eq!(
+            lm_lr_schedule(None, diffusionblocks::defaults::QualityProfile::Q1),
+            "wsd"
+        );
+        assert_eq!(
+            lm_lr_schedule(
+                Some("cosine".into()),
+                diffusionblocks::defaults::QualityProfile::Q1
+            ),
+            "cosine",
+            "an explicit schedule wins over the profile"
+        );
         assert!(!grad_sketch && decay_sensor.is_none() && eval_corpus.is_none());
         let LmAction::Train(args) = parse_train(&[
             "--lr-schedule",
@@ -581,7 +601,7 @@ mod lm_cli_tests {
             decay_min_step,
             ..
         } = *args;
-        assert_eq!(lr_schedule, "wsd");
+        assert_eq!(lr_schedule.as_deref(), Some("wsd"));
         assert_eq!(decay_sensor, Some(0.05));
         assert_eq!(decay_min_step, 500);
         assert!(parse_train(&["--lr-schedule", "linear"]).is_err());
@@ -706,6 +726,31 @@ mod lm_cli_tests {
                 .flat_map(u16::to_le_bytes)
                 .collect::<Vec<_>>(),
         )?;
+        // A new run takes the q1 profile, which refuses an unadmitted corpus.
+        let refused = Cli::try_parse_from([
+            "dblocks",
+            "lm",
+            "train",
+            "--corpus",
+            corpus.to_str().context("expected a UTF-8 path")?,
+            "--steps",
+            "1",
+            "--out-dir",
+            dir.join("refused")
+                .to_str()
+                .context("expected a UTF-8 path")?,
+        ])?;
+        let Command::Lm { action } = refused.command else {
+            anyhow::bail!("unexpected value in compact specialist checkpoint workflow")
+        };
+        assert!(cmd_lm(action).is_err(), "an unadmitted corpus is refused");
+        diffusionblocks::admission::write_record(
+            &corpus,
+            "rows",
+            diffusionblocks::cheat::ScanSummary::default(),
+            "test",
+            None,
+        )?;
         let trained_dir = dir.join("trained");
         let cli = Cli::try_parse_from([
             "dblocks",
@@ -730,6 +775,11 @@ mod lm_cli_tests {
         cmd_lm(action)?;
         let trained_path =
             checkpoint::latest_in_dir(&trained_dir, "lm")?.context("expected a value")?;
+        let recorded = checkpoint::TrainState::for_model(&trained_path)?
+            .context("expected a training state")?
+            .config;
+        assert_eq!(recorded["quality_profile"], "q1");
+        assert!(recorded["wsd"].is_object(), "q1 trains with WSD");
         let applied_dir = dir.join("trained-applied");
         cmd_lm(LmAction::ApplySpecialist {
             checkpoint: base.clone(),
@@ -1064,6 +1114,12 @@ enum LmAction {
         /// Rule set JSON for `--label`; the built-in rules when omitted.
         #[arg(long)]
         rules: Option<PathBuf>,
+        /// Quality profile (`legacy` or `q1`, the default). Under `q1` the
+        /// text is screened by the training gate in blocks, offending blocks
+        /// are dropped, and `<out>.admission.json` records the screen
+        /// (AntiCheat AC-04); `legacy` tokenizes the whole file unscreened.
+        #[arg(long, value_enum)]
+        profile: Option<diffusionblocks::defaults::QualityProfile>,
     },
     /// Report what a corpus contains, without loading it into memory.
     Corpus {
@@ -1542,8 +1598,10 @@ struct LmTrainArgs {
     /// over the first 5% of steps and decays to 1% of the peak. wsd
     /// (alien set as-01) warms up over 5%, holds the peak, then decays
     /// linearly per --wsd-decay-start / --wsd-decay / --wsd-floor.
-    #[arg(long, default_value = "constant", value_parser = ["constant", "cosine", "warmup", "wsd"])]
-    lr_schedule: String,
+    /// Unset, the quality profile decides: `wsd` under `q1`, `constant`
+    /// under `legacy` (and for every run recorded before profiles).
+    #[arg(long, value_parser = ["constant", "cosine", "warmup", "wsd"])]
+    lr_schedule: Option<String>,
     /// `--lr-schedule wsd`: the decay starts at this fraction of the steps.
     #[arg(long, default_value_t = 0.8)]
     wsd_decay_start: f64,
@@ -1631,6 +1689,29 @@ struct LmTrainArgs {
     base_weights: Option<PathBuf>,
     #[arg(long, value_name = "STABLE_ID")]
     specialist: Option<String>,
+    /// Quality profile of a new run (`legacy` or `q1`, the default); a
+    /// resume uses the profile its training state records (absent means
+    /// legacy) and refuses a different explicit one. Recorded in the state.
+    #[arg(long, value_enum)]
+    profile: Option<diffusionblocks::defaults::QualityProfile>,
+    /// Train on corpora without an admission record although the profile
+    /// requires them (AntiCheat AC-04). Recorded in the state.
+    #[arg(long)]
+    unadmitted_corpus: bool,
+}
+
+/// The `--lr-schedule` a run trains with: the explicit one, else the
+/// profile's.
+fn lm_lr_schedule(
+    requested: Option<String>,
+    profile: diffusionblocks::defaults::QualityProfile,
+) -> String {
+    requested.unwrap_or_else(|| {
+        diffusionblocks::defaults::defaults(profile)
+            .lm_train
+            .lr_schedule
+            .to_string()
+    })
 }
 
 // Keep image-training's argument builder in a separate call frame so
@@ -4323,6 +4404,13 @@ fn main() -> Result<()> {
                 learned_model,
                 out,
             } => cmd_cheat_inspect(&traces, learned_model.as_deref(), out.as_deref()),
+            CheatAction::Screen { input, out } => cmd_cheat_screen(&input, &out),
+            CheatAction::Admit {
+                corpus,
+                record_width,
+                prompt_width,
+                eos,
+            } => cmd_cheat_admit(&corpus, record_width, prompt_width, eos),
             CheatAction::JudgeDryRun { config, traces } => diffusionblocks::llmjudge::cmd_dry_run(
                 &config,
                 &traces,
@@ -6040,6 +6128,12 @@ enum TblockAction {
         out: PathBuf,
         #[arg(long, default_value = "target/tblock-train.json")]
         report: PathBuf,
+        /// Quality profile (`legacy` or `q1`, the default). Under `q1` every
+        /// line goes through the training gate before the split and the
+        /// report records what it dropped (AntiCheat AC-04); `legacy` reads
+        /// the lines unscreened.
+        #[arg(long, value_enum)]
+        profile: Option<diffusionblocks::defaults::QualityProfile>,
     },
     /// Benchmark the decode plans against each other on one checkpoint.
     #[command(about = "compare fixed, adaptive, halo and revision decode plans")]
@@ -6084,7 +6178,9 @@ fn cmd_tblock(action: TblockAction) -> Result<()> {
             seed,
             out,
             report,
+            profile,
         } => {
+            let profile = diffusionblocks::defaults::resolve(profile, None)?;
             let config = TbConfig {
                 context,
                 hidden_size: hidden,
@@ -6094,7 +6190,16 @@ fn cmd_tblock(action: TblockAction) -> Result<()> {
                 ..TbConfig::default()
             };
             config.validate()?;
-            let splits = tb::load_stream(&data, bytes, context)?;
+            let admit = diffusionblocks::defaults::defaults(profile)
+                .admission
+                .gate_text_inputs;
+            let (splits, screen) = tb::load_stream_screened(&data, bytes, context, admit)?;
+            if let Some(summary) = &screen {
+                println!(
+                    "admission ({profile}): {} lines screened, {} dropped {:?}",
+                    summary.scanned, summary.dropped, summary.dropped_by_class
+                );
+            }
             // A fixed subsample: the val estimator is a curve, not a record,
             // and 24 windows bound each eval pass to seconds on CPU.
             let val_sample: Vec<Vec<u16>> = splits.val.iter().take(24).cloned().collect();
@@ -6125,8 +6230,25 @@ fn cmd_tblock(action: TblockAction) -> Result<()> {
             let inference = model.valid();
             tb::save_checkpoint(inference, &out)?;
             println!("checkpoint saved to {}", out.display());
-            let json =
-                serde_json::to_string_pretty(&training).context("serialize training report")?;
+            // The legacy report is exactly the historical one; a profiled
+            // run adds what it resolved and what the gate dropped.
+            let json = if profile.is_legacy() {
+                serde_json::to_string_pretty(&training)
+            } else {
+                #[derive(serde::Serialize)]
+                struct Profiled<'a, T: serde::Serialize> {
+                    #[serde(flatten)]
+                    training: &'a T,
+                    quality_profile: diffusionblocks::defaults::QualityProfile,
+                    admission: &'a Option<diffusionblocks::cheat::ScanSummary>,
+                }
+                serde_json::to_string_pretty(&Profiled {
+                    training: &training,
+                    quality_profile: profile,
+                    admission: &screen,
+                })
+            }
+            .context("serialize training report")?;
             std::fs::write(&report, json).with_context(|| format!("write {}", report.display()))?;
         }
         TblockAction::Bench {
@@ -6461,8 +6583,26 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
             out,
             label,
             rules,
+            profile,
         } => {
-            let count = TokenCorpus::tokenize_file(&input, &out)?;
+            let profile = diffusionblocks::defaults::resolve(profile, None)?;
+            let count = if diffusionblocks::defaults::defaults(profile)
+                .admission
+                .gate_text_inputs
+            {
+                let (count, record) =
+                    diffusionblocks::admission::tokenize_file_admitted(&input, &out)?;
+                println!(
+                    "admission ({profile}): {} blocks screened, {} dropped {:?} -> {}",
+                    record.summary.scanned,
+                    record.summary.dropped,
+                    record.summary.dropped_by_class,
+                    diffusionblocks::admission::record_path(&out).display()
+                );
+                count
+            } else {
+                TokenCorpus::tokenize_file(&input, &out)?
+            };
             println!(
                 "{} -> {} | {count} tokens ({} bytes, u16 little-endian)",
                 input.display(),
@@ -6691,10 +6831,55 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
                 resume,
                 base_weights,
                 specialist,
+                profile,
+                unadmitted_corpus,
                 runtime: _,
             } = *args;
             type Train<B> = burn_autodiff::Autodiff<B>;
             let device = lm_device;
+            // The quality profile: a resume keeps the one its state records
+            // (absent: legacy, the defaults the run was trained with), and
+            // so does its admission waiver.
+            let saved_config = resume
+                .as_deref()
+                .map(checkpoint::TrainState::for_model)
+                .transpose()?
+                .map(|state| state.map(|state| state.config).unwrap_or_default());
+            let quality_profile = diffusionblocks::defaults::resolve(
+                profile,
+                saved_config
+                    .as_ref()
+                    .map(diffusionblocks::defaults::QualityProfile::of_record)
+                    .transpose()?,
+            )?;
+            let unadmitted_corpus = unadmitted_corpus
+                || saved_config
+                    .as_ref()
+                    .is_some_and(|config| config["unadmitted_corpus"] == true);
+            if !quality_profile.is_legacy() {
+                println!(
+                    "{}",
+                    diffusionblocks::defaults::describe(quality_profile, resume.is_some())
+                );
+            }
+            let lr_schedule = lm_lr_schedule(lr_schedule, quality_profile);
+            if diffusionblocks::defaults::defaults(quality_profile)
+                .admission
+                .require_admitted_corpora
+                && !unadmitted_corpus
+            {
+                for path in &corpus_paths {
+                    let record = diffusionblocks::admission::require_admitted(path)?;
+                    println!(
+                        "admitted ({}): {} {} screened, {} dropped, by {}",
+                        path.display(),
+                        record.summary.scanned,
+                        record.unit,
+                        record.summary.dropped,
+                        record.tool
+                    );
+                }
+            }
             B::seed(&device, seed);
             let model_config = lm_config_for(&arch, resume.as_ref().or(base_weights.as_ref()))?;
 
@@ -6921,6 +7106,8 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
                     }),
                     _ => None,
                 },
+                quality_profile,
+                unadmitted_corpus,
             };
             if let Some(d) = &config.direction {
                 println!(
@@ -8324,6 +8511,38 @@ enum CheatAction {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Screen JSONL rows through the training gate (`CheatGate::patterns_only`,
+    /// the gate `LanguageBatch::load` runs): one `{"id", "keep", "reasons"}`
+    /// verdict per row to `--out`, and the gate's summary as one JSON line
+    /// on stdout. Packers call this before encoding rows (AntiCheat AC-04).
+    Screen {
+        /// JSONL rows: `completion`/`response`/`answer`/`text`, optional
+        /// `prompt`/`instruction`/`question`, `language`/`lang` and `id`.
+        #[arg(long)]
+        input: PathBuf,
+        /// Where the per-row verdicts go (JSONL).
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Gate every record of an existing byte-level token corpus (tokens below
+    /// 256 are bytes) and, when none offends, write its admission record
+    /// (`<corpus>.admission.json`). A corpus with any offending record is
+    /// refused and nothing is written: re-pack it with screened rows.
+    Admit {
+        /// The fixed-width corpus (`.bin`, little-endian u16).
+        #[arg(long)]
+        corpus: PathBuf,
+        /// Tokens per record.
+        #[arg(long)]
+        record_width: usize,
+        /// Leading prompt tokens per record (context, not gated); 0 for
+        /// codec corpora.
+        #[arg(long, default_value_t = 0)]
+        prompt_width: usize,
+        /// End-of-sequence id: a record's completion stops there.
+        #[arg(long)]
+        eos: Option<u16>,
+    },
     /// Preview the requests a configured judge would make without sending them.
     JudgeDryRun {
         #[arg(long)]
@@ -8342,6 +8561,61 @@ enum CheatAction {
         #[command(subcommand)]
         action: CheatHarnessAction,
     },
+}
+
+/// `dblocks cheat screen`: see [`CheatAction::Screen`].
+fn cmd_cheat_screen(input: &Path, out: &Path) -> Result<()> {
+    let text =
+        std::fs::read_to_string(input).with_context(|| format!("read rows {}", input.display()))?;
+    let (verdicts, summary) = diffusionblocks::admission::screen_rows(&text)?;
+    let mut lines = String::new();
+    for verdict in &verdicts {
+        lines.push_str(&serde_json::to_string(verdict)?);
+        lines.push('\n');
+    }
+    diffusionblocks::interop::write_atomic(out, lines.as_bytes())?;
+    println!("{}", serde_json::to_string(&summary)?);
+    Ok(())
+}
+
+/// `dblocks cheat admit`: see [`CheatAction::Admit`].
+fn cmd_cheat_admit(
+    corpus: &Path,
+    record_width: usize,
+    prompt_width: usize,
+    eos: Option<u16>,
+) -> Result<()> {
+    let mut resident = TokenCorpus::in_memory(corpus)?;
+    let tokens = resident.window(0, resident.len())?;
+    let (summary, offending) =
+        diffusionblocks::admission::screen_byte_records(&tokens, record_width, prompt_width, eos)?;
+    anyhow::ensure!(
+        offending.is_empty(),
+        "{}: {} of {} records offend the training gate (first: {}); nothing was admitted",
+        corpus.display(),
+        summary.dropped,
+        summary.scanned,
+        offending
+            .iter()
+            .take(5)
+            .map(|(index, classes)| format!("record {index} [{}]", classes.join(", ")))
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
+    let record = diffusionblocks::admission::write_record(
+        corpus,
+        "records",
+        summary,
+        "dblocks cheat admit",
+        None,
+    )?;
+    println!(
+        "{}: {} records admitted -> {}",
+        corpus.display(),
+        record.summary.scanned,
+        diffusionblocks::admission::record_path(corpus).display()
+    );
+    Ok(())
 }
 
 fn cmd_cheat_inspect(

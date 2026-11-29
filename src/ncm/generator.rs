@@ -3591,6 +3591,20 @@ pub struct NcmTrainConfig {
     /// After training, run the held-out replaced-conditioning detection test
     /// (alien idea 14) on the validation windows.
     pub detection_eval: bool,
+    /// The quality profile the run's CLI defaults came from
+    /// ([`crate::defaults`]); omitted when legacy, so a legacy record is a
+    /// pre-profile record and an old record reads as legacy. Training never
+    /// reads it: the defaults it chose are explicit in the fields above.
+    #[serde(skip_serializing_if = "crate::defaults::QualityProfile::is_legacy")]
+    pub quality_profile: crate::defaults::QualityProfile,
+    /// Trained on a corpus without an admission record although the profile
+    /// requires one (`--unadmitted-corpus`, AntiCheat AC-04).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unadmitted_corpus: bool,
+    /// Trained on a codec without a held-out qualification although the
+    /// profile requires one (`--unqualified-codec`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unqualified_codec: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -3813,6 +3827,9 @@ impl Default for NcmTrainConfig {
             level_dro: None,
             compute_schedule: None,
             detection_eval: false,
+            quality_profile: crate::defaults::QualityProfile::Legacy,
+            unadmitted_corpus: false,
+            unqualified_codec: false,
         }
     }
 }

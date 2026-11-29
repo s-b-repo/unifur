@@ -1491,6 +1491,20 @@ pub fn load_stream(
     max_bytes: usize,
     context: usize,
 ) -> Result<StreamWindows> {
+    load_stream_screened(path, max_bytes, context, false).map(|(windows, _)| windows)
+}
+
+/// [`load_stream`], and with `admit` every document first goes through the
+/// training gate ([`crate::admission::admit_documents`], AntiCheat AC-04):
+/// offending documents are dropped before the split, and the gate's counts
+/// come back with the windows. Without `admit` the summary is `None` and
+/// the windows are exactly [`load_stream`]'s.
+pub fn load_stream_screened(
+    path: &std::path::Path,
+    max_bytes: usize,
+    context: usize,
+    admit: bool,
+) -> Result<(StreamWindows, Option<crate::cheat::ScanSummary>)> {
     use crate::tokenizer::ByteTokenizer;
     use std::io::Read as _;
     anyhow::ensure!(context > 0, "context must be positive");
@@ -1514,6 +1528,13 @@ pub fn load_stream(
     }
     let text = String::from_utf8_lossy(&raw);
     let docs: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let (docs, screen) = if admit {
+        let (kept, summary) =
+            crate::admission::admit_documents(&docs, crate::cheat::SnippetLanguage::Other);
+        (kept, Some(summary))
+    } else {
+        (docs, None)
+    };
     anyhow::ensure!(
         docs.len() >= 20,
         "corpus too small: {} documents",
@@ -1543,7 +1564,7 @@ pub fn load_stream(
         path.display()
     );
     anyhow::ensure!(!test.is_empty(), "no test windows from {}", path.display());
-    Ok(StreamWindows { train, val, test })
+    Ok((StreamWindows { train, val, test }, screen))
 }
 
 /// Teacher-forced NLL of a generated continuation, block by block: for each

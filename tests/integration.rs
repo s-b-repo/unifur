@@ -239,6 +239,10 @@ fn gpu_lm_parity_cached_backward_and_cli_smoke() -> anyhow::Result<()> {
     diffusionblocks::corpus::TokenCorpus::write(&corpus, &[65; 128])?;
     let out = lm_cli(&[
         "train",
+        // These smokes test the backend, not the quality profile: keep the
+        // legacy defaults (no admission record needed for a fixture corpus).
+        "--profile",
+        "legacy",
         "--corpus",
         corpus.to_str().context("expected a UTF-8 path")?,
         "--tiny",
@@ -339,6 +343,10 @@ fn gpu_lm_resident_mosme_specialist_cli_smoke() -> anyhow::Result<()> {
     let log = dir.join("metrics.jsonl");
     let out = lm_cli(&[
         "train",
+        // These smokes test the backend, not the quality profile: keep the
+        // legacy defaults (no admission record needed for a fixture corpus).
+        "--profile",
+        "legacy",
         "--corpus",
         corpus.to_str().context("expected a UTF-8 path")?,
         "--mosme-spec",
@@ -702,6 +710,8 @@ fn gpu_lm_compact_specialist_export_train_apply() -> anyhow::Result<()> {
             let log = dir.join("metrics.jsonl");
             let (stdout, stderr) = run(&[
                 "train",
+                "--profile",
+                "legacy",
                 "--corpus",
                 corpus.to_str().context("expected a UTF-8 path")?,
                 "--base-weights",
