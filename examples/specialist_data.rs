@@ -734,8 +734,11 @@ mod tests {
         Ok(())
     }
 
+    /// One canned HTTP response: status, headers and body.
+    type CannedResponse = (u16, Vec<(String, String)>, String);
+
     /// A one-response-per-connection HTTP server on 127.0.0.1.
-    fn serve(responses: Vec<(u16, Vec<(String, String)>, String)>) -> Result<String> {
+    fn serve(responses: Vec<CannedResponse>) -> Result<String> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
         std::thread::spawn(move || {
