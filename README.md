@@ -49,15 +49,16 @@ with an accurate "In this repository" block naming the module, types and flags
 that implement it.
 
 ```bash
-# Build and run the quality gate: 255 numerical certificates, non-zero exit on
-# any failure.
+# Build and run the quality gate: 428 numerical certificates (the count
+# AGENTS.md records), non-zero exit on any failure.
+# `dblocks verify --group defaults` checks the quality-profile tables alone.
 cargo build --release
 ./target/release/dblocks verify
 
 # Scan the tree for attempts to defeat that gate rather than satisfy it:
 # lint suppressions, weakened or disabled tests, and edits to the gate script,
 # the certificate registry or the manifest. Exits non-zero on any finding.
-./target/release/dblocks cheat --root .
+./target/release/dblocks cheat scan --root .
 
 # Train (synthetic data needs no download).
 ./target/release/dblocks train --steps 200 --num-blocks 3
@@ -145,6 +146,25 @@ cargo build --release
 ./target/release/dblocks lm tokenize --input repo.txt --out repo.bin --label
 ./target/release/dblocks lm train --corpus repo.bin --penalty 1.0
 ./target/release/dblocks lm generate --prompt "def " --cached --checkpoint checkpoints/lm-<hash>.mpk
+
+# Quality profiles: a new run gets `q1` (WSD schedules, AntiCheat admission of
+# training text, and the other evidence-backed defaults in docs/Training-Guide.md);
+# `--profile legacy` gives the historical defaults back, and a resume keeps the
+# profile its record names. Under q1, `lm tokenize` screens the text and writes
+# repo.bin.admission.json, and `lm train` refuses a corpus without that record.
+./target/release/dblocks lm train --corpus repo.bin --profile legacy
+
+# AntiCheat gate V2 for data that has not met a gate: per-row verdicts for a
+# packer's JSONL rows, or an admission record for an existing byte-level pack
+# (refused, with nothing written, if any record offends).
+./target/release/dblocks cheat screen --input rows.jsonl --out verdicts.jsonl
+./target/release/dblocks cheat admit --corpus pack/train.aligned.bin \
+    --record-width 768 --prompt-width 512 --eos 257
+
+# Serve a prompt from a layered expert-module store: the base plus the expert
+# the request router picks (`--domain box/key` to choose; the base serves alone
+# below `--route-threshold`, 0.55), with the store and expert digests reported.
+./target/release/dblocks nina chat --modules store/ --prompt "..." --json
 ```
 
 Development loop:
@@ -188,6 +208,13 @@ cargo test --all && cargo clippy --all-targets && ./target/release/dblocks verif
 | Behaviour directions: extraction, orthogonalization, penalty | `ablation.rs` |
 | Heretic: kernel-weighted ablation searched against refusals and KL | `heretic.rs` |
 | Inference API, profiler | `infer.rs`, `profile.rs` |
+| Quality profiles: frozen `legacy` and `q1` default tables, resolved and recorded per run | `defaults.rs` |
+| AntiCheat: tree scan, training gate (V1/V2), hidden content, learned second opinion, admission records | `cheat.rs`, `smuggle.rs`, `mlcheat.rs`, `cheatharness.rs`, `admission.rs` |
+| Layered expert modules (one base, one plug-in per domain) and per-request expert routing | `modules.rs`, `routing_experts.rs` |
+| Specialist teacher data: curriculum, resumable generation, sandboxed verification, packs | `specialist/` |
+| Data provenance: inventory, rebuild locks, family split, review queues | `provenance.rs`, `provenance/` |
+| Run records, host record, deterministic allocator, divergence guard | `experiment/run.rs`, `experiment/guard.rs` |
+| Nina research controls and evaluation contracts | `nina_research.rs`, `nina_research/`, `nina_eval.rs` |
 | **Numerical certificate suite** | `verify.rs` |
 
 ### Deliberate omissions

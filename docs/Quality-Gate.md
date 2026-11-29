@@ -118,6 +118,14 @@ for a long time. So verification is applied at every phase of a step, and each
 phase reports separately — "loss was NaN" and "a parameter went non-finite
 after the update" call for different responses.
 
+The low-memory trainer (`examples/nim_distill_low_memory.rs`) has its own
+run-level checks. Under the `q1` profile it checks that every update is
+finite and, for new runs, adds a divergence guard that rolls a diverging run
+back to its newest healthy checkpoint at half the rate (at most twice, then
+exit 86). A gradient norm that rises while every update stays finite, as in
+the 2026-11-29 base run, passes a finiteness check; the guard watches the
+trend. See [Low-memory trainer run controls](Training-Guide.md#low-memory-trainer-run-controls).
+
 ### The five phases
 
 | Phase | Checked | On failure |

@@ -354,10 +354,20 @@ grown with seeded fresh weights and a zero router column when the store lacks
 it). That isolation is deliberate: an expert's training does not depend on
 which other experts exist, so jobs can run in any order or in parallel. Its
 cost: with one box enabled, the box router's softmax is constant, so the
-module's box-router column gets no gradient beyond the z-loss (it stays at
-zero from a grown start). Routing *between* independently trained modules
-composed together is therefore not learned by these runs; it is the request
-router's job (compose the module a request needs) or a later router-only pass.
+module's box-router column has no true gradient beyond the z-loss. It is not
+left at zero by the arithmetic, though: it receives a constant-sign residue
+(~1e-6) of the SIMD reciprocal in the softmax and gate-renormalization
+backward, and Adafactor's normalized step turns that into steady growth. That
+is what diverged the 2026-11-29 base run, whose only box was `field/general`.
+`--freeze-degenerate-routers` (a `q1` default for new runs) leaves every
+router with one output column out of training, an expert run's box-router
+column included; see [Low-memory trainer run controls](Training-Guide.md#low-memory-trainer-run-controls)
+(**The 2026-11-29 base divergence**). Routing *between* independently trained
+modules composed together is therefore not learned by these runs; it is the
+request router's job (compose the module a request needs) or a later
+router-only pass. The request router exists: `src/routing_experts.rs`, used by
+`dblocks nina chat --modules` and `dblocks nina serve --modules` (see
+[Serving from a module store](Training-Guide.md#expert-modules-one-base-one-plug-in-per-domain-specialists-wave)).
 
 MoSME evaluates every expert of every box densely and gates them, so a forward
 costs every resident box's experts, enabled or not. The minimal layout is what

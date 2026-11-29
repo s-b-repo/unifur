@@ -346,6 +346,17 @@ second ceiling is the window itself: packs drop answers longer than `L`
 - Job: triskele `tools/train_byte_codec.py` runs as one resumable command.
   It writes aligned byte corpora, trains, lexicalizes and gates the codec,
   then writes `DONE.json`, but only after the gate passes.
+- Multi-window generation (opt-in, library only, unqualified):
+  `ncm::generator::generate_windows` makes window `k` one `generate` call
+  whose prompt is the last `P` tokens of the prompt followed by windows
+  `1..k`, and stops at the first EOS or PAD or after `max_windows`. Window 1 is
+  exactly the single-window generator (same prompt and seed); window `k > 1`
+  draws with `step_seed(seed, k - 1)`. Nothing calls it by default and no
+  command exposes it yet (`ncm generate --max-windows`, continuation pairs in
+  the packs and a qualification on the 257-1024-byte band are the next
+  steps). No generator has been trained with an earlier answer window as its
+  prompt, so continuation windows are outside every current generator's
+  training distribution.
 
 Changing the codec changes the code targets, so every NCM generator paired
 with a codec needs retraining against the new codec. Generators record the
@@ -1172,7 +1183,12 @@ an AVX-512 machine takes macerator's `_mm512_rcp14` reciprocal
 (`macerator-0.3.4/src/backend/x86/v4.rs:366`, 14-bit) instead of AVX2's
 12-bit `rcp`, so it computes different (equally reproducible) bits. `dblocks` installs the
 allocator too (28 Nov), so `ncm tokenizer train` and the other seeded training
-commands are bit-reproducible in the same sense. The other examples do not.
+commands are bit-reproducible in the same sense. Since 29 Nov the training
+examples `ncm_decoder_tune`, `ncm_sequence_tune`, `ncm_grid_probe`,
+`fused_scene`, `train_probe` and `queue_runner` install it as well (before,
+seeded reruns of them differed: a codec gradient norm of 0.93958979845047
+against 0.9395906925201416, identical after). The published-eval readouts
+(`nina_arc_choice`, `nina_science_eval`) and the other examples do not.
 The fix removes the run-to-run variation, not the approximation: the
 gradient of every tensor-by-tensor division still carries the SIMD
 reciprocal's error (up to 1.5 * 2^-12 relative on AVX2), as it did before.
@@ -1338,13 +1354,17 @@ can be traced to the machine, build, data and seed that produced it.
 A `-dirty` revision cannot say which patch was built, so the binaries also
 embed `checkpoint::BuildProvenance`: the dirty flag, Cargo's profile, opt
 level and target, and a digest of the library's uncommitted source. The
-digest is `clean`, `unknown` (no git at build time; the build never fails for
-it), or `git-blob-sha1:<id>` of the bytes of
+digest is `clean`, or `git-blob-sha1:<id>` of the bytes of
 `git diff HEAD --binary --no-color --no-ext-diff -- src build.rs Cargo.toml Cargo.lock`
 followed by one `untracked <path> <blob id>` line per file listed by
 `git ls-files --others --exclude-standard -z -- <same paths>`, piped through
 `git hash-object --stdin`. `build.rs` reruns when those paths change, so the
-digest describes the source the library was compiled from. Run records and
+digest describes the source the library was compiled from. Outside a git
+repository (a copied or archived tree) the digest is `sha256-tree:<hex>`,
+sha256 over the bytes of every file under `src`, `build.rs`, `Cargo.toml` and
+`Cargo.lock`, so a binary built from a non-git copy names its source; binaries
+built before 29 Nov recorded `unknown` there. Provenance never fails the
+build: anything that cannot be computed is recorded as `unknown`. Run records and
 the low-memory trainer's state extras carry it, and the trainer adds the
 sha256 of its own source file. None of
 the defaults in `TrainConfig` has been tuned; [Claims](Claims.md) lists them
@@ -1479,6 +1499,14 @@ the trainer loader's AntiCheat gate and n-gram decontamination against the
 eval sets. Each pack row carries its `verification` class, so a trainer or a
 report can stratify by it.
 
+Solidity through `solc-select`: the shim it installs as `solc` is a Python
+script that picks a compiler from `~/.solc-select` at run time and downloads
+one when it is missing, which the sandbox (private home, no network) cannot
+do. `Toolchains::discover` therefore hands the sandbox the installed compiler
+the shim would run (`SOLC_VERSION`, else `global-version`). A shim with no
+installed compiler is reported missing, so its traces are labelled unverified
+instead of failing every compile.
+
 ### How much the NIM free tier yields (estimate, not a measurement)
 
 - **Throughput.** NVIDIA documents about 40 requests a minute for the hosted
@@ -1580,3 +1608,61 @@ exporting into `<run dir>/modules/store` and marking
 `<run dir>/modules/train/<box>/<key>/DONE.json`. They need two things that do
 not exist yet: a release build of the trainer and an exported base in
 `modules/store` (until then they pause with exit 75).
+
+**Screening, held-out scores and export from a done marker.**
+
+```bash
+# The trainer loader's AntiCheat gate (optionally a gate version, routed by each
+# row's language label), the secret scan and n-gram decontamination against the
+# compiled-in eval catalogue and any --eval sets: one {id, keep, reasons} line per row.
+$EM screen-traces --input pack/train.jsonl --out verdicts.jsonl --gate-version v2
+# Held-out bits per byte of the base with each --module alone (minimal layout),
+# overall and per slice; the first --module is the reference for the deltas.
+$EM bpb --dir store/ --traces pack/validation.jsonl \
+    --module coding/rust --module coding/ruby --out bpb.json
+# Export the checkpoint a trainer done marker names: its export_checkpoint (the
+# best held-out checkpoint after an early stop), else its last_checkpoint.
+$EM export --config student.json --checkpoint-from train/coding/ruby/DONE.json --out store/
+```
+
+`bpb` divides the summed completion NLL (the bytes and the closing EOS) by
+`ln 2` and the supervised completion bytes. Besides the overall number it
+reports the slices triskele's `eval_slices.py` uses (Q13): `language` (the
+row's label), `length` (completion bytes 1-64, 65-256, 257-1024, 1025+),
+`field` (`field` or `domain`), `utf8` (`ascii` or `non-ascii`) and
+`document_end` (`eos`, or `mid-document` for a code-pack chunk with
+`"eos": false`). Each slice value carries rows, supervised bytes, nats and
+bits per byte, and is flagged `below_minimum` when fewer than
+`--min-slice-rows` rows (30, as in `eval_slices.py`) scored it. The deltas
+against the reference module are reported per slice as well; the overall
+numbers are computed as before. `--gate-version` loads the traces with that
+gate, as the trainer's flag does.
+
+**Serving from a module store.** `dblocks nina chat --modules <store>` and
+`dblocks nina serve --modules <store>` answer from the base composed with the
+selected expert(s) in the minimal layout instead of a registry checkpoint
+(`src/routing_experts.rs`). Experts trained in isolation never learned to
+choose between each other, so the choice is made outside the weights:
+
+- An explicit `--domain box/key[,box/key...]` wins; naming an expert the
+  store does not hold is an error that lists the experts it does hold.
+- Otherwise (`auto`, the default) a deterministic classifier scores the 41
+  contract domains from code fences, file names and extensions
+  (`--domain-file PATH`, repeatable, `nina chat` only), shebangs, language
+  keywords and security-field vocabulary, and reports a confidence and a
+  top-k.
+- Below `--route-threshold` (0.55) the base serves alone: the composition
+  uses one placeholder box whose weights are exactly zero, so every MoSME site
+  adds exactly 0 (certified at tolerance 0). No expert was trained against
+  that path, so its quality is whatever the base gives on its own, and the
+  selection records it.
+
+The turn is logged with `served_by`: the store's `manifest.json` sha256 and
+base digest, each served expert's digest and contract domain, and the
+selection with its confidence; `nina chat --modules --json` prints one object
+with the answer, `served_by`, the context and the log row. A store whose
+`manifest.json` is not the merge of its parts is refused, and every tensor
+file is checked against its recorded sha256 when it is read. Subnext context
+is added exactly as on the registry path; `--model` becomes optional and only
+names the Subnext field and the log row. This path is opt-in, and no trained
+expert store has been qualified through it yet.
