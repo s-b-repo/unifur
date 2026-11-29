@@ -71,11 +71,20 @@ struct PrepareArgs {
     /// Byte context (overrides --config; 256 when neither is given).
     #[arg(long)]
     context: Option<usize>,
-    #[arg(long, value_enum, default_value = "canonical")]
-    layouts: Layouts,
-    /// Also score the blank- and swapped-question controls.
-    #[arg(long)]
-    controls: bool,
+    /// Option layouts. Unset: the layouts of the plan already in
+    /// `--out-dir` (a resume keeps its contract), else the quality
+    /// profile's (`all-positions` under `q1`, which adds the debiased score
+    /// and leaves the canonical score unchanged; `canonical` under `legacy`).
+    #[arg(long, value_enum)]
+    layouts: Option<Layouts>,
+    /// Also score the blank- and swapped-question controls. Unset: as the
+    /// existing plan, else the profile (on under `q1`); `--controls false`
+    /// turns them off.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    controls: Option<bool>,
+    /// Quality profile for a new plan (`legacy` or `q1`, the default).
+    #[arg(long, value_enum)]
+    profile: Option<diffusionblocks::defaults::QualityProfile>,
     /// Ask the readout for full-vocabulary letter log-probabilities.
     #[arg(long)]
     log_probs: bool,
@@ -191,9 +200,14 @@ struct AuditSplitsArgs {
     edit: f64,
     #[arg(long)]
     out: Option<PathBuf>,
-    /// Exit with an error when any group crosses the split.
-    #[arg(long)]
-    fail_on_overlap: bool,
+    /// Exit with an error when any group crosses the split. Unset, the
+    /// quality profile decides (on under `q1`, off under `legacy`); the
+    /// report is written either way.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    fail_on_overlap: Option<bool>,
+    /// Quality profile (`legacy` or `q1`, the default).
+    #[arg(long, value_enum)]
+    profile: Option<diffusionblocks::defaults::QualityProfile>,
 }
 
 #[derive(clap::Args)]
@@ -214,9 +228,14 @@ struct AuditDataArgs {
     keep_clipped: bool,
     #[arg(long)]
     out: Option<PathBuf>,
-    /// Exit with an error when a source fails the skew gate.
-    #[arg(long)]
-    fail_on_skew: bool,
+    /// Exit with an error when a source fails the skew gate. Unset, the
+    /// quality profile decides (on under `q1`, off under `legacy`); the
+    /// report is written either way.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    fail_on_skew: Option<bool>,
+    /// Quality profile (`legacy` or `q1`, the default).
+    #[arg(long, value_enum)]
+    profile: Option<diffusionblocks::defaults::QualityProfile>,
 }
 
 fn read(path: &Path) -> Result<Vec<u8>> {
@@ -262,6 +281,58 @@ fn write_output(path: Option<&Path>, value: &Value) -> Result<()> {
     }
 }
 
+/// The layouts and controls a `prepare` uses: explicit flags first; then the
+/// plan already in `out_dir` (resuming it must not change its contract,
+/// which `prepare_into` would refuse); then the quality profile's.
+fn resolve_protocol(
+    out_dir: &Path,
+    layouts: Option<Layouts>,
+    controls: Option<bool>,
+    profile: Option<diffusionblocks::defaults::QualityProfile>,
+) -> Result<(LayoutSet, bool)> {
+    let plan_path = out_dir.join("plan.json");
+    let existing = if plan_path.try_exists()? {
+        let plan: SciencePlan = serde_json::from_slice(&read(&plan_path)?)
+            .with_context(|| format!("parse {}", plan_path.display()))?;
+        Some(plan.contract)
+    } else {
+        None
+    };
+    let table =
+        diffusionblocks::defaults::defaults(diffusionblocks::defaults::resolve(profile, None)?)
+            .science_eval;
+    let layouts = match (layouts, &existing) {
+        (Some(Layouts::Canonical), _) => LayoutSet::Canonical,
+        (Some(Layouts::AllPositions), _) => LayoutSet::AllPositions,
+        (None, Some(contract)) => contract.layouts,
+        (None, None) if table.layouts == "all-positions" => LayoutSet::AllPositions,
+        (None, None) => LayoutSet::Canonical,
+    };
+    let controls = match (controls, &existing) {
+        (Some(controls), _) => controls,
+        (None, Some(contract)) => contract.variants.len() > 1,
+        (None, None) => table.controls,
+    };
+    Ok((layouts, controls))
+}
+
+/// `--fail-on-overlap` / `--fail-on-skew`: explicit, else the profile's.
+fn audit_gate(
+    explicit: Option<bool>,
+    profile: Option<diffusionblocks::defaults::QualityProfile>,
+    pick: fn(&diffusionblocks::defaults::ScienceEvalDefaults) -> bool,
+) -> Result<bool> {
+    Ok(match explicit {
+        Some(explicit) => explicit,
+        None => pick(
+            &diffusionblocks::defaults::defaults(diffusionblocks::defaults::resolve(
+                profile, None,
+            )?)
+            .science_eval,
+        ),
+    })
+}
+
 fn prepare(args: PrepareArgs) -> Result<()> {
     let bytes = read(&args.cases)?;
     let cases = science::parse_cases(std::str::from_utf8(&bytes).context("cases are not UTF-8")?)?;
@@ -287,13 +358,12 @@ fn prepare(args: PrepareArgs) -> Result<()> {
         Some(path) => Some(science::file_sha256(path)?),
         None => pins.config.clone(),
     };
+    let (layouts, controls) =
+        resolve_protocol(&args.out_dir, args.layouts, args.controls, args.profile)?;
     let options = PrepareOptions {
         context,
-        layouts: match args.layouts {
-            Layouts::Canonical => LayoutSet::Canonical,
-            Layouts::AllPositions => LayoutSet::AllPositions,
-        },
-        variants: if args.controls {
+        layouts,
+        variants: if controls {
             vec![Variant::Real, Variant::Blank, Variant::Swap]
         } else {
             vec![Variant::Real]
@@ -542,8 +612,9 @@ fn audit_splits(args: &AuditSplitsArgs) -> Result<()> {
         },
     );
     write_output(args.out.as_deref(), &report)?;
+    let fail_on_overlap = audit_gate(args.fail_on_overlap, args.profile, |t| t.fail_on_overlap)?;
     ensure!(
-        !args.fail_on_overlap || report["clean"] == true,
+        !fail_on_overlap || report["clean"] == true,
         "{} evaluation records overlap training ({} crossing groups)",
         report["eval_records_flagged"],
         report["crossing_groups"]
@@ -576,8 +647,9 @@ fn audit_data(args: &AuditDataArgs) -> Result<()> {
         },
     )?;
     write_output(args.out.as_deref(), &report)?;
+    let fail_on_skew = audit_gate(args.fail_on_skew, args.profile, |t| t.fail_on_skew)?;
     ensure!(
-        !args.fail_on_skew || report["target_positions"]["gate_passed"] == true,
+        !fail_on_skew || report["target_positions"]["gate_passed"] == true,
         "a source failed the gold-position skew gate"
     );
     Ok(())
@@ -591,5 +663,79 @@ fn main() -> Result<()> {
         Command::Compare(args) => compare(&args),
         Command::AuditSplits(args) => audit_splits(&args),
         Command::AuditData(args) => audit_data(&args),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use diffusionblocks::defaults::QualityProfile;
+
+    fn scratch(label: &str) -> Result<PathBuf> {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "nina-science-eval-{label}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn a_new_plan_takes_the_profile_and_explicit_flags_win() -> Result<()> {
+        let dir = scratch("new")?;
+        assert_eq!(
+            resolve_protocol(&dir, None, None, None)?,
+            (LayoutSet::AllPositions, true)
+        );
+        assert_eq!(
+            resolve_protocol(&dir, None, None, Some(QualityProfile::Legacy))?,
+            (LayoutSet::Canonical, false),
+            "--profile legacy is the historical canonical protocol"
+        );
+        assert_eq!(
+            resolve_protocol(&dir, Some(Layouts::Canonical), Some(false), None)?,
+            (LayoutSet::Canonical, false)
+        );
+        assert!(audit_gate(None, None, |t| t.fail_on_overlap)?);
+        assert!(!audit_gate(None, Some(QualityProfile::Legacy), |t| t.fail_on_skew)?);
+        assert!(!audit_gate(Some(false), None, |t| t.fail_on_skew)?);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_resumed_plan_keeps_its_recorded_contract() -> Result<()> {
+        let dir = scratch("resume")?;
+        let cases = science::parse_cases(concat!(
+            r#"{"id":"a","question":"Which is a gas?","options":["oxygen","iron","salt","wood"],"correct":0}"#,
+            "\n",
+            r#"{"id":"b","question":"Which is a metal?","options":["water","copper","glass","air"],"correct":1}"#,
+            "\n"
+        ))?;
+        let options = PrepareOptions {
+            context: 256,
+            layouts: LayoutSet::Canonical,
+            variants: vec![Variant::Real],
+            log_probs: false,
+            threads: 1,
+            cases_sha256: "2".repeat(64),
+            scorer_sha256: "1".repeat(64),
+            readout_sha256: None,
+            checkpoint_sha256: None,
+            config_sha256: None,
+        };
+        let (plan, payload) = science::prepare(cases, &options)?;
+        science::prepare_into(&dir, &plan, &payload)?;
+        // A canonical plan written before profiles: resuming it with no
+        // flags keeps it canonical without controls, whatever the newest
+        // profile says, so the contract (and its pinned results) holds.
+        assert_eq!(
+            resolve_protocol(&dir, None, None, None)?,
+            (LayoutSet::Canonical, false)
+        );
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }
