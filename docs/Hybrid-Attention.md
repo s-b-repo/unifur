@@ -156,10 +156,11 @@ GLM-4.5), each an exact identity when off:
 | `--norm rmsnorm` | RMSNorm instead of LayerNorm on trunk layers + final norm | LayerNorm, checkpoints unchanged |
 | `--mtp-steps k --mtp-weight w` | Multi-token prediction: auxiliary CE on `k` future offsets (GLM uses λ 0.3 → 0.1) | Plain next-token loss, bit for bit |
 
-Two findings from those labs are already this crate's defaults: the `3:1`
-linear:dense schedule is their measured-best hybrid ratio (Kimi Linear §7.2:
-7:1 collapses on val, 1:1 only costs more), and `--bias-balance-rate` is
-DeepSeek's loss-free balancing. Two of their postmortems are now runtime
+Two findings from those labs are available here as opt-ins (the defaults stay
+dense attention and no balancing): `--attention 3:1`, the linear:dense
+schedule that is their measured-best hybrid ratio (Kimi Linear §7.2: 7:1
+collapses on val, 1:1 only costs more), and `--bias-balance-rate`, DeepSeek's
+loss-free balancing. Two of their postmortems are now runtime
 behavior: retrieval on a CPU backend prints a warning (it computes every
 score, so wall-clock measures the backend, not the architecture), and the
 readout-gate scatter that once broadcast rows to sum `n` instead of 1 is
