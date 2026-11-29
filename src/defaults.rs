@@ -281,6 +281,104 @@ pub struct LowMemoryTrainerDefaults {
     /// on (a staged FineWeb shard with the planned size had a different
     /// sha256; size checks counted it present).
     pub verify_traces_against_manifest: bool,
+    /// Default `--lr` of a from-scratch run (no `--init-weights`, not a
+    /// resume). `None` is the historical 0.01. Q1: 0.003. Evidence (base
+    /// pretraining, paired arms on the same rows, 2026-11-29): with the
+    /// degenerate routers frozen (see `freeze_degenerate_routers`), which
+    /// leaves learning unchanged (train CE of the frozen arm F equals the
+    /// historical run's to three decimals over updates 1-1,000), lr 0.003
+    /// beats 0.01: held-out bits per byte 4.044 against 4.140 at step 1,000
+    /// and train CE 2.818 against 2.882 over updates 1,001-1,250 (one row per
+    /// update makes 0.01 noisy). The combination, arm G (lr 0.003, routers
+    /// frozen), is reported in docs/Training-Guide.md, "The 2026-11-29 base
+    /// divergence".
+    /// Omitted from the JSON when `None`, so the frozen legacy table is
+    /// unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_scratch_lr: Option<f64>,
+    /// `--divergence-guard`: roll back to the last healthy checkpoint at half
+    /// the rate when the run's rolling statistics say it diverged (Q1: on,
+    /// with [`DivergenceGuardDefaults::Q1`]). A resume keeps what its recipe
+    /// recorded: a recipe without the guard resumes without it. Omitted from
+    /// the JSON when `None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub divergence_guard: Option<DivergenceGuardDefaults>,
+    /// `--freeze-degenerate-routers`: leave single-option routers (a MoSME
+    /// box router over one box) out of training. Q1: on. Evidence (base
+    /// pretraining of 2026-11-29, `field/general` as the only box, a
+    /// bit-identical rerun with per-tensor telemetry): the four box routers'
+    /// true gradient is zero (a constant gate of 1), their measured gradient
+    /// RMS ~1e-6 is the SIMD reciprocal's residue, and Adafactor's normalized
+    /// step grew them by a factor of about `1 + lr` per update (biases x4,000,
+    /// weights x100-760 by step 1,000 at lr 0.01; x19 and x3.4-5.1 at lr
+    /// 0.003) until the run diverged at step ~1,150. Omitted from the JSON
+    /// when off.
+    #[serde(skip_serializing_if = "is_false")]
+    pub freeze_degenerate_routers: bool,
+}
+
+/// `skip_serializing_if` for a flag that is off at its legacy value.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// The low-memory trainer's divergence guard (`--divergence-guard`), every
+/// value of which the run saves in its recipe.
+///
+/// Evidence (base pretraining run of 2026-11-29, 9.0M parameters, lr 0.01,
+/// no warmup): the median gradient norm went from ~3 (steps 1-1000) to 96
+/// (1151-1200), 1,341 (1201-1250) and 36k-320k after step 1,250, while train
+/// CE rose from 2.94 to ~3.8 and every update stayed finite, so the
+/// historical finite-update check never fired and the run trained on, diverged,
+/// for 1,900 more steps.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DivergenceGuardDefaults {
+    /// Diverged when the EMA of ln(gradient norm) exceeds its lowest value
+    /// since the guard armed by ln of this factor.
+    pub grad_norm_factor: f64,
+    /// Decay of that EMA per update.
+    pub grad_norm_ema: f64,
+    /// Diverged when the train-CE EMA stays more than this many nats above
+    /// its lowest value since the guard armed ...
+    pub ce_rise_nats: f64,
+    /// ... for this many consecutive updates.
+    pub ce_patience: usize,
+    /// Decay of the train-CE EMA per update.
+    pub ce_ema: f64,
+    /// Updates before the floors arm (a non-finite loss, gradient or update
+    /// counts from the first update).
+    pub warmup: usize,
+    /// Rollbacks before the run stops as `diverged` (exit 86).
+    pub max_rollbacks: usize,
+    /// Each rollback multiplies the rate (schedule and floor alike) by this.
+    pub lr_factor: f64,
+    /// Extra checkpoint steps (with `--out`), so an early rollback loses
+    /// little; later ones come from `--checkpoint-every`.
+    pub early_checkpoints: &'static [usize],
+}
+
+impl DivergenceGuardDefaults {
+    /// The q1 guard. Calibration: replayed on the recorded base divergence
+    /// it fires at step 1,212 (gradient-norm EMA 20.7x its floor; the median
+    /// norm had gone from ~3 to 96 at steps 1,151-1,200), 62 updates after the
+    /// onset and with the step-1,000 checkpoint still healthy; on updates
+    /// 1-1,250 of the paired frozen-router arm (same rows, lr 0.01; largest
+    /// gradient-norm EMA 1.51x its floor) and in the unit tests' calm and
+    /// one-off-spike series it never fires (certificates in `dblocks verify
+    /// --group defaults`, tests in `experiment::guard`). One row per update
+    /// makes single-row spikes of 5-10x the median routine (steps 1-1,000:
+    /// median ~3, maximum 25.8), hence the log-EMA and the 20x factor.
+    pub const Q1: Self = Self {
+        grad_norm_factor: 20.0,
+        grad_norm_ema: 0.98,
+        ce_rise_nats: 0.5,
+        ce_patience: 200,
+        ce_ema: 0.99,
+        warmup: 200,
+        max_rollbacks: 2,
+        lr_factor: 0.5,
+        early_checkpoints: &[500, 1000, 2000],
+    };
 }
 
 /// The defaults of `profile`.
@@ -336,9 +434,16 @@ pub fn defaults(profile: QualityProfile) -> Defaults {
             warm_start_lr: q1.then_some(0.001),
             require_full_cycles: q1,
             verify_traces_against_manifest: q1,
+            from_scratch_lr: q1.then_some(Q1_FROM_SCRATCH_LR),
+            divergence_guard: q1.then_some(DivergenceGuardDefaults::Q1),
+            freeze_degenerate_routers: q1,
         },
     }
 }
+
+/// The q1 low-memory trainer's from-scratch rate (see
+/// [`LowMemoryTrainerDefaults::from_scratch_lr`]).
+pub const Q1_FROM_SCRATCH_LR: f64 = 0.003;
 
 /// [`Defaults`] of [`QualityProfile::Legacy`] as JSON, frozen. The
 /// certificate `defaults::legacy_table_is_frozen` requires

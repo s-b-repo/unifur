@@ -5271,6 +5271,66 @@ fn defaults_checks() -> anyhow::Result<Vec<Certificate>> {
             + (wsd.min_lr - 1e-4).abs(),
         1e-12,
     ));
+
+    // The low-memory trainer's stability defaults (2026-11-29).
+    use crate::defaults::{DivergenceGuardDefaults, Q1_FROM_SCRATCH_LR};
+    use crate::experiment::guard::{parse_series, replay, GuardRules};
+    let (q1, legacy) = (
+        defaults(Q1).low_memory_trainer,
+        defaults(Legacy).low_memory_trainer,
+    );
+    certificates.push(cert(
+        "defaults",
+        "q1_low_memory_trainer_is_the_stable_recipe_with_the_guard",
+        "The q1 low-memory trainer trains from scratch at the rate the 2026-11-29 paired arms found \
+         stable and turns the divergence guard on; legacy keeps the historical 0.01 and no guard.",
+        f64::from(q1.from_scratch_lr != Some(Q1_FROM_SCRATCH_LR))
+            + f64::from(q1.divergence_guard != Some(DivergenceGuardDefaults::Q1))
+            + f64::from(legacy.from_scratch_lr.is_some())
+            + f64::from(legacy.divergence_guard.is_some()),
+        0.0,
+    ));
+    let rules = GuardRules::of(&DivergenceGuardDefaults::Q1);
+    rules.validate()?;
+    let diverged = parse_series(include_str!(
+        "../tests/fixtures/guard/base-lr0.01-20261129.csv"
+    ))?;
+    let (fired, _) = replay(&rules, &diverged);
+    let (step, rule) = fired.map_or((0, "none"), |d| (d.step, d.rule));
+    certificates.push(cert(
+        "defaults",
+        "q1_guard_fires_on_the_recorded_base_divergence_at_step_1212",
+        "Replayed through the q1 guard, the recorded updates 1-1,400 of the base run that diverged \
+         on 2026-11-29 (lr 0.01; median gradient norm ~3 until step 1,150, 1,341 by step 1,250) \
+         fire the gradient-norm rule at step 1,212, the step the trainer would roll back at.",
+        step.abs_diff(1212) as f64 + f64::from(rule != "gradient-norm"), // audit-allow: a step count far below 2^52, exact in f64
+        0.0,
+    ));
+    let stable = parse_series(include_str!(
+        "../tests/fixtures/guard/base-lr0.01-frozen-routers-20261129.csv"
+    ))?;
+    let (quiet, margin) = replay(&rules, &stable);
+    certificates.push(cert(
+        "defaults",
+        "q1_guard_stays_quiet_on_the_frozen_router_arm",
+        "Replayed through the q1 guard, the recorded updates 1-1,250 of the paired arm with the \
+         degenerate routers frozen (lr 0.01, the same rows) fire no rule, and the gradient-norm \
+         EMA stays below half the log of the factor above its floor (a healthy checkpoint \
+         throughout).",
+        f64::from(quiet.is_some())
+            + f64::from(stable.len() < 1250)
+            + f64::from(margin > 0.5 * rules.grad_norm_factor.ln()),
+        0.0,
+    ));
+    certificates.push(cert(
+        "defaults",
+        "a_guard_rollback_multiplies_the_rate_by_the_factor",
+        "After k rollbacks the guard's rate scale is lr_factor^k exactly (1, 0.5, 0.25 under q1).",
+        (rules.lr_scale(0) - 1.0).abs()
+            + (rules.lr_scale(1) - 0.5).abs()
+            + (rules.lr_scale(2) - 0.25).abs(),
+        0.0,
+    ));
     Ok(certificates)
 }
 

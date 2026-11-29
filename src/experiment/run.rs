@@ -1268,6 +1268,11 @@ pub struct RunRecord {
     pub started_unix_secs: u64,
     pub finished_unix_secs: Option<u64>,
     pub wall_secs: Option<f64>,
+    /// The trainer's divergence guard: its rules, every rollback (detected
+    /// step, rule, target checkpoint, rate scale) and the current rate scale.
+    /// Absent for a run without a guard, so such a record is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub divergence_guard: Option<Value>,
 }
 
 impl RunRecord {
@@ -1957,6 +1962,7 @@ mod tests {
             started_unix_secs: 1,
             finished_unix_secs: Some(2),
             wall_secs: Some(1.0),
+            divergence_guard: None,
         };
         let path = RunRecord::path(&dir);
         record.write(&path)?;

@@ -19,6 +19,7 @@ use std::path::Path;
 
 use crate::checkpoint::BuildInfo;
 
+pub mod guard;
 pub mod run;
 
 /// JSON has no NaN. A statistic that does not exist (the standard deviation

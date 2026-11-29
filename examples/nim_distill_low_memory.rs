@@ -52,7 +52,20 @@
 //!   the recipe, so a resume gates exactly as the run did.
 //! - `--lr-schedule wsd`: the constant `--lr` as the stable phase, then a linear
 //!   decay to `--wsd-floor` x lr over the final `--wsd-decay-fraction` of the
-//!   steps (`schedule::Wsd`, no warmup).
+//!   steps (`schedule::Wsd`, no warmup unless `--warmup-steps N`).
+//! - `--relative-step`: cap update t's rate at 1/sqrt(t) (Adafactor's
+//!   relative step) on top of the schedule. With `--warmup-steps`, saved in the
+//!   recipe; a recipe without them resumes without them.
+//! - `--tensor-telemetry FILE`: every step's per-tensor statistics as one
+//!   JSON line (read-only diagnostics).
+//! - `--divergence-guard` (q1 default): rolling gradient-norm and train-CE
+//!   statistics, and every loss, gradient and update for non-finite values.
+//!   On a divergence the run rolls back to the newest healthy checkpoint,
+//!   multiplies the rate by `--guard-lr-factor` and continues, at most
+//!   `--guard-max-rollbacks` times, then stops with exit 86 and
+//!   `<out>/diverged.json`. Checkpoints also at `--guard-early-checkpoints`.
+//!   Saved in the recipe and, with each rollback, in the checkpoint extras and
+//!   the run record; a recipe without it resumes without it.
 //!
 //! Quality profiles (`--profile legacy|q1`, `diffusionblocks::defaults`): the
 //! controls above that `defaults(profile).low_memory_trainer` names get their
@@ -93,6 +106,7 @@ use diffusionblocks::{
     cheat::{CheatGate, GateVersion},
     checkpoint::{self, BuildProvenance, TrainState},
     defaults::{self, QualityProfile},
+    experiment::guard::{Divergence, GuardRules, GuardState},
     experiment::run::{
         self as runs, CheckpointRecord, EarlyStop, Exposure, ExposureTally, GroupSchedule,
         Heartbeat, HostRecord, MetricGoal, ParentRef, ResourceRecord, RunRecord, RunState,
@@ -135,7 +149,8 @@ struct Args {
     #[arg(long)]
     steps: usize,
     /// Learning rate. Unset: the recorded rate on a resume, the profile's
-    /// warm-start rate with --init-weights (q1: 0.001), otherwise 0.01.
+    /// warm-start rate with --init-weights (q1: 0.001), otherwise the
+    /// profile's from-scratch rate (legacy 0.01, q1 0.003).
     #[arg(long)]
     lr: Option<f64>,
     #[arg(long, default_value_t = 42)]
@@ -315,6 +330,55 @@ struct Args {
     /// Read-only: the update arithmetic is the same with or without it.
     #[arg(long)]
     tensor_telemetry: Option<PathBuf>,
+    /// Leave every single-option router out of training: a router parameter
+    /// whose output has one column (a MoSME box router over one box) feeds a
+    /// constant gate of 1, so its true gradient is zero. What remains is the
+    /// SIMD reciprocal's error in the softmax and renormalization backward,
+    /// of constant sign, which Adafactor's normalized step turns into growth
+    /// by (1 + lr) per update; the grown weights then inject that error into
+    /// the trunk's gradients (the 2026-11-29 base divergence). Saved in the
+    /// recipe (`frozen_degenerate_routers`, the frozen tensors). Unset: the
+    /// recorded value on a resume (absent = off), otherwise the profile's.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    freeze_degenerate_routers: Option<bool>,
+    /// Watch the run for divergence (rolling gradient-norm and train-CE
+    /// statistics, and any non-finite loss, gradient or update); on one, roll
+    /// back to the newest healthy checkpoint, multiply the rate by
+    /// --guard-lr-factor and continue, at most --guard-max-rollbacks times,
+    /// then stop with exit 86 (`diverged`). Saved in the recipe;
+    /// `--divergence-guard false` turns the q1 default off. Unset: the
+    /// recorded value on a resume (absent = off), otherwise the profile's.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    divergence_guard: Option<bool>,
+    /// Guard: diverged when the EMA of ln(gradient norm) exceeds its floor
+    /// by ln of this factor (q1: 20).
+    #[arg(long)]
+    guard_grad_factor: Option<f64>,
+    /// Guard: diverged when the train-CE EMA stays this many nats above its
+    /// floor (q1: 0.5) for --guard-ce-patience updates.
+    #[arg(long)]
+    guard_ce_rise: Option<f64>,
+    /// Guard: consecutive updates of the CE rule (q1: 200).
+    #[arg(long)]
+    guard_ce_patience: Option<usize>,
+    /// Guard: updates before the floors arm (q1: 200).
+    #[arg(long)]
+    guard_warmup: Option<usize>,
+    /// Guard: rollbacks before the run stops as diverged (q1: 2).
+    #[arg(long)]
+    guard_max_rollbacks: Option<usize>,
+    /// Guard: rate multiplier per rollback (q1: 0.5).
+    #[arg(long)]
+    guard_lr_factor: Option<f64>,
+    /// Guard: extra checkpoint steps with --out, comma-separated (q1:
+    /// 500,1000,2000).
+    #[arg(long, value_delimiter = ',', requires = "out")]
+    guard_early_checkpoints: Option<Vec<usize>>,
+    /// Guard drill: from completed step STEP on, scale the loss by 1e6 while
+    /// fewer than PASSES rollbacks have happened (`STEP[:PASSES]`, PASSES 1),
+    /// so the gradient-norm rule fires on a real update.
+    #[arg(long, hide = true)]
+    divergence_drill: Option<String>,
     /// Gate the traces with this AntiCheat gate version (`v1`, `v2`, ...),
     /// routed by each row's language label. Absent: the historical
     /// patterns-only gate by scanner family. Saved in the recipe.
@@ -359,6 +423,9 @@ struct Settings {
     wsd_floor: f64,
     warmup_steps: usize,
     relative_step: bool,
+    /// `--divergence-guard`: the rules, when on.
+    guard: Option<GuardRules>,
+    freeze_degenerate_routers: bool,
     heldout_bits_per_byte: bool,
     heldout_rows: usize,
     keep_checkpoints: Option<usize>,
@@ -393,7 +460,7 @@ impl Settings {
             (Some(lr), _, _) => lr,
             (None, Some(lr), _) => lr,
             (None, None, Some(_)) => table.warm_start_lr.unwrap_or(DEFAULT_LR),
-            (None, None, None) => DEFAULT_LR,
+            (None, None, None) => table.from_scratch_lr.unwrap_or(DEFAULT_LR),
         };
         let sampler = match args.sampler {
             Some(sampler) => sampler,
@@ -425,6 +492,49 @@ impl Settings {
             (None, Some(recipe)) => recipe.get("relative_step").is_some(),
             (None, None) => false,
         };
+        let freeze_degenerate_routers = match (args.freeze_degenerate_routers, saved_recipe) {
+            (Some(on), _) => on,
+            (None, Some(recipe)) => recipe.get("frozen_degenerate_routers").is_some(),
+            (None, None) => table.freeze_degenerate_routers,
+        };
+        let recorded_guard = saved_recipe
+            .and_then(|recipe| recipe.get("divergence_guard"))
+            .map(|value| {
+                serde_json::from_value::<GuardRules>(value.clone())
+                    .context("parse the recorded divergence_guard")
+            })
+            .transpose()?;
+        let table_guard = || {
+            GuardRules::of(
+                table
+                    .divergence_guard
+                    .as_ref()
+                    .unwrap_or(&defaults::DivergenceGuardDefaults::Q1),
+            )
+        };
+        let guard = match (args.divergence_guard, saved_recipe.is_some()) {
+            (Some(false), _) => None,
+            // A resume keeps the recorded guard; asking for one on a recipe
+            // without it is refused by the recipe comparison.
+            (on, true) => recorded_guard.or_else(|| on.is_some().then(table_guard)),
+            (Some(true), false) => Some(table_guard()),
+            (None, false) => table.divergence_guard.as_ref().map(GuardRules::of),
+        };
+        let overrides = args.guard_grad_factor.is_some()
+            || args.guard_ce_rise.is_some()
+            || args.guard_ce_patience.is_some()
+            || args.guard_warmup.is_some()
+            || args.guard_max_rollbacks.is_some()
+            || args.guard_lr_factor.is_some()
+            || args.guard_early_checkpoints.is_some()
+            || args.divergence_drill.is_some();
+        ensure!(
+            guard.is_some() || !overrides,
+            "--guard-* and --divergence-drill need the divergence guard (--divergence-guard)"
+        );
+        let guard = guard
+            .map(|rules| guard_with_overrides(rules, args))
+            .transpose()?;
         Ok(Self {
             profile,
             resumed: args.resume.is_some(),
@@ -435,6 +545,8 @@ impl Settings {
             wsd_floor: args.wsd_floor.unwrap_or(table.wsd_floor),
             warmup_steps,
             relative_step,
+            guard,
+            freeze_degenerate_routers,
             heldout_bits_per_byte: args.heldout_traces.is_some()
                 && args
                     .heldout_bits_per_byte
@@ -485,11 +597,17 @@ impl Settings {
         if self.relative_step {
             resolved["relative_step"] = json!(true);
         }
+        if let Some(rules) = &self.guard {
+            resolved["divergence_guard"] = json!(rules);
+        }
+        if self.freeze_degenerate_routers {
+            resolved["freeze_degenerate_routers"] = json!(true);
+        }
         resolved
     }
 }
 
-/// `--lr` of a from-scratch run under every profile.
+/// `--lr` of a from-scratch run under a profile that names none (legacy).
 const DEFAULT_LR: f64 = 0.01;
 
 /// The recipe's name for `--relative-step`.
@@ -707,20 +825,7 @@ fn read_best(out_dir: &Path) -> Result<Option<(usize, f64, PathBuf)>> {
 fn prune_checkpoints(out_dir: &Path, keep: usize) -> Result<Vec<PathBuf>> {
     let pinned = read_best(out_dir)?
         .and_then(|(_, _, checkpoint)| checkpoint.parent().map(Path::to_path_buf));
-    let mut published: Vec<(usize, PathBuf)> = Vec::new();
-    for entry in fs::read_dir(out_dir).with_context(|| format!("list {}", out_dir.display()))? {
-        let path = entry?.path();
-        let step = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_prefix("step-"))
-            .filter(|digits| digits.len() == 8)
-            .and_then(|digits| digits.parse::<usize>().ok());
-        if let (Some(step), true) = (step, path.is_dir()) {
-            published.push((step, path));
-        }
-    }
-    published.sort();
+    let published = published_checkpoints(out_dir)?;
     let excess = published.len().saturating_sub(keep);
     let mut removed = Vec::new();
     for (_, path) in published.into_iter().take(excess) {
@@ -1038,6 +1143,41 @@ impl ModuleVisitor<Training> for Groups {
     }
 }
 
+/// `--freeze-degenerate-routers`: every router parameter (a module path with
+/// a `router` component) whose last dimension is 1, found from shapes alone
+/// (`lazy_shape`), so finding them initializes nothing.
+#[derive(Default)]
+struct DegenerateRouters {
+    path: Vec<String>,
+    /// `(id, path, values, factored moment values)` per tensor.
+    found: Vec<(ParamId, String, usize, usize)>,
+}
+
+impl ModuleVisitor<Training> for DegenerateRouters {
+    fn enter_module(&mut self, name: &str, _container_type: &str) {
+        self.path.push(name.to_owned());
+    }
+
+    fn exit_module(&mut self, _name: &str, _container_type: &str) {
+        self.path.truncate(self.path.len().saturating_sub(1));
+    }
+
+    fn visit_float<const D: usize>(&mut self, parameter: &Param<Tensor<Training, D>>) {
+        let shape = parameter.lazy_shape();
+        let columns = shape.as_slice().last().copied().unwrap_or(1);
+        let router = self.path.iter().any(|part| part.contains("router"));
+        if router && columns == 1 {
+            let values = shape.num_elements();
+            self.found.push((
+                parameter.id,
+                self.path.join("."),
+                values,
+                values / columns + columns,
+            ));
+        }
+    }
+}
+
 /// One trained tensor before its update, for `--tensor-telemetry`.
 struct ProbeEntry {
     name: String,
@@ -1091,8 +1231,7 @@ impl ModuleVisitor<Training> for TensorProbe<'_> {
         let read = |tensor: Tensor<Cpu, D>| tensor.into_data().to_vec::<f32>();
         match (read(parameter.val().inner()), read(gradient)) {
             (Ok(weights), Ok(gradient)) => {
-                let (parameter_rms, parameter_absmax, subnormal_parameters) =
-                    value_stats(&weights);
+                let (parameter_rms, parameter_absmax, subnormal_parameters) = value_stats(&weights);
                 let (gradient_rms, gradient_absmax, subnormal_gradients) = value_stats(&gradient);
                 self.entries.push(ProbeEntry {
                     name: self.path.join("."),
@@ -1156,6 +1295,158 @@ fn tensor_telemetry_line(
         line["values"] = column(&|e| json!(e.values));
     }
     line
+}
+
+/// Exit status of a run its divergence guard stopped, distinct from a
+/// failure (1) and the job queue's pause (75).
+const DIVERGED_EXIT: u8 = 86;
+
+/// `<out>/diverged.json`: written when the guard stops a run. A resume of
+/// that run is refused while it exists.
+const DIVERGED_FILE: &str = "diverged.json";
+
+/// The loss multiplier of `--divergence-drill`.
+const DRILL_LOSS_SCALE: f64 = 1e6;
+
+/// The error a guarded run stops with once its rollbacks are spent.
+#[derive(Debug)]
+struct Diverged(String);
+
+impl std::fmt::Display for Diverged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "diverged: {}", self.0)
+    }
+}
+
+impl std::error::Error for Diverged {}
+
+/// `rules` with the `--guard-*` overrides of `args`, validated.
+fn guard_with_overrides(mut rules: GuardRules, args: &Args) -> Result<GuardRules> {
+    if let Some(value) = args.guard_grad_factor {
+        rules.grad_norm_factor = value;
+    }
+    if let Some(value) = args.guard_ce_rise {
+        rules.ce_rise_nats = value;
+    }
+    if let Some(value) = args.guard_ce_patience {
+        rules.ce_patience = value;
+    }
+    if let Some(value) = args.guard_warmup {
+        rules.warmup = value;
+    }
+    if let Some(value) = args.guard_max_rollbacks {
+        rules.max_rollbacks = value;
+    }
+    if let Some(value) = args.guard_lr_factor {
+        rules.lr_factor = value;
+    }
+    if let Some(steps) = &args.guard_early_checkpoints {
+        rules.early_checkpoints.clone_from(steps);
+    }
+    rules.validate()?;
+    Ok(rules)
+}
+
+/// `extras.divergence_guard` of a checkpoint: `(state, rollbacks)`, or
+/// `None` when the checkpoint has none (written without the guard).
+fn saved_guard(extras: &Value) -> Result<Option<(GuardState, Vec<Value>)>> {
+    let Some(saved) = extras.get("divergence_guard") else {
+        return Ok(None);
+    };
+    let state: GuardState = serde_json::from_value(saved["state"].clone())
+        .context("parse extras.divergence_guard.state")?;
+    let rollbacks = match saved.get("rollbacks") {
+        Some(Value::Array(list)) => list.clone(),
+        _ => Vec::new(),
+    };
+    Ok(Some((state, rollbacks)))
+}
+
+/// The published `step-NNNNNNNN` checkpoints in `out_dir`, oldest first.
+fn published_checkpoints(out_dir: &Path) -> Result<Vec<(usize, PathBuf)>> {
+    let mut published = Vec::new();
+    if !out_dir.is_dir() {
+        return Ok(published);
+    }
+    for entry in fs::read_dir(out_dir).with_context(|| format!("list {}", out_dir.display()))? {
+        let path = entry?.path();
+        let step = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("step-"))
+            .filter(|digits| digits.len() == 8)
+            .and_then(|digits| digits.parse::<usize>().ok());
+        if let (Some(step), true) = (step, path.is_dir()) {
+            published.push((step, path));
+        }
+    }
+    published.sort();
+    Ok(published)
+}
+
+/// The newest published checkpoint before `step` whose guard state was
+/// healthy: `(step, student.mpk, state)`.
+fn rollback_target(
+    out_dir: &Path,
+    step: usize,
+    rules: &GuardRules,
+) -> Result<Option<(usize, PathBuf, GuardState)>> {
+    for (at, dir) in published_checkpoints(out_dir)?.into_iter().rev() {
+        if at >= step {
+            continue;
+        }
+        let model = dir.join("student.mpk");
+        let Some(state) = TrainState::for_model(&model)? else {
+            continue;
+        };
+        if let Some((guard, _)) = saved_guard(&state.extras)? {
+            if guard.healthy(rules) {
+                return Ok(Some((at, model, guard)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Move the published checkpoints after `step` (the diverged stretch) to
+/// `<out>/diverged-<rollback>/`, so the replay can publish those steps again
+/// and the evidence is kept. Returns the new paths.
+fn move_diverged_checkpoints(out_dir: &Path, step: usize, rollback: usize) -> Result<Vec<PathBuf>> {
+    let mut moved = Vec::new();
+    let target = out_dir.join(format!("diverged-{rollback}"));
+    for (at, dir) in published_checkpoints(out_dir)? {
+        if at <= step {
+            continue;
+        }
+        fs::create_dir_all(&target).with_context(|| format!("create {}", target.display()))?;
+        let name = dir
+            .file_name()
+            .context("a checkpoint directory has a name")?;
+        let destination = target.join(name);
+        fs::rename(&dir, &destination)
+            .with_context(|| format!("move {} to {}", dir.display(), destination.display()))?;
+        moved.push(destination);
+    }
+    if !moved.is_empty() {
+        fs::File::open(out_dir)?.sync_all()?;
+    }
+    Ok(moved)
+}
+
+/// `--divergence-drill STEP[:PASSES]`.
+fn parse_drill(spec: &str) -> Result<(usize, usize)> {
+    let (step, passes) = match spec.split_once(':') {
+        Some((step, passes)) => (step, passes),
+        None => (spec, "1"),
+    };
+    let step = step
+        .parse()
+        .with_context(|| format!("--divergence-drill step {step:?}"))?;
+    let passes = passes
+        .parse()
+        .with_context(|| format!("--divergence-drill passes {passes:?}"))?;
+    ensure!(step > 0, "--divergence-drill step must be positive");
+    Ok((step, passes))
 }
 
 /// Prints each JSON line as it is produced and keeps it for the caller.
@@ -1273,6 +1564,13 @@ impl Lifecycle {
         self.heartbeat.write(&Heartbeat::path(&self.dir))
     }
 
+    /// Record the guard's rules, rollbacks and rate scale (after a rollback).
+    fn guard(&mut self, value: Value) -> Result<()> {
+        self.record.divergence_guard = Some(value);
+        self.record.write(&RunRecord::path(&self.dir))?;
+        self.heartbeat.write(&Heartbeat::path(&self.dir))
+    }
+
     fn checkpoint(&mut self, entry: CheckpointRecord) -> Result<()> {
         self.heartbeat.last_durable_step = Some(entry.step);
         self.heartbeat.last_checkpoint = Some(entry.path.clone());
@@ -1384,8 +1682,17 @@ fn main() -> Result<std::process::ExitCode> {
         println!("{}", json!({ "paused_until_unix": paused_until }));
         return Ok(std::process::ExitCode::from(75));
     }
-    run(args)?;
-    Ok(std::process::ExitCode::SUCCESS)
+    match run(args) {
+        Ok(_) => Ok(std::process::ExitCode::SUCCESS),
+        Err(err) => match err.downcast_ref::<Diverged>() {
+            Some(diverged) => {
+                println!("{}", json!({ "diverged": diverged.0 }));
+                eprintln!("Error: {err:#}");
+                Ok(std::process::ExitCode::from(DIVERGED_EXIT))
+            }
+            None => Err(err),
+        },
+    }
 }
 
 /// With --wait-for-base, the time until which the queue should pause this
@@ -1644,6 +1951,14 @@ fn run(args: Args) -> Result<Vec<String>> {
     if settings.relative_step {
         recipe["relative_step"] = json!(RELATIVE_STEP_RULE);
     }
+    if let Some(rules) = &settings.guard {
+        recipe["divergence_guard"] = json!(rules);
+    }
+    let drill = args
+        .divergence_drill
+        .as_deref()
+        .map(parse_drill)
+        .transpose()?;
     if settings.heldout_bits_per_byte {
         recipe["heldout_metric"] =
             json!({"metric": "bits-per-byte", "rows": settings.heldout_rows});
@@ -1680,6 +1995,14 @@ fn run(args: Args) -> Result<Vec<String>> {
             model = upcycle(model, run, source)?;
         }
     }
+    // Single-option routers to leave out of training; named in the recipe
+    // (before a resume compares it), their ids taken after every load.
+    if settings.freeze_degenerate_routers {
+        let mut finder = DegenerateRouters::default();
+        model.visit(&mut finder);
+        let names: Vec<&String> = finder.found.iter().map(|(_, name, _, _)| name).collect();
+        recipe["frozen_degenerate_routers"] = json!(names);
+    }
     let stats = (args.telemetry
         || settings.run_dir.is_some()
         || settings.check_finite_updates
@@ -1697,6 +2020,18 @@ fn run(args: Args) -> Result<Vec<String>> {
     let host = HostRecord::current();
     let mut host_changes: Vec<Value> = Vec::new();
     let mut resumed_host_change = None;
+    // The guard's statistics and rollbacks so far (a resume continues them).
+    let mut guard_state = settings.guard.as_ref().map(|_| GuardState::default());
+    let mut rollbacks: Vec<Value> = Vec::new();
+    if let (Some(_), Some(_), Some(out_dir)) = (&settings.guard, &args.resume, &args.out) {
+        let marker = out_dir.join(DIVERGED_FILE);
+        if marker.is_file() {
+            return Err(anyhow::Error::new(Diverged(format!(
+                "{} records that this run diverged; delete it to resume anyway",
+                marker.display()
+            ))));
+        }
+    }
     if let (Some(run), None) = (&expert, &args.resume) {
         dataset_events.push(json!({
             "kind": "expert-compose",
@@ -1727,6 +2062,12 @@ fn run(args: Args) -> Result<Vec<String>> {
             }
             if let Some(Value::Array(changes)) = state.extras.get("host_changes") {
                 host_changes.clone_from(changes);
+            }
+            if let (Some(_), Some((saved, saved_rollbacks))) =
+                (&settings.guard, saved_guard(&state.extras)?)
+            {
+                guard_state = Some(saved);
+                rollbacks = saved_rollbacks;
             }
             resumed_host_change = host_change(
                 state.extras.get("host"),
@@ -1888,6 +2229,46 @@ fn run(args: Args) -> Result<Vec<String>> {
             }
         }
     };
+    let groups = if settings.freeze_degenerate_routers {
+        let mut finder = DegenerateRouters::default();
+        model.visit(&mut finder);
+        let frozen: BTreeMap<ParamId, (usize, usize)> = finder
+            .found
+            .iter()
+            .map(|(id, _, values, moments)| (*id, (*values, *moments)))
+            .collect();
+        out.emit(json!({ "frozen_degenerate_routers": {
+            "tensors": finder.found.iter().map(|(_, name, _, _)| name).collect::<Vec<_>>(),
+            "values": frozen.values().map(|(values, _)| values).sum::<usize>(),
+        }}));
+        groups
+            .into_iter()
+            .map(|group| {
+                let mut sizes = group.sizes.into_iter();
+                let mut kept = Group {
+                    values: group.values,
+                    moment_values: group.moment_values,
+                    ..Group::default()
+                };
+                for id in group.ids {
+                    let size = sizes.next();
+                    match frozen.get(&id) {
+                        Some((values, moments)) => {
+                            kept.values -= values;
+                            kept.moment_values -= moments;
+                        }
+                        None => {
+                            kept.ids.push(id);
+                            kept.sizes.extend(size);
+                        }
+                    }
+                }
+                kept
+            })
+            .collect::<Vec<_>>()
+    } else {
+        groups
+    };
     let schedule = GroupSchedule::new(groups.len(), args.steps_per_group, group_offset)?;
     let full_cycles = if settings.require_full_cycles {
         Some(schedule.require_full_cycles(start, args.steps)?)
@@ -1979,6 +2360,9 @@ fn run(args: Args) -> Result<Vec<String>> {
             if let Some(change) = &resumed_host_change {
                 manifest["intervention"]["host_change"] = change.clone();
             }
+            if let Some(spec) = &args.divergence_drill {
+                manifest["intervention"]["divergence_drill"] = json!(spec);
+            }
             if settings.verify_traces || args.unverified_traces {
                 manifest["intervention"]["traces_verification"] = json!({
                     "checked": traces_verification,
@@ -2018,6 +2402,13 @@ fn run(args: Args) -> Result<Vec<String>> {
                 started_unix_secs: checkpoint::unix_now(),
                 finished_unix_secs: None,
                 wall_secs: None,
+                divergence_guard: settings.guard.as_ref().map(|rules| {
+                    json!({
+                        "rules": rules,
+                        "rollbacks": rollbacks,
+                        "lr_scale": rules.lr_scale(rollbacks.len()),
+                    })
+                }),
             };
             let tally = ExposureTally::new(groups.len(), data.len());
             let life = Lifecycle::start(dir, record, tally, sampler_version)?;
@@ -2069,6 +2460,24 @@ fn run(args: Args) -> Result<Vec<String>> {
                 }
             }
         }
+        // The guard's fallback target: the state this process started from.
+        let start_guard = guard_state.clone().unwrap_or_default();
+        let start_healthy = settings
+            .guard
+            .as_ref()
+            .is_none_or(|rules| start_guard.healthy(rules));
+        let initial_model = match (&settings.guard, &args.resume) {
+            (Some(_), None) => {
+                diffusionblocks::tensor_ext::force_initialization(&model);
+                Some(model.clone())
+            }
+            _ => None,
+        };
+        // The early-stop state at each checkpoint, for a rollback to restore.
+        let mut early_snapshots: BTreeMap<usize, Option<EarlyStop>> = BTreeMap::new();
+        if settings.guard.is_some() {
+            early_snapshots.insert(start, early_stop.clone());
+        }
         let mut stopped_early: Option<String> = None;
         let mut active = None;
         let rows = u64::try_from(data.len())?;
@@ -2085,7 +2494,8 @@ fn run(args: Args) -> Result<Vec<String>> {
             None => None,
         };
         let mut tensor_names = false;
-        for step in start..args.steps {
+        let mut step = start;
+        while step < args.steps {
             let timer = Instant::now();
             let index = schedule.group_at(step);
             let trainable = &groups[index];
@@ -2117,119 +2527,299 @@ fn run(args: Args) -> Result<Vec<String>> {
                 Tensor::<Training, 1, Int>::from_ints(ids.as_slice(), &device).reshape([1, end]);
             let mask = Tensor::<Training, 1>::from_floats(&mask[..end], &device).reshape([1, end]);
             let output = model.specialist_step_boxes(input, mask, &[None], 0.0)?;
-            ensure!(
-                output.completion_ce.is_finite() && output.tokens_counted > 0,
-                "step {} has no finite completion loss",
-                step + 1
-            );
-            let mut grads = trainable.gradients::<Training, _>(&mut output.loss.backward(), &model);
-            if let Some(plan) = &expert_plan {
-                plan.mask_gradients::<Training>(&mut grads);
-            }
-            let norm = quality::global_grad_norm(&model, &grads);
-            ensure!(
-                norm.is_finite() && norm > 0.0,
-                "step {} has invalid gradients",
-                step + 1
-            );
-            if let Some(stats) = &stats {
-                stats
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("the update statistics lock was poisoned"))?
-                    .clear();
-            }
-            let frozen = match &expert_plan {
-                Some(plan) => Some(plan.snapshot(&model)?),
-                None => None,
-            };
-            let lr = scheduled_lr(settings.lr, lr_schedule.as_ref(), settings.relative_step, step);
-            let probed = match &tensor_file {
-                Some(_) => {
-                    let mut probe = TensorProbe {
-                        grads: &grads,
-                        path: Vec::new(),
-                        entries: Vec::new(),
-                        unreadable: 0,
-                    };
-                    model.visit(&mut probe);
-                    Some((probe.entries, probe.unreadable))
-                }
-                None => None,
-            };
-            model = optimizer.step(lr, model, grads);
-            if let (Some(plan), Some(frozen)) = (&expert_plan, &frozen) {
-                model = plan.restore_frozen(model, frozen)?;
-            }
             let completed = step + 1;
-            progress.0 = completed;
-            let update =
-                match &stats {
+            let lr_scale = settings
+                .guard
+                .as_ref()
+                .map_or(1.0, |rules| rules.lr_scale(rollbacks.len()));
+            // Every way an update can go wrong under the guard ends this block
+            // with the divergence; without the guard it is an error, as before.
+            let diverged: Option<Divergence> = 'update: {
+                let completion_ce = output.completion_ce;
+                if !(completion_ce.is_finite() && output.tokens_counted > 0) {
+                    ensure!(
+                        settings.guard.is_some(),
+                        "step {} has no finite completion loss",
+                        step + 1
+                    );
+                    break 'update Some(Divergence::non_finite(
+                        completed,
+                        "completion_ce",
+                        Some(f64::from(completion_ce)),
+                    ));
+                }
+                let loss = match drill {
+                    Some((at, passes)) if completed >= at && rollbacks.len() < passes => {
+                        output.loss * DRILL_LOSS_SCALE
+                    }
+                    _ => output.loss,
+                };
+                let mut grads = trainable.gradients::<Training, _>(&mut loss.backward(), &model);
+                if let Some(plan) = &expert_plan {
+                    plan.mask_gradients::<Training>(&mut grads);
+                }
+                let norm = quality::global_grad_norm(&model, &grads);
+                if !(norm.is_finite() && norm > 0.0) {
+                    ensure!(
+                        settings.guard.is_some(),
+                        "step {} has invalid gradients",
+                        step + 1
+                    );
+                    break 'update Some(Divergence::non_finite(
+                        completed,
+                        "gradient_norm",
+                        Some(f64::from(norm)),
+                    ));
+                }
+                if let Some(stats) = &stats {
+                    stats
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("the update statistics lock was poisoned"))?
+                        .clear();
+                }
+                let frozen = match &expert_plan {
+                    Some(plan) => Some(plan.snapshot(&model)?),
+                    None => None,
+                };
+                let lr = scheduled_lr(
+                    settings.lr,
+                    lr_schedule.as_ref(),
+                    settings.relative_step,
+                    step,
+                ) * lr_scale;
+                let probed = match &tensor_file {
+                    Some(_) => {
+                        let mut probe = TensorProbe {
+                            grads: &grads,
+                            path: Vec::new(),
+                            entries: Vec::new(),
+                            unreadable: 0,
+                        };
+                        model.visit(&mut probe);
+                        Some((probe.entries, probe.unreadable))
+                    }
+                    None => None,
+                };
+                model = optimizer.step(lr, model, grads);
+                if let (Some(plan), Some(frozen)) = (&expert_plan, &frozen) {
+                    model = plan.restore_frozen(model, frozen)?;
+                }
+                progress.0 = completed;
+                let update = match &stats {
                     Some(stats) => Some(UpdateTelemetry::of(&stats.lock().map_err(|_| {
                         anyhow::anyhow!("the update statistics lock was poisoned")
                     })?)),
                     None => None,
                 };
-            if let Some(update) = &update {
-                ensure!(
-                    update.finite(),
-                    "step {completed} produced a non-finite update in {} of {} tensors; the \
-                     weights in memory are not checkpointed",
-                    update.nonfinite_tensors,
-                    update.tensors
-                );
-            }
-            if let (Some(file), Some(probed), Some(stats)) = (tensor_file.as_mut(), &probed, &stats)
-            {
-                let updates = stats
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("the update statistics lock was poisoned"))?;
-                let line = tensor_telemetry_line(completed, lr, probed, &updates, !tensor_names);
-                tensor_names = true;
-                writeln!(file, "{line}").context("append to --tensor-telemetry")?;
-            }
-            let step_secs = timer.elapsed().as_secs_f64();
-            resources.time_step(step_secs);
-            let memory = runs::process_memory();
-            let mut line = json!({
-                "step": completed, "group": index, "completion_ce": output.completion_ce,
-                "gradient_norm": norm, "sequence_bytes_and_markers": end,
-            });
-            if let (true, Some(fields)) = (
-                lr_schedule.is_some() || settings.relative_step,
-                line.as_object_mut(),
-            ) {
-                fields.insert("lr".into(), json!(lr));
-            }
-            let mut telemetry = update.as_ref().map_or(Value::Null, UpdateTelemetry::json);
-            if let Some(fields) = telemetry.as_object_mut() {
-                fields.insert("step_secs".into(), json!(step_secs));
-                fields.insert("peak_rss_kib".into(), json!(memory.peak_rss_kib));
-            }
-            if args.telemetry {
-                if let (Some(line), Some(fields)) = (line.as_object_mut(), telemetry.as_object()) {
-                    line.extend(fields.clone());
+                if let Some(update) = &update {
+                    if !update.finite() {
+                        ensure!(
+                        settings.guard.is_some(),
+                        "step {completed} produced a non-finite update in {} of {} tensors; the \
+                         weights in memory are not checkpointed",
+                        update.nonfinite_tensors,
+                        update.tensors
+                    );
+                        break 'update Some(Divergence::non_finite(completed, "update", None));
+                    }
                 }
-            }
-            out.emit(line);
-            if let Some(life) = life.as_mut() {
-                let mut exposure =
-                    Exposure::new(completed, row, table_row(row)?, target_bytes, index);
-                exposure.sampler_version = sampler_version.into();
+                if let (Some(file), Some(probed), Some(stats)) =
+                    (tensor_file.as_mut(), &probed, &stats)
+                {
+                    let updates = stats
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("the update statistics lock was poisoned"))?;
+                    let line =
+                        tensor_telemetry_line(completed, lr, probed, &updates, !tensor_names);
+                    tensor_names = true;
+                    writeln!(file, "{line}").context("append to --tensor-telemetry")?;
+                }
+                let step_secs = timer.elapsed().as_secs_f64();
+                resources.time_step(step_secs);
+                let memory = runs::process_memory();
+                let mut line = json!({
+                    "step": completed, "group": index, "completion_ce": completion_ce,
+                    "gradient_norm": norm, "sequence_bytes_and_markers": end,
+                });
+                if let (true, Some(fields)) = (
+                    lr_schedule.is_some() || settings.relative_step || settings.guard.is_some(),
+                    line.as_object_mut(),
+                ) {
+                    fields.insert("lr".into(), json!(lr));
+                }
+                let mut telemetry = update.as_ref().map_or(Value::Null, UpdateTelemetry::json);
                 if let Some(fields) = telemetry.as_object_mut() {
-                    fields.insert("completion_ce".into(), json!(output.completion_ce));
-                    fields.insert("gradient_norm".into(), json!(norm));
+                    fields.insert("step_secs".into(), json!(step_secs));
+                    fields.insert("peak_rss_kib".into(), json!(memory.peak_rss_kib));
                 }
-                exposure.telemetry = telemetry.clone();
-                life.exposure(&exposure)?;
-                life.record.resources.updates_timed = resources.updates_timed;
-                life.record.resources.step_secs_mean = resources.step_secs_mean;
-                life.record.resources.step_secs_max = resources.step_secs_max;
-                life.step(completed, telemetry)?;
+                if args.telemetry {
+                    if let (Some(line), Some(fields)) =
+                        (line.as_object_mut(), telemetry.as_object())
+                    {
+                        line.extend(fields.clone());
+                    }
+                }
+                out.emit(line);
+                if let Some(life) = life.as_mut() {
+                    let mut exposure =
+                        Exposure::new(completed, row, table_row(row)?, target_bytes, index);
+                    exposure.sampler_version = sampler_version.into();
+                    if let Some(fields) = telemetry.as_object_mut() {
+                        fields.insert("completion_ce".into(), json!(completion_ce));
+                        fields.insert("gradient_norm".into(), json!(norm));
+                    }
+                    exposure.telemetry = telemetry.clone();
+                    life.exposure(&exposure)?;
+                    life.record.resources.updates_timed = resources.updates_timed;
+                    life.record.resources.step_secs_mean = resources.step_secs_mean;
+                    life.record.resources.step_secs_max = resources.step_secs_max;
+                    life.step(completed, telemetry)?;
+                }
+                match (&settings.guard, guard_state.as_mut()) {
+                    (Some(rules), Some(state)) => {
+                        state.observe(rules, completed, f64::from(completion_ce), f64::from(norm))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(divergence) = diverged {
+                let rules = settings
+                    .guard
+                    .as_ref()
+                    .context("a divergence was called without a guard")?;
+                out.emit(json!({ "divergence": divergence.json() }));
+                let disk = match &args.out {
+                    Some(dir) => rollback_target(dir, completed, rules)?,
+                    None => None,
+                };
+                // The newest healthy state before the divergence: a published
+                // checkpoint, or the state this process started from.
+                let target = match (disk, start_healthy) {
+                    (Some((at, path, state)), _) if at >= start => Some((at, Some(path), state)),
+                    (_, true) => Some((start, None, start_guard.clone())),
+                    (Some((at, path, state)), false) => Some((at, Some(path), state)),
+                    (None, false) => None,
+                };
+                let exhausted = rollbacks.len() >= rules.max_rollbacks;
+                let Some((to_step, to_path, restored)) = target.filter(|_| !exhausted) else {
+                    let why = if exhausted {
+                        format!(
+                            "{} rule at step {completed} after {} rollback(s)",
+                            divergence.rule,
+                            rollbacks.len()
+                        )
+                    } else {
+                        format!(
+                            "{} rule at step {completed} with no healthy checkpoint to roll back to",
+                            divergence.rule
+                        )
+                    };
+                    if let Some(dir) = &args.out {
+                        modules::write_json(
+                            &dir.join(DIVERGED_FILE),
+                            &json!({
+                                "schema": "nim-distill-diverged/1",
+                                "message": why,
+                                "divergence": divergence.json(),
+                                "rollbacks": rollbacks,
+                                "unix_secs": checkpoint::unix_now(),
+                            }),
+                        )?;
+                    }
+                    return Err(anyhow::Error::new(Diverged(why)));
+                };
+                let number = rollbacks.len() + 1;
+                let moved = match &args.out {
+                    Some(dir) => move_diverged_checkpoints(dir, to_step, number)?,
+                    None => Vec::new(),
+                };
+                match to_path.as_ref().or(args.resume.as_ref()) {
+                    Some(path) => {
+                        let state = TrainState::for_model(path)?
+                            .context("the rollback checkpoint has no training sidecar")?;
+                        let state_dir = TrainState::dir_for(path);
+                        state.verify_files(&state_dir)?;
+                        let page = state
+                            .optimizer
+                            .as_ref()
+                            .context("the rollback checkpoint has no optimizer state")?;
+                        model = checkpoint::load(model, path, &device)?;
+                        optimizer = OptimizerAdaptor::from(Factored {
+                            stats: stats.clone(),
+                            moment_stats: args.tensor_telemetry.is_some(),
+                        })
+                        .load_record(checkpoint::load_record(&state_dir, page, &device)?);
+                    }
+                    None => {
+                        model = initial_model
+                            .clone()
+                            .context("the guard kept no start state to roll back to")?;
+                        optimizer = OptimizerAdaptor::from(Factored {
+                            stats: stats.clone(),
+                            moment_stats: args.tensor_telemetry.is_some(),
+                        });
+                    }
+                }
+                guard_state = Some(restored);
+                let record = json!({
+                    "rollback": number,
+                    "detected_at_step": completed,
+                    "rule": divergence.rule,
+                    "detail": divergence.detail,
+                    "to_step": to_step,
+                    "to_checkpoint": to_path
+                        .as_ref()
+                        .map_or_else(|| "start".to_string(), |p| p.display().to_string()),
+                    "lr_scale": rules.lr_scale(number),
+                    "moved_checkpoints": moved,
+                    "unix_secs": checkpoint::unix_now(),
+                });
+                out.emit(json!({ "rollback": record }));
+                rollbacks.push(record);
+                // The early-stop state as it was at the target, and a best.json
+                // that names no checkpoint of the diverged stretch.
+                if let Some((_, snapshot)) = early_snapshots.range(..=to_step).next_back() {
+                    early_stop = snapshot.clone();
+                }
+                if let (Some(dir), Some(stop)) = (&args.out, early_stop.as_ref()) {
+                    let best_path = dir.join(BEST_FILE);
+                    if best_path.is_file() && read_best(dir)?.is_none() {
+                        let kept = stop.best.and_then(|(at, value)| {
+                            let path = dir.join(format!("step-{at:08}")).join("student.mpk");
+                            path.is_file().then_some((at, value, path))
+                        });
+                        match kept {
+                            Some((at, value, path)) => modules::write_json(
+                                &best_path,
+                                &json!({"step": at, "value": value, "checkpoint": path}),
+                            )?,
+                            None => fs::remove_file(&best_path)
+                                .with_context(|| format!("remove {}", best_path.display()))?,
+                        }
+                    }
+                }
+                progress = (to_step, to_path.or_else(|| args.resume.clone()));
+                active = None;
+                if let Some(life) = life.as_mut() {
+                    life.guard(json!({
+                        "rules": rules,
+                        "rollbacks": rollbacks,
+                        "lr_scale": rules.lr_scale(rollbacks.len()),
+                    }))?;
+                }
+                step = to_step;
+                continue;
             }
+            let mut wrote_checkpoint = false;
             if let Some(out_dir) = &args.out {
                 if completed == args.steps
                     || args.checkpoint_every.is_some_and(|n| completed % n == 0)
+                    || settings
+                        .guard
+                        .as_ref()
+                        .is_some_and(|rules| rules.early_checkpoints.contains(&completed))
                 {
+                    wrote_checkpoint = true;
                     let write_timer = Instant::now();
                     fs::create_dir_all(out_dir)?;
                     let final_dir = out_dir.join(format!("step-{completed:08}"));
@@ -2273,6 +2863,14 @@ fn run(args: Args) -> Result<Vec<String>> {
                     });
                     if !host_changes.is_empty() {
                         extras["host_changes"] = json!(host_changes);
+                    }
+                    if let (Some(rules), Some(state)) = (&settings.guard, &guard_state) {
+                        extras["divergence_guard"] = json!({
+                            "state": state,
+                            "healthy": state.healthy(rules),
+                            "rollbacks": rollbacks,
+                            "lr_scale": rules.lr_scale(rollbacks.len()),
+                        });
                     }
                     let release_id =
                         runs::release_id(&model_file.sha256, parent_digest.as_deref(), &label);
@@ -2399,6 +2997,10 @@ fn run(args: Args) -> Result<Vec<String>> {
                     }
                 }
             }
+            if wrote_checkpoint && settings.guard.is_some() {
+                early_snapshots.insert(completed, early_stop.clone());
+            }
+            step += 1;
         }
         // With early stopping, the export is the best held-out checkpoint (an
         // early stop's, or the final step's when it scored best), not the last
@@ -4540,6 +5142,470 @@ mod tests {
         )?;
         let lines = run_q1("right", &[])?;
         assert_eq!(lines[1]["traces_verification"][0]["verified"], true);
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// The guard's rules on synthetic series: a calm run and an isolated
+    /// spike stay quiet, a sustained gradient-norm rise and a sustained CE
+    /// rise fire, and a checkpoint taken mid-rise is not a rollback target.
+    #[test]
+    fn test_guard_rules_fire_on_sustained_rises_only() -> Result<()> {
+        let rules = GuardRules::of(&defaults::DivergenceGuardDefaults::Q1);
+        let feed = |series: &dyn Fn(usize) -> (f64, f64), steps: usize| {
+            let mut state = GuardState::default();
+            for step in 1..=steps {
+                let (ce, norm) = series(step);
+                if let Some(divergence) = state.observe(&rules, step, ce, norm) {
+                    return (Some((divergence.step, divergence.rule)), state);
+                }
+            }
+            (None, state)
+        };
+        // Calm, with the noise of one-row updates (norm 2-6, CE 2.5-3.5).
+        let calm = |step: usize| {
+            let wobble = ((step * 7919) % 13) as f64 / 12.0;
+            (2.5 + wobble, 2.0 + 4.0 * wobble)
+        };
+        let (fired, state) = feed(&calm, 3000);
+        assert!(fired.is_none(), "{fired:?}");
+        assert!(state.healthy(&rules));
+        // One 10,000x spike (and a few 100x ones) is not a divergence.
+        let spiky = |step: usize| match step {
+            1200 => (3.0, 30_000.0),
+            1500 | 1700 | 1900 => (3.0, 300.0),
+            _ => calm(step),
+        };
+        assert!(feed(&spiky, 3000).0.is_none());
+        // The 2026-11-29 base run: the norm rose from ~3 to ~100 by step
+        // 1,200 and to thousands after; the rule fires on the way up.
+        let base_run = |step: usize| {
+            let (ce, norm) = calm(step);
+            let rise = if step > 1150 {
+                1.06f64.powi((step - 1150) as i32).min(1e5)
+            } else {
+                1.0
+            };
+            (ce, norm * rise)
+        };
+        let (fired, _) = feed(&base_run, 3000);
+        let (at, rule) = fired.context("the gradient-norm rise was missed")?;
+        assert_eq!(rule, "gradient-norm");
+        assert!((1150..1300).contains(&at), "fired at {at}");
+        let base_run_fired_at = at;
+        // A CE that climbs 0.8 nats and stays there fires after the patience.
+        let ce_rise = |step: usize| {
+            let (ce, norm) = calm(step);
+            (ce + if step > 1000 { 0.8 } else { 0.0 }, norm)
+        };
+        let (fired, _) = feed(&ce_rise, 3000);
+        let (at, rule) = fired.context("the CE rise was missed")?;
+        assert_eq!(rule, "train-ce");
+        assert!((1200..1600).contains(&at), "fired at {at}");
+        // Before the rise the state is a rollback target; just before the
+        // rule fires it is not.
+        let mut state = GuardState::default();
+        for step in 1..base_run_fired_at {
+            let (ce, norm) = base_run(step);
+            assert!(state.observe(&rules, step, ce, norm).is_none());
+            if step == 1100 {
+                assert!(state.healthy(&rules), "{state:?}");
+            }
+        }
+        assert!(!state.healthy(&rules), "{state:?}");
+        Ok(())
+    }
+
+    /// A planted gradient spike (`--divergence-drill`, the loss scaled by
+    /// 1e6 from a step on) trips the gradient-norm rule. The guard rolls back
+    /// to the newest healthy checkpoint, moves the diverged ones aside,
+    /// halves the rate and continues; the whole run, rollback included, is
+    /// bit-reproducible, and a resume after the rollback continues it
+    /// exactly.
+    #[test]
+    fn test_guard_rolls_back_a_planted_spike_and_resumes_exactly() -> Result<()> {
+        let _guard = serial();
+        let dir = scratch("guard-rollback")?;
+        let config = tiny_config(&dir)?;
+        let traces = traces(&dir, "t.jsonl", 12, false)?;
+        let train = |name: &str, steps: &str, extra: &[&str]| -> Result<Vec<Value>> {
+            let out = dir.join(name).display().to_string();
+            let run_dir = dir.join(format!("{name}-run")).display().to_string();
+            let mut all = vec![
+                "--steps",
+                steps,
+                "--all-groups",
+                "--out",
+                &out,
+                "--checkpoint-every",
+                "4",
+                "--run-dir",
+                &run_dir,
+                "--divergence-guard",
+                "--guard-warmup",
+                "4",
+                "--divergence-drill",
+                "14",
+            ];
+            all.extend_from_slice(extra);
+            parsed(&run(args(&config, &traces, &all)?)?)
+        };
+        let lines = train("a", "40", &[])?;
+        let rollbacks: Vec<&Value> = lines.iter().filter_map(|l| l.get("rollback")).collect();
+        assert_eq!(rollbacks.len(), 1, "{lines:?}");
+        let rollback = rollbacks[0];
+        let detected = rollback["detected_at_step"].as_u64().context("detected")?;
+        let to = rollback["to_step"].as_u64().context("to_step")?;
+        assert_eq!(rollback["rule"], "gradient-norm");
+        assert!(detected > 14 && to < detected && to % 4 == 0, "{rollback}");
+        assert!(
+            to >= 12,
+            "rolled back further than the last calm checkpoint: {rollback}"
+        );
+        assert_eq!(rollback["lr_scale"], 0.5);
+        // The checkpoints of the diverged stretch were moved, not deleted.
+        let moved = rollback["moved_checkpoints"].as_array().context("moved")?;
+        assert!(!moved.is_empty());
+        for path in moved {
+            assert!(PathBuf::from(path.as_str().context("path")?)
+                .join("student.mpk")
+                .is_file());
+        }
+        let step_path = |name: &str, n: u64| dir.join(format!("{name}/step-{n:08}/student.mpk"));
+        assert!(step_path("a", 40).is_file());
+        let steps = steps_of(&lines);
+        let last = steps.last().context("steps")?;
+        assert_eq!(last["step"], 40);
+        let base_lr = steps[0]["lr"].as_f64().context("lr")?;
+        assert_eq!(last["lr"].as_f64(), Some(base_lr * 0.5));
+        let state = TrainState::for_model(&step_path("a", 40))?.context("state")?;
+        assert_eq!(
+            state.extras["divergence_guard"]["rollbacks"][0]["to_step"],
+            to
+        );
+        assert_eq!(state.extras["divergence_guard"]["lr_scale"], 0.5);
+        assert!(state.config.get("divergence_guard").is_some());
+        let record = RunRecord::read(&RunRecord::path(&dir.join("a-run")))?;
+        let guard = record.divergence_guard.context("run record guard")?;
+        assert_eq!(guard["rollbacks"].as_array().map(Vec::len), Some(1));
+        assert_eq!(record.state, RunState::Complete);
+
+        // The same command computes the same bits, rollback included.
+        let again = train("b", "40", &[])?;
+        assert_same_updates(&steps_of(&again), &steps);
+        assert_eq!(
+            weights_digest(&config, &step_path("a", 40))?,
+            weights_digest(&config, &step_path("b", 40))?
+        );
+
+        // Stopped after the rollback and resumed, the run continues exactly.
+        train("c", "32", &[])?;
+        let resumed = train(
+            "c",
+            "40",
+            &["--resume", &step_path("c", 32).display().to_string()],
+        )?;
+        assert!(resumed.iter().all(|l| l.get("rollback").is_none()));
+        let tail = steps.get(steps.len() - 8..).context("tail")?;
+        assert_same_updates(&steps_of(&resumed), tail);
+        // Run c is a fresh run with its own parameter ids: compare values.
+        assert_eq!(
+            weights_digest(&config, &step_path("c", 40))?,
+            weights_digest(&config, &step_path("a", 40))?
+        );
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// A drill that fires on every pass spends the rollbacks and stops the
+    /// run as `diverged`: the error is [`Diverged`], `diverged.json` says
+    /// why, the run record is failed, and a resume is refused.
+    #[test]
+    fn test_guard_stops_as_diverged_after_its_rollbacks() -> Result<()> {
+        let _guard = serial();
+        let dir = scratch("guard-diverged")?;
+        let config = tiny_config(&dir)?;
+        let traces = traces(&dir, "t.jsonl", 12, false)?;
+        let out = dir.join("out").display().to_string();
+        let run_dir = dir.join("run").display().to_string();
+        let flags = |extra: &[&str]| -> Result<Args> {
+            let mut all = vec![
+                "--steps",
+                "60",
+                "--all-groups",
+                "--out",
+                &out,
+                "--checkpoint-every",
+                "4",
+                "--run-dir",
+                &run_dir,
+                "--divergence-guard",
+                "--guard-warmup",
+                "4",
+                "--divergence-drill",
+                "14:9",
+            ];
+            all.extend_from_slice(extra);
+            args(&config, &traces, &all)
+        };
+        let err = run(flags(&[])?).err().context("the run should stop")?;
+        assert!(err.downcast_ref::<Diverged>().is_some(), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("after 2 rollback(s)"),
+            "{err:#}"
+        );
+        let marker: Value =
+            serde_json::from_slice(&fs::read(dir.join("out").join(DIVERGED_FILE))?)?;
+        assert_eq!(marker["rollbacks"].as_array().map(Vec::len), Some(2));
+        let record = RunRecord::read(&RunRecord::path(&dir.join("run")))?;
+        assert_eq!(record.state, RunState::Failed);
+        assert!(
+            record.stop_reason.contains("diverged"),
+            "{}",
+            record.stop_reason
+        );
+        let latest = published_checkpoints(&dir.join("out"))?
+            .last()
+            .map(|(_, path)| path.join("student.mpk"))
+            .context("a checkpoint")?;
+        let refused = run(flags(&["--resume", &latest.display().to_string()])?)
+            .err()
+            .context("a resume of a diverged run")?;
+        assert!(refused.downcast_ref::<Diverged>().is_some(), "{refused:#}");
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// Compatibility: a checkpoint whose recipe has no guard (every
+    /// checkpoint before it, and q1 runs of bin-v3) resumes without one under
+    /// today's q1 defaults, at its recorded rate, bit for bit.
+    #[test]
+    fn test_a_recipe_without_the_guard_resumes_unchanged() -> Result<()> {
+        let _guard = serial();
+        let dir = scratch("guard-compat")?;
+        let config = tiny_config(&dir)?;
+        let traces = traces(&dir, "t.jsonl", 12, false)?;
+        let out = |name: &str| dir.join(name).display().to_string();
+        let common = |name: &str| -> Vec<String> {
+            [
+                "--steps",
+                "6",
+                "--all-groups",
+                "--out",
+                &out(name),
+                "--checkpoint-every",
+                "2",
+            ]
+            .map(String::from)
+            .to_vec()
+        };
+        let run_with = |extra: Vec<String>| -> Result<Vec<Value>> {
+            let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
+            parsed(&run(raw_args(&config, &traces, &extra)?)?)
+        };
+        // What a q1 run of the previous build recorded: no guard, lr 0.01.
+        let mut old = common("old");
+        old.extend(["--divergence-guard", "false", "--lr", "0.01"].map(String::from));
+        let uninterrupted = run_with(old)?;
+        let step = |name: &str, n: usize| dir.join(format!("{name}/step-{n:08}/student.mpk"));
+        let state = TrainState::for_model(&step("old", 2))?.context("state")?;
+        assert!(state.config.get("divergence_guard").is_none());
+        assert!(state.extras.get("divergence_guard").is_none());
+        // Its resume command names neither.
+        let mut resume = common("resumed");
+        resume.extend(["--resume".to_string(), step("old", 2).display().to_string()]);
+        let resumed = run_with(resume)?;
+        assert!(resumed[0]["quality_profile"]
+            .get("divergence_guard")
+            .is_none());
+        assert_same_updates(
+            &steps_of(&resumed),
+            steps_of(&uninterrupted).get(2..).context("tail")?,
+        );
+        assert!(
+            fs::read(step("resumed", 6))? == fs::read(step("old", 6))?,
+            "the resumed weight file differs from the uninterrupted one"
+        );
+        let state = TrainState::for_model(&step("resumed", 6))?.context("state")?;
+        assert!(state.config.get("divergence_guard").is_none());
+        assert_eq!(state.config["lr"], 0.01);
+        // A new q1 run gets the guard and the q1 rate.
+        let fresh = run_with(common("fresh"))?;
+        let resolved = &fresh[0]["quality_profile"];
+        assert!(resolved.get("divergence_guard").is_some(), "{resolved}");
+        assert_eq!(resolved["lr"], defaults::Q1_FROM_SCRATCH_LR);
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// Every float parameter whose path names a router, by path, with its
+    /// values (for the freeze test).
+    fn router_values(
+        config: &StudentConfig,
+        checkpoint: &Path,
+    ) -> Result<BTreeMap<String, Vec<f32>>> {
+        struct Collect {
+            path: Vec<String>,
+            out: BTreeMap<String, Vec<f32>>,
+            unreadable: usize,
+        }
+        impl ModuleVisitor<Training> for Collect {
+            fn enter_module(&mut self, name: &str, _container_type: &str) {
+                self.path.push(name.to_owned());
+            }
+            fn exit_module(&mut self, _name: &str, _container_type: &str) {
+                self.path.truncate(self.path.len().saturating_sub(1));
+            }
+            fn visit_float<const D: usize>(&mut self, parameter: &Param<Tensor<Training, D>>) {
+                if self.path.iter().any(|part| part.contains("router")) {
+                    match parameter.val().inner().into_data().to_vec::<f32>() {
+                        Ok(values) => {
+                            self.out.insert(self.path.join("."), values);
+                        }
+                        Err(_) => self.unreadable += 1,
+                    }
+                }
+            }
+        }
+        let device = Default::default();
+        let model = checkpoint::load(Student::new(config, &device)?, checkpoint, &device)?;
+        let mut collect = Collect {
+            path: Vec::new(),
+            out: BTreeMap::new(),
+            unreadable: 0,
+        };
+        model.visit(&mut collect);
+        ensure!(collect.unreadable == 0, "unreadable router tensors");
+        Ok(collect.out)
+    }
+
+    /// `--freeze-degenerate-routers` on a one-box base (`field/general`
+    /// only): the box routers (one output column) are named in the recipe and
+    /// never move, the two-expert routers and everything else train, and a
+    /// resume continues bit for bit. An expert run, whose minimal layout also
+    /// has one box, freezes its box-router column and trains.
+    #[test]
+    fn test_freezing_single_option_routers_keeps_them_fixed() -> Result<()> {
+        let _guard = serial();
+        let dir = scratch("freeze-routers")?;
+        let config = generic_base_config(&dir)?;
+        let config_path = dir.join("generic.json");
+        fs::write(&config_path, serde_json::to_vec(&config)?)?;
+        let traces = traces(&dir, "t.jsonl", 12, false)?;
+        let train = |name: &str, extra: &[&str]| -> Result<Vec<Value>> {
+            let out = dir.join(name).display().to_string();
+            let mut all = vec![
+                "--steps",
+                "4",
+                "--all-groups",
+                "--out",
+                &out,
+                "--checkpoint-every",
+                "1",
+            ];
+            all.extend_from_slice(extra);
+            parsed(&run(args(&config_path, &traces, &all)?)?)
+        };
+        let lines = train("frozen", &["--freeze-degenerate-routers"])?;
+        let frozen = lines
+            .iter()
+            .find_map(|l| l.get("frozen_degenerate_routers"))
+            .context("the frozen routers line")?;
+        let names: Vec<&str> = frozen["tensors"]
+            .as_array()
+            .context("tensors")?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            !names.is_empty() && names.iter().all(|n| n.contains("box_router")),
+            "{names:?}"
+        );
+        let step = |name: &str, n: usize| dir.join(format!("{name}/step-{n:08}/student.mpk"));
+        let state = TrainState::for_model(&step("frozen", 4))?.context("state")?;
+        assert_eq!(
+            state.config["frozen_degenerate_routers"]
+                .as_array()
+                .map(Vec::len),
+            Some(names.len())
+        );
+        let (one, four) = (
+            router_values(&config, &step("frozen", 1))?,
+            router_values(&config, &step("frozen", 4))?,
+        );
+        for (path, values) in &four {
+            let frozen = names
+                .iter()
+                .any(|n| path.ends_with(n) || n.ends_with(path.as_str()));
+            if frozen {
+                assert_eq!(Some(values), one.get(path), "{path} moved");
+            }
+        }
+        assert!(
+            four.iter()
+                .any(|(path, values)| path.contains("expert_routers")
+                    && one.get(path) != Some(values)),
+            "the two-expert routers should train"
+        );
+        // Without the freeze the box routers do move (their gradient is the
+        // reciprocal's error, normalized to a full step).
+        train("trained", &[])?;
+        let (a, b) = (
+            router_values(&config, &step("trained", 1))?,
+            router_values(&config, &step("trained", 4))?,
+        );
+        assert!(
+            b.iter()
+                .any(|(path, values)| path.contains("box_router") && a.get(path) != Some(values)),
+            "unfrozen, a box router should move"
+        );
+        // A resume keeps the freeze from the recipe and continues exactly.
+        let resumed = train(
+            "resumed",
+            &["--resume", &step("frozen", 2).display().to_string()],
+        )?;
+        assert!(resumed
+            .iter()
+            .any(|l| l.get("frozen_degenerate_routers").is_some()));
+        assert_same_updates(
+            &steps_of(&resumed),
+            steps_of(&lines).get(2..).context("tail")?,
+        );
+        assert!(fs::read(step("resumed", 4))? == fs::read(step("frozen", 4))?);
+
+        // An expert run on a one-box minimal layout freezes its column too.
+        let store_dir = dir.join("store");
+        let device = Default::default();
+        Training::seed(&device, 5);
+        modules::export_student(&Student::new(&config, &device)?, &store_dir, Value::Null)?;
+        let store_config = store_dir.join(modules::CONFIG_FILE);
+        let store_text = store_dir.display().to_string();
+        let out = dir.join("expert").display().to_string();
+        let lines = parsed(&run(args(
+            &store_config,
+            &traces,
+            &[
+                "--steps",
+                "2",
+                "--out",
+                &out,
+                "--checkpoint-every",
+                "1",
+                "--train-expert",
+                "coding/ruby",
+                "--base-modules",
+                &store_text,
+                "--init-expert-from",
+                "field/general",
+                "--freeze-degenerate-routers",
+            ],
+        )?)?)?;
+        assert_eq!(steps_of(&lines).len(), 2);
+        let frozen = lines
+            .iter()
+            .find_map(|l| l.get("frozen_degenerate_routers"))
+            .context("the expert run's frozen routers line")?;
+        assert!(frozen["values"].as_u64().is_some_and(|v| v > 0), "{frozen}");
         fs::remove_dir_all(&dir)?;
         Ok(())
     }

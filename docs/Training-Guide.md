@@ -1049,11 +1049,16 @@ did before. Under `q1`, a run with no explicit flags gets: `--sampler
 epoch-permutation`; `--lr-schedule wsd` (decay over the last 20% to 0.1x);
 held-out bits per byte on 512 rows (with `--heldout-traces`); 12 kept
 checkpoints and `--run-dir <out>/run` (with `--out`); the finite-update check
-on every step; `--trace-preflight`; `--lr 0.001` for a warm start; full
+on every step; `--trace-preflight`; `--lr 0.001` for a warm start and `--lr
+0.003` from scratch (legacy 0.01, see **Divergence guard** below); the
+divergence guard, with checkpoints also at steps 500, 1000 and 2000; full
 rotation cycles for a new rotating run; and a check that `--traces` and
 `--heldout-traces` are the bytes a `manifest.json` beside them records
 (`files.<name>.sha256`; `--unverified-traces` trains anyway and is recorded).
-Without `--lr`, a resume uses its recorded rate.
+Without `--lr`, a resume uses its recorded rate, and a resume takes the guard,
+`--warmup-steps` and `--relative-step` from its recipe: a recipe without them
+(every checkpoint written before 2026-11-29, q1 ones included) resumes without
+them, bit for bit.
 
 **Host records.** A resume compares the host in the checkpoint's
 `extras.host` with this one. A different backend or CPU class (model or vector
@@ -1086,6 +1091,11 @@ later to a GPU backend, is that one flag.
 | `--train-expert ... --init-expert-from <box>/<key>` | Start a grown expert from a stored module's weights (upcycling from `field/general`), checked by digest. Saved in the recipe. |
 | `--done-marker F` | Without `--export-expert`: written when the run stops, naming the last and best checkpoints. |
 | `--profile legacy\|q1`, `--unverified-traces`, `--allow-host-change` | See **Profiles** and **Host records** above. |
+| `--warmup-steps N` | With `--lr-schedule wsd`: ramp the rate linearly from `lr/N` to `lr` over the first `N` updates. Saved in the recipe (`lr_schedule.wsd.warmup_steps`; absent = 0). |
+| `--relative-step` | Cap update `t`'s rate at `1/sqrt(t)` on top of the schedule (Adafactor's relative step, `rho_t = min(lr_t, 1/sqrt(t))`). Saved in the recipe (`relative_step`; absent = off). |
+| `--tensor-telemetry F` | Append one JSON line per update to `F`: every trained tensor's parameter and gradient RMS, largest magnitude and subnormal count, preconditioned update RMS, step scale and second-moment extremes (column-wise; the names in the first line). Read-only: the arithmetic is unchanged. |
+| `--freeze-degenerate-routers` | Leave every router parameter whose output has one column (a MoSME box router over one box, as in a base with only `field/general` or an expert run's one-box layout) out of training; the tensors are named on stdout and in the recipe (`frozen_degenerate_routers`). `q1` default for a new run. See **The 2026-11-29 base divergence** below. |
+| `--divergence-guard` (`--guard-grad-factor 20`, `--guard-ce-rise 0.5`, `--guard-ce-patience 200`, `--guard-warmup 200`, `--guard-max-rollbacks 2`, `--guard-lr-factor 0.5`, `--guard-early-checkpoints 500,1000,2000`) | Roll back a diverging run to its newest healthy checkpoint at a lower rate, then stop with exit 86 (`diverged`) once the rollbacks are spent. Saved in the recipe. `q1` default for a new run; `--divergence-guard false` turns it off. See **Divergence guard** below. |
 
 `--run-dir` writes:
 
@@ -1173,6 +1183,76 @@ those ids, so two fresh runs with identical weights write different bytes,
 checkpoints instead. It is sha256 over parameter paths, shapes and value
 bytes (`experiment::run::parameter_digest`). A resume keeps its parent's ids,
 so its weight file does match the uninterrupted run's.
+
+**Divergence guard.** `--divergence-guard` watches three rules
+(`experiment::guard`, recorded as `log-gradient-norm-ema-and-ce-ema-over-floor-v1`):
+the EMA (decay 0.98) of `ln(gradient norm)` more than `ln 20` above its lowest
+value since the guard armed (after 200 updates); the train-CE EMA (decay 0.99)
+more than 0.5 nats above its lowest value for 200 consecutive updates; and a
+non-finite loss, gradient norm or update from the first update on (without
+the guard these stop the run with an error, as before). The log makes one
+outlier row move the EMA by at most 2% of its log-ratio, so a single
+10,000x spike is not a divergence and a sustained 20x rise is. On a
+divergence the trainer prints `{"divergence": ...}`, picks the newest
+published checkpoint before it whose saved guard state was *healthy*
+(gradient-norm EMA within sqrt(20) of its floor and CE EMA within 0.25 nats of
+its floor), or the state the process started from, moves the published
+checkpoints after it to `<out>/diverged-<k>/`, reloads its weights, optimizer
+and guard statistics, multiplies the rate by 0.5 (the whole schedule, floor
+included), restores the early-stop state of that step, and replays from it
+(the sampler is a function of the step, so the replay sees the same rows).
+`{"rollback": ...}` names the detected step, the rule, the target and the new
+rate scale; every rollback is also kept in each later checkpoint's
+`extras.divergence_guard` (with the guard statistics and `healthy`) and in
+`run.json`'s `divergence_guard`. After two rollbacks the next divergence
+writes `<out>/diverged.json`, records the run as failed and exits 86; a resume
+of that run is refused while the file exists. The exposure ledger keeps the
+replayed updates (each again, after the rollback). With `--out`, the guard
+adds checkpoints at steps 500, 1000 and 2000 so an early rollback loses
+little. A rollback, a resume after one and the whole run stay
+bit-reproducible (tests `test_guard_rolls_back_a_planted_spike_and_resumes_exactly`
+and `test_guard_stops_as_diverged_after_its_rollbacks` plant a gradient spike
+with the hidden `--divergence-drill STEP[:PASSES]`, which scales the loss by
+1e6 from `STEP` on). `dblocks verify --group defaults` replays the recorded
+2026-11-29 divergence through the q1 rules (they fire at step 1,212, 62 updates
+after the onset, with the step-1,000 checkpoint still healthy) and updates
+1-1,250 of the frozen-router arm F on the same rows (they never fire; the
+gradient-norm EMA stays within 1.51x of its floor).
+
+**The 2026-11-29 base divergence.** The base pretraining run (9.0M
+parameters, `field/general` as its only box, lr 0.01, one row per update)
+diverged at step ~1,150: median gradient norm ~3 to 96 (steps 1,151-1,200),
+1,341 (1,201-1,250) and 36k-320k after, train CE 2.94 to ~3.8, every update
+finite. Per-tensor telemetry of a bit-identical rerun (`--tensor-telemetry`;
+the rerun at 4 threads reproduces the logged 8-thread run's every printed
+digit) shows the cause: the four MoSME box routers, `trunk.layers.{1,3,5,7}.
+mlp.Hierarchical.router.box_router.linear`, route among one box, so their
+gate is the constant 1 and their true gradient is zero. Their measured
+gradient RMS is ~1e-6, constant: the residue of the SIMD reciprocal in the
+softmax and gate-renormalization backward (see **Determinism**), of constant
+sign. It is exactly zero on every row of at most 30 tokens (17 of 1,300
+updates), where the backend takes the exact scalar reciprocal, and nonzero on
+every row of 35 tokens or more. Adafactor normalizes each tensor's update (`update_rms` 0.93 for these
+tensors, the same as for tensors with real gradients) and steps by
+`lr x param_rms`, so the routers grew by a factor of about `1 + lr` per update:
+biases at 0.0098 per update and weights at 0.0054-0.0071 per update in log
+terms, x4,000 and x100-760 by step 1,000, while every other tensor's RMS
+moved by less than 10%. The first tensor whose gradient left its range was
+layer 7's two-expert router (`expert_routers.0.linear.weight`, 10x its
+median at step 1,148, the layer whose box router had grown most); it held 56%
+of the squared gradient norm at step 1,150 and 99-100% from step 1,200 on:
+the 36k-320k gradient norms are that one tensor. Subnormal gradients appeared
+only from step 1,130 (the experts' `fc_in` of layers 7, 5 and 3). The step
+time had already doubled before that: under the same host load, the rerun took
+8.8-11.3 s/kB at steps 1,000-1,220 against 4.0-5.1 s/kB for a frozen-router
+arm at the same moment (and 1.2x-1.7x a healthy arm's from step ~500, as the
+routers grew), so the slowdown is the diverging state's, not the host's.
+At lr 0.003 the same tensors had grown x19 (biases)
+and x3.4-5.1 (weights) by step 1,000: the growth is `exp(c x sum of lr)`, so
+a lower rate only postpones the divergence, to about step 1,150 x 0.01 / lr
+(~3,800 at 0.003, ~11,500 at 0.001), far inside a 201,016-step run. Freezing
+the degenerate routers removes the cause; the guard is the net for whatever
+else comes. ⟪ARMS_TABLE⟫
 
 Run the tests with
 `cargo test --example nim_distill_low_memory -- --test-threads=1`.
