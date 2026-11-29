@@ -29,6 +29,30 @@
 //!   only the expert's parameters and its box-router column, keeps optimizer
 //!   state for those alone, and `--export-expert` writes just that expert's
 //!   module files when the run reaches `--steps`.
+//! - `--init-expert-from <box>/<key>`: start a grown expert from another
+//!   stored module's weights (sparse upcycling from the base's generic box)
+//!   instead of fresh ones.
+//! - `--all-groups`: every parameter trains on every update (one group), for
+//!   a model small enough to hold all its gradients (pretraining a base).
+//! - `--done-marker` without `--export-expert`: a completion marker once the
+//!   run stops (the target step or an early stop), for the job queue.
+//! - `--keep-checkpoints N`: keep only the newest N published checkpoints
+//!   (and the best held-out one, see below).
+//! - With early stopping and `--out`, the best window's checkpoint is pinned in
+//!   `best.json` beside the checkpoints; an early stop exports the expert from
+//!   it (with `--export-expert`) or names it `export_checkpoint` in the done
+//!   marker. `--heldout-bits-per-byte` makes the held-out metric bits per byte.
+//!   The final step is scored too, and the best checkpoint is what is exported.
+//! - `--sampler epoch-permutation`: rows without replacement, a seeded
+//!   permutation per epoch indexed by the step (resume-exact).
+//! - `--scan-prompt-secrets`: the loader also drops rows whose prompt holds a
+//!   credential (`LoadOptions::scan_prompt_secrets`); saved in the recipe.
+//! - `--gate-version v2`: the loader gates with `CheatGate::versioned` of that
+//!   version, routed by each row's language label (`inspect_named`); saved in
+//!   the recipe, so a resume gates exactly as the run did.
+//! - `--lr-schedule wsd`: the constant `--lr` as the stable phase, then a linear
+//!   decay to `--wsd-floor` x lr over the final `--wsd-decay-fraction` of the
+//!   steps (`schedule::Wsd`, no warmup).
 
 use std::{
     collections::BTreeMap,
@@ -50,6 +74,7 @@ use burn_ndarray::NdArray;
 use burn_optim::{adaptor::OptimizerAdaptor, Optimizer, SimpleOptimizer};
 use clap::Parser;
 use diffusionblocks::{
+    cheat::{CheatGate, GateVersion},
     checkpoint::{self, BuildProvenance, TrainState},
     experiment::run::{
         self as runs, CheckpointRecord, EarlyStop, Exposure, ExposureTally, GroupSchedule,
@@ -58,7 +83,8 @@ use diffusionblocks::{
     modules::{self, ComposeRequest, ExpertTrainingPlan, LayoutPolicy, ModuleId, ModuleStore},
     mosme::TrainableSet,
     quality,
-    student::{GeometricStudent, LanguageBatch, StudentConfig},
+    schedule::Wsd,
+    student::{GeometricStudent, LanguageBatch, LoadOptions, StudentConfig},
     train::step_seed,
 };
 use serde_json::{json, Value};
@@ -175,6 +201,10 @@ struct Args {
     /// Held-out rows scored per window (the first rows of the seeded order).
     #[arg(long, default_value_t = 32)]
     heldout_rows: usize,
+    /// The held-out metric is bits per byte (summed completion NLL / ln 2 /
+    /// supervised completion bytes) instead of the per-token CE.
+    #[arg(long, requires = "heldout_traces")]
+    heldout_bits_per_byte: bool,
     /// Recovery drill: fail after staging this step's checkpoint and before
     /// publishing it, as an interrupted write would.
     #[arg(long, requires = "out")]
@@ -198,14 +228,187 @@ struct Args {
     /// run with --resume on its last checkpoint only exports.
     #[arg(long, requires = "train_expert")]
     export_expert: Option<PathBuf>,
-    /// Write this JSON marker after the expert is exported.
-    #[arg(long, requires = "export_expert")]
+    /// Write this JSON marker after the expert is exported (with
+    /// --export-expert), or otherwise once the run stops at --steps or by
+    /// early stopping. A run resumed on its --steps checkpoint only writes it.
+    #[arg(long)]
     done_marker: Option<PathBuf>,
     /// When --base-modules holds no base yet, print
     /// `{"paused_until_unix": ...}` and exit 75 (the job queue's pause)
     /// instead of failing.
     #[arg(long, requires = "base_modules")]
     wait_for_base: bool,
+    /// With --train-expert, when the store lacks the module: start it from
+    /// this stored module's weights (`<box>/<key>`, e.g. `field/general`, the
+    /// base's generic box) instead of fresh seeded ones, so the run starts
+    /// from exactly what the base composed with that module computes. Saved
+    /// in the recipe.
+    #[arg(long, requires = "train_expert")]
+    init_expert_from: Option<String>,
+    /// Train every parameter on every update (one group) instead of rotating
+    /// one trunk layer, then the shared group, per update. For a model whose
+    /// gradients all fit in memory at once (pretraining a base). Saved in the
+    /// recipe.
+    #[arg(
+        long,
+        conflicts_with_all = ["train_expert", "group_offset", "continue_group_cursor"]
+    )]
+    all_groups: bool,
+    /// How each update picks its row: `with-replacement` (historical:
+    /// `splitmix64(seed, step) % rows`) or `epoch-permutation` (every row once
+    /// per epoch, in a seeded per-epoch order). Saved in the recipe.
+    #[arg(long, value_enum, default_value_t = Sampler::WithReplacement)]
+    sampler: Sampler,
+    /// Learning-rate schedule: `constant` (historical) or `wsd`. Saved in the
+    /// recipe.
+    #[arg(long, value_enum, default_value_t = LrSchedule::Constant)]
+    lr_schedule: LrSchedule,
+    /// With `--lr-schedule wsd`: the share of --steps the final linear decay
+    /// lasts.
+    #[arg(long, default_value_t = 0.2)]
+    wsd_decay_fraction: f64,
+    /// With `--lr-schedule wsd`: the decay ends at this multiple of --lr.
+    #[arg(long, default_value_t = 0.1)]
+    wsd_floor: f64,
+    /// Gate the traces with this AntiCheat gate version (`v1`, `v2`, ...),
+    /// routed by each row's language label. Absent: the historical
+    /// patterns-only gate by scanner family. Saved in the recipe.
+    #[arg(long)]
+    gate_version: Option<String>,
+    /// The loader also runs AntiCheat's secret scan over every prompt and
+    /// drops rows whose prompt holds a credential. Saved in the recipe.
+    #[arg(long)]
+    scan_prompt_secrets: bool,
+    /// Keep only the newest N published checkpoints in --out: after each
+    /// new checkpoint is published, older `step-*` directories are deleted.
+    #[arg(long, requires = "out")]
+    keep_checkpoints: Option<usize>,
+}
+
+/// How an update picks its training row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum Sampler {
+    WithReplacement,
+    EpochPermutation,
+}
+
+/// The learning-rate schedule of a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum LrSchedule {
+    Constant,
+    Wsd,
+}
+
+/// The epoch-permutation sampler's contract, recorded wherever the historical
+/// `runs::SAMPLER_VERSION` is.
+const EPOCH_SAMPLER_VERSION: &str =
+    "chacha12-shuffle(seed)+chacha12-permutation(splitmix64(seed^salt,epoch))[step%rows]-v2";
+
+/// Mixed into the epoch seed so an epoch's order never reuses a step's seed.
+const EPOCH_SEED_SALT: u64 = 0x6570_6f63_682d_7065;
+
+/// The row update `step` trains on under the epoch-permutation sampler: the
+/// position `step % rows` of epoch `step / rows`'s seeded permutation. A pure
+/// function of `(seed, step, rows)`, so a resume draws exactly what the
+/// uninterrupted run would; `cache` keeps the current epoch's order.
+fn epoch_row(
+    seed: u64,
+    step: usize,
+    rows: usize,
+    cache: &mut Option<(usize, Vec<usize>)>,
+) -> Result<usize> {
+    use rand::{seq::SliceRandom, SeedableRng};
+    ensure!(rows > 0, "the epoch sampler needs at least one row");
+    let epoch = step / rows;
+    if cache.as_ref().map(|(e, _)| *e) != Some(epoch) {
+        let mut order: Vec<usize> = (0..rows).collect();
+        let epoch_seed = step_seed(seed ^ EPOCH_SEED_SALT, epoch);
+        order.shuffle(&mut rand_chacha::ChaCha12Rng::seed_from_u64(epoch_seed));
+        *cache = Some((epoch, order));
+    }
+    cache
+        .as_ref()
+        .and_then(|(_, order)| order.get(step % rows).copied())
+        .context("the epoch order has no row for this step")
+}
+
+/// The WSD schedule of `--lr-schedule wsd` over `steps` updates: no warmup,
+/// the constant `lr` until the final `decay_fraction` of the steps, then
+/// `schedule::Wsd`'s linear decay to `floor * lr` at the last step.
+fn wsd_schedule(lr: f64, steps: usize, decay_fraction: f64, floor: f64) -> Result<Wsd> {
+    ensure!(
+        decay_fraction.is_finite() && decay_fraction > 0.0 && decay_fraction <= 1.0,
+        "--wsd-decay-fraction must lie in (0, 1], got {decay_fraction}"
+    );
+    ensure!(
+        floor.is_finite() && (0.0..=1.0).contains(&floor),
+        "--wsd-floor must lie in [0, 1], got {floor}"
+    );
+    // audit-allow: a fraction in (0, 1] of a step count, rounded to a step index
+    let decay_steps = ((decay_fraction * steps as f64).round() as usize).clamp(1, steps.max(1));
+    Ok(Wsd {
+        peak: lr,
+        min_lr: lr * floor,
+        warmup_steps: 0,
+        decay_start: steps.saturating_sub(decay_steps),
+        decay_steps,
+    })
+}
+
+/// The best held-out checkpoint of an early-stopping run, kept in
+/// `<out>/best.json` so a resume and the checkpoint pruning know it.
+const BEST_FILE: &str = "best.json";
+
+/// `(step, value, checkpoint)` from `<out>/best.json`, when it names a
+/// checkpoint that still exists.
+fn read_best(out_dir: &Path) -> Result<Option<(usize, f64, PathBuf)>> {
+    let path = out_dir.join(BEST_FILE);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let value: Value = serde_json::from_slice(&fs::read(&path)?)
+        .with_context(|| format!("parse {}", path.display()))?;
+    let step = value["step"].as_u64().map(usize::try_from).transpose()?;
+    let metric = value["value"].as_f64();
+    let checkpoint = value["checkpoint"].as_str().map(PathBuf::from);
+    Ok(match (step, metric, checkpoint) {
+        (Some(step), Some(metric), Some(checkpoint)) if checkpoint.is_file() => {
+            Some((step, metric, checkpoint))
+        }
+        _ => None,
+    })
+}
+
+/// Delete all but the newest `keep` published checkpoints (`step-NNNNNNNN`
+/// directories) in `out_dir`, never the one `best.json` pins; staging
+/// directories are left alone. Returns the deleted directories.
+fn prune_checkpoints(out_dir: &Path, keep: usize) -> Result<Vec<PathBuf>> {
+    let pinned = read_best(out_dir)?
+        .and_then(|(_, _, checkpoint)| checkpoint.parent().map(Path::to_path_buf));
+    let mut published: Vec<(usize, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(out_dir).with_context(|| format!("list {}", out_dir.display()))? {
+        let path = entry?.path();
+        let step = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("step-"))
+            .filter(|digits| digits.len() == 8)
+            .and_then(|digits| digits.parse::<usize>().ok());
+        if let (Some(step), true) = (step, path.is_dir()) {
+            published.push((step, path));
+        }
+    }
+    published.sort();
+    let excess = published.len().saturating_sub(keep);
+    let mut removed = Vec::new();
+    for (_, path) in published.into_iter().take(excess) {
+        if pinned.as_deref() == Some(path.as_path()) {
+            continue;
+        }
+        fs::remove_dir_all(&path).with_context(|| format!("remove {}", path.display()))?;
+        removed.push(path);
+    }
+    Ok(removed)
 }
 
 /// Seconds a job waits before the queue retries it when its base is missing.
@@ -216,6 +419,59 @@ struct ExpertRun {
     store: ModuleStore,
     module: ModuleId,
     request: ComposeRequest,
+    /// `--init-expert-from`: the stored module a grown expert starts from.
+    init_from: Option<ModuleId>,
+}
+
+/// Start a grown expert from a stored module's weights (sparse upcycling).
+///
+/// The donor is the base composed with `source` alone, in the minimal layout
+/// the expert run uses, so both students hold exactly one box and every
+/// parameter has the same place and shape; loading the donor's record
+/// therefore copies the source's box into the expert's. Checked, not
+/// assumed: the base must still digest to the store's base, and the expert
+/// must digest to the source's stored module (module digests are over
+/// box-relative tensor names, so an exact copy digests the same).
+fn upcycle(model: Student, run: &ExpertRun, source: &ModuleId) -> Result<Student> {
+    let part =
+        run.store.experts.get(source).with_context(|| {
+            format!("--init-expert-from {source}: the store holds no such module")
+        })?;
+    let request = ComposeRequest {
+        modules: vec![source.clone()],
+        grow: None,
+        layout: LayoutPolicy::Minimal,
+    };
+    let device = Default::default();
+    let (donor, donor_config) = run.store.compose::<Training>(&request, &device)?;
+    let config = model.config().clone();
+    ensure!(
+        config.box_ids().len() == 1 && donor_config.box_ids().len() == 1,
+        "upcycling copies one box into one box; the expert run has {} and the donor {}",
+        config.box_ids().len(),
+        donor_config.box_ids().len()
+    );
+    ensure!(
+        config.experts_per_box == donor_config.experts_per_box,
+        "{source} holds {} micro experts per box, {} needs {}",
+        donor_config.experts_per_box,
+        run.module,
+        config.experts_per_box
+    );
+    let model = model.load_record(donor.into_record());
+    let digests = modules::module_digests(&model)?;
+    ensure!(
+        digests.base == run.store.base.base_digest,
+        "upcycling moved the base: it digests to {}, the store's base is {}",
+        digests.base,
+        run.store.base.base_digest
+    );
+    ensure!(
+        digests.experts.get(&run.module) == Some(&part.module_digest),
+        "{} is not an exact copy of {source} after upcycling",
+        run.module
+    );
+    Ok(model)
 }
 
 /// One tensor's update, as the optimizer computed it.
@@ -474,13 +730,19 @@ struct Lifecycle {
     record: RunRecord,
     ledger: fs::File,
     tally: ExposureTally,
+    sampler_version: &'static str,
     started: Instant,
 }
 
 impl Lifecycle {
     /// Claim `dir` for this run: refuse it while another live process holds
     /// it, archive an earlier run record, and write `running` state.
-    fn start(dir: &Path, mut record: RunRecord, tally: ExposureTally) -> Result<Self> {
+    fn start(
+        dir: &Path,
+        mut record: RunRecord,
+        tally: ExposureTally,
+        sampler_version: &'static str,
+    ) -> Result<Self> {
         fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         let heartbeat_path = Heartbeat::path(dir);
         if heartbeat_path.exists() {
@@ -533,6 +795,7 @@ impl Lifecycle {
             record,
             ledger,
             tally,
+            sampler_version,
             started: Instant::now(),
         })
     }
@@ -565,7 +828,8 @@ impl Lifecycle {
     }
 
     fn finish(&mut self, state: RunState, reason: String, early: Option<Value>) -> Result<Value> {
-        let summary = self.tally.summary();
+        let mut summary = self.tally.summary();
+        summary.sampler_version = self.sampler_version.into();
         runs::write_json_atomic(&self.dir.join("exposure-summary.json"), &summary)?;
         let now = checkpoint::unix_now();
         self.record.state = state;
@@ -602,12 +866,14 @@ fn heldout_ce(
     rows: usize,
     seed: u64,
     step: usize,
+    bits_per_byte: bool,
 ) -> Result<f64> {
     let model = model.valid();
     let device = Default::default();
     Cpu::seed(&device, step_seed(seed ^ HELDOUT_SEED_SALT, step));
     let mut total = 0.0f64;
     let mut weight = 0usize;
+    let mut bytes = 0usize;
     for row in 0..rows.min(data.len()) {
         let mask = data.mask(row);
         let end = mask
@@ -615,6 +881,10 @@ fn heldout_ce(
             .rposition(|&keep| keep > 0.0)
             .context("empty held-out completion mask")?
             + 1;
+        let tokens = data.tokens(row);
+        bytes += (1..end)
+            .filter(|&i| mask[i] > 0.0 && u32::from(tokens[i]) < 256)
+            .count();
         let ids: Vec<_> = data.tokens(row)[..end]
             .iter()
             .copied()
@@ -627,6 +897,10 @@ fn heldout_ce(
         weight += output.tokens_counted;
     }
     ensure!(weight > 0, "the held-out traces supervised no tokens");
+    if bits_per_byte {
+        ensure!(bytes > 0, "the held-out traces supervised no bytes");
+        return Ok(total / std::f64::consts::LN_2 / bytes as f64); // audit-allow: byte counts are far below 2^53
+    }
     Ok(total / weight as f64) // audit-allow: token counts are far below 2^53
 }
 
@@ -674,6 +948,10 @@ fn run(args: Args) -> Result<Vec<String>> {
     ensure!(
         args.checkpoint_every != Some(0),
         "checkpoint interval must be positive"
+    );
+    ensure!(
+        args.keep_checkpoints != Some(0),
+        "--keep-checkpoints must keep at least one checkpoint"
     );
     ensure!(
         args.lr.is_finite() && args.lr > 0.0,
@@ -747,10 +1025,27 @@ fn run(args: Args) -> Result<Vec<String>> {
                 grow: (!present).then(|| module.clone()),
                 layout: LayoutPolicy::Minimal,
             };
+            let init_from = args
+                .init_expert_from
+                .as_deref()
+                .map(ModuleId::parse)
+                .transpose()?;
+            if let Some(source) = &init_from {
+                ensure!(
+                    *source != module,
+                    "--init-expert-from names the trained module itself"
+                );
+                ensure!(
+                    store.experts.contains_key(source),
+                    "--init-expert-from {source}: {} holds no such module",
+                    dir.display()
+                );
+            }
             Some(ExpertRun {
                 store,
                 module,
                 request,
+                init_from,
             })
         }
         _ => None,
@@ -760,7 +1055,18 @@ fn run(args: Args) -> Result<Vec<String>> {
         Some(run) => run.store.composed_config(&run.request)?,
         None => config,
     };
-    let data = LanguageBatch::load(&args.traces, None, config.context, args.seed)?;
+    let load_options = LoadOptions {
+        scan_prompt_secrets: args.scan_prompt_secrets,
+        route_by_label: args.gate_version.is_some(),
+    };
+    let gate = match &args.gate_version {
+        Some(name) => CheatGate::versioned(GateVersion::from_record(Some(name))?),
+        None => CheatGate::patterns_only(),
+    };
+    let load = |path: &Path| {
+        LanguageBatch::load_gated_with(path, None, config.context, args.seed, &gate, load_options)
+    };
+    let data = load(&args.traces)?;
     ensure!(
         data.cheat_scan().dropped == 0,
         "AntiCheat rejected rows in the prepared traces"
@@ -802,12 +1108,44 @@ fn run(args: Args) -> Result<Vec<String>> {
         "lr": args.lr,
         "steps_per_group": args.steps_per_group,
     });
+    // Opt-in recipe fields, absent unless set, so a default recipe (and every
+    // checkpoint saved before them) compares equal on resume.
+    let sampler_version = match args.sampler {
+        Sampler::WithReplacement => runs::SAMPLER_VERSION,
+        Sampler::EpochPermutation => {
+            recipe["sampler"] = json!(EPOCH_SAMPLER_VERSION);
+            EPOCH_SAMPLER_VERSION
+        }
+    };
+    let lr_schedule = match args.lr_schedule {
+        LrSchedule::Constant => None,
+        LrSchedule::Wsd => {
+            let wsd = wsd_schedule(args.lr, args.steps, args.wsd_decay_fraction, args.wsd_floor)?;
+            recipe["lr_schedule"] = json!({"kind": "wsd", "shape": "linear", "wsd": wsd});
+            Some(wsd)
+        }
+    };
+    if args.heldout_bits_per_byte {
+        recipe["heldout_metric"] = json!({"metric": "bits-per-byte", "rows": args.heldout_rows});
+    }
+    if args.scan_prompt_secrets {
+        recipe["prompt_scan"] = json!("secrets");
+    }
+    if args.gate_version.is_some() {
+        recipe["gate"] = json!({"version": gate.version().as_str(), "routing": "label"});
+    }
     if let Some(run) = &expert {
         recipe["training_mode"] = json!("causal-ncm-expert-factored-v1");
         recipe["expert_training"] = json!({
             "module": run.module.to_string(),
             "base_digest": run.store.base.base_digest,
         });
+        if let Some(source) = &run.init_from {
+            recipe["expert_training"]["init_from"] = json!(source.to_string());
+        }
+    }
+    if args.all_groups {
+        recipe["all_groups"] = json!(true);
     }
 
     let device = Default::default();
@@ -815,8 +1153,12 @@ fn run(args: Args) -> Result<Vec<String>> {
     let mut model = Student::new(&config, &device)?;
     if let (Some(run), None) = (&expert, &args.resume) {
         // The base (and a stored expert) from the module files; a grown
-        // expert keeps the seeded constructor's weights.
+        // expert keeps the seeded constructor's weights unless it is
+        // upcycled from another stored module.
         model = run.store.load_into(model, &run.request)?;
+        if let (Some(source), Some(_)) = (&run.init_from, &run.request.grow) {
+            model = upcycle(model, run, source)?;
+        }
     }
     let stats = (args.telemetry || args.run_dir.is_some()).then(Arc::default);
     let mut optimizer = OptimizerAdaptor::<Factored, Student, Training>::from(Factored {
@@ -833,9 +1175,14 @@ fn run(args: Args) -> Result<Vec<String>> {
             "at_step": 0,
             "module": run.module.to_string(),
             "grown": run.request.grow.is_some(),
+            "init_from": run
+                .init_from
+                .as_ref()
+                .filter(|_| run.request.grow.is_some())
+                .map(ToString::to_string),
             "base_digest": run.store.base.base_digest,
             "rows": data.len(),
-            "sampler_version": runs::SAMPLER_VERSION,
+            "sampler_version": sampler_version,
         }));
     }
     if let Some(path) = args.resume.as_ref().or(args.init_weights.as_ref()) {
@@ -884,7 +1231,7 @@ fn run(args: Args) -> Result<Vec<String>> {
                     "rows": data.len(),
                     "previous": state.datasets,
                     "current": datasets,
-                    "sampler_version": runs::SAMPLER_VERSION,
+                    "sampler_version": sampler_version,
                 }));
             }
             let page = state
@@ -905,7 +1252,7 @@ fn run(args: Args) -> Result<Vec<String>> {
                 "parent_model_sha256": state.model.sha256,
                 "parent_datasets": state.datasets,
                 "rows": data.len(),
-                "sampler_version": runs::SAMPLER_VERSION,
+                "sampler_version": sampler_version,
             }));
         }
         parent = Some(ParentRef {
@@ -929,8 +1276,11 @@ fn run(args: Args) -> Result<Vec<String>> {
     // A finished expert run re-run on its last checkpoint only exports, so a
     // queue that lost the export (or the done marker) can finish the job.
     let export_only = start == args.steps && expert.is_some() && args.export_expert.is_some();
+    // Likewise a finished run with a done marker only writes the marker.
+    let marker_only =
+        start == args.steps && args.export_expert.is_none() && args.done_marker.is_some();
     ensure!(
-        start < args.steps || export_only,
+        start < args.steps || export_only || marker_only,
         "checkpoint already reached the requested step count"
     );
 
@@ -977,12 +1327,24 @@ fn run(args: Args) -> Result<Vec<String>> {
                 groups.layers.len() == config.num_layers && !groups.shared.ids.is_empty(),
                 "could not partition the requested trunk into trainable layers"
             );
-            groups
+            let rotation = groups
                 .layers
                 .into_values()
                 .rev()
-                .chain(std::iter::once(groups.shared))
-                .collect()
+                .chain(std::iter::once(groups.shared));
+            if args.all_groups {
+                // One group: every parameter, in the rotation's order.
+                let mut all = Group::default();
+                for group in rotation {
+                    all.ids.extend(group.ids);
+                    all.values += group.values;
+                    all.moment_values += group.moment_values;
+                    all.sizes.extend(group.sizes);
+                }
+                vec![all]
+            } else {
+                rotation.collect()
+            }
         }
     };
     let schedule = GroupSchedule::new(groups.len(), args.steps_per_group, group_offset)?;
@@ -1028,12 +1390,7 @@ fn run(args: Args) -> Result<Vec<String>> {
     let build = BuildProvenance::current();
     let mut early_stop = early_stop;
     let metric_source = match (&args.heldout_traces, &args.early_stop_metric_file) {
-        (Some(path), _) => Some(MetricSource::Heldout(Box::new(LanguageBatch::load(
-            path,
-            None,
-            config.context,
-            args.seed,
-        )?))),
+        (Some(path), _) => Some(MetricSource::Heldout(Box::new(load(path)?))),
         (None, Some(path)) => Some(MetricSource::File(path.clone())),
         (None, None) => None,
     };
@@ -1051,7 +1408,7 @@ fn run(args: Args) -> Result<Vec<String>> {
                 "traces": datasets,
                 "parent_mode": parent.as_ref().map(|p: &ParentRef| p.mode.clone()),
                 "parent_model_sha256": parent_digest,
-                "sampler_version": runs::SAMPLER_VERSION,
+                "sampler_version": sampler_version,
                 "intervention": {
                     "group_offset": group_offset,
                     "continue_group_cursor": args.continue_group_cursor,
@@ -1104,12 +1461,15 @@ fn run(args: Args) -> Result<Vec<String>> {
                 wall_secs: None,
             };
             let tally = ExposureTally::new(groups.len(), data.len());
-            let life = Lifecycle::start(dir, record, tally)?;
+            let life = Lifecycle::start(dir, record, tally, sampler_version)?;
             out.emit(json!({"run": {"run_id": life.record.run_id, "dir": dir}}));
             Some(life)
         }
     };
 
+    // The last completed step and the last checkpoint this run published,
+    // for the done marker.
+    let mut progress: (usize, Option<PathBuf>) = (start, None);
     // Everything after the run directory is claimed reports its failure there.
     let outcome = (|| -> Result<String> {
         if let (Some(stop), Some(source)) = (early_stop.as_mut(), metric_source.as_ref()) {
@@ -1120,6 +1480,7 @@ fn run(args: Args) -> Result<Vec<String>> {
                     args.heldout_rows,
                     args.seed,
                     start,
+                    args.heldout_bits_per_byte,
                 )?),
                 MetricSource::File(path) => runs::metric_at_step(path, start)?,
             };
@@ -1127,9 +1488,32 @@ fn run(args: Args) -> Result<Vec<String>> {
                 stop.baseline(start, value)?;
                 out.emit(json!({"early_stop": {"step": start, "baseline": value}}));
             }
+            // A resumed run keeps the best checkpoint an earlier attempt pinned,
+            // or pins the resumed checkpoint when it is the best so far.
+            if let Some(out_dir) = &args.out {
+                let earlier = read_best(out_dir)?;
+                let better = |a: f64, b: f64| match stop.goal {
+                    MetricGoal::Min => a < b,
+                    MetricGoal::Max => a > b,
+                };
+                match (earlier, stop.best, &args.resume) {
+                    (Some((at, value, _)), Some((_, now)), _) if better(value, now) => {
+                        stop.best = Some((at, value));
+                    }
+                    (_, Some((at, value)), Some(resumed)) if at == start => {
+                        modules::write_json(
+                            &out_dir.join(BEST_FILE),
+                            &json!({"step": at, "value": value, "checkpoint": resumed}),
+                        )?;
+                    }
+                    _ => {}
+                }
+            }
         }
+        let mut stopped_early: Option<String> = None;
         let mut active = None;
         let rows = u64::try_from(data.len())?;
+        let mut epoch_order = None;
         let mut resources = ResourceRecord::default();
         for step in start..args.steps {
             let timer = Instant::now();
@@ -1141,7 +1525,12 @@ fn run(args: Args) -> Result<Vec<String>> {
             }
             let seed = step_seed(args.seed, step);
             Training::seed(&device, seed);
-            let row = usize::try_from(seed % rows)?;
+            let row = match args.sampler {
+                Sampler::WithReplacement => usize::try_from(seed % rows)?,
+                Sampler::EpochPermutation => {
+                    epoch_row(args.seed, step, data.len(), &mut epoch_order)?
+                }
+            };
             let mask = data.mask(row);
             let target_bytes = mask.iter().filter(|&&keep| keep > 0.0).count();
             let end = mask
@@ -1183,11 +1572,13 @@ fn run(args: Args) -> Result<Vec<String>> {
                 Some(plan) => Some(plan.snapshot(&model)?),
                 None => None,
             };
-            model = optimizer.step(args.lr, model, grads);
+            let lr = lr_schedule.map_or(args.lr, |wsd| wsd.at(step));
+            model = optimizer.step(lr, model, grads);
             if let (Some(plan), Some(frozen)) = (&expert_plan, &frozen) {
                 model = plan.restore_frozen(model, frozen)?;
             }
             let completed = step + 1;
+            progress.0 = completed;
             let update =
                 match &stats {
                     Some(stats) => Some(UpdateTelemetry::of(&stats.lock().map_err(|_| {
@@ -1211,6 +1602,9 @@ fn run(args: Args) -> Result<Vec<String>> {
                 "step": completed, "group": index, "completion_ce": output.completion_ce,
                 "gradient_norm": norm, "sequence_bytes_and_markers": end,
             });
+            if let (Some(_), Some(fields)) = (lr_schedule, line.as_object_mut()) {
+                fields.insert("lr".into(), json!(lr));
+            }
             let mut telemetry = update.as_ref().map_or(Value::Null, UpdateTelemetry::json);
             if let Some(fields) = telemetry.as_object_mut() {
                 fields.insert("step_secs".into(), json!(step_secs));
@@ -1225,6 +1619,7 @@ fn run(args: Args) -> Result<Vec<String>> {
             if let Some(life) = life.as_mut() {
                 let mut exposure =
                     Exposure::new(completed, row, table_row(row)?, target_bytes, index);
+                exposure.sampler_version = sampler_version.into();
                 if let Some(fields) = telemetry.as_object_mut() {
                     fields.insert("completion_ce".into(), json!(output.completion_ce));
                     fields.insert("gradient_norm".into(), json!(norm));
@@ -1272,7 +1667,7 @@ fn run(args: Args) -> Result<Vec<String>> {
                             "updates_into_group": cursor.updates_into_group,
                         },
                         "sampler": {
-                            "version": runs::SAMPLER_VERSION,
+                            "version": sampler_version,
                             "rows": data.len(),
                             "shuffle_seed": args.seed,
                         },
@@ -1316,6 +1711,7 @@ fn run(args: Args) -> Result<Vec<String>> {
                     );
                     fs::rename(&staging, &final_dir)?;
                     fs::File::open(out_dir)?.sync_all()?;
+                    progress.1 = Some(final_dir.join("student.mpk"));
                     let mut line = json!({"checkpoint": final_dir.join("student.mpk")});
                     let write_secs = write_timer.elapsed().as_secs_f64();
                     let bytes = runs::dir_bytes(&final_dir)?;
@@ -1345,6 +1741,12 @@ fn run(args: Args) -> Result<Vec<String>> {
                             parameter_sha256: Some(runs::parameter_digest(&model)),
                         })?;
                     }
+                    if let Some(keep) = args.keep_checkpoints {
+                        let pruned = prune_checkpoints(out_dir, keep)?;
+                        if !pruned.is_empty() {
+                            out.emit(json!({ "pruned_checkpoints": pruned }));
+                        }
+                    }
                 }
             }
             if let (Some(stop), Some(source), Some(window)) = (
@@ -1352,11 +1754,18 @@ fn run(args: Args) -> Result<Vec<String>> {
                 metric_source.as_ref(),
                 args.early_stop_window,
             ) {
-                if completed % window == 0 {
+                let final_heldout =
+                    completed == args.steps && matches!(source, MetricSource::Heldout(_));
+                if completed % window == 0 || final_heldout {
                     let value = match source {
-                        MetricSource::Heldout(heldout) => {
-                            heldout_ce(&model, heldout, args.heldout_rows, args.seed, completed)?
-                        }
+                        MetricSource::Heldout(heldout) => heldout_ce(
+                            &model,
+                            heldout,
+                            args.heldout_rows,
+                            args.seed,
+                            completed,
+                            args.heldout_bits_per_byte,
+                        )?,
                         MetricSource::File(path) => {
                             wait_for_metric(path, completed, args.early_stop_wait_secs)?
                         }
@@ -1368,22 +1777,53 @@ fn run(args: Args) -> Result<Vec<String>> {
                         "stale_windows": stop.stale_windows,
                         "best_step": stop.best.map(|(at, _)| at),
                     }}));
+                    // Pin this window's checkpoint when it is the new best.
+                    let published = args
+                        .out
+                        .as_ref()
+                        .map(|dir| dir.join(format!("step-{completed:08}")).join("student.mpk"))
+                        .filter(|path| path.is_file());
+                    if let (Some(path), Some(dir), true) = (
+                        &published,
+                        &args.out,
+                        stop.best.map(|(at, _)| at) == Some(completed),
+                    ) {
+                        modules::write_json(
+                            &dir.join(BEST_FILE),
+                            &json!({"step": completed, "value": value, "checkpoint": path}),
+                        )?;
+                    }
                     if let Some(reason) = verdict {
                         out.emit(json!({"stop": reason}));
-                        return Ok(reason);
+                        stopped_early = Some(reason);
+                        break;
                     }
                 }
             }
         }
+        // With early stopping, the export is the best held-out checkpoint (an
+        // early stop's, or the final step's when it scored best), not the last
+        // update; without a pinned checkpoint it is the model as it is.
+        let best = match (early_stop.is_some(), &args.out) {
+            (true, Some(dir)) => read_best(dir)?,
+            _ => None,
+        };
         if let (Some(run), Some(dir)) = (&expert, &args.export_expert) {
+            let (export_model, exported_step) = match &best {
+                Some((at, _, path)) => (
+                    checkpoint::load(Student::new(&config, &device)?, path, &device)?,
+                    *at,
+                ),
+                None => (model.clone(), progress.0),
+            };
             let part = modules::export_expert(
-                &model,
+                &export_model,
                 &run.module,
                 dir,
                 &run.store.base.base_digest,
                 json!({
                     "trainer": "nim_distill_low_memory",
-                    "step": args.steps,
+                    "step": exported_step,
                     "seed": args.seed,
                     "recipe": recipe,
                     "traces": datasets,
@@ -1398,6 +1838,32 @@ fn run(args: Args) -> Result<Vec<String>> {
                 "parameters": part.parameters,
                 "files": part.files.len(),
             });
+            let exported = if early_stop.is_some() {
+                let mut exported = exported;
+                if let Some(map) = exported.as_object_mut() {
+                    map.insert("exported_step".into(), json!(exported_step));
+                    map.insert(
+                        "stop_reason".into(),
+                        json!(stopped_early.as_deref().unwrap_or("target-step-reached")),
+                    );
+                    map.insert(
+                        "selected".into(),
+                        json!(if best.is_some() {
+                            "best-heldout-checkpoint"
+                        } else {
+                            "last-update"
+                        }),
+                    );
+                    map.insert(
+                        "best_checkpoint".into(),
+                        json!(best.as_ref().map(|(_, _, p)| p)),
+                    );
+                    map.insert("last_checkpoint".into(), json!(progress.1));
+                }
+                exported
+            } else {
+                exported
+            };
             if let Some(marker) = &args.done_marker {
                 modules::write_json(
                     marker,
@@ -1411,8 +1877,44 @@ fn run(args: Args) -> Result<Vec<String>> {
             }
             out.emit(json!({ "exported_expert": exported }));
         }
-        Ok("target-step-reached".into())
+        Ok(stopped_early.unwrap_or_else(|| "target-step-reached".into()))
     })();
+    // Without an export, the done marker says the run stopped and where.
+    let outcome = outcome.and_then(|reason| {
+        if let (None, Some(marker)) = (&args.export_expert, &args.done_marker) {
+            let last_checkpoint = match (&progress.1, &args.resume) {
+                (Some(path), _) => Some(path.clone()),
+                (None, Some(resumed)) if progress.0 == start => Some(resumed.clone()),
+                _ => None,
+            };
+            // The checkpoint to export: the pinned best held-out one when early
+            // stopping scored the run, the last one otherwise.
+            let best = match &args.out {
+                Some(dir) if early_stop.is_some() => read_best(dir)?,
+                _ => None,
+            };
+            let export_checkpoint = match &best {
+                Some((_, _, path)) => Some(path.clone()),
+                None => last_checkpoint.clone(),
+            };
+            modules::write_json(
+                marker,
+                &json!({
+                    "schema": "specialist-done/1",
+                    "step": progress.0,
+                    "target_step": args.steps,
+                    "stop_reason": reason,
+                    "last_checkpoint": last_checkpoint,
+                    "best_checkpoint": best.as_ref().map(|(_, _, path)| path),
+                    "best_step": best.as_ref().map(|(at, _, _)| at),
+                    "export_checkpoint": export_checkpoint,
+                    "finished_unix_secs": checkpoint::unix_now(),
+                }),
+            )?;
+            out.emit(json!({ "done_marker": marker }));
+        }
+        Ok(reason)
+    });
 
     let early_report = early_stop.as_ref().map(EarlyStop::report);
     match (outcome, life.as_mut()) {
@@ -2220,6 +2722,9 @@ mod tests {
 
     #[test]
     fn test_wait_for_base_pauses_until_the_base_exists() -> Result<()> {
+        // It builds a student, which draws from Burn's process-global RNG:
+        // without the lock it races the seeded runs of the other tests.
+        let _guard = serial();
         let dir = scratch("wait")?;
         let config = tiny_config(&dir)?;
         let traces = traces(&dir, "t.jsonl", 4, false)?;
@@ -2409,6 +2914,728 @@ mod tests {
                 .map(|p| p.module_digest.clone()),
             Some(exported.module_digest.clone())
         );
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// Per-file digests of a checkpoint's base, keyed by module file path
+    /// (`base/layer-000.safetensors`, ...).
+    fn base_file_digests(
+        config: &StudentConfig,
+        checkpoint: &Path,
+    ) -> Result<BTreeMap<String, String>> {
+        let device = Default::default();
+        let model = checkpoint::load(Student::new(config, &device)?, checkpoint, &device)?;
+        let split = modules::split_student(&model)?;
+        Ok(split
+            .base
+            .iter()
+            .map(|file| {
+                let mut sha = Sha256::new();
+                for tensor in &file.tensors {
+                    sha.update(tensor.name.as_bytes());
+                    for value in &tensor.data {
+                        sha.update(value.to_le_bytes());
+                    }
+                }
+                let digest: String = sha.finalize().iter().map(|b| format!("{b:02x}")).collect();
+                (file.path.clone(), digest)
+            })
+            .collect())
+    }
+
+    /// `--all-groups`: one group, every trunk layer and the shared tensors
+    /// move on every update, the recipe says so, a resume is bit-identical,
+    /// and resuming without the flag is refused.
+    #[test]
+    fn test_all_groups_trains_every_parameter_and_resumes_exactly() -> Result<()> {
+        let _guard = serial();
+        let dir = scratch("all-groups")?;
+        let config_path = tiny_config(&dir)?;
+        let config: StudentConfig = serde_json::from_slice(&fs::read(&config_path)?)?;
+        let traces = traces(&dir, "t.jsonl", 12, false)?;
+        let train = |name: &str, extra: &[&str]| -> Result<Vec<Value>> {
+            let out = dir.join(name).display().to_string();
+            let mut all = vec!["--steps", "3", "--out", &out, "--checkpoint-every", "1"];
+            all.extend_from_slice(extra);
+            parsed(&run(args(&config_path, &traces, &all)?)?)
+        };
+        let lines = train("all", &["--all-groups"])?;
+        assert_eq!(lines[0]["groups"], 1);
+        let first = steps_of(&lines);
+        assert_eq!(first.len(), 3);
+        assert!(first.iter().all(|line| line["group"] == 0));
+        let step = |n: usize| dir.join(format!("all/step-{n:08}/student.mpk"));
+        let one = base_file_digests(&config, &step(1))?;
+        let two = base_file_digests(&config, &step(2))?;
+        assert_eq!(one.len(), config.num_layers + 3, "{one:?}");
+        for (path, digest) in &one {
+            assert_ne!(Some(digest), two.get(path), "{path} did not move");
+        }
+        let state = TrainState::for_model(&step(3))?.context("state")?;
+        assert_eq!(state.config["all_groups"], true);
+
+        // The rotating trainer moves only one layer group per update.
+        train("rotating", &[])?;
+        let rotating = |n: usize| dir.join(format!("rotating/step-{n:08}/student.mpk"));
+        let (a, b) = (
+            base_file_digests(&config, &rotating(1))?,
+            base_file_digests(&config, &rotating(2))?,
+        );
+        let moved = a
+            .iter()
+            .filter(|(path, d)| b.get(*path) != Some(*d))
+            .count();
+        assert_eq!(moved, 1, "rotation moved {moved} base files in one update");
+
+        let resumed = steps_of(&train(
+            "resumed",
+            &["--all-groups", "--resume", &step(1).display().to_string()],
+        )?);
+        assert_same_updates(&resumed, first.get(1..).context("first run steps")?);
+        assert!(
+            fs::read(dir.join("resumed/step-00000003/student.mpk"))? == fs::read(step(3))?,
+            "the resumed weight file differs from the uninterrupted one"
+        );
+        let refused = train("plain", &["--resume", &step(1).display().to_string()]);
+        assert!(
+            refused.is_err(),
+            "resuming an all-groups run without the flag"
+        );
+        assert!(Args::try_parse_from([
+            "nim_distill_low_memory",
+            "--config",
+            "c",
+            "--traces",
+            "t",
+            "--steps",
+            "1",
+            "--all-groups",
+            "--group-offset",
+            "1",
+        ])
+        .is_err());
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// `--done-marker` without an export: written when the run stops, with
+    /// the step and the last checkpoint; a resume on the final checkpoint
+    /// only rewrites it.
+    #[test]
+    fn test_done_marker_without_export_records_the_stop() -> Result<()> {
+        let _guard = serial();
+        let dir = scratch("marker")?;
+        let config = tiny_config(&dir)?;
+        let traces = traces(&dir, "t.jsonl", 8, false)?;
+        let out = dir.join("out").display().to_string();
+        let marker = dir.join("DONE.json");
+        let marker_text = marker.display().to_string();
+        let lines = parsed(&run(args(
+            &config,
+            &traces,
+            &[
+                "--steps",
+                "2",
+                "--out",
+                &out,
+                "--checkpoint-every",
+                "1",
+                "--done-marker",
+                &marker_text,
+            ],
+        )?)?)?;
+        assert!(lines.iter().any(|line| line.get("done_marker").is_some()));
+        let done: Value = serde_json::from_slice(&fs::read(&marker)?)?;
+        let last = dir.join("out/step-00000002/student.mpk");
+        assert_eq!(done["step"], 2);
+        assert_eq!(done["stop_reason"], "target-step-reached");
+        assert_eq!(done["last_checkpoint"], json!(last));
+        fs::remove_file(&marker)?;
+        let again = parsed(&run(args(
+            &config,
+            &traces,
+            &[
+                "--steps",
+                "2",
+                "--done-marker",
+                &marker_text,
+                "--resume",
+                &last.display().to_string(),
+            ],
+        )?)?)?;
+        assert!(steps_of(&again).is_empty());
+        let done: Value = serde_json::from_slice(&fs::read(&marker)?)?;
+        assert_eq!(done["step"], 2);
+        assert_eq!(done["last_checkpoint"], json!(last));
+        // Without a marker, a finished checkpoint is still refused.
+        assert!(run(args(
+            &config,
+            &traces,
+            &["--steps", "2", "--resume", &last.display().to_string()],
+        )?)
+        .is_err());
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// A base with one generic box, `field:general`, the way the code
+    /// pretraining builds it.
+    fn generic_base_config(dir: &Path) -> Result<StudentConfig> {
+        let path = tiny_config(dir)?;
+        let mut config: StudentConfig = serde_json::from_slice(&fs::read(path)?)?;
+        config.coding_boxes = Vec::new();
+        config.field_boxes = vec!["general".into()];
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// `--init-expert-from field/general`: the grown expert starts as an
+    /// exact copy of the generic box (same loss as base + general), trains
+    /// away from it on a frozen base, records the source, and resumes
+    /// bit-identically; a missing source is refused.
+    #[test]
+    fn test_upcycled_expert_starts_as_its_source_and_trains() -> Result<()> {
+        let _guard = serial();
+        let dir = scratch("upcycle")?;
+        let base_config = generic_base_config(&dir)?;
+        let traces = traces(&dir, "t.jsonl", 12, false)?;
+        let store_dir = dir.join("store");
+        let device = Default::default();
+        Training::seed(&device, 5);
+        modules::export_student(
+            &Student::new(&base_config, &device)?,
+            &store_dir,
+            Value::Null,
+        )?;
+        let store = ModuleStore::open(&store_dir)?;
+        let general = ModuleId::parse("field/general")?;
+        let ruby = ModuleId::parse("coding/ruby")?;
+        let general_digest = store
+            .experts
+            .get(&general)
+            .map(|p| p.module_digest.clone())
+            .context("the export holds field/general")?;
+        let config = store_dir.join(modules::CONFIG_FILE);
+
+        // Upcycled by hand: the same loss, to the bit, as base + general.
+        let request = ComposeRequest {
+            modules: Vec::new(),
+            grow: Some(ruby.clone()),
+            layout: LayoutPolicy::Minimal,
+        };
+        let expert_run = ExpertRun {
+            store: ModuleStore::open(&store_dir)?,
+            module: ruby.clone(),
+            request: request.clone(),
+            init_from: Some(general.clone()),
+        };
+        let train_config = store.composed_config(&request)?;
+        Training::seed(&device, 9);
+        let grown = store.load_into(Student::new(&train_config, &device)?, &request)?;
+        let upcycled = upcycle(grown, &expert_run, &general)?;
+        let (donor, _) = store.compose::<Training>(
+            &ComposeRequest {
+                modules: vec![general.clone()],
+                grow: None,
+                layout: LayoutPolicy::Minimal,
+            },
+            &device,
+        )?;
+        let loss = |model: &Student| -> Result<f32> {
+            let ids: Vec<i64> = (0..24).map(|i| (i * 37 + 11) % 256).collect();
+            let input =
+                Tensor::<Training, 1, Int>::from_ints(ids.as_slice(), &device).reshape([1, 24]);
+            let mask = Tensor::<Training, 1>::from_floats([1.0f32; 24].as_slice(), &device)
+                .reshape([1, 24]);
+            Ok(model
+                .specialist_step_boxes(input, mask, &[None], 0.0)?
+                .completion_ce)
+        };
+        assert_eq!(loss(&upcycled)?.to_bits(), loss(&donor)?.to_bits());
+
+        let store_text = store_dir.display().to_string();
+        let train = |name: &str, extra: &[&str]| -> Result<Vec<Value>> {
+            let out = dir.join(name).display().to_string();
+            let mut all = vec![
+                "--steps",
+                "3",
+                "--out",
+                &out,
+                "--checkpoint-every",
+                "1",
+                "--train-expert",
+                "coding/ruby",
+                "--base-modules",
+                &store_text,
+                "--init-expert-from",
+                "field/general",
+            ];
+            all.extend_from_slice(extra);
+            parsed(&run(args(&config, &traces, &all)?)?)
+        };
+        let first = steps_of(&train("first", &[])?);
+        assert_eq!(first.len(), 3);
+        let state = TrainState::for_model(&dir.join("first/step-00000003/student.mpk"))?
+            .context("state")?;
+        assert_eq!(
+            state.config["expert_training"]["init_from"],
+            "field/general"
+        );
+        assert_eq!(
+            state.extras["dataset_events"][0]["init_from"],
+            "field/general"
+        );
+        let digests =
+            checkpoint_digests(&train_config, &dir.join("first/step-00000003/student.mpk"))?;
+        assert_eq!(
+            digests.base, store.base.base_digest,
+            "the base stayed frozen"
+        );
+        assert_ne!(
+            digests.experts.get(&ruby),
+            Some(&general_digest),
+            "ruby moved"
+        );
+
+        let parent = dir
+            .join("first/step-00000001/student.mpk")
+            .display()
+            .to_string();
+        let resumed = steps_of(&train("resumed", &["--resume", &parent])?);
+        assert_same_updates(&resumed, first.get(1..).context("first run steps")?);
+        assert_eq!(
+            checkpoint_digests(
+                &train_config,
+                &dir.join("resumed/step-00000003/student.mpk")
+            )?,
+            digests
+        );
+        let missing = run(args(
+            &config,
+            &traces,
+            &[
+                "--steps",
+                "1",
+                "--train-expert",
+                "coding/ruby",
+                "--base-modules",
+                &store_text,
+                "--init-expert-from",
+                "field/absent",
+            ],
+        )?);
+        assert!(missing.is_err());
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// `--keep-checkpoints 2`: only the two newest step directories stay,
+    /// staging leftovers are untouched, a resume from the newest continues
+    /// and prunes again; 0 is refused.
+    #[test]
+    fn test_keep_checkpoints_prunes_older_steps_and_resume_continues() -> Result<()> {
+        let _guard = serial();
+        let dir = scratch("keep")?;
+        let config = tiny_config(&dir)?;
+        let traces = traces(&dir, "t.jsonl", 8, false)?;
+        let out = dir.join("out");
+        let out_text = out.display().to_string();
+        fs::create_dir_all(out.join(".step-00000001-999"))?;
+        let steps = |n: &str, extra: &[&str]| -> Result<Vec<Value>> {
+            let mut all = vec![
+                "--steps",
+                n,
+                "--out",
+                &out_text,
+                "--checkpoint-every",
+                "1",
+                "--keep-checkpoints",
+                "2",
+            ];
+            all.extend_from_slice(extra);
+            parsed(&run(args(&config, &traces, &all)?)?)
+        };
+        let lines = steps("4", &[])?;
+        assert!(lines.iter().any(|l| l.get("pruned_checkpoints").is_some()));
+        let mut left: Vec<String> = fs::read_dir(&out)?
+            .map(|e| e.map(|e| e.file_name().to_string_lossy().to_string()))
+            .collect::<std::io::Result<_>>()?;
+        left.sort();
+        assert_eq!(
+            left,
+            [".step-00000001-999", "step-00000003", "step-00000004"]
+        );
+        let latest = out.join("step-00000004/student.mpk").display().to_string();
+        assert_eq!(steps_of(&steps("5", &["--resume", &latest])?).len(), 1);
+        assert!(out.join("step-00000005").is_dir() && out.join("step-00000004").is_dir());
+        assert!(!out.join("step-00000003").exists());
+        assert!(run(args(
+            &config,
+            &traces,
+            &[
+                "--steps",
+                "1",
+                "--out",
+                &out_text,
+                "--keep-checkpoints",
+                "0"
+            ],
+        )?)
+        .is_err());
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// An early stop exports the best held-out checkpoint: the expert from
+    /// it, the base run's done marker names it; pruning keeps it; and
+    /// `--heldout-bits-per-byte` is the CE rescaled by tokens / (bytes ln 2).
+    #[test]
+    fn test_early_stop_exports_the_best_checkpoint() -> Result<()> {
+        let _guard = serial();
+        let dir = scratch("best")?;
+        let base_config = generic_base_config(&dir)?;
+        let traces = traces(&dir, "t.jsonl", 12, false)?;
+        let store_dir = dir.join("store");
+        let device = Default::default();
+        Training::seed(&device, 5);
+        modules::export_student(
+            &Student::new(&base_config, &device)?,
+            &store_dir,
+            Value::Null,
+        )?;
+        let config = store_dir.join(modules::CONFIG_FILE);
+        // Dev score 16 at the start, then 17 (the best, step 2), 15, 15: stop at 6.
+        let metric = dir.join("dev.jsonl");
+        fs::write(
+            &metric,
+            "{\"step\":0,\"value\":16}\n{\"step\":2,\"value\":17}\n{\"step\":4,\"value\":15}\n{\"step\":6,\"value\":15}\n",
+        )?;
+        let metric_text = metric.display().to_string();
+        let store_text = store_dir.display().to_string();
+        let out = dir.join("expert");
+        let out_text = out.display().to_string();
+        let marker = dir.join("expert-DONE.json");
+        let marker_text = marker.display().to_string();
+        let lines = parsed(&run(args(
+            &config,
+            &traces,
+            &[
+                "--steps",
+                "10",
+                "--out",
+                &out_text,
+                "--checkpoint-every",
+                "2",
+                "--keep-checkpoints",
+                "1",
+                "--early-stop-window",
+                "2",
+                "--early-stop-metric-file",
+                &metric_text,
+                "--train-expert",
+                "coding/ruby",
+                "--base-modules",
+                &store_text,
+                "--init-expert-from",
+                "field/general",
+                "--export-expert",
+                &store_text,
+                "--done-marker",
+                &marker_text,
+            ],
+        )?)?)?;
+        assert_eq!(steps_of(&lines).len(), 6);
+        assert!(
+            out.join("step-00000002").is_dir(),
+            "the pinned best was pruned"
+        );
+        assert!(out.join("step-00000006").is_dir());
+        assert!(!out.join("step-00000004").exists());
+        let done: Value = serde_json::from_slice(&fs::read(&marker)?)?;
+        assert_eq!(done["exported"]["exported_step"], 2);
+        assert_eq!(done["exported"]["selected"], "best-heldout-checkpoint");
+        let ruby = ModuleId::parse("coding/ruby")?;
+        let store = ModuleStore::open(&store_dir)?;
+        let train_config = store.composed_config(&ComposeRequest {
+            modules: vec![ruby.clone()],
+            grow: None,
+            layout: LayoutPolicy::Minimal,
+        })?;
+        let at_best = checkpoint_digests(&train_config, &out.join("step-00000002/student.mpk"))?;
+        assert_eq!(
+            store.experts.get(&ruby).map(|p| p.module_digest.clone()),
+            at_best.experts.get(&ruby).cloned()
+        );
+
+        // The base run: the done marker names the best checkpoint to export.
+        let tiny = tiny_config(&dir)?;
+        let base_out = dir.join("base");
+        let base_out_text = base_out.display().to_string();
+        let base_marker = dir.join("base-DONE.json");
+        let base_marker_text = base_marker.display().to_string();
+        run(args(
+            &tiny,
+            &traces,
+            &[
+                "--steps",
+                "10",
+                "--all-groups",
+                "--out",
+                &base_out_text,
+                "--checkpoint-every",
+                "2",
+                "--early-stop-window",
+                "2",
+                "--early-stop-metric-file",
+                &metric_text,
+                "--done-marker",
+                &base_marker_text,
+            ],
+        )?)?;
+        let done: Value = serde_json::from_slice(&fs::read(&base_marker)?)?;
+        assert_eq!(done["best_step"], 2);
+        assert_eq!(
+            done["export_checkpoint"],
+            json!(base_out.join("step-00000002/student.mpk"))
+        );
+        assert_eq!(
+            done["last_checkpoint"],
+            json!(base_out.join("step-00000006/student.mpk"))
+        );
+
+        // Bits per byte: each held-out row supervises one letter and EOS.
+        let heldout = dir.join("t.jsonl").display().to_string();
+        let baseline = |extra: &[&str]| -> Result<f64> {
+            let mut all = vec![
+                "--steps",
+                "1",
+                "--early-stop-window",
+                "1",
+                "--heldout-traces",
+                &heldout,
+                "--heldout-rows",
+                "4",
+            ];
+            all.extend_from_slice(extra);
+            let lines = parsed(&run(args(&tiny, &traces, &all)?)?)?;
+            lines
+                .iter()
+                .find_map(|l| l["early_stop"]["baseline"].as_f64())
+                .context("baseline line")
+        };
+        let ce = baseline(&[])?;
+        let bpb = baseline(&["--heldout-bits-per-byte"])?;
+        assert!(
+            (bpb - ce * 2.0 / std::f64::consts::LN_2).abs() < 1e-9,
+            "{bpb} vs {ce}"
+        );
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// The epoch sampler draws every row exactly once per epoch, in a seeded
+    /// order that differs between epochs and does not depend on the cache.
+    #[test]
+    fn test_epoch_sampler_visits_every_row_once_per_epoch() -> Result<()> {
+        let rows = 7;
+        let mut cache = None;
+        let draws: Vec<usize> = (0..3 * rows)
+            .map(|step| epoch_row(9, step, rows, &mut cache))
+            .collect::<Result<_>>()?;
+        for epoch in draws.chunks(rows) {
+            let mut seen = epoch.to_vec();
+            seen.sort_unstable();
+            assert_eq!(seen, (0..rows).collect::<Vec<_>>(), "{draws:?}");
+        }
+        assert_ne!(
+            draws[..rows],
+            draws[rows..2 * rows],
+            "epochs share an order"
+        );
+        for (step, row) in draws.iter().enumerate() {
+            assert_eq!(epoch_row(9, step, rows, &mut None)?, *row, "step {step}");
+        }
+        assert_ne!(
+            epoch_row(10, 0, 1000, &mut None)?,
+            epoch_row(9, 0, 1000, &mut None)?
+        );
+        Ok(())
+    }
+
+    /// WSD: the constant lr until the final fraction, then linear down to the
+    /// floor, which the last step reaches; bad fractions are refused.
+    #[test]
+    fn test_wsd_schedule_values() -> Result<()> {
+        let wsd = wsd_schedule(0.01, 100, 0.2, 0.1)?;
+        assert_eq!(
+            (wsd.decay_start, wsd.decay_steps, wsd.warmup_steps),
+            (80, 20, 0)
+        );
+        for step in 0..80 {
+            assert_eq!(wsd.at(step).to_bits(), 0.01f64.to_bits(), "step {step}");
+        }
+        assert!((wsd.at(80) - (0.01 - 0.009 / 20.0)).abs() < 1e-15);
+        assert!((wsd.at(89) - (0.01 - 0.009 * 10.0 / 20.0)).abs() < 1e-15);
+        assert!((wsd.at(99) - 0.001).abs() < 1e-15);
+        for pair in (80..100).collect::<Vec<_>>().windows(2) {
+            assert!(wsd.at(pair[1]) < wsd.at(pair[0]));
+        }
+        assert!(wsd_schedule(0.01, 100, 0.0, 0.1).is_err());
+        assert!(wsd_schedule(0.01, 100, 0.2, 1.5).is_err());
+        Ok(())
+    }
+
+    /// `--sampler epoch-permutation --lr-schedule wsd`: recorded in the recipe,
+    /// every row once per epoch in the exposure ledger, the lr decays on the
+    /// step lines, two runs are bit-identical and a resume from mid-run
+    /// continues exactly; resuming without the flags is refused.
+    #[test]
+    fn test_epoch_sampler_and_wsd_resume_exactly() -> Result<()> {
+        let _guard = serial();
+        let dir = scratch("sampler")?;
+        let config = tiny_config(&dir)?;
+        let traces = traces(&dir, "t.jsonl", 4, false)?;
+        let flags = [
+            "--sampler",
+            "epoch-permutation",
+            "--lr-schedule",
+            "wsd",
+            "--wsd-decay-fraction",
+            "0.5",
+        ];
+        let train = |name: &str, extra: &[&str]| -> Result<Vec<Value>> {
+            let out = dir.join(name).display().to_string();
+            let run_dir = dir.join(format!("{name}-run")).display().to_string();
+            let mut all = vec![
+                "--steps",
+                "8",
+                "--out",
+                &out,
+                "--checkpoint-every",
+                "3",
+                "--run-dir",
+                &run_dir,
+            ];
+            all.extend_from_slice(extra);
+            Ok(steps_of(&parsed(&run(args(&config, &traces, &all)?)?)?))
+        };
+        let first = train("first", &flags)?;
+        assert_eq!(first.len(), 8);
+        let lrs: Vec<f64> = first.iter().filter_map(|l| l["lr"].as_f64()).collect();
+        assert_eq!(lrs.len(), 8);
+        assert!(lrs[..4].iter().all(|&lr| lr == 0.01));
+        assert!(lrs[4..].windows(2).all(|w| w[1] < w[0]), "{lrs:?}");
+        let ledger = fs::read_to_string(dir.join("first-run").join("exposure.jsonl"))?;
+        let rows: Vec<u64> = ledger
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<Value>(line).map(|v| v["row"].as_u64().unwrap_or(99))
+            })
+            .collect::<std::result::Result<_, _>>()?;
+        for epoch in rows.chunks(4) {
+            let mut seen = epoch.to_vec();
+            seen.sort_unstable();
+            assert_eq!(seen, [0, 1, 2, 3], "{rows:?}");
+        }
+        assert!(ledger.contains(EPOCH_SAMPLER_VERSION));
+        let state = TrainState::for_model(&dir.join("first/step-00000008/student.mpk"))?
+            .context("state")?;
+        assert_eq!(state.config["sampler"], EPOCH_SAMPLER_VERSION);
+        assert_eq!(state.config["lr_schedule"]["kind"], "wsd");
+        assert_eq!(state.extras["sampler"]["version"], EPOCH_SAMPLER_VERSION);
+
+        let second = train("second", &flags)?;
+        assert_same_updates(&first, &second);
+        let parent = dir
+            .join("first/step-00000003/student.mpk")
+            .display()
+            .to_string();
+        let mut resume_flags = flags.to_vec();
+        resume_flags.extend(["--resume", parent.as_str()]);
+        let resumed = train("resumed", &resume_flags)?;
+        assert_same_updates(&resumed, first.get(3..).context("first run steps")?);
+        let last = "step-00000008/student.mpk";
+        assert!(
+            fs::read(dir.join("resumed").join(last))? == fs::read(dir.join("first").join(last))?,
+            "the resumed weight file differs from the uninterrupted one"
+        );
+        assert!(train("plain", &["--resume", parent.as_str()]).is_err());
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// With held-out early stopping the final step is scored too and the done
+    /// marker exports the best scored checkpoint even without an early stop.
+    #[test]
+    fn test_target_step_exports_the_best_scored_checkpoint() -> Result<()> {
+        let _guard = serial();
+        let dir = scratch("final-best")?;
+        let config = tiny_config(&dir)?;
+        let traces = traces(&dir, "t.jsonl", 8, false)?;
+        let out = dir.join("out");
+        let out_text = out.display().to_string();
+        let marker = dir.join("DONE.json");
+        let marker_text = marker.display().to_string();
+        let heldout = traces.display().to_string();
+        let lines = parsed(&run(args(
+            &config,
+            &traces,
+            &[
+                "--steps",
+                "3",
+                "--out",
+                &out_text,
+                "--checkpoint-every",
+                "1",
+                "--early-stop-window",
+                "2",
+                "--heldout-traces",
+                &heldout,
+                "--heldout-rows",
+                "4",
+                "--heldout-bits-per-byte",
+                "--scan-prompt-secrets",
+                "--gate-version",
+                "v2",
+                "--done-marker",
+                &marker_text,
+            ],
+        )?)?)?;
+        let scored: Vec<u64> = lines
+            .iter()
+            .filter_map(|l| {
+                l["early_stop"]["value"]
+                    .as_f64()
+                    .and(l["early_stop"]["step"].as_u64())
+            })
+            .collect();
+        assert_eq!(scored, [2, 3]);
+        let done: Value = serde_json::from_slice(&fs::read(&marker)?)?;
+        assert_eq!(done["stop_reason"], "target-step-reached");
+        // The best scored point is pinned when it has a checkpoint (a window
+        // or the final step); the untrained start has none to export.
+        match read_best(&out)? {
+            Some((step, _, checkpoint)) => {
+                assert!(step == 2 || step == 3, "{step}");
+                assert_eq!(done["export_checkpoint"], json!(checkpoint));
+                assert_eq!(done["best_step"], step);
+            }
+            None => assert_eq!(done["export_checkpoint"], done["last_checkpoint"]),
+        }
+        let state =
+            TrainState::for_model(&out.join("step-00000003/student.mpk"))?.context("state")?;
+        assert_eq!(state.config["heldout_metric"]["metric"], "bits-per-byte");
+        assert_eq!(state.config["prompt_scan"], "secrets");
+        assert_eq!(state.config["gate"]["version"], "v2");
+        assert_eq!(state.config["gate"]["routing"], "label");
+        // An unknown gate version is refused, never silently read as another.
+        assert!(run(args(
+            &config,
+            &traces,
+            &["--steps", "1", "--gate-version", "v9"]
+        )?)
+        .is_err());
         fs::remove_dir_all(&dir)?;
         Ok(())
     }

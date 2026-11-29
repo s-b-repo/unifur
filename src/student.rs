@@ -1937,6 +1937,26 @@ struct TokenizedTrace {
     line: usize,
 }
 
+/// What [`LanguageBatch::load_gated_with`] does beyond the gate. The default
+/// is the historical loader, so every existing run reads the same rows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LoadOptions {
+    /// Also run AntiCheat's secret scan over each row's prompt and drop a row
+    /// whose prompt holds a credential (class [`PROMPT_SECRETS`]). Prompts
+    /// are otherwise not gated: task statements enumerate the very idioms the
+    /// pattern rules look for (see [`crate::cheat::CheatGate::inspect`]), but
+    /// a credential in a prompt reaches the model's context all the same.
+    pub scan_prompt_secrets: bool,
+    /// Gate each row with [`crate::cheat::CheatGate::inspect_named`] under
+    /// the row's own `language`/`lang` label (aliases included) instead of
+    /// [`crate::cheat::CheatGate::inspect`] under the label's scanner
+    /// family, which reads every promoted language as `Other`.
+    pub route_by_label: bool,
+}
+
+/// The drop class of a row whose prompt holds a credential.
+pub const PROMPT_SECRETS: &str = "prompt-secrets";
+
 /// A per-language training set loaded from a traces JSONL.
 ///
 /// Two on-disk shapes are read: the trace schema (`prompt` + `completion`,
@@ -2013,6 +2033,26 @@ impl LanguageBatch {
         shuffle_seed: u64,
         gate: &crate::cheat::CheatGate,
     ) -> anyhow::Result<Self> {
+        Self::load_gated_with(
+            path,
+            filter,
+            context,
+            shuffle_seed,
+            gate,
+            LoadOptions::default(),
+        )
+    }
+
+    /// [`Self::load_gated`] with [`LoadOptions`]; the default options are
+    /// exactly [`Self::load_gated`].
+    pub fn load_gated_with(
+        path: &Path,
+        filter: Option<CodeLanguage>,
+        context: usize,
+        shuffle_seed: u64,
+        gate: &crate::cheat::CheatGate,
+        options: LoadOptions,
+    ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             context >= 2,
             "context must cover at least 2 positions, got {context}"
@@ -2058,6 +2098,14 @@ impl LanguageBatch {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            // `"eos": false` marks a completion that does not end its
+            // document (a chunk cut from the middle of a file): no EOS target
+            // is appended. Absent or true is the historical row: EOS closes
+            // the completion and is supervised.
+            let closes_document = value
+                .get("eos")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
             *seen
                 .entry(raw_language.unwrap_or("unknown").to_string())
                 .or_default() += 1;
@@ -2081,7 +2129,14 @@ impl LanguageBatch {
                 Some(lang) => crate::langdata::snippet_language(lang),
                 None => crate::cheat::SnippetLanguage::Other,
             };
-            let offending = gate.inspect(Some(prompt), completion, snippet_lang, &mut cheat_scan);
+            let mut offending = if options.route_by_label {
+                gate.inspect_named(Some(prompt), completion, raw_language, &mut cheat_scan)
+            } else {
+                gate.inspect(Some(prompt), completion, snippet_lang, &mut cheat_scan)
+            };
+            if options.scan_prompt_secrets && !crate::cheat::scan_secrets(prompt).is_clean() {
+                offending.push(PROMPT_SECRETS.to_string());
+            }
             cheat_scan.observe(&offending);
             if !offending.is_empty() {
                 continue;
@@ -2099,8 +2154,10 @@ impl LanguageBatch {
             mask.extend(std::iter::repeat_n(0.0, prompt_tokens.len()));
             tokens.extend_from_slice(&completion_tokens);
             mask.extend(std::iter::repeat_n(1.0, completion_tokens.len()));
-            tokens.push(Special::Eos.id());
-            mask.push(1.0);
+            if closes_document {
+                tokens.push(Special::Eos.id());
+                mask.push(1.0);
+            }
             tokens.truncate(context);
             mask.truncate(context);
             if !mask.iter().any(|m| *m > 0.0) {
@@ -3927,6 +3984,83 @@ mod tests {
         let message = format!("{err:#}");
         assert!(message.contains("cheat gate"), "{message}");
         assert!(message.contains("data-stub"), "names the reason: {message}");
+        Ok(())
+    }
+
+    /// With `scan_prompt_secrets`, a row whose prompt holds a credential is
+    /// dropped (class `prompt-secrets`); the default loader keeps it.
+    #[test]
+    fn test_language_batch_can_scan_prompts_for_secrets() -> anyhow::Result<()> {
+        let dir = unique_tmp("prompt-secret");
+        // Built at run time so the source holds no token-shaped literal.
+        let token = format!("{}{}1234", ["gh", "p_"].concat(), "FAKE".repeat(8));
+        let lines = vec![
+            trace_line(
+                "python",
+                &format!("token = \"{token}\"\nWrite f.\n"),
+                "def f():\n    return 1\n",
+            ),
+            trace_line("python", "Write g.\n", "def g():\n    return 2\n"),
+        ];
+        let path = write_lines(&dir, "train.jsonl", &lines)?;
+        let plain = LanguageBatch::load(&path, None, 64, 7)?;
+        assert_eq!(plain.len(), 2);
+        assert_eq!(plain.cheat_scan().dropped, 0);
+        let scanned = LanguageBatch::load_gated_with(
+            &path,
+            None,
+            64,
+            7,
+            &crate::cheat::CheatGate::patterns_only(),
+            LoadOptions {
+                scan_prompt_secrets: true,
+                ..LoadOptions::default()
+            },
+        )?;
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned.cheat_scan().dropped, 1);
+        assert_eq!(
+            scanned
+                .cheat_scan()
+                .dropped_by_class
+                .get(PROMPT_SECRETS)
+                .copied(),
+            Some(1)
+        );
+        Ok(())
+    }
+
+    /// `"eos": false` drops the EOS target of that row only; absent or true
+    /// keeps the historical BOS + prompt + completion + EOS.
+    #[test]
+    fn test_language_batch_row_without_eos_has_no_eos_target() -> anyhow::Result<()> {
+        let dir = unique_tmp("no-eos");
+        let row = |id: &str, eos: Option<bool>| {
+            let mut value = serde_json::json!({"id": id, "prompt": "", "completion": "x = 1\n", "language": "python"});
+            if let (Some(eos), Some(map)) = (eos, value.as_object_mut()) {
+                map.insert("eos".into(), serde_json::json!(eos));
+            }
+            value.to_string()
+        };
+        let lines = vec![
+            row("mid", Some(false)),
+            row("last", Some(true)),
+            row("plain", None),
+        ];
+        let path = write_lines(&dir, "train.jsonl", &lines)?;
+        let batch = LanguageBatch::load(&path, None, 32, 7)?;
+        let eos = Special::Eos.id();
+        let mut supervised_eos = Vec::new();
+        for index in 0..batch.len() {
+            let tokens = batch.tokens(index);
+            let mask = batch.mask(index);
+            let targets = mask.iter().filter(|&&m| m > 0.0).count();
+            let has_eos = tokens.iter().zip(mask).any(|(&t, &m)| t == eos && m > 0.0);
+            assert_eq!(targets, "x = 1\n".len() + usize::from(has_eos));
+            supervised_eos.push((batch.line_of(index), has_eos));
+        }
+        supervised_eos.sort_unstable();
+        assert_eq!(supervised_eos, [(1, false), (2, true), (3, true)]);
         Ok(())
     }
 

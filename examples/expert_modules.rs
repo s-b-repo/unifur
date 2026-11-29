@@ -14,10 +14,21 @@
 //! expert_modules index   --dir store/
 //! expert_modules size    --config student.json
 //! expert_modules jobs    --run-dir <run dir> --config student.json
+//! expert_modules screen-traces --input rows.jsonl --out verdicts.jsonl [--eval set.jsonl]...
+//! expert_modules bpb     --dir store/ --traces validation.jsonl --module field/general \
+//!                        --module coding/rust [--max-rows N] [--out result.json]
 //! ```
 //!
 //! Every command prints JSON lines. The format is `diffusionblocks::modules`;
 //! the expert-only trainer is `nim_distill_low_memory --train-expert`.
+//!
+//! `screen-traces` gives one verdict per candidate trace row, applying exactly
+//! what the trainer's loader and the specialist pipeline apply: the loader's
+//! AntiCheat gate (`LanguageBatch::load` refuses to train when it drops a
+//! row), AntiCheat's secret scan and n-gram decontamination against the same
+//! eval sets as the teacher pipeline (the compiled-in evalgen catalogue plus
+//! `--eval` files). `bpb` measures held-out bits per byte of single-module
+//! compositions of a store, so "did the expert help" is one number.
 
 use std::{
     fs,
@@ -25,16 +36,38 @@ use std::{
 };
 
 use anyhow::{ensure, Context, Result};
-use burn::module::Module;
+use burn::{
+    module::Module,
+    tensor::{backend::Backend, Int, Tensor},
+};
 use burn_ndarray::NdArray;
 use clap::{Parser, Subcommand};
 use diffusionblocks::{
+    cheat::{self, CheatGate, GateVersion, ScanSummary, SnippetLanguage},
     checkpoint,
+    codegen_eval::CorpusIndex,
     experiment::run::parameter_digest,
+    langdata,
     modules::{self, ComposeRequest, LayoutPolicy, ModuleId, ModuleSizing, ModuleStore},
-    student::{GeometricStudent, StudentConfig},
+    specialist::curriculum,
+    student::{
+        CodeLanguage, GeometricStudent, LanguageBatch, LoadOptions, StudentConfig, PROMPT_SECRETS,
+    },
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+/// One task of the repo-native coding eval (`examples/evalgen.rs`), compiled
+/// in so `screen-traces` decontaminates against the same catalogue as
+/// `specialist_data`.
+struct Spec {
+    id: &'static str,
+    prompt: &'static str,
+    tests: &'static [&'static str],
+    language: &'static str,
+}
+
+include!("evalgen/catalogue.rs");
 
 type Cpu = NdArray<f32>;
 type Student = GeometricStudent<Cpu>;
@@ -51,8 +84,14 @@ enum Command {
     Export {
         #[arg(long)]
         config: PathBuf,
-        #[arg(long)]
-        checkpoint: PathBuf,
+        #[arg(long, required_unless_present = "checkpoint_from")]
+        checkpoint: Option<PathBuf>,
+        /// Read the checkpoint from a trainer done marker
+        /// (`nim_distill_low_memory --done-marker`): its `export_checkpoint`
+        /// (the best held-out checkpoint after an early stop), else its
+        /// `last_checkpoint`.
+        #[arg(long, conflicts_with = "checkpoint")]
+        checkpoint_from: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -126,6 +165,309 @@ enum Command {
         #[arg(long)]
         throughput: Option<f64>,
     },
+    /// One verdict line `{id, keep, reasons}` per input row
+    /// (`{id, prompt, completion, language}` JSONL), in input order: the
+    /// trainer loader's AntiCheat gate, the secret scan and n-gram
+    /// decontamination.
+    ScreenTraces {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// Extra eval sets (JSON or JSONL) to decontaminate against, besides
+        /// the compiled-in evalgen catalogue. Repeatable.
+        #[arg(long)]
+        eval: Vec<PathBuf>,
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+        /// Gate with this AntiCheat gate version, routed by each row's
+        /// language label (what the trainer's `--gate-version` loads with).
+        /// Absent: the historical patterns-only gate by scanner family.
+        #[arg(long)]
+        gate_version: Option<String>,
+    },
+    /// Held-out bits per byte of the base composed with each `--module`
+    /// alone (minimal layout), on a LanguageBatch traces file.
+    Bpb {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        traces: PathBuf,
+        /// `group/key`; repeatable. The first is the reference the others'
+        /// deltas are taken against.
+        #[arg(long = "module", required = true)]
+        modules: Vec<String>,
+        /// Rows scored: the first N of the seeded order (0 = all).
+        #[arg(long, default_value_t = 0)]
+        max_rows: usize,
+        /// The traces' shuffle seed.
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        /// Write the result here (atomically).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Written after the result: the job queue's completion marker.
+        #[arg(long)]
+        done_marker: Option<PathBuf>,
+        /// Load the traces with this gate version, as the trainer does.
+        #[arg(long)]
+        gate_version: Option<String>,
+    },
+}
+
+/// The n-gram index the specialist pipeline decontaminates against: the
+/// evalgen catalogue's prompts and tests plus every eval text in `extra`
+/// (`specialist_data`'s `eval_index`, same labels).
+fn eval_index(extra: &[PathBuf]) -> Result<CorpusIndex> {
+    let mut texts: Vec<(String, String)> = Vec::new();
+    for spec in CATALOGUE {
+        texts.push((
+            format!("evalgen:{}:{}", spec.language, spec.id),
+            spec.prompt.to_string(),
+        ));
+        for (n, test) in spec.tests.iter().enumerate() {
+            texts.push((
+                format!("evalgen:{}:{}:test{n}", spec.language, spec.id),
+                (*test).to_string(),
+            ));
+        }
+    }
+    for path in extra {
+        for (n, text) in curriculum::eval_texts_from_file(path)?
+            .into_iter()
+            .enumerate()
+        {
+            texts.push((format!("{}#{n}", path.display()), text));
+        }
+    }
+    Ok(curriculum::eval_index(&texts))
+}
+
+/// Why one row is rejected (empty: kept). The gate call is the loader's own
+/// (`LanguageBatch::load_gated`): the patterns-only gate, the prompt passed
+/// for the fragment rule, the scanner family of the row's language.
+fn screen_row(
+    row: &Value,
+    gate: &CheatGate,
+    index: &CorpusIndex,
+    route_by_label: bool,
+) -> Result<Vec<String>> {
+    let get = |key: &str| row.get(key).and_then(Value::as_str);
+    let prompt = get("prompt").or_else(|| get("instruction"));
+    let completion = get("completion")
+        .or_else(|| get("response"))
+        .context("a row has no completion (or response)")?;
+    let label = get("language")
+        .or_else(|| get("lang"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let language = label.and_then(|raw| CodeLanguage::parse(raw).ok());
+    let snippet = language.map_or(SnippetLanguage::Other, langdata::snippet_language);
+    let mut reasons = Vec::new();
+    // The trainer's `--scan-prompt-secrets` loader drops a credential in the
+    // prompt; the screen mirrors it.
+    if prompt.is_some_and(|p| !cheat::scan_secrets(p).is_clean()) {
+        reasons.push(PROMPT_SECRETS.to_string());
+    }
+    let secrets = cheat::scan_secrets(completion);
+    for finding in &secrets.findings {
+        reasons.push(format!(
+            "secret:{}@{}",
+            finding.class.as_str(),
+            finding
+                .line
+                .map_or_else(|| "?".to_string(), |l| l.to_string())
+        ));
+    }
+    let mut summary = ScanSummary::default();
+    let offending = if route_by_label {
+        gate.inspect_named(prompt, completion, label, &mut summary)
+    } else {
+        gate.inspect(prompt, completion, snippet, &mut summary)
+    };
+    for class in offending {
+        reasons.push(format!("cheat:{class}"));
+    }
+    if let Some(overlap) = curriculum::contaminated(index, completion) {
+        reasons.push(format!("contaminated:{overlap:.3}"));
+    }
+    Ok(reasons)
+}
+
+/// `screen-traces`: verdicts for every row, in input order.
+fn screen_traces(
+    input: &Path,
+    out: &Path,
+    eval: &[PathBuf],
+    threads: usize,
+    gate_version: Option<&str>,
+) -> Result<Value> {
+    let version = gate_version
+        .map(|name| GateVersion::from_record(Some(name)))
+        .transpose()?;
+    let text = fs::read_to_string(input).with_context(|| format!("read {}", input.display()))?;
+    let rows: Vec<Value> = text
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(n, line)| {
+            serde_json::from_str(line)
+                .with_context(|| format!("{} line {} is not JSON", input.display(), n + 1))
+        })
+        .collect::<Result<_>>()?;
+    let index = eval_index(eval)?;
+    let threads = threads.max(1);
+    let per = rows.len().div_ceil(threads).max(1);
+    let verdicts: Vec<Vec<String>> = std::thread::scope(|scope| -> Result<Vec<Vec<String>>> {
+        let handles: Vec<_> = rows
+            .chunks(per)
+            .map(|part| {
+                let index = &index;
+                scope.spawn(move || -> Result<Vec<Vec<String>>> {
+                    let gate = version.map_or_else(CheatGate::patterns_only, CheatGate::versioned);
+                    part.iter()
+                        .map(|row| screen_row(row, &gate, index, version.is_some()))
+                        .collect()
+                })
+            })
+            .collect();
+        let mut all = Vec::with_capacity(rows.len());
+        for handle in handles {
+            let part = handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("a screening thread panicked"))??;
+            all.extend(part);
+        }
+        Ok(all)
+    })?;
+    let mut body = String::new();
+    let mut kept = 0usize;
+    let mut by_reason: std::collections::BTreeMap<String, usize> = Default::default();
+    for (row, reasons) in rows.iter().zip(&verdicts) {
+        let id = row.get("id").cloned().unwrap_or(Value::Null);
+        if reasons.is_empty() {
+            kept += 1;
+        }
+        for reason in reasons {
+            let head = if reason.starts_with("contaminated:") {
+                "contaminated"
+            } else {
+                reason.split('@').next().unwrap_or(reason)
+            };
+            *by_reason.entry(head.to_string()).or_default() += 1;
+        }
+        body.push_str(
+            &json!({"id": id, "keep": reasons.is_empty(), "reasons": reasons}).to_string(),
+        );
+        body.push('\n');
+    }
+    let tmp = out.with_extension(format!("tmp-{}", std::process::id()));
+    fs::write(&tmp, body).with_context(|| format!("write {}", tmp.display()))?;
+    fs::rename(&tmp, out)
+        .with_context(|| format!("rename {} to {}", tmp.display(), out.display()))?;
+    Ok(json!({
+        "rows": rows.len(),
+        "kept": kept,
+        "rejected": rows.len() - kept,
+        "rejects_by_reason": by_reason,
+        "eval_index": {"tasks": index.task_count(), "ngrams": index.gram_count(), "extra_sets": eval},
+        "gate": match version {
+            Some(v) => format!("CheatGate::versioned({}) by language label (the trainer's --gate-version), cheat::scan_secrets, curriculum::contaminated", v.as_str()),
+            None => "CheatGate::patterns_only (the trainer loader's), cheat::scan_secrets, curriculum::contaminated".to_string(),
+        },
+        "gate_version": version.map(GateVersion::as_str),
+    }))
+}
+
+/// Held-out bits per byte of the base composed with `module` alone.
+///
+/// Per row, exactly the trainer's held-out pass (`heldout_ce`): the row up
+/// to its last supervised position, the completion cross-entropy over the
+/// supervised targets (completion bytes and the closing EOS). Bits per byte
+/// divides the summed negative log-likelihood (EOS included) by ln 2 and by
+/// the number of supervised completion bytes.
+fn bits_per_byte(
+    store: &ModuleStore,
+    module: &ModuleId,
+    traces: &Path,
+    max_rows: usize,
+    seed: u64,
+    gate_version: Option<GateVersion>,
+) -> Result<Value> {
+    let request = ComposeRequest {
+        modules: vec![module.clone()],
+        grow: None,
+        layout: LayoutPolicy::Minimal,
+    };
+    let device = Default::default();
+    let (model, config) = store.compose::<Cpu>(&request, &device)?;
+    let data = match gate_version {
+        // As the trainer's `--gate-version --scan-prompt-secrets` loads it.
+        Some(version) => LanguageBatch::load_gated_with(
+            traces,
+            None,
+            config.context,
+            seed,
+            &CheatGate::versioned(version),
+            LoadOptions {
+                scan_prompt_secrets: true,
+                route_by_label: true,
+            },
+        )?,
+        None => LanguageBatch::load(traces, None, config.context, seed)?,
+    };
+    let rows = if max_rows == 0 {
+        data.len()
+    } else {
+        max_rows.min(data.len())
+    };
+    let mut nats = 0.0f64;
+    let mut tokens = 0usize;
+    let mut bytes = 0usize;
+    for row in 0..rows {
+        Cpu::seed(&device, seed ^ u64::try_from(row)?);
+        let mask = data.mask(row);
+        let ids = data.tokens(row);
+        let end = mask
+            .iter()
+            .rposition(|&keep| keep > 0.0)
+            .context("a row with no supervised position")?
+            + 1;
+        bytes += (1..end)
+            .filter(|&i| mask[i] > 0.0 && u32::from(ids[i]) < 256)
+            .count();
+        let input: Vec<i64> = ids[..end].iter().copied().map(i64::from).collect();
+        let input = Tensor::<Cpu, 1, Int>::from_ints(input.as_slice(), &device).reshape([1, end]);
+        let weights = Tensor::<Cpu, 1>::from_floats(&mask[..end], &device).reshape([1, end]);
+        let output = model.specialist_step_boxes(input, weights, &[None], 0.0)?;
+        ensure!(
+            output.completion_ce.is_finite(),
+            "row {row} has no finite completion loss"
+        );
+        nats += f64::from(output.completion_ce) * output.tokens_counted as f64; // audit-allow: token counts are far below 2^53
+        tokens += output.tokens_counted;
+    }
+    ensure!(bytes > 0 && tokens > 0, "the traces supervised no bytes");
+    let ln2 = std::f64::consts::LN_2;
+    Ok(json!({
+        "module": module.to_string(),
+        "module_digest": store.experts.get(module).map(|p| p.module_digest.clone()),
+        "rows": rows,
+        "supervised_tokens": tokens,
+        "supervised_bytes": bytes,
+        "nats": nats,
+        "ce_per_token_nats": nats / tokens as f64, // audit-allow: token counts are far below 2^53
+        "bits_per_byte": nats / ln2 / bytes as f64, // audit-allow: byte counts are far below 2^53
+        "cheat_dropped": data.cheat_scan().dropped,
+    }))
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    Ok(Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 fn emit(value: Value) {
@@ -157,6 +499,24 @@ fn save(model: Student, config: &StudentConfig, out: &Path) -> Result<Value> {
         "experts": digests.experts.iter().map(|(m, d)| json!({"module": m.to_string(), "module_digest": d})).collect::<Vec<_>>(),
         "disabled_boxes": config.disabled_boxes,
     }))
+}
+
+/// The checkpoint `export` reads: `--checkpoint`, or the one a trainer done
+/// marker names (`export_checkpoint`, falling back to `last_checkpoint`).
+fn export_source(checkpoint: Option<PathBuf>, marker: Option<&Path>) -> Result<PathBuf> {
+    if let Some(path) = checkpoint {
+        return Ok(path);
+    }
+    let marker = marker.context("export needs --checkpoint or --checkpoint-from")?;
+    let done: Value = serde_json::from_slice(
+        &fs::read(marker).with_context(|| format!("read {}", marker.display()))?,
+    )
+    .with_context(|| format!("parse {}", marker.display()))?;
+    let path = done["export_checkpoint"]
+        .as_str()
+        .or_else(|| done["last_checkpoint"].as_str())
+        .with_context(|| format!("{} names no checkpoint", marker.display()))?;
+    Ok(PathBuf::from(path))
 }
 
 /// FLOPs and laptop hours for training one expert on a frozen base.
@@ -201,9 +561,11 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Export {
             config,
-            checkpoint: path,
+            checkpoint,
+            checkpoint_from,
             out,
         } => {
+            let path = export_source(checkpoint, checkpoint_from.as_deref())?;
             let config = read_config(&config)?;
             let device = Default::default();
             let model = checkpoint::load(Student::new(&config, &device)?, &path, &device)?;
@@ -427,6 +789,330 @@ fn main() -> Result<()> {
                 "per_expert": per_expert,
             }));
         }
+        Command::ScreenTraces {
+            input,
+            out,
+            eval,
+            threads,
+            gate_version,
+        } => emit(screen_traces(
+            &input,
+            &out,
+            &eval,
+            threads,
+            gate_version.as_deref(),
+        )?),
+        Command::Bpb {
+            dir,
+            traces,
+            modules: names,
+            max_rows,
+            seed,
+            out,
+            done_marker,
+            gate_version,
+        } => {
+            let gate_version = gate_version
+                .as_deref()
+                .map(|name| GateVersion::from_record(Some(name)))
+                .transpose()?;
+            let store = ModuleStore::open(&dir)?;
+            let mut results = Vec::new();
+            for name in &names {
+                let module = ModuleId::parse(name)?;
+                let result = bits_per_byte(&store, &module, &traces, max_rows, seed, gate_version)?;
+                emit(json!({ "bpb": result }));
+                results.push(result);
+            }
+            let reference = results
+                .first()
+                .and_then(|r| r["bits_per_byte"].as_f64())
+                .context("no result")?;
+            let deltas: Vec<Value> = results
+                .iter()
+                .skip(1)
+                .map(|r| {
+                    json!({
+                        "module": r["module"],
+                        "delta_bits_per_byte": r["bits_per_byte"].as_f64().map(|b| b - reference),
+                    })
+                })
+                .collect();
+            let report = json!({
+                "schema": "module-bpb/1",
+                "store": dir,
+                "base_digest": store.base.base_digest,
+                "traces": traces,
+                "traces_sha256": sha256_file(&traces)?,
+                "seed": seed,
+                "max_rows": max_rows,
+                "gate_version": gate_version.map(GateVersion::as_str),
+                "reference": names.first(),
+                "results": results,
+                "deltas_vs_reference": deltas,
+                "note": "bits per byte: summed completion NLL (bytes and the closing EOS) / ln 2 / supervised completion bytes; a negative delta means the module predicts the held-out bytes better than the reference",
+            });
+            if let Some(path) = &out {
+                modules::write_json(path, &report)?;
+            }
+            if let Some(marker) = &done_marker {
+                modules::write_json(
+                    marker,
+                    &json!({"schema": "specialist-done/1", "result": out, "deltas": report["deltas_vs_reference"]}),
+                )?;
+            }
+            emit(json!({ "report": report }));
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> Result<PathBuf> {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "expert-modules-{name}-{}-{unique}",
+            std::process::id()
+        ));
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
+        }
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    fn write_rows(path: &Path, rows: &[Value]) -> Result<()> {
+        let text: String = rows.iter().map(|r| format!("{r}\n")).collect();
+        fs::write(path, text)?;
+        Ok(())
+    }
+
+    /// The screen's cheat verdicts are the trainer loader's: the rows it
+    /// keeps load with nothing dropped, and every row it rejects for a gate
+    /// class is one the loader drops. Unbalanced code and eval text are
+    /// rejected for the stated reasons.
+    #[test]
+    fn screen_agrees_with_the_trainer_loader() -> Result<()> {
+        let dir = scratch("screen")?;
+        let eval_text = CATALOGUE.first().context("a catalogue entry")?.prompt;
+        // Built at run time so the source holds no token-shaped literal.
+        let token = format!("{}{}1234", ["gh", "p_"].concat(), "FAKE".repeat(8));
+        let secret_prompt = format!("token = \"{token}\"\n");
+        let rows = vec![
+            json!({"id": "clean", "prompt": "", "completion": "int add(int a, int b) {\n    return a + b;\n}\n", "language": "c"}),
+            json!({"id": "open", "prompt": "", "completion": "int f(void) {\n    return 1;\n", "language": "c"}),
+            json!({"id": "stray", "prompt": "", "completion": "    return 1;\n}\n", "language": "csharp"}),
+            json!({"id": "fence", "prompt": "", "completion": "Text\n```python\nprint(1)\n", "language": "markdown"}),
+            json!({"id": "eval", "prompt": "", "completion": eval_text, "language": "rust"}),
+            json!({"id": "ruby", "prompt": "", "completion": "def add(a, b)\n  a + b\nend\n", "language": "ruby"}),
+            json!({"id": "psecret", "prompt": secret_prompt, "completion": "def g():\n    return 2\n", "language": "python"}),
+        ];
+        let input = dir.join("rows.jsonl");
+        write_rows(&input, &rows)?;
+        let out = dir.join("verdicts.jsonl");
+        let summary = screen_traces(&input, &out, &[], 2, None)?;
+        assert_eq!(summary["rows"], 7);
+        let verdicts: Vec<Value> = fs::read_to_string(&out)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<std::result::Result<_, _>>()?;
+        let reasons = |id: &str| -> Vec<String> {
+            verdicts
+                .iter()
+                .find(|v| v["id"] == id)
+                .and_then(|v| v["reasons"].as_array())
+                .map(|r| {
+                    r.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert!(reasons("clean").is_empty(), "{:?}", reasons("clean"));
+        assert!(reasons("ruby").is_empty(), "{:?}", reasons("ruby"));
+        for id in ["open", "stray", "fence"] {
+            assert!(
+                reasons(id).contains(&"cheat:data-broken".to_string()),
+                "{id}: {:?}",
+                reasons(id)
+            );
+        }
+        assert!(
+            reasons("eval")
+                .iter()
+                .any(|r| r.starts_with("contaminated:")),
+            "{:?}",
+            reasons("eval")
+        );
+        assert_eq!(reasons("psecret"), [PROMPT_SECRETS.to_string()]);
+        // The loader drops exactly the gate-rejected rows ...
+        let gate_rejected = verdicts
+            .iter()
+            .filter(|v| {
+                v["reasons"].as_array().is_some_and(|r| {
+                    r.iter().any(|x| {
+                        x.as_str()
+                            .is_some_and(|s| s.starts_with("cheat:") || s == PROMPT_SECRETS)
+                    })
+                })
+            })
+            .count();
+        // (with the prompt scan the jobs turn on)
+        let all = LanguageBatch::load_gated_with(
+            &input,
+            None,
+            256,
+            0,
+            &CheatGate::patterns_only(),
+            LoadOptions {
+                scan_prompt_secrets: true,
+                ..LoadOptions::default()
+            },
+        )?;
+        assert_eq!(all.cheat_scan().dropped, gate_rejected);
+        // Under the V2 gate routed by label (the jobs' --gate-version v2), the
+        // loader configured the same way drops exactly the screen's rejects.
+        let out_v2 = dir.join("verdicts-v2.jsonl");
+        let summary_v2 = screen_traces(&input, &out_v2, &[], 2, Some("v2"))?;
+        assert_eq!(summary_v2["gate_version"], "v2");
+        let rejected_v2 = fs::read_to_string(&out_v2)?
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .iter()
+            .filter(|v| {
+                v["reasons"].as_array().is_some_and(|r| {
+                    r.iter().any(|x| {
+                        x.as_str()
+                            .is_some_and(|s| s.starts_with("cheat:") || s == PROMPT_SECRETS)
+                    })
+                })
+            })
+            .count();
+        let all_v2 = LanguageBatch::load_gated_with(
+            &input,
+            None,
+            256,
+            0,
+            &CheatGate::versioned(GateVersion::V2),
+            LoadOptions {
+                scan_prompt_secrets: true,
+                route_by_label: true,
+            },
+        )?;
+        assert_eq!(all_v2.cheat_scan().dropped, rejected_v2);
+        assert!(rejected_v2 >= 4, "open, stray, fence and the prompt secret");
+        // ... and the kept rows load with nothing dropped.
+        let kept: Vec<Value> = rows
+            .iter()
+            .zip(&verdicts)
+            .filter(|(_, v)| v["keep"] == true)
+            .map(|(r, _)| r.clone())
+            .collect();
+        let kept_path = dir.join("kept.jsonl");
+        write_rows(&kept_path, &kept)?;
+        assert_eq!(
+            LanguageBatch::load(&kept_path, None, 256, 0)?
+                .cheat_scan()
+                .dropped,
+            0
+        );
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// `--checkpoint-from` reads the marker's export checkpoint, then its last
+    /// one; `--checkpoint` wins; a marker naming none is an error.
+    #[test]
+    fn export_source_follows_the_done_marker() -> Result<()> {
+        let dir = scratch("source")?;
+        let marker = dir.join("DONE.json");
+        fs::write(
+            &marker,
+            r#"{"export_checkpoint": "/b/student.mpk", "last_checkpoint": "/l/student.mpk"}"#,
+        )?;
+        assert_eq!(
+            export_source(None, Some(&marker))?,
+            PathBuf::from("/b/student.mpk")
+        );
+        fs::write(
+            &marker,
+            r#"{"export_checkpoint": null, "last_checkpoint": "/l/student.mpk"}"#,
+        )?;
+        assert_eq!(
+            export_source(None, Some(&marker))?,
+            PathBuf::from("/l/student.mpk")
+        );
+        assert_eq!(
+            export_source(Some(PathBuf::from("/c")), Some(&marker))?,
+            PathBuf::from("/c")
+        );
+        fs::write(&marker, "{}")?;
+        assert!(export_source(None, Some(&marker)).is_err());
+        assert!(
+            Cli::try_parse_from(["expert_modules", "export", "--config", "c", "--out", "o"])
+                .is_err()
+        );
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// Bits per byte counts the supervised completion bytes, divides the NLL
+    /// by ln 2 per byte, and a module against itself has a delta of exactly 0.
+    #[test]
+    fn bpb_counts_bytes_and_is_exact_against_itself() -> Result<()> {
+        let dir = scratch("bpb")?;
+        let config = StudentConfig {
+            hidden_size: 64,
+            num_layers: 4,
+            num_heads: 4,
+            num_kv_heads: 2,
+            context: 64,
+            intermediate_size: 32,
+            cond_hidden_size: 16,
+            frequency_embedding_size: 16,
+            experts_per_box: 2,
+            geom_slots: 4,
+            geom_dim: 8,
+            geom_refine_steps: 2,
+            geom_cond_hidden: 16,
+            geom_frequency: 8,
+            ncm_concept_codes: 4,
+            coding_boxes: Vec::new(),
+            field_boxes: vec!["general".into()],
+            ..StudentConfig::default()
+        };
+        let device = Default::default();
+        Cpu::seed(&device, 3);
+        let store_dir = dir.join("store");
+        modules::export_student(&Student::new(&config, &device)?, &store_dir, Value::Null)?;
+        let completions = ["fn main() {}\n", "let x = 1;\n", "é\n"];
+        let rows: Vec<Value> = completions
+            .iter()
+            .enumerate()
+            .map(|(i, c)| json!({"id": i, "prompt": "", "completion": c, "language": "rust"}))
+            .collect();
+        let traces = dir.join("val.jsonl");
+        write_rows(&traces, &rows)?;
+        let store = ModuleStore::open(&store_dir)?;
+        let general = ModuleId::parse("field/general")?;
+        let a = bits_per_byte(&store, &general, &traces, 0, 0, None)?;
+        let b = bits_per_byte(&store, &general, &traces, 0, 0, None)?;
+        let bytes: usize = completions.iter().map(|c| c.len()).sum();
+        assert_eq!(a["supervised_bytes"], bytes);
+        assert_eq!(a["supervised_tokens"], bytes + completions.len());
+        let nats = a["nats"].as_f64().context("nats")?;
+        let bpb = a["bits_per_byte"].as_f64().context("bpb")?;
+        assert!(bpb.is_finite() && bpb > 0.0);
+        assert!((bpb - nats / std::f64::consts::LN_2 / bytes as f64).abs() < 1e-12); // audit-allow: a small test count
+        assert_eq!(a, b, "the same composition scored twice");
+        let first = bits_per_byte(&store, &general, &traces, 1, 0, None)?;
+        assert_eq!(first["rows"], 1);
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
 }
