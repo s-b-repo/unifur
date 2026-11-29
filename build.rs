@@ -11,6 +11,11 @@
 //! reproduces it from an archived tree (see `docs/Training-Guide.md`). The
 //! script reruns whenever one of those paths changes, so the digest always
 //! describes the source the library was compiled from.
+//!
+//! Outside a git repository (a copied or archived tree) the digest falls
+//! back to [`source_tree_digest`]: `sha256-tree:<hex>` over the bytes of every
+//! file under [`SOURCE_PATHS`], so a binary built from a non-git copy still
+//! names its exact source instead of `unknown`.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -146,6 +151,51 @@ fn source_diff_digest() -> Result<(String, usize), String> {
     Ok((format!("git-blob-sha1:{digest}"), untracked.len()))
 }
 
+/// Every regular file under `path` (a file or a directory), recursively.
+fn collect_files(path: &std::path::Path, out: &mut Vec<std::path::PathBuf>) -> Result<(), String> {
+    let meta = std::fs::metadata(path).map_err(|err| format!("stat {}: {err}", path.display()))?;
+    if meta.is_file() {
+        out.push(path.to_path_buf());
+        return Ok(());
+    }
+    if meta.is_dir() {
+        let entries =
+            std::fs::read_dir(path).map_err(|err| format!("list {}: {err}", path.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| format!("list {}: {err}", path.display()))?;
+            collect_files(&entry.path(), out)?;
+        }
+    }
+    Ok(())
+}
+
+/// `sha256-tree:<hex>`: sha256 over every file under [`SOURCE_PATHS`] in
+/// sorted path order, each as `<path> NUL <byte length, decimal> NUL <bytes>`.
+/// The source identity of a build that has no git to ask.
+fn source_tree_digest() -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut files = Vec::new();
+    for root in SOURCE_PATHS {
+        collect_files(std::path::Path::new(root), &mut files)?;
+    }
+    files.sort();
+    let mut sha = Sha256::new();
+    for file in &files {
+        let bytes = std::fs::read(file).map_err(|err| format!("read {}: {err}", file.display()))?;
+        sha.update(file.to_string_lossy().as_bytes());
+        sha.update([0u8]);
+        sha.update(bytes.len().to_string().as_bytes());
+        sha.update([0u8]);
+        sha.update(&bytes);
+    }
+    let hex: String = sha
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(format!("sha256-tree:{hex}"))
+}
+
 fn burn_version() -> Result<String, String> {
     let lock =
         std::fs::read_to_string("Cargo.lock").map_err(|err| format!("read Cargo.lock: {err}"))?;
@@ -194,10 +244,21 @@ fn main() {
     println!("cargo:rustc-env=DBLOCKS_GIT_DIRTY={dirty_text}");
     let (digest, untracked) = match source_diff_digest() {
         Ok((digest, untracked)) => (digest, untracked.to_string()),
-        Err(err) => {
-            println!("cargo:warning=build provenance: source diff digest is unknown: {err}");
-            ("unknown".to_string(), "unknown".to_string())
-        }
+        Err(err) => match source_tree_digest() {
+            Ok(digest) => {
+                println!(
+                    "cargo:warning=build provenance: no git source diff ({err}); recording the \
+                     source tree digest {digest}"
+                );
+                (digest, "unknown".to_string())
+            }
+            Err(tree) => {
+                println!(
+                    "cargo:warning=build provenance: source diff digest is unknown: {err}; {tree}"
+                );
+                ("unknown".to_string(), "unknown".to_string())
+            }
+        },
     };
     println!("cargo:rustc-env=DBLOCKS_SOURCE_DIFF_DIGEST={digest}");
     println!(

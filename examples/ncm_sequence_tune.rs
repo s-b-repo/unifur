@@ -23,6 +23,15 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha12Rng;
 use serde::Serialize;
 
+/// The allocator `dblocks` installs, so a seeded run of this example computes
+/// the same bits in every process and the same bits as the `dblocks` command
+/// it mirrors: without it the CPU backend's reciprocal depends on where each
+/// buffer happens to be allocated (see
+/// [`diffusionblocks::experiment::run::SimdAlignedAllocator`]).
+#[global_allocator]
+static ALLOCATOR: diffusionblocks::experiment::run::SimdAlignedAllocator =
+    diffusionblocks::experiment::run::SimdAlignedAllocator;
+
 type Cpu = NdArray<f32>;
 type B = Autodiff<Cpu>;
 type Device = burn_ndarray::NdArrayDevice;

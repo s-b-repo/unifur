@@ -421,6 +421,8 @@ pub struct BuildProvenance {
     /// `clean`, `unknown`, or `git-blob-sha1:<id>` of the binary
     /// `git diff HEAD` of [`Self::source_diff_paths`] followed by one
     /// `untracked <path> <blob id>` line per untracked file under them.
+    /// Outside a git repository it is `sha256-tree:<hex>` of every file under
+    /// those paths (see `build.rs`), so a non-git build still names its source.
     #[serde(default)]
     pub source_diff_digest: String,
     /// The pathspecs the digest covers, space-separated.

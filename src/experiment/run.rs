@@ -1144,6 +1144,82 @@ pub struct ResourceRecord {
     pub storage_written_bytes: u64,
     pub mem_available_kib_at_start: Option<u64>,
     pub min_available_mib: Option<u64>,
+    /// The CPU class and thread count the run computed on ([`HostRecord`]):
+    /// bit-identity holds only within one class and thread count (quality
+    /// inventory Q19/Q58). Absent in records written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<HostRecord>,
+}
+
+/// What decides a CPU run's bits beyond its inputs: the CPU model, its
+/// vector extensions (an AVX2 host and an AVX-512 host compute the
+/// backend's approximate reciprocals differently) and the compute threads
+/// (`RAYON_NUM_THREADS`, reduction order). Two runs agree bit for bit only
+/// when [`HostRecord::determinism_differences`] is empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostRecord {
+    pub cpu_model: String,
+    pub logical_cpus: usize,
+    /// `RAYON_NUM_THREADS` (or `MATMUL_NUM_THREADS`) when set, else the
+    /// logical CPU count rayon would use.
+    pub compute_threads: usize,
+    pub avx2: bool,
+    pub avx512f: bool,
+}
+
+impl HostRecord {
+    /// This process's host.
+    pub fn current() -> Self {
+        let environment = crate::experiment::Environment::capture();
+        let threads = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .filter(|threads| *threads > 0)
+        };
+        Self {
+            cpu_model: environment.cpu_model,
+            logical_cpus: environment.logical_cpus,
+            compute_threads: threads("RAYON_NUM_THREADS")
+                .or_else(|| threads("MATMUL_NUM_THREADS"))
+                .unwrap_or(environment.logical_cpus),
+            avx2: cpu_has("avx2"),
+            avx512f: cpu_has("avx512f"),
+        }
+    }
+
+    /// The fields that differ between the host a run was recorded on and
+    /// this one, among those that change the bits (the CPU model, vector
+    /// extensions and compute threads; not the machine's CPU count).
+    pub fn determinism_differences(&self, other: &Self) -> Vec<&'static str> {
+        let mut differences = Vec::new();
+        if self.cpu_model != other.cpu_model {
+            differences.push("cpu_model");
+        }
+        if (self.avx2, self.avx512f) != (other.avx2, other.avx512f) {
+            differences.push("vector_extensions");
+        }
+        if self.compute_threads != other.compute_threads {
+            differences.push("compute_threads");
+        }
+        differences
+    }
+}
+
+/// Whether this CPU reports `feature` (`avx2` or `avx512f`).
+#[cfg(target_arch = "x86_64")]
+fn cpu_has(feature: &str) -> bool {
+    match feature {
+        "avx2" => std::arch::is_x86_feature_detected!("avx2"),
+        "avx512f" => std::arch::is_x86_feature_detected!("avx512f"),
+        _ => false,
+    }
+}
+
+/// No x86 vector extensions off x86-64.
+#[cfg(not(target_arch = "x86_64"))]
+fn cpu_has(_feature: &str) -> bool {
+    false
 }
 
 impl ResourceRecord {
@@ -1418,6 +1494,35 @@ pub fn metric_at_step(path: &Path, step: usize) -> Result<Option<f64>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn host_records_name_what_changes_the_bits() -> Result<()> {
+        let legacy = serde_json::to_value(ResourceRecord::default())?;
+        assert!(
+            legacy.get("host").is_none(),
+            "a record without a host is unchanged"
+        );
+        let here = HostRecord::current();
+        assert!(here.compute_threads > 0);
+        assert!(here.determinism_differences(&here).is_empty());
+        let other = HostRecord {
+            avx512f: !here.avx512f,
+            compute_threads: here.compute_threads + 1,
+            logical_cpus: here.logical_cpus + 4,
+            ..here.clone()
+        };
+        assert_eq!(
+            here.determinism_differences(&other),
+            vec!["vector_extensions", "compute_threads"]
+        );
+        let recorded = ResourceRecord {
+            host: Some(here.clone()),
+            ..ResourceRecord::default()
+        };
+        let back: ResourceRecord = serde_json::from_value(serde_json::to_value(&recorded)?)?;
+        assert_eq!(back.host, Some(here));
+        Ok(())
+    }
+
     use super::*;
 
     fn row(line: usize, source: &str, prompt: &str, completion: &str) -> TraceRow {
