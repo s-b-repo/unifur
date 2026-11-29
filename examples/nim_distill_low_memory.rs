@@ -299,6 +299,22 @@ struct Args {
     /// (default 0.1).
     #[arg(long)]
     wsd_floor: Option<f64>,
+    /// With `--lr-schedule wsd`: ramp the rate linearly from lr/N to lr over
+    /// the first N updates (`schedule::Wsd`'s warmup). Saved in the recipe.
+    /// Unset: the recorded value on a resume (absent = 0), otherwise 0.
+    #[arg(long)]
+    warmup_steps: Option<usize>,
+    /// Cap update t's rate at 1/sqrt(t) on top of the schedule (Adafactor's
+    /// relative step, rho_t = min(lr_t, 1/sqrt(t))). Saved in the recipe.
+    /// Unset: the recorded value on a resume (absent = off), otherwise off.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    relative_step: Option<bool>,
+    /// Diagnostics: append every step's per-tensor statistics (parameter and
+    /// gradient RMS, largest magnitude and subnormal count, preconditioned
+    /// update RMS, step scale, second-moment extremes) to this JSONL file.
+    /// Read-only: the update arithmetic is the same with or without it.
+    #[arg(long)]
+    tensor_telemetry: Option<PathBuf>,
     /// Gate the traces with this AntiCheat gate version (`v1`, `v2`, ...),
     /// routed by each row's language label. Absent: the historical
     /// patterns-only gate by scanner family. Saved in the recipe.
@@ -341,6 +357,8 @@ struct Settings {
     lr_schedule: LrSchedule,
     wsd_decay_fraction: f64,
     wsd_floor: f64,
+    warmup_steps: usize,
+    relative_step: bool,
     heldout_bits_per_byte: bool,
     heldout_rows: usize,
     keep_checkpoints: Option<usize>,
@@ -388,6 +406,25 @@ impl Settings {
                 .map_err(|err| anyhow::anyhow!("profile schedule {}: {err}", table.lr_schedule))?,
         };
         let rotating = !args.all_groups && args.train_expert.is_none();
+        // Controls newer than a recorded recipe: a resume takes what its
+        // recipe says, and a recipe without the field is the historical
+        // behaviour (off), whatever the profile's table says today.
+        let saved_recipe = saved.as_ref().and_then(Option::as_ref).map(|s| &s.config);
+        let warmup_steps = match (args.warmup_steps, saved_recipe) {
+            (Some(steps), _) => steps,
+            (None, Some(recipe)) => recipe
+                .pointer("/lr_schedule/wsd/warmup_steps")
+                .and_then(Value::as_u64)
+                .map(usize::try_from)
+                .transpose()?
+                .unwrap_or(0),
+            (None, None) => 0,
+        };
+        let relative_step = match (args.relative_step, saved_recipe) {
+            (Some(on), _) => on,
+            (None, Some(recipe)) => recipe.get("relative_step").is_some(),
+            (None, None) => false,
+        };
         Ok(Self {
             profile,
             resumed: args.resume.is_some(),
@@ -396,6 +433,8 @@ impl Settings {
             lr_schedule,
             wsd_decay_fraction: args.wsd_decay_fraction.unwrap_or(table.wsd_decay_fraction),
             wsd_floor: args.wsd_floor.unwrap_or(table.wsd_floor),
+            warmup_steps,
+            relative_step,
             heldout_bits_per_byte: args.heldout_traces.is_some()
                 && args
                     .heldout_bits_per_byte
@@ -423,7 +462,7 @@ impl Settings {
     /// What the profile resolved, for the profile's stdout line and the run
     /// record.
     fn json(&self) -> Value {
-        json!({
+        let mut resolved = json!({
             "profile": self.profile,
             "why": defaults::describe(self.profile, self.resumed),
             "lr": self.lr,
@@ -437,12 +476,36 @@ impl Settings {
             "trace_preflight": self.trace_preflight,
             "require_full_cycles": self.require_full_cycles,
             "verify_traces": self.verify_traces,
-        })
+        });
+        // Newer controls appear only when on, so a run without them resolves
+        // to the manifest (and run id) an older build computed.
+        if self.warmup_steps > 0 {
+            resolved["warmup_steps"] = json!(self.warmup_steps);
+        }
+        if self.relative_step {
+            resolved["relative_step"] = json!(true);
+        }
+        resolved
     }
 }
 
 /// `--lr` of a from-scratch run under every profile.
 const DEFAULT_LR: f64 = 0.01;
+
+/// The recipe's name for `--relative-step`.
+const RELATIVE_STEP_RULE: &str = "min(lr_t,1/sqrt(t))";
+
+/// The rate update `step` (0-based) uses: the schedule's (or the constant
+/// `lr`), capped at `1/sqrt(step + 1)` under `--relative-step`.
+fn scheduled_lr(lr: f64, schedule: Option<&Wsd>, relative_step: bool, step: usize) -> f64 {
+    let scheduled = schedule.map_or(lr, |wsd| wsd.at(step));
+    if relative_step {
+        let updates = (step + 1) as f64; // audit-allow: step counts are far below 2^53
+        scheduled.min(updates.sqrt().recip())
+    } else {
+        scheduled
+    }
+}
 
 /// The command-line spelling of a value-enum flag's value.
 fn value_name<T: clap::ValueEnum>(value: &T) -> String {
@@ -741,6 +804,9 @@ struct TensorUpdate {
     parameter_rms: f32,
     scale: f64,
     updated_rms: f32,
+    /// `--tensor-telemetry`: the factored second moment's largest row and
+    /// column statistic and its smallest column statistic after this update.
+    moments: Option<[f32; 3]>,
 }
 
 #[derive(Clone)]
@@ -748,6 +814,9 @@ struct Factored {
     /// Collects per-tensor update statistics when telemetry is on. `None`
     /// keeps the historical update with no extra reductions.
     stats: Option<Arc<Mutex<Vec<TensorUpdate>>>>,
+    /// Also reduce the second moments for `--tensor-telemetry` (read-only:
+    /// the update itself is the same either way).
+    moment_stats: bool,
 }
 
 #[derive(Clone, Record)]
@@ -795,12 +864,20 @@ impl<B: Backend<FloatElem = f32>> SimpleOptimizer<B> for Factored {
         let scale = lr * f64::from(parameter_rms.max(1e-3)) / f64::from(rms.max(1.0));
         let updated = tensor - update.reshape(shape) * scale;
         if let Some(stats) = &self.stats {
+            let moments = self.moment_stats.then(|| {
+                [
+                    row_moment.clone().max().into_scalar(),
+                    column_moment.clone().max().into_scalar(),
+                    column_moment.clone().min().into_scalar(),
+                ]
+            });
             let entry = TensorUpdate {
                 values: rows * columns,
                 update_rms: rms,
                 parameter_rms,
                 scale,
                 updated_rms: updated.clone().square().mean().sqrt().into_scalar(),
+                moments,
             };
             // A poisoned lock only means another step panicked mid-push; the
             // vector itself is still a list of finished entries.
@@ -959,6 +1036,126 @@ impl ModuleVisitor<Training> for Groups {
         group.moment_values += values / columns + columns;
         group.sizes.push((values, values / columns + columns));
     }
+}
+
+/// One trained tensor before its update, for `--tensor-telemetry`.
+struct ProbeEntry {
+    name: String,
+    values: usize,
+    parameter_rms: f64,
+    parameter_absmax: f32,
+    gradient_rms: f64,
+    gradient_absmax: f32,
+    subnormal_parameters: usize,
+    subnormal_gradients: usize,
+}
+
+/// RMS, largest magnitude and subnormal count of `values`.
+fn value_stats(values: &[f32]) -> (f64, f32, usize) {
+    let mut squares = 0.0f64;
+    let mut absmax = 0.0f32;
+    let mut subnormal = 0;
+    for &value in values {
+        squares += f64::from(value) * f64::from(value);
+        absmax = absmax.max(value.abs());
+        subnormal += usize::from(value.is_subnormal());
+    }
+    let count = values.len().max(1) as f64; // audit-allow: tensor sizes are far below 2^53
+    ((squares / count).sqrt(), absmax, subnormal)
+}
+
+/// Visits the trained tensors in the order the optimizer adaptor updates
+/// them (module order, tensors with a gradient only), so its entries line up
+/// with the optimizer's [`TensorUpdate`]s.
+struct TensorProbe<'a> {
+    grads: &'a burn_optim::GradientsParams,
+    path: Vec<String>,
+    entries: Vec<ProbeEntry>,
+    /// Tensors whose values could not be read back (reported, not hidden).
+    unreadable: usize,
+}
+
+impl ModuleVisitor<Training> for TensorProbe<'_> {
+    fn enter_module(&mut self, name: &str, _container_type: &str) {
+        self.path.push(name.to_owned());
+    }
+
+    fn exit_module(&mut self, _name: &str, _container_type: &str) {
+        self.path.truncate(self.path.len().saturating_sub(1));
+    }
+
+    fn visit_float<const D: usize>(&mut self, parameter: &Param<Tensor<Training, D>>) {
+        let Some(gradient) = self.grads.get::<Cpu, D>(parameter.id) else {
+            return;
+        };
+        let read = |tensor: Tensor<Cpu, D>| tensor.into_data().to_vec::<f32>();
+        match (read(parameter.val().inner()), read(gradient)) {
+            (Ok(weights), Ok(gradient)) => {
+                let (parameter_rms, parameter_absmax, subnormal_parameters) =
+                    value_stats(&weights);
+                let (gradient_rms, gradient_absmax, subnormal_gradients) = value_stats(&gradient);
+                self.entries.push(ProbeEntry {
+                    name: self.path.join("."),
+                    values: weights.len(),
+                    parameter_rms,
+                    parameter_absmax,
+                    gradient_rms,
+                    gradient_absmax,
+                    subnormal_parameters,
+                    subnormal_gradients,
+                });
+            }
+            _ => self.unreadable += 1,
+        }
+    }
+}
+
+/// `--tensor-telemetry`: one JSON line per step with every trained tensor's
+/// statistics, column-wise (the names once, in the first line).
+fn tensor_telemetry_line(
+    step: usize,
+    lr: f64,
+    (entries, unreadable): &(Vec<ProbeEntry>, usize),
+    updates: &[TensorUpdate],
+    with_names: bool,
+) -> Value {
+    let aligned = entries.len() == updates.len()
+        && entries
+            .iter()
+            .zip(updates)
+            .all(|(entry, update)| entry.values == update.values);
+    let column = |f: &dyn Fn(&ProbeEntry) -> Value| -> Value {
+        Value::Array(entries.iter().map(f).collect())
+    };
+    let update_column = |f: &dyn Fn(&TensorUpdate) -> Value| -> Value {
+        if aligned {
+            Value::Array(updates.iter().map(f).collect())
+        } else {
+            Value::Null
+        }
+    };
+    let mut line = json!({
+        "step": step,
+        "lr": lr,
+        "aligned": aligned,
+        "unreadable": unreadable,
+        "p_rms": column(&|e| json!(e.parameter_rms)),
+        "p_max": column(&|e| json!(e.parameter_absmax)),
+        "g_rms": column(&|e| json!(e.gradient_rms)),
+        "g_max": column(&|e| json!(e.gradient_absmax)),
+        "sub_p": column(&|e| json!(e.subnormal_parameters)),
+        "sub_g": column(&|e| json!(e.subnormal_gradients)),
+        "u_rms": update_column(&|u| json!(u.update_rms)),
+        "scale": update_column(&|u| json!(u.scale)),
+        "row_max": update_column(&|u| json!(u.moments.map(|m| m[0]))),
+        "col_max": update_column(&|u| json!(u.moments.map(|m| m[1]))),
+        "col_min": update_column(&|u| json!(u.moments.map(|m| m[2]))),
+    });
+    if with_names {
+        line["names"] = column(&|e| json!(e.name));
+        line["values"] = column(&|e| json!(e.values));
+    }
+    line
 }
 
 /// Prints each JSON line as it is produced and keeps it for the caller.
@@ -1419,18 +1616,34 @@ fn run(args: Args) -> Result<Vec<String>> {
         }
     };
     let lr_schedule = match settings.lr_schedule {
-        LrSchedule::Constant => None,
+        LrSchedule::Constant => {
+            ensure!(
+                settings.warmup_steps == 0,
+                "--warmup-steps is the WSD warmup: pass --lr-schedule wsd"
+            );
+            None
+        }
         LrSchedule::Wsd => {
-            let wsd = wsd_schedule(
+            let mut wsd = wsd_schedule(
                 settings.lr,
                 args.steps,
                 settings.wsd_decay_fraction,
                 settings.wsd_floor,
             )?;
+            ensure!(
+                settings.warmup_steps <= wsd.decay_start,
+                "--warmup-steps {} must end before the decay starts at step {}",
+                settings.warmup_steps,
+                wsd.decay_start
+            );
+            wsd.warmup_steps = settings.warmup_steps;
             recipe["lr_schedule"] = json!({"kind": "wsd", "shape": "linear", "wsd": wsd});
             Some(wsd)
         }
     };
+    if settings.relative_step {
+        recipe["relative_step"] = json!(RELATIVE_STEP_RULE);
+    }
     if settings.heldout_bits_per_byte {
         recipe["heldout_metric"] =
             json!({"metric": "bits-per-byte", "rows": settings.heldout_rows});
@@ -1467,10 +1680,14 @@ fn run(args: Args) -> Result<Vec<String>> {
             model = upcycle(model, run, source)?;
         }
     }
-    let stats = (args.telemetry || settings.run_dir.is_some() || settings.check_finite_updates)
-        .then(Arc::default);
+    let stats = (args.telemetry
+        || settings.run_dir.is_some()
+        || settings.check_finite_updates
+        || args.tensor_telemetry.is_some())
+    .then(Arc::default);
     let mut optimizer = OptimizerAdaptor::<Factored, Student, Training>::from(Factored {
         stats: stats.clone(),
+        moment_stats: args.tensor_telemetry.is_some(),
     });
     let mut start = 0;
     let group_count = config.num_layers + 1;
@@ -1857,6 +2074,17 @@ fn run(args: Args) -> Result<Vec<String>> {
         let rows = u64::try_from(data.len())?;
         let mut epoch_order = None;
         let mut resources = ResourceRecord::default();
+        let mut tensor_file = match &args.tensor_telemetry {
+            Some(path) => Some(
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .with_context(|| format!("open {}", path.display()))?,
+            ),
+            None => None,
+        };
+        let mut tensor_names = false;
         for step in start..args.steps {
             let timer = Instant::now();
             let index = schedule.group_at(step);
@@ -1914,7 +2142,20 @@ fn run(args: Args) -> Result<Vec<String>> {
                 Some(plan) => Some(plan.snapshot(&model)?),
                 None => None,
             };
-            let lr = lr_schedule.map_or(settings.lr, |wsd| wsd.at(step));
+            let lr = scheduled_lr(settings.lr, lr_schedule.as_ref(), settings.relative_step, step);
+            let probed = match &tensor_file {
+                Some(_) => {
+                    let mut probe = TensorProbe {
+                        grads: &grads,
+                        path: Vec::new(),
+                        entries: Vec::new(),
+                        unreadable: 0,
+                    };
+                    model.visit(&mut probe);
+                    Some((probe.entries, probe.unreadable))
+                }
+                None => None,
+            };
             model = optimizer.step(lr, model, grads);
             if let (Some(plan), Some(frozen)) = (&expert_plan, &frozen) {
                 model = plan.restore_frozen(model, frozen)?;
@@ -1937,6 +2178,15 @@ fn run(args: Args) -> Result<Vec<String>> {
                     update.tensors
                 );
             }
+            if let (Some(file), Some(probed), Some(stats)) = (tensor_file.as_mut(), &probed, &stats)
+            {
+                let updates = stats
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("the update statistics lock was poisoned"))?;
+                let line = tensor_telemetry_line(completed, lr, probed, &updates, !tensor_names);
+                tensor_names = true;
+                writeln!(file, "{line}").context("append to --tensor-telemetry")?;
+            }
             let step_secs = timer.elapsed().as_secs_f64();
             resources.time_step(step_secs);
             let memory = runs::process_memory();
@@ -1944,7 +2194,10 @@ fn run(args: Args) -> Result<Vec<String>> {
                 "step": completed, "group": index, "completion_ce": output.completion_ce,
                 "gradient_norm": norm, "sequence_bytes_and_markers": end,
             });
-            if let (Some(_), Some(fields)) = (lr_schedule, line.as_object_mut()) {
+            if let (true, Some(fields)) = (
+                lr_schedule.is_some() || settings.relative_step,
+                line.as_object_mut(),
+            ) {
                 fields.insert("lr".into(), json!(lr));
             }
             let mut telemetry = update.as_ref().map_or(Value::Null, UpdateTelemetry::json);
