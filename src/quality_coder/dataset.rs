@@ -157,13 +157,55 @@ pub const PERMISSIVE_LICENSES: &[&str] = &[
 /// expression is permissive when any alternative is, since the licensee
 /// may choose it; anything else (`AND`, `WITH`, free text) is rejected.
 pub fn is_permissive(license: &str) -> bool {
-    let normalized = license.trim().to_ascii_uppercase().replace([' ', '_'], "-");
-    normalized.split("-OR-").any(|alternative| {
-        let alternative = alternative.trim_matches(|c| c == '(' || c == ')' || c == '-');
-        PERMISSIVE_LICENSES
+    // Accept the OR-only subset of SPDX. Unknown identifiers can be valid
+    // alternatives to a known one, but operators must be recognized before
+    // any alternative can satisfy the allowlist.
+    let spaced = license.replace('(', " ( ").replace(')', " ) ");
+    let mut tokens = spaced.split_whitespace().peekable();
+    let mut depth = 0usize;
+    let mut needs_term = true;
+    let mut allowed = false;
+    while let Some(token) = tokens.next() {
+        if token.eq_ignore_ascii_case("AND") || token.eq_ignore_ascii_case("WITH") {
+            return false;
+        }
+        match token {
+            "(" if needs_term => depth += 1,
+            ")" if !needs_term && depth > 0 => depth -= 1,
+            value if value.eq_ignore_ascii_case("OR") && !needs_term => needs_term = true,
+            value if needs_term && !license_delimiter(value) => {
+                let mut name = value.replace('_', "-");
+                while tokens.peek().is_some_and(|next| !license_delimiter(next)) {
+                    if let Some(part) = tokens.next() {
+                        name.push('-');
+                        name.push_str(part);
+                    }
+                }
+                let known = PERMISSIVE_LICENSES
+                    .iter()
+                    .any(|p| name.eq_ignore_ascii_case(p));
+                if !known
+                    && (name.len() != value.len()
+                        || !name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b)))
+                {
+                    return false;
+                }
+                allowed |= known;
+                needs_term = false;
+            }
+            _ => return false,
+        }
+    }
+    !needs_term && depth == 0 && allowed
+}
+
+fn license_delimiter(token: &str) -> bool {
+    matches!(token, "(" | ")")
+        || ["OR", "AND", "WITH"]
             .iter()
-            .any(|p| alternative == p.to_ascii_uppercase())
-    })
+            .any(|op| token.eq_ignore_ascii_case(op))
 }
 
 // ------------------------------------------------------ CodeReviewer --
@@ -465,39 +507,20 @@ pub fn synthetic_example_from_rule(
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
 
-    fn write_jsonl(dir: &Path, name: &str, rows: &[&str]) -> PathBuf {
-        std::fs::create_dir_all(dir).unwrap();
+    fn write_jsonl(dir: &Path, name: &str, rows: &[&str]) -> anyhow::Result<PathBuf> {
+        std::fs::create_dir_all(dir)?;
         let path = dir.join(name);
-        std::fs::write(&path, rows.join("\n")).unwrap();
-        path
+        std::fs::write(&path, rows.join("\n"))?;
+        Ok(path)
     }
 
-    fn scratch_dir() -> PathBuf {
+    fn scratch_dir() -> anyhow::Result<PathBuf> {
         let dir = std::env::temp_dir().join("dblocks-quality-coder-tests");
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 
     #[test]
@@ -513,8 +536,8 @@ mod tests {
     }
 
     #[test]
-    fn test_code_reviewer_loader_filters_by_license() {
-        let dir = scratch_dir();
+    fn test_code_reviewer_loader_filters_by_license() -> anyhow::Result<()> {
+        let dir = scratch_dir()?;
         let path = write_jsonl(
             &dir,
             "code_reviewer.jsonl",
@@ -522,18 +545,19 @@ mod tests {
                 r#"{"review_id":"r1","file_path":"src/foo.py","pre_file":"def f():\n    pass\n","patch":"--- a/src/foo.py\n+++ b/src/foo.py\n@@ -1 +1 @@\n-    pass\n+    return None\n","review_comment":"return something","license":"MIT"}"#,
                 r#"{"review_id":"r2","file_path":"src/bar.py","pre_file":"def f():\n    pass\n","patch":"--- a/src/bar.py\n+++ b/src/bar.py\n@@ -1 +1 @@\n-    pass\n+    return 1\n","review_comment":"return something","license":"GPL-3.0"}"#,
             ],
-        );
-        let (examples, report) = load_code_reviewer(&path).unwrap();
+        )?;
+        let (examples, report) = load_code_reviewer(&path)?;
         assert_eq!(report.loaded, 1);
         assert_eq!(report.rejected_by_license, 1);
         assert_eq!(examples.len(), 1);
         assert_eq!(examples[0].source, Source::CodeReviewer);
         assert_eq!(examples[0].id, "r1");
+        Ok(())
     }
 
     #[test]
-    fn test_code_reviewer_loader_skips_malformed_rows() {
-        let dir = scratch_dir();
+    fn test_code_reviewer_loader_skips_malformed_rows() -> anyhow::Result<()> {
+        let dir = scratch_dir()?;
         let path = write_jsonl(
             &dir,
             "code_reviewer_bad.jsonl",
@@ -544,8 +568,8 @@ mod tests {
                 // and patch are empty -- this is the `skipped_empty` path.
                 r#"{"review_id":"r2","license":"MIT"}"#,
             ],
-        );
-        let (_examples, report) = load_code_reviewer(&path).unwrap();
+        )?;
+        let (_examples, report) = load_code_reviewer(&path)?;
         assert_eq!(report.loaded, 1, "only the first row is valid");
         // The malformed line is rejected by format. The empty-content
         // line parses but has no source/patch and is rejected as empty
@@ -554,25 +578,27 @@ mod tests {
         assert_eq!(report.rejected_by_format, 1);
         assert_eq!(report.skipped_empty, 1);
         assert_eq!(report.loaded, 1);
+        Ok(())
     }
 
     #[test]
-    fn test_swe_bench_loader_python_only() {
-        let dir = scratch_dir();
+    fn test_swe_bench_loader_python_only() -> anyhow::Result<()> {
+        let dir = scratch_dir()?;
         let path = write_jsonl(
             &dir,
             "swe_bench.jsonl",
             &[
                 r#"{"instance_id":"django-1","repo":"django/django","pre_file":"def f(): pass\n","patch":"--- a\n+++ b\n@@\n-x\n+y\n","problem_statement":"fix f","test_patch":"+def test_f(): assert f() == 1","license":"BSD-3-Clause"}"#,
             ],
-        );
-        let (examples, report) = load_swe_bench(&path).unwrap();
+        )?;
+        let (examples, report) = load_swe_bench(&path)?;
         assert_eq!(report.loaded, 1);
         // The held-out test patch must never reach the prompt.
         assert!(!examples[0].prompt.text.contains("Tests must pass"));
         assert!(!examples[0].prompt.text.contains("test_f"));
         assert!(examples[0].prompt.text.contains("fix f"));
         assert_eq!(examples[0].source, Source::SweBench);
+        Ok(())
     }
 
     #[test]
@@ -582,6 +608,10 @@ mod tests {
         assert!(!is_permissive("Commercial-Limited-Use"));
         assert!(!is_permissive("LicenseRef-Misc"));
         assert!(!is_permissive("GPL-3.0 AND MIT"));
+        assert!(!is_permissive("(MIT OR Apache-2.0) AND GPL-3.0-only"));
+        assert!(!is_permissive(
+            "MIT OR (GPL-3.0 WITH Classpath-exception-2.0)"
+        ));
         // Real identifiers and OR-expressions still match.
         assert!(is_permissive("BSD-2-Clause"));
         assert!(is_permissive("MIT OR Apache-2.0"));
@@ -590,21 +620,22 @@ mod tests {
     }
 
     #[test]
-    fn test_code_feedback_loader_marks_rewrites() {
-        let dir = scratch_dir();
+    fn test_code_feedback_loader_marks_rewrites() -> anyhow::Result<()> {
+        let dir = scratch_dir()?;
         let path = write_jsonl(
             &dir,
             "code_feedback.jsonl",
             &[
                 r#"{"id":"cf1","lang":"python","code":"def f():\n    return 1/0\n","feedback":"ZeroDivisionError","corrected_code":"def f():\n    try:\n        return 1/0\n    except ZeroDivisionError:\n        return None\n","license":"Apache-2.0"}"#,
             ],
-        );
-        let (examples, report) = load_code_feedback(&path).unwrap();
+        )?;
+        let (examples, report) = load_code_feedback(&path)?;
         assert_eq!(report.loaded, 1);
         assert!(examples[0]
             .target
             .diff
             .contains("quality-coder: whole-file-rewrite"));
+        Ok(())
     }
 
     #[test]

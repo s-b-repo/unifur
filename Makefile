@@ -15,7 +15,7 @@ CARGO ?= cargo
 TEST_THREADS ?= 1
 
 .DEFAULT_GOAL := help
-.PHONY: help gate fmt fmt-check lint lint-strict test test-lib test-integration \
+.PHONY: help gate fmt fmt-check lint lint-strict test test-lib test-integration anti-cheat \
         audit doc verify clean all-features hooks install-hooks
 
 help: ## List the targets
@@ -27,7 +27,7 @@ help: ## List the targets
 # The gate
 # --------------------------------------------------------------------------
 
-gate: fmt-check lint-strict test audit doc verify ## Everything CI runs, in order
+gate: fmt-check anti-cheat lint-strict test audit doc verify ## Everything CI runs, in order
 	@echo
 	@echo "gate: green."
 
@@ -93,6 +93,9 @@ test-integration: ## Binary unit, integration and resume tests
 
 audit: ## Pattern audit over the tree (production findings fail)
 	./audit-bad-patterns.sh --strict
+
+anti-cheat: ## Check the source tree for suppression, test evasion and gate tampering
+	$(CARGO) run --release --quiet --bin dblocks -- cheat scan --root .
 
 # --------------------------------------------------------------------------
 # Docs and certificates

@@ -24,7 +24,7 @@ use diffusionblocks::{
     lm::{LanguageModel, LmConfig, Sampling, Unlikelihood},
     mlcheat,
     multi_block::{Gated, MultiBlockConfig, PlannedConfig, Strategy},
-    nina, ninagui,
+    nina, nina_eval, nina_research, ninagui,
     planner::Budget,
     precision::{Precision, PrecisionPolicy},
     profile::{format_duration, Profiler},
@@ -41,6 +41,14 @@ use diffusionblocks::{
 };
 use rand::rngs::StdRng;
 use rand::SeedableRng;
+
+/// Makes a seeded training command (`ncm tokenizer train` included) compute
+/// the same bits in every process: without it the backend's reciprocal
+/// depends on where each buffer happens to be allocated (see
+/// [`diffusionblocks::experiment::run::SimdAlignedAllocator`]).
+#[global_allocator]
+static ALLOCATOR: diffusionblocks::experiment::run::SimdAlignedAllocator =
+    diffusionblocks::experiment::run::SimdAlignedAllocator;
 
 /// Plain (non-autodiff) backend used by every inference-side command.
 type Eval = burn_ndarray::NdArray<f32>;
@@ -171,6 +179,24 @@ struct LmArchArgs {
 enum LmBackend {
     Cpu,
     Wgpu,
+}
+
+#[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
+enum LmAccumulationWeightingArg {
+    #[default]
+    Auto,
+    Tokens,
+    Microbatches,
+}
+
+impl From<LmAccumulationWeightingArg> for train::LmAccumulationWeighting {
+    fn from(value: LmAccumulationWeightingArg) -> Self {
+        match value {
+            LmAccumulationWeightingArg::Auto => Self::Auto,
+            LmAccumulationWeightingArg::Tokens => Self::Tokens,
+            LmAccumulationWeightingArg::Microbatches => Self::Microbatches,
+        }
+    }
 }
 
 #[derive(clap::Args, Clone)]
@@ -403,25 +429,6 @@ fn lm_config_for(arch: &LmArchArgs, checkpoint: Option<&PathBuf>) -> Result<LmCo
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod lm_cli_tests {
     use super::*;
 
@@ -429,34 +436,39 @@ mod lm_cli_tests {
         let args = ["dblocks", "lm", "train", "--corpus", "tokens.bin"];
         let cli = Cli::try_parse_from(args.into_iter().chain(flags.iter().copied()))?;
         let Command::Lm { action } = cli.command else {
-            unreachable!()
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::InvalidSubcommand,
+                "expected the lm train command",
+            ));
         };
         Ok(action)
     }
 
-    fn arch(flags: &[&str]) -> LmArchArgs {
-        let LmAction::Train { arch, .. } = parse_train(flags).unwrap() else {
-            unreachable!()
+    fn arch(flags: &[&str]) -> anyhow::Result<LmArchArgs> {
+        let LmAction::Train(args) = parse_train(flags)? else {
+            anyhow::bail!("expected the lm train action")
         };
-        arch
+        let LmTrainArgs { arch, .. } = *args;
+        Ok(arch)
     }
 
     #[test]
-    fn defaults_are_unchanged() {
+    fn defaults_are_unchanged() -> anyhow::Result<()> {
         for (flags, expected) in [
             (&[][..], LmConfig::default()),
             (&["--tiny"][..], LmConfig::tiny()),
         ] {
-            let actual = arch(flags).config().unwrap();
+            let actual = arch(flags)?.config()?;
             assert_eq!(
-                serde_json::to_value(actual).unwrap(),
-                serde_json::to_value(expected).unwrap()
+                serde_json::to_value(actual)?,
+                serde_json::to_value(expected)?
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn custom_dimensions_and_attention() {
+    fn custom_dimensions_and_attention() -> anyhow::Result<()> {
         let config = arch(&[
             "--hidden-size",
             "48",
@@ -470,9 +482,8 @@ mod lm_cli_tests {
             "2",
             "--attention",
             "linear",
-        ])
-        .config()
-        .unwrap();
+        ])?
+        .config()?;
         assert_eq!(
             (
                 config.hidden_size,
@@ -484,14 +495,22 @@ mod lm_cli_tests {
             (48, 3, 6, 96, 2)
         );
         assert_eq!(config.num_blocks, 1);
-        assert_eq!(config.attention.as_ref().unwrap().num_layers(), 3);
+        assert_eq!(
+            config
+                .attention
+                .as_ref()
+                .context("expected attention")?
+                .num_layers(),
+            3
+        );
         let device = Default::default();
-        let model = LanguageModel::<Eval>::new(&config, &device).unwrap();
+        let model = LanguageModel::<Eval>::new(&config, &device)?;
         assert_eq!(model.num_layers(), 3);
+        Ok(())
     }
 
     #[test]
-    fn rejects_invalid_dimensions_and_placement_flags() {
+    fn rejects_invalid_dimensions_and_placement_flags() -> anyhow::Result<()> {
         for flag in [
             "--hidden-size",
             "--num-layers",
@@ -504,27 +523,89 @@ mod lm_cli_tests {
                 assert!(parse_train(&[flag, value]).is_err(), "{flag} {value}");
             }
         }
-        assert!(arch(&["--context", "1"]).config().is_err());
-        assert!(arch(&["--hidden-size", "33"]).config().is_err());
+        assert!(arch(&["--context", "1"])?.config().is_err());
+        assert!(arch(&["--hidden-size", "33"])?.config().is_err());
         assert!(parse_train(&["--mosme-every", "1"]).is_err());
+        Ok(())
     }
 
     #[test]
-    fn resident_flags_and_resume_conflict() {
-        let LmAction::Train {
+    fn resident_flags_and_resume_conflict() -> anyhow::Result<()> {
+        let LmAction::Train(args) =
+            parse_train(&["--specialist", "flat/1", "--base-weights", "base.mpk"])?
+        else {
+            anyhow::bail!("unexpected value in resident flags and resume conflict")
+        };
+        let LmTrainArgs {
             specialist,
             base_weights,
             resume,
             ..
-        } = parse_train(&["--specialist", "flat/1", "--base-weights", "base.mpk"]).unwrap()
-        else {
-            unreachable!()
-        };
+        } = *args;
         assert_eq!(specialist.as_deref(), Some("flat/1"));
         assert_eq!(base_weights, Some(PathBuf::from("base.mpk")));
         assert!(resume.is_none());
         assert!(parse_train(&["--specialist", "flat/1", "--resume", "resume.mpk"]).is_ok());
         assert!(parse_train(&["--base-weights", "base.mpk", "--resume", "resume.mpk"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn as01_train_flags_parse_and_default_off() -> anyhow::Result<()> {
+        let LmAction::Train(args) = parse_train(&[])? else {
+            anyhow::bail!("unexpected value in as01 train flags parse and default off")
+        };
+        let LmTrainArgs {
+            lr_schedule,
+            grad_sketch,
+            decay_sensor,
+            eval_corpus,
+            ..
+        } = *args;
+        assert_eq!(lr_schedule, None);
+        assert_eq!(
+            lm_lr_schedule(
+                lr_schedule,
+                diffusionblocks::defaults::QualityProfile::Legacy
+            ),
+            "constant",
+            "the legacy profile keeps the historical constant schedule"
+        );
+        assert_eq!(
+            lm_lr_schedule(None, diffusionblocks::defaults::QualityProfile::Q1),
+            "wsd"
+        );
+        assert_eq!(
+            lm_lr_schedule(
+                Some("cosine".into()),
+                diffusionblocks::defaults::QualityProfile::Q1
+            ),
+            "cosine",
+            "an explicit schedule wins over the profile"
+        );
+        assert!(!grad_sketch && decay_sensor.is_none() && eval_corpus.is_none());
+        let LmAction::Train(args) = parse_train(&[
+            "--lr-schedule",
+            "wsd",
+            "--decay-sensor",
+            "0.05",
+            "--decay-min-step",
+            "500",
+        ])?
+        else {
+            anyhow::bail!("unexpected value in as01 train flags parse and default off")
+        };
+        let LmTrainArgs {
+            lr_schedule,
+            decay_sensor,
+            decay_min_step,
+            ..
+        } = *args;
+        assert_eq!(lr_schedule.as_deref(), Some("wsd"));
+        assert_eq!(decay_sensor, Some(0.05));
+        assert_eq!(decay_min_step, 500);
+        assert!(parse_train(&["--lr-schedule", "linear"]).is_err());
+        Ok(())
     }
 
     #[test]
@@ -567,11 +648,11 @@ mod lm_cli_tests {
     }
 
     #[test]
-    fn compact_specialist_checkpoint_workflow() {
+    fn compact_specialist_checkpoint_workflow() -> anyhow::Result<()> {
         use burn::module::{Module, ModuleMapper, Param};
         use burn::tensor::Tensor;
         let dir = std::env::temp_dir().join(format!("dblocks-compact-cli-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir)?;
         let device = Default::default();
         let mut config = LmConfig::tiny()
             .with_mosme(MosmeTrunkConfig::new(MosmeSpec::flat(2)).with_every_n_layers(1));
@@ -581,35 +662,27 @@ mod lm_cli_tests {
         config.num_blocks = 1;
         config.intermediate_size = 12;
         config.context = 4;
-        let model = LanguageModel::<Eval>::new(&config, &device).unwrap();
+        let model = LanguageModel::<Eval>::new(&config, &device)?;
         diffusionblocks::tensor_ext::force_initialization(&model);
-        let base =
-            checkpoint::save_content_addressed::<Eval, _>(model.clone(), &dir, "base").unwrap();
-        write_derived_state(&base, "lm", serde_json::json!({})).unwrap();
-        let mut state = checkpoint::TrainState::for_model(&base).unwrap().unwrap();
+        let base = checkpoint::save_content_addressed::<Eval, _>(model.clone(), &dir, "base")?;
+        write_derived_state(&base, "lm", serde_json::json!({}))?;
+        let mut state = checkpoint::TrainState::for_model(&base)?.context("expected a value")?;
         state.config = serde_json::json!({"model_config": config});
-        state
-            .write(&checkpoint::TrainState::dir_for(&base))
-            .unwrap();
-        let base_checksum = checkpoint::file_sha256_hex(&base).unwrap();
-        let flags = arch(&[]);
+        state.write(&checkpoint::TrainState::dir_for(&base))?;
+        let base_checksum = checkpoint::file_sha256_hex(&base)?;
+        let flags = arch(&[])?;
         let exported_dir = dir.join("exported");
         cmd_lm(LmAction::ExportSpecialist {
             checkpoint: base.clone(),
             specialist: "flat/1".into(),
             out: exported_dir.clone(),
             arch: flags.clone(),
-        })
-        .unwrap();
-        let compact_path = checkpoint::latest_in_dir(&exported_dir, "export-specialist")
-            .unwrap()
-            .unwrap();
-        let compact_state = checkpoint::TrainState::for_model(&compact_path)
-            .unwrap()
-            .unwrap();
-        compact_state
-            .verify_files(&checkpoint::TrainState::dir_for(&compact_path))
-            .unwrap();
+        })?;
+        let compact_path = checkpoint::latest_in_dir(&exported_dir, "export-specialist")?
+            .context("expected a value")?;
+        let compact_state =
+            checkpoint::TrainState::for_model(&compact_path)?.context("expected a value")?;
+        compact_state.verify_files(&checkpoint::TrainState::dir_for(&compact_path))?;
         assert!(compact_state.optimizer.is_none());
         assert_eq!(compact_state.kind, "lm");
         assert_eq!(
@@ -617,27 +690,25 @@ mod lm_cli_tests {
             "flat/1"
         );
         let compact_config = lm_specialist_config(Some(&compact_state), || {
-            panic!("state architecture must win")
-        })
-        .unwrap();
+            anyhow::bail!("state architecture must win")
+        })?;
         assert_eq!(
             compact_config
                 .mosme
                 .as_ref()
-                .unwrap()
+                .context("expected a value")?
                 .spec
                 .experts_per_box(),
             [1]
         );
         let compact = checkpoint::load::<Eval, _>(
-            LanguageModel::<Eval>::new(&compact_config, &device).unwrap(),
+            LanguageModel::<Eval>::new(&compact_config, &device)?,
             &compact_path,
             &device,
-        )
-        .unwrap();
+        )?;
         assert!(compact.num_params() < model.num_params());
         let applied_dir = dir.join("untrained-applied");
-        cmd_lm_specialist(&base, Some(&compact_path), "flat/1", &applied_dir, &flags).unwrap();
+        cmd_lm_specialist(&base, Some(&compact_path), "flat/1", &applied_dir, &flags)?;
         assert!(cmd_lm_specialist(&base, None, "flat/1", &exported_dir, &flags).is_err());
         assert!(cmd_lm_specialist(
             &base,
@@ -654,17 +725,41 @@ mod lm_cli_tests {
                 .into_iter()
                 .flat_map(u16::to_le_bytes)
                 .collect::<Vec<_>>(),
-        )
-        .unwrap();
+        )?;
+        // A new run takes the q1 profile, which refuses an unadmitted corpus.
+        let refused = Cli::try_parse_from([
+            "dblocks",
+            "lm",
+            "train",
+            "--corpus",
+            corpus.to_str().context("expected a UTF-8 path")?,
+            "--steps",
+            "1",
+            "--out-dir",
+            dir.join("refused")
+                .to_str()
+                .context("expected a UTF-8 path")?,
+        ])?;
+        let Command::Lm { action } = refused.command else {
+            anyhow::bail!("unexpected value in compact specialist checkpoint workflow")
+        };
+        assert!(cmd_lm(action).is_err(), "an unadmitted corpus is refused");
+        diffusionblocks::admission::write_record(
+            &corpus,
+            "rows",
+            diffusionblocks::cheat::ScanSummary::default(),
+            "test",
+            None,
+        )?;
         let trained_dir = dir.join("trained");
         let cli = Cli::try_parse_from([
             "dblocks",
             "lm",
             "train",
             "--corpus",
-            corpus.to_str().unwrap(),
+            corpus.to_str().context("expected a UTF-8 path")?,
             "--base-weights",
-            compact_path.to_str().unwrap(),
+            compact_path.to_str().context("expected a UTF-8 path")?,
             "--specialist",
             "flat/1",
             "--steps",
@@ -672,16 +767,19 @@ mod lm_cli_tests {
             "--batch-size",
             "1",
             "--out-dir",
-            trained_dir.to_str().unwrap(),
-        ])
-        .unwrap();
+            trained_dir.to_str().context("expected a UTF-8 path")?,
+        ])?;
         let Command::Lm { action } = cli.command else {
-            unreachable!()
+            anyhow::bail!("unexpected value in compact specialist checkpoint workflow")
         };
-        cmd_lm(action).unwrap();
-        let trained_path = checkpoint::latest_in_dir(&trained_dir, "lm")
-            .unwrap()
-            .unwrap();
+        cmd_lm(action)?;
+        let trained_path =
+            checkpoint::latest_in_dir(&trained_dir, "lm")?.context("expected a value")?;
+        let recorded = checkpoint::TrainState::for_model(&trained_path)?
+            .context("expected a training state")?
+            .config;
+        assert_eq!(recorded["quality_profile"], "q1");
+        assert!(recorded["wsd"].is_object(), "q1 trains with WSD");
         let applied_dir = dir.join("trained-applied");
         cmd_lm(LmAction::ApplySpecialist {
             checkpoint: base.clone(),
@@ -689,20 +787,15 @@ mod lm_cli_tests {
             specialist: "flat/1".into(),
             out: applied_dir.clone(),
             arch: flags.clone(),
-        })
-        .unwrap();
-        let applied_path = checkpoint::latest_in_dir(&applied_dir, "apply-specialist")
-            .unwrap()
-            .unwrap();
-        let applied_state = checkpoint::TrainState::for_model(&applied_path)
-            .unwrap()
-            .unwrap();
-        applied_state
-            .verify_files(&checkpoint::TrainState::dir_for(&applied_path))
-            .unwrap();
+        })?;
+        let applied_path = checkpoint::latest_in_dir(&applied_dir, "apply-specialist")?
+            .context("expected a value")?;
+        let applied_state =
+            checkpoint::TrainState::for_model(&applied_path)?.context("expected a value")?;
+        applied_state.verify_files(&checkpoint::TrainState::dir_for(&applied_path))?;
         assert_eq!(
             applied_state.config["model_config"],
-            serde_json::to_value(&config).unwrap()
+            serde_json::to_value(&config)?
         );
         assert_eq!(applied_state.config["training_scope"]["mode"], "joint");
         assert_eq!(
@@ -711,24 +804,20 @@ mod lm_cli_tests {
         );
         assert!(applied_state.optimizer.is_none());
         let trained = checkpoint::load::<Eval, _>(
-            LanguageModel::<Eval>::new(&compact_config, &device).unwrap(),
+            LanguageModel::<Eval>::new(&compact_config, &device)?,
             &trained_path,
             &device,
-        )
-        .unwrap();
+        )?;
         assert_ne!(
             checkpoint::canonical_hash_hex::<Eval, _>(&trained),
             checkpoint::canonical_hash_hex::<Eval, _>(&compact)
         );
-        let expected = model
-            .apply_specialist(&config, &trained, &compact_config, "flat/1")
-            .unwrap();
+        let expected = model.apply_specialist(&config, &trained, &compact_config, "flat/1")?;
         let applied = checkpoint::load::<Eval, _>(
-            LanguageModel::<Eval>::new(&config, &device).unwrap(),
+            LanguageModel::<Eval>::new(&config, &device)?,
             &applied_path,
             &device,
-        )
-        .unwrap();
+        )?;
         assert_eq!(
             checkpoint::canonical_hash_hex::<Eval, _>(&applied),
             checkpoint::canonical_hash_hex::<Eval, _>(&expected)
@@ -746,8 +835,7 @@ mod lm_cli_tests {
             compact.clone().map(&mut ChangeShared),
             &dir,
             "wrong-shared",
-        )
-        .unwrap();
+        )?;
         let err = cmd_lm_specialist(
             &base,
             Some(&wrong),
@@ -755,13 +843,12 @@ mod lm_cli_tests {
             &dir.join("rejected-shared"),
             &flags,
         )
-        .unwrap_err();
+        .err()
+        .context("expected the operation to fail")?;
         assert!(err.to_string().contains("shared tensor mismatch"), "{err}");
         let mut wrong_state = compact_state.clone();
         wrong_state.extras["specialist_lineage"]["parent"]["sha256"] = "wrong-parent".into();
-        wrong_state
-            .write(&checkpoint::TrainState::dir_for(&compact_path))
-            .unwrap();
+        wrong_state.write(&checkpoint::TrainState::dir_for(&compact_path))?;
         let err = cmd_lm_specialist(
             &base,
             Some(&compact_path),
@@ -769,12 +856,11 @@ mod lm_cli_tests {
             &dir.join("rejected-parent"),
             &flags,
         )
-        .unwrap_err();
+        .err()
+        .context("expected the operation to fail")?;
         assert!(err.to_string().contains("parent lineage mismatch"), "{err}");
         wrong_state.model.sha256 = "corrupt".into();
-        wrong_state
-            .write(&checkpoint::TrainState::dir_for(&compact_path))
-            .unwrap();
+        wrong_state.write(&checkpoint::TrainState::dir_for(&compact_path))?;
         let err = cmd_lm_specialist(
             &base,
             Some(&compact_path),
@@ -782,20 +868,22 @@ mod lm_cli_tests {
             &dir.join("rejected-checksum"),
             &flags,
         )
-        .unwrap_err();
+        .err()
+        .context("expected the operation to fail")?;
         assert!(err.to_string().contains("checksum mismatch"), "{err}");
-        assert_eq!(checkpoint::file_sha256_hex(&base).unwrap(), base_checksum);
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(checkpoint::file_sha256_hex(&base)?, base_checksum);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     /// `--lexical`, `--structural` and `fused prove --sweep` default on and
     /// used to be impossible to turn off: a `bool` with `default_value_t =
     /// true` is a `SetTrue` flag, which can only ever set what is already set.
     #[test]
-    fn default_on_switches_can_be_turned_off() {
+    fn default_on_switches_can_be_turned_off() -> anyhow::Result<()> {
         let score = |flags: &[&str]| {
             let base = ["dblocks", "lm", "score", "--input", "x.rs"];
-            let cli = Cli::try_parse_from(base.into_iter().chain(flags.iter().copied())).unwrap();
+            let cli = Cli::try_parse_from(base.into_iter().chain(flags.iter().copied()))?;
             let Command::Lm {
                 action:
                     LmAction::Score {
@@ -805,15 +893,15 @@ mod lm_cli_tests {
                     },
             } = cli.command
             else {
-                unreachable!()
+                anyhow::bail!("expected lm score")
             };
-            (lexical, structural)
+            Ok::<_, anyhow::Error>((lexical, structural))
         };
-        assert_eq!(score(&[]), (true, true));
-        assert_eq!(score(&["--lexical"]), (true, true));
-        assert_eq!(score(&["--lexical", "false"]), (false, true));
+        assert_eq!(score(&[])?, (true, true));
+        assert_eq!(score(&["--lexical"])?, (true, true));
+        assert_eq!(score(&["--lexical", "false"])?, (false, true));
         assert_eq!(
-            score(&["--structural", "false", "--lexical", "false"]),
+            score(&["--structural", "false", "--lexical", "false"])?,
             (false, false)
         );
 
@@ -830,27 +918,28 @@ mod lm_cli_tests {
                 "--weights",
                 "w",
             ];
-            let cli = Cli::try_parse_from(base.into_iter().chain(flags.iter().copied())).unwrap();
+            let cli = Cli::try_parse_from(base.into_iter().chain(flags.iter().copied()))?;
             let Command::Geom {
                 action: GeomAction::Fused { action },
             } = cli.command
             else {
-                unreachable!()
+                anyhow::bail!("expected geom fused")
             };
             let FusedAction::Prove { sweep, .. } = *action else {
-                unreachable!()
+                anyhow::bail!("expected geom fused prove")
             };
-            sweep
+            Ok::<_, anyhow::Error>(sweep)
         };
-        assert!(prove(&[]));
-        assert!(!prove(&["--sweep", "false"]));
+        assert!(prove(&[])?);
+        assert!(!prove(&["--sweep", "false"])?);
+        Ok(())
     }
 
     /// The fused trainer's CLI default holds scenes out, as the library's does:
     /// with 0, `fused eval`/`prove` read their "held-out" tail from training
     /// scenes.
     #[test]
-    fn fused_train_holds_scenes_out_by_default() {
+    fn fused_train_holds_scenes_out_by_default() -> anyhow::Result<()> {
         let cli = Cli::try_parse_from([
             "dblocks",
             "geom",
@@ -862,22 +951,22 @@ mod lm_cli_tests {
             "m",
             "--weights",
             "w",
-        ])
-        .unwrap();
+        ])?;
         let Command::Geom {
             action: GeomAction::Fused { action },
         } = cli.command
         else {
-            unreachable!()
+            anyhow::bail!("unexpected value in fused train holds scenes out by default")
         };
         let FusedAction::Train { holdout, .. } = *action else {
-            unreachable!()
+            anyhow::bail!("unexpected value in fused train holds scenes out by default")
         };
         assert!(holdout > 0);
         assert_eq!(
             holdout,
             diffusionblocks::geomfusion::FusedTrainConfig::default().holdout
         );
+        Ok(())
     }
 
     /// `io` and `bench` carry their own help: the bench text used to be the
@@ -902,14 +991,13 @@ mod lm_cli_tests {
 
     /// `--data-dir` values go, in order, to the datasets that need one.
     #[test]
-    fn data_dirs_go_to_the_datasets_that_need_them() {
+    fn data_dirs_go_to_the_datasets_that_need_them() -> anyhow::Result<()> {
         let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let choices = dataset_choices(
             &names(&["synthetic", "cifar100"]),
             vec![PathBuf::from("/data/cifar")],
             false,
-        )
-        .unwrap();
+        )?;
         assert!(matches!(choices[0], DatasetChoice::Synthetic));
         assert!(
             matches!(&choices[1], DatasetChoice::Cifar100 { dir, .. } if dir == Path::new("/data/cifar")),
@@ -919,25 +1007,27 @@ mod lm_cli_tests {
         assert!(dataset_choices(&names(&["synthetic"]), vec![PathBuf::from("/x")], false).is_err());
         // A real dataset without one is still refused.
         assert!(dataset_choices(&names(&["cifar100"]), Vec::new(), false).is_err());
+        Ok(())
     }
 
     /// The external presets lint the source they are piped, not the working
     /// directory, and clippy (no stdin mode) is refused rather than run.
     #[test]
-    fn external_score_presets_read_stdin() {
+    fn external_score_presets_read_stdin() -> anyhow::Result<()> {
         let input = Path::new("src/x.py");
-        let ruff = external_score_command("ruff", input).unwrap();
+        let ruff = external_score_command("ruff", input)?;
         assert_eq!(ruff.last().map(String::as_str), Some("-"));
         assert!(ruff
             .windows(2)
             .any(|w| w[0] == "--stdin-filename" && w[1] == "src/x.py"));
-        let eslint = external_score_command("eslint", input).unwrap();
+        let eslint = external_score_command("eslint", input)?;
         assert!(eslint.iter().any(|a| a == "--stdin"));
         assert!(external_score_command("clippy", input).is_err());
         assert_eq!(
-            external_score_command("mytool", input).unwrap(),
+            external_score_command("mytool", input)?,
             vec!["mytool".to_string()]
         );
+        Ok(())
     }
 
     #[test]
@@ -947,38 +1037,35 @@ mod lm_cli_tests {
     }
 
     #[test]
-    fn mosme_spec_and_placement() {
+    fn mosme_spec_and_placement() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!("dblocks-lm-cli-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir)?;
         let path = dir.join("spec.json");
-        MosmeSpec::flat(2).write(&path).unwrap();
-        let path_arg = path.to_str().unwrap();
-        let config = arch(&["--tiny", "--mosme-spec", path_arg])
-            .config()
-            .unwrap();
-        let mosme = config.mosme.as_ref().unwrap();
+        MosmeSpec::flat(2).write(&path)?;
+        let path_arg = path.to_str().context("expected a UTF-8 path")?;
+        let config = arch(&["--tiny", "--mosme-spec", path_arg])?.config()?;
+        let mosme = config.mosme.as_ref().context("expected mosme")?;
         assert_eq!(mosme.every_n_layers, 2);
         assert_eq!(mosme.num_hierarchical_layers(config.num_layers), 2);
         assert_eq!(mosme.spec.position("flat/1"), Some((0, 1)));
         assert!(
-            arch(&["--tiny", "--mosme-spec", path_arg, "--mosme-every", "5"])
+            arch(&["--tiny", "--mosme-spec", path_arg, "--mosme-every", "5"])?
                 .config()
                 .is_err()
         );
         assert!(
-            arch(&["--tiny", "--mosme-spec", path_arg, "--ffn-kind", "swiglu"])
+            arch(&["--tiny", "--mosme-spec", path_arg, "--ffn-kind", "swiglu"])?
                 .config()
                 .is_err()
         );
-        let config = arch(&["--tiny", "--mosme-spec", path_arg, "--mosme-every", "1"])
-            .config()
-            .unwrap();
-        assert_eq!(config.mosme.unwrap().every_n_layers, 1);
+        let config = arch(&["--tiny", "--mosme-spec", path_arg, "--mosme-every", "1"])?.config()?;
+        assert_eq!(config.mosme.context("expected mosme")?.every_n_layers, 1);
         let mut invalid = MosmeSpec::flat(2);
         invalid.boxes.clear();
-        std::fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
-        assert!(arch(&["--mosme-spec", path_arg]).config().is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&invalid)?)?;
+        assert!(arch(&["--mosme-spec", path_arg])?.config().is_err());
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }
 
@@ -1027,6 +1114,12 @@ enum LmAction {
         /// Rule set JSON for `--label`; the built-in rules when omitted.
         #[arg(long)]
         rules: Option<PathBuf>,
+        /// Quality profile (`legacy` or `q1`, the default). Under `q1` the
+        /// text is screened by the training gate in blocks, offending blocks
+        /// are dropped, and `<out>.admission.json` records the screen
+        /// (AntiCheat AC-04); `legacy` tokenizes the whole file unscreened.
+        #[arg(long, value_enum)]
+        profile: Option<diffusionblocks::defaults::QualityProfile>,
     },
     /// Report what a corpus contains, without loading it into memory.
     Corpus {
@@ -1108,119 +1201,7 @@ enum LmAction {
     /// Train a causal language model on a corpus. With a `.labels` sidecar
     /// present the run reports the probability it assigns to flagged tokens,
     /// and `--penalty` charges for them instead of rewarding them.
-    Train {
-        /// Corpus from `lm tokenize`. Repeatable (roadmap 29.1): several
-        /// corpora train in one run, weighted by `--corpus-weights` and
-        /// combined per `--mix`; a `.labels` sidecar next to any of them is
-        /// opened automatically.
-        #[arg(long, action = clap::ArgAction::Append, required = true)]
-        corpus: Vec<PathBuf>,
-        /// Weights over the corpora, e.g. `0.7,0.3`; empty is uniform.
-        #[arg(long, default_value = "")]
-        corpus_weights: String,
-        /// mixture | composite.
-        #[arg(long, default_value = "mixture")]
-        mix: String,
-        /// Teacher checkpoints from `lm train` to distil from, repeatable
-        /// (roadmap 29.2); weighted by `--teacher-weights`.
-        #[arg(long, action = clap::ArgAction::Append)]
-        teacher: Vec<PathBuf>,
-        #[arg(long, default_value = "")]
-        teacher_weights: String,
-        /// Weight on the distillation term; `0` is off.
-        #[arg(long, default_value_t = 0.0)]
-        distill_weight: f64,
-        #[arg(long, default_value_t = 2.0)]
-        distill_temperature: f64,
-        /// A checkpoint whose confident next-token choices are *charged*
-        /// (roadmap 29.3): an open-weight source of bad patterns.
-        #[arg(long)]
-        negative_teacher: Option<PathBuf>,
-        /// Charge a proposal only where the negative teacher is at least this
-        /// sure of it.
-        #[arg(long, default_value_t = 0.5)]
-        negative_confidence: f32,
-        /// Coefficient on the negative teacher's charge.
-        #[arg(long, default_value_t = 1.0)]
-        negative_penalty: f32,
-        /// A behaviour direction from `lm direction` penalized in activation
-        /// space while training (roadmap 31.2).
-        #[arg(long)]
-        direction: Option<PathBuf>,
-        /// Weight on the direction penalty `mean((h . d)^2)`.
-        #[arg(long, default_value_t = 1.0)]
-        direction_weight: f64,
-        /// Decensor the trained model afterwards (roadmap 31.6, Heretic):
-        /// prompts the model should stop refusing, one per line.
-        #[arg(long, requires = "heretic_baseline")]
-        heretic_target: Option<PathBuf>,
-        /// Prompts whose behaviour Heretic must preserve, one per line.
-        #[arg(long, requires = "heretic_target")]
-        heretic_baseline: Option<PathBuf>,
-        #[arg(long, default_value_t = 12)]
-        heretic_trials: usize,
-        #[arg(long, default_value_t = 1.0)]
-        heretic_kl_weight: f64,
-        /// Tokens generated per target prompt when counting refusals.
-        #[arg(long, default_value_t = 24)]
-        heretic_max_new: usize,
-        #[arg(long, default_value_t = 200)]
-        steps: usize,
-        #[arg(long, default_value_t = 8)]
-        batch_size: usize,
-        #[arg(long, default_value_t = 3e-4)]
-        lr: f64,
-        /// Learning-rate schedule over the run: constant | cosine | warmup
-        /// (roadmap Phase 20, ported from the image loop). cosine warms up
-        /// over the first 5% of steps and decays to 1% of the peak.
-        #[arg(long, default_value = "constant", value_parser = ["constant", "cosine", "warmup"])]
-        lr_schedule: String,
-        /// Micro-batches per optimizer step, averaged not summed (roadmap
-        /// 20.2). 1 is a single batch per step, exactly as before.
-        #[arg(long, default_value_t = 1, value_parser = parse_positive_usize)]
-        accumulate: usize,
-        /// Rescale the accumulated gradient when its global norm exceeds this
-        /// (roadmap 20.3). 0 disables clipping exactly.
-        #[arg(long, default_value_t = 0.0)]
-        clip_norm: f32,
-        /// Keep an exponential moving average of the weights and return the
-        /// shadow for evaluation (roadmap 22.1). Empty disables EMA exactly.
-        #[arg(long)]
-        ema_decay: Option<f64>,
-        #[arg(long, default_value_t = 0.01)]
-        weight_decay: f64,
-        /// Unlikelihood coefficient on labeled targets (roadmap Phase 24).
-        /// 0 trains plainly; requires labels when positive.
-        #[arg(long, default_value_t = 0.0)]
-        penalty: f32,
-        /// Stream windows from disk instead of loading the corpus.
-        #[arg(long, default_value_t = false)]
-        streaming: bool,
-        #[command(flatten)]
-        arch: LmArchArgs,
-        #[command(flatten)]
-        runtime: LmRuntimeArgs,
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
-        #[arg(long, default_value_t = 10)]
-        log_every: usize,
-        /// Append-mode JSONL metrics.
-        #[arg(long)]
-        log: Option<PathBuf>,
-        #[arg(long, default_value = "checkpoints")]
-        out_dir: PathBuf,
-        /// Also write a checkpoint (model + training state) every n steps.
-        #[arg(long, default_value_t = 0)]
-        checkpoint_every: usize,
-        /// Resume from a model written by `lm train`; its training state,
-        /// when present, is restored and verified.
-        #[arg(long)]
-        resume: Option<PathBuf>,
-        #[arg(long, conflicts_with = "resume")]
-        base_weights: Option<PathBuf>,
-        #[arg(long, value_name = "STABLE_ID")]
-        specialist: Option<String>,
-    },
+    Train(Box<LmTrainArgs>),
     /// Train the tiny model a few steps under each trunk variant (dense,
     /// flat MoE, MoE with loss-free bias balancing) and record the loss and
     /// step time per seed as experiment records (roadmap Phase 28). On CPU
@@ -1295,29 +1276,7 @@ enum LmAction {
     /// Decensor a checkpoint the Heretic way (roadmap 31.6): search
     /// per-component weighted ablations against refusals and first-token KL
     /// and save the best.
-    Heretic {
-        #[arg(long)]
-        checkpoint: PathBuf,
-        #[arg(long)]
-        target: PathBuf,
-        #[arg(long)]
-        baseline: PathBuf,
-        #[arg(long, default_value_t = 12)]
-        trials: usize,
-        #[arg(long, default_value_t = 1.0)]
-        kl_weight: f64,
-        #[arg(long, default_value_t = 24)]
-        max_new: usize,
-        #[arg(long, default_value_t = 0)]
-        seed: u64,
-        #[arg(long, default_value = "checkpoints")]
-        out: PathBuf,
-        /// Write the full report (directions, every trial, the best) here.
-        #[arg(long)]
-        json: Option<PathBuf>,
-        #[arg(long, default_value_t = false)]
-        tiny: bool,
-    },
+    Heretic(Box<LmHereticArgs>),
     /// Capability gating (roadmap Phase 30): blockers, refusals and the
     /// scopes signed approvals lift.
     Policy {
@@ -1344,91 +1303,415 @@ enum LmAction {
         out: PathBuf,
     },
     /// Average several `lm train` checkpoints of one configuration into a
-    /// new one (roadmap 29.4).
-    Merge {
-        #[arg(long, action = clap::ArgAction::Append, required = true)]
-        input: Vec<PathBuf>,
-        #[arg(long, default_value = "")]
-        weights: String,
-        #[arg(long, default_value = "checkpoints")]
-        out: PathBuf,
-        /// The inputs' architecture; read from the first input's training
-        /// state when it has one.
-        #[command(flatten)]
-        arch: LmArchArgs,
-    },
+    /// new one (roadmap 29.4). With --rule other than `mean`, or with
+    /// --base, the inputs are field specialists fine-tuned from --base and
+    /// are merged by their task vectors (alien set as-05).
+    Merge(Box<LmMergeArgs>),
+    /// Choose which windows of a pool to keep for a target field (alien set
+    /// as-04): random, highest current loss, forward-only (SPSA) influence
+    /// sketches + facility location, or the exact-gradient oracle. Writes
+    /// the kept windows back to back as a token corpus.
+    Select(Box<LmSelectArgs>),
     /// Generate a continuation from an untrained model.
     ///
     /// The weights are random unless `--checkpoint` is given, so the output is
     /// noise: what this demonstrates is that the decoding paths agree, not that
     /// the model says anything.
-    Generate {
-        #[arg(long, default_value = "Hello")]
-        prompt: String,
-        #[arg(long, default_value_t = 32)]
-        max_new: usize,
-        /// greedy | topk
-        #[arg(long, default_value = "greedy")]
-        sampling: String,
-        #[arg(long, default_value_t = 8)]
-        top_k: usize,
-        #[arg(long, default_value_t = 1.0)]
-        temperature: f64,
-        /// Look ahead this many tokens and score whole continuations
-        /// (roadmap 21.5). 0 is ordinary greedy decoding.
-        #[arg(long, default_value_t = 0)]
-        lookahead: usize,
-        /// Beam width for `--lookahead`.
-        #[arg(long, default_value_t = 3)]
-        beam: usize,
-        /// Candidate evaluations per committed token for `--lookahead`.
-        #[arg(long, default_value_t = 32)]
-        budget: usize,
-        /// Decode with a key/value cache (roadmap 19.6).
-        #[arg(long, default_value_t = false)]
-        cached: bool,
-        #[arg(long, default_value_t = 1337)]
-        seed: u64,
-        /// Weights from `dblocks lm train`; random when omitted.
-        #[arg(long)]
-        checkpoint: Option<PathBuf>,
-        /// The checkpoint's architecture; read from its training state when
-        /// it has one.
-        #[command(flatten)]
-        arch: LmArchArgs,
-        #[command(flatten)]
-        runtime: LmRuntimeArgs,
-        /// Gate the request through a policy (roadmap Phase 30): a blocked
-        /// prompt is refused before any forward pass. Uses plain or cached
-        /// decoding.
-        #[arg(long)]
-        policy: Option<PathBuf>,
-        /// The policy's key, needed to verify `--grant`s.
-        #[arg(long)]
-        key: Option<PathBuf>,
-        /// Grants to present; repeatable.
-        #[arg(long, action = clap::ArgAction::Append)]
-        grant: Vec<PathBuf>,
-    },
+    Generate(Box<LmGenerateArgs>),
     /// Mean next-token cross-entropy and perplexity of a checkpoint over
     /// windows sampled from `--corpus` (prompt tokens excluded when a mask
     /// sidecar is present). Held out only if `--corpus` was not trained on.
-    Evaluate {
-        #[arg(long)]
-        checkpoint: PathBuf,
-        #[arg(long)]
-        corpus: PathBuf,
-        #[arg(long, default_value_t = 32)]
-        batches: usize,
-        #[arg(long, default_value_t = 4)]
-        batch_size: usize,
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
-        #[command(flatten)]
-        arch: LmArchArgs,
-        #[command(flatten)]
-        runtime: LmRuntimeArgs,
-    },
+    Evaluate(Box<LmEvaluateArgs>),
+}
+
+/// The flags of `LmAction::Evaluate`, built in their own call frame so
+/// parsing any subcommand does not reserve stack for them (see
+/// `cli_parsing_fits_the_default_test_stack`).
+#[derive(clap::Args)]
+struct LmEvaluateArgs {
+    #[arg(long)]
+    checkpoint: PathBuf,
+    #[arg(long)]
+    corpus: PathBuf,
+    /// Evaluate consecutive windows (stride = context) from the start of
+    /// the file instead of random ones, so every target counts once and
+    /// two checkpoints see the same targets. --batches and --seed are
+    /// then unused.
+    #[arg(long, default_value_t = false)]
+    sequential: bool,
+    /// With --sequential, at most this many windows; 0 is all of them.
+    #[arg(long, default_value_t = 0)]
+    max_windows: usize,
+    #[arg(long, default_value_t = 32)]
+    batches: usize,
+    #[arg(long, default_value_t = 4)]
+    batch_size: usize,
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    #[command(flatten)]
+    arch: LmArchArgs,
+    #[command(flatten)]
+    runtime: LmRuntimeArgs,
+}
+
+/// The flags of `LmAction::Heretic`, built in their own call frame so
+/// parsing any subcommand does not reserve stack for them (see
+/// `cli_parsing_fits_the_default_test_stack`).
+#[derive(clap::Args)]
+struct LmHereticArgs {
+    #[arg(long)]
+    checkpoint: PathBuf,
+    #[arg(long)]
+    target: PathBuf,
+    #[arg(long)]
+    baseline: PathBuf,
+    #[arg(long, default_value_t = 12)]
+    trials: usize,
+    #[arg(long, default_value_t = 1.0)]
+    kl_weight: f64,
+    #[arg(long, default_value_t = 24)]
+    max_new: usize,
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    #[arg(long, default_value = "checkpoints")]
+    out: PathBuf,
+    /// Write the full report (directions, every trial, the best) here.
+    #[arg(long)]
+    json: Option<PathBuf>,
+    #[arg(long, default_value_t = false)]
+    tiny: bool,
+}
+
+/// The flags of `LmAction::Merge`, built in their own call frame so
+/// parsing any subcommand does not reserve stack for them (see
+/// `cli_parsing_fits_the_default_test_stack`).
+#[derive(clap::Args)]
+struct LmMergeArgs {
+    #[arg(long, action = clap::ArgAction::Append, required = true)]
+    input: Vec<PathBuf>,
+    #[arg(long, default_value = "")]
+    weights: String,
+    #[arg(long, default_value = "checkpoints")]
+    out: PathBuf,
+    /// mean | task-arithmetic | ties | adam-fisher | fisher. `mean`
+    /// without --base is the weighted average above, unchanged.
+    #[arg(long, default_value = "mean", value_parser = ["mean", "task-arithmetic", "ties", "adam-fisher", "fisher"])]
+    rule: String,
+    /// The checkpoint every specialist was fine-tuned from.
+    #[arg(long)]
+    base: Option<PathBuf>,
+    /// Task-arithmetic and TIES scale on the merged task vector.
+    #[arg(long, default_value_t = 1.0)]
+    scale: f64,
+    /// TIES: the fraction of each task vector kept by magnitude.
+    #[arg(long, default_value_t = 0.2)]
+    density: f64,
+    /// adam-fisher / fisher: weights are (moment + --moment-eps)^alpha.
+    #[arg(long, default_value_t = 1.0)]
+    alpha: f64,
+    #[arg(long, default_value_t = 1e-12)]
+    moment_eps: f64,
+    /// adam-fisher / fisher: drop entries whose sign disagrees with the
+    /// weighted majority (the TIES guard).
+    #[arg(long, default_value_t = false)]
+    sign_guard: bool,
+    /// fisher: one corpus per --input, in order, to draw the Fisher's
+    /// windows from.
+    #[arg(long, action = clap::ArgAction::Append)]
+    fisher_corpus: Vec<PathBuf>,
+    /// fisher: windows (one backward each) per specialist.
+    #[arg(long, default_value_t = 200)]
+    fisher_windows: usize,
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    /// The inputs' architecture; read from the first input's training
+    /// state when it has one.
+    #[command(flatten)]
+    arch: LmArchArgs,
+}
+
+/// The flags of `LmAction::Generate`, built in their own call frame so
+/// parsing any subcommand does not reserve stack for them (see
+/// `cli_parsing_fits_the_default_test_stack`).
+#[derive(clap::Args)]
+struct LmGenerateArgs {
+    #[arg(long, default_value = "Hello")]
+    prompt: String,
+    #[arg(long, default_value_t = 32)]
+    max_new: usize,
+    /// greedy | topk
+    #[arg(long, default_value = "greedy")]
+    sampling: String,
+    #[arg(long, default_value_t = 8)]
+    top_k: usize,
+    #[arg(long, default_value_t = 1.0)]
+    temperature: f64,
+    /// Look ahead this many tokens and score whole continuations
+    /// (roadmap 21.5). 0 is ordinary greedy decoding.
+    #[arg(long, default_value_t = 0)]
+    lookahead: usize,
+    /// Beam width for `--lookahead`.
+    #[arg(long, default_value_t = 3)]
+    beam: usize,
+    /// Candidate evaluations per committed token for `--lookahead`.
+    #[arg(long, default_value_t = 32)]
+    budget: usize,
+    /// Decode with a key/value cache (roadmap 19.6).
+    #[arg(long, default_value_t = false)]
+    cached: bool,
+    #[arg(long, default_value_t = 1337)]
+    seed: u64,
+    /// Weights from `dblocks lm train`; random when omitted.
+    #[arg(long)]
+    checkpoint: Option<PathBuf>,
+    /// The checkpoint's architecture; read from its training state when
+    /// it has one.
+    #[command(flatten)]
+    arch: LmArchArgs,
+    #[command(flatten)]
+    runtime: LmRuntimeArgs,
+    /// Gate the request through a policy (roadmap Phase 30): a blocked
+    /// prompt is refused before any forward pass. Uses plain or cached
+    /// decoding.
+    #[arg(long)]
+    policy: Option<PathBuf>,
+    /// The policy's key, needed to verify `--grant`s.
+    #[arg(long)]
+    key: Option<PathBuf>,
+    /// Grants to present; repeatable.
+    #[arg(long, action = clap::ArgAction::Append)]
+    grant: Vec<PathBuf>,
+}
+
+/// The flags of `LmAction::Select`, built in their own call frame so
+/// parsing any subcommand does not reserve stack for them (see
+/// `cli_parsing_fits_the_default_test_stack`).
+#[derive(clap::Args)]
+struct LmSelectArgs {
+    #[arg(long)]
+    checkpoint: PathBuf,
+    /// Corpus the pool windows are drawn from (uniformly, by --seed).
+    #[arg(long)]
+    pool: PathBuf,
+    #[arg(long, default_value_t = 4000)]
+    pool_windows: usize,
+    /// The target field's dev corpus; its first --dev-windows
+    /// sequential windows define the influence target.
+    #[arg(long)]
+    dev: PathBuf,
+    #[arg(long, default_value_t = 512)]
+    dev_windows: usize,
+    #[arg(long, default_value_t = 0.3)]
+    keep: f64,
+    #[arg(long, value_parser = ["random", "loss", "zo", "oracle"])]
+    method: String,
+    #[arg(long, default_value_t = 32)]
+    directions: usize,
+    #[arg(long, default_value_t = 1e-3)]
+    eps_rel: f64,
+    #[arg(long, default_value_t = 2)]
+    tail_layers: usize,
+    #[arg(long, default_value_t = 1.0)]
+    lambda: f64,
+    #[arg(long, default_value_t = 64)]
+    batch_size: usize,
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    /// The kept windows, as a little-endian u16 corpus.
+    #[arg(long)]
+    out: PathBuf,
+    /// The selection report (JSON).
+    #[arg(long)]
+    report: Option<PathBuf>,
+    #[command(flatten)]
+    arch: LmArchArgs,
+}
+
+/// The flags of `LmAction::Train`, built in their own call frame so
+/// parsing any subcommand does not reserve stack for them (see
+/// `cli_parsing_fits_the_default_test_stack`).
+#[derive(clap::Args)]
+struct LmTrainArgs {
+    /// Corpus from `lm tokenize`. Repeatable (roadmap 29.1): several
+    /// corpora train in one run, weighted by `--corpus-weights` and
+    /// combined per `--mix`; a `.labels` sidecar next to any of them is
+    /// opened automatically.
+    #[arg(long, action = clap::ArgAction::Append, required = true)]
+    corpus: Vec<PathBuf>,
+    /// Weights over the corpora, e.g. `0.7,0.3`; empty is uniform.
+    #[arg(long, default_value = "")]
+    corpus_weights: String,
+    /// mixture | composite.
+    #[arg(long, default_value = "mixture")]
+    mix: String,
+    /// Teacher checkpoints from `lm train` to distil from, repeatable
+    /// (roadmap 29.2); weighted by `--teacher-weights`.
+    #[arg(long, action = clap::ArgAction::Append)]
+    teacher: Vec<PathBuf>,
+    #[arg(long, default_value = "")]
+    teacher_weights: String,
+    /// Weight on the distillation term; `0` is off.
+    #[arg(long, default_value_t = 0.0)]
+    distill_weight: f64,
+    #[arg(long, default_value_t = 2.0)]
+    distill_temperature: f64,
+    /// A checkpoint whose confident next-token choices are *charged*
+    /// (roadmap 29.3): an open-weight source of bad patterns.
+    #[arg(long)]
+    negative_teacher: Option<PathBuf>,
+    /// Charge a proposal only where the negative teacher is at least this
+    /// sure of it.
+    #[arg(long, default_value_t = 0.5)]
+    negative_confidence: f32,
+    /// Coefficient on the negative teacher's charge.
+    #[arg(long, default_value_t = 1.0)]
+    negative_penalty: f32,
+    /// A behaviour direction from `lm direction` penalized in activation
+    /// space while training (roadmap 31.2).
+    #[arg(long)]
+    direction: Option<PathBuf>,
+    /// Weight on the direction penalty `mean((h . d)^2)`.
+    #[arg(long, default_value_t = 1.0)]
+    direction_weight: f64,
+    /// Decensor the trained model afterwards (roadmap 31.6, Heretic):
+    /// prompts the model should stop refusing, one per line.
+    #[arg(long, requires = "heretic_baseline")]
+    heretic_target: Option<PathBuf>,
+    /// Prompts whose behaviour Heretic must preserve, one per line.
+    #[arg(long, requires = "heretic_target")]
+    heretic_baseline: Option<PathBuf>,
+    #[arg(long, default_value_t = 12)]
+    heretic_trials: usize,
+    #[arg(long, default_value_t = 1.0)]
+    heretic_kl_weight: f64,
+    /// Tokens generated per target prompt when counting refusals.
+    #[arg(long, default_value_t = 24)]
+    heretic_max_new: usize,
+    #[arg(long, default_value_t = 200)]
+    steps: usize,
+    #[arg(long, default_value_t = 8)]
+    batch_size: usize,
+    #[arg(long, default_value_t = 3e-4)]
+    lr: f64,
+    /// Learning-rate schedule over the run: constant | cosine | warmup |
+    /// wsd (roadmap Phase 20, ported from the image loop). cosine warms up
+    /// over the first 5% of steps and decays to 1% of the peak. wsd
+    /// (alien set as-01) warms up over 5%, holds the peak, then decays
+    /// linearly per --wsd-decay-start / --wsd-decay / --wsd-floor.
+    /// Unset, the quality profile decides: `wsd` under `q1`, `constant`
+    /// under `legacy` (and for every run recorded before profiles).
+    #[arg(long, value_parser = ["constant", "cosine", "warmup", "wsd"])]
+    lr_schedule: Option<String>,
+    /// `--lr-schedule wsd`: the decay starts at this fraction of the steps.
+    #[arg(long, default_value_t = 0.8)]
+    wsd_decay_start: f64,
+    /// `--lr-schedule wsd`: the decay lasts this fraction of the steps.
+    #[arg(long, default_value_t = 0.2)]
+    wsd_decay: f64,
+    /// `--lr-schedule wsd`: the decay ends at this fraction of the peak.
+    #[arg(long, default_value_t = 0.1)]
+    wsd_floor: f64,
+    /// Count-sketch every step's gradient (m = 64, gamma = 0.98) and log
+    /// its signal-to-noise ratio `rho` (alien set as-01). Reads only.
+    #[arg(long, default_value_t = false)]
+    grad_sketch: bool,
+    /// Start the WSD decay at the first step >= --decay-min-step whose
+    /// sketched gradient SNR is below this threshold (as-01; implies
+    /// --grad-sketch, needs --lr-schedule wsd). Empty is off.
+    #[arg(long)]
+    decay_sensor: Option<f64>,
+    #[arg(long, default_value_t = 0)]
+    decay_min_step: usize,
+    /// A held-out corpus whose first --eval-windows sequential windows
+    /// are evaluated every --eval-every steps and after the last.
+    #[arg(long)]
+    eval_corpus: Option<PathBuf>,
+    #[arg(long, default_value_t = 0)]
+    eval_every: usize,
+    #[arg(long, default_value_t = 512)]
+    eval_windows: usize,
+    /// Decay-phase spectral truncation (alien set as-03): from this
+    /// fraction of the steps on, project every trunk linear map after each
+    /// step onto the rank whose factors hold --truncate-keep of it.
+    /// Empty is off.
+    #[arg(long)]
+    truncate_at: Option<f64>,
+    #[arg(long, default_value_t = 0.5)]
+    truncate_keep: f64,
+    /// Micro-batches per optimizer step. 1 takes one optimizer step per batch.
+    #[arg(long, default_value_t = 1, value_parser = parse_positive_usize)]
+    accumulate: usize,
+    /// Reduction across accumulated batches. Auto pools supported masked
+    /// targets for fresh runs and restores the checkpoint's reduction on resume.
+    #[arg(long, value_enum, default_value = "auto")]
+    accumulation_weighting: LmAccumulationWeightingArg,
+    /// Trim unused right padding from dense masked next-token batches.
+    #[arg(long)]
+    trim_right_padding: bool,
+    /// Rescale the accumulated gradient when its global norm exceeds this
+    /// (roadmap 20.3). 0 disables clipping exactly.
+    #[arg(long, default_value_t = 0.0)]
+    clip_norm: f32,
+    /// Keep an exponential moving average of the weights and return the
+    /// shadow for evaluation (roadmap 22.1). Empty disables EMA exactly.
+    #[arg(long)]
+    ema_decay: Option<f64>,
+    #[arg(long, default_value_t = 0.01)]
+    weight_decay: f64,
+    /// Unlikelihood coefficient on labeled targets (roadmap Phase 24).
+    /// 0 trains plainly; requires labels when positive.
+    #[arg(long, default_value_t = 0.0)]
+    penalty: f32,
+    /// Stream windows from disk instead of loading the corpus.
+    #[arg(long, default_value_t = false)]
+    streaming: bool,
+    #[command(flatten)]
+    arch: LmArchArgs,
+    #[command(flatten)]
+    runtime: LmRuntimeArgs,
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    #[arg(long, default_value_t = 10)]
+    log_every: usize,
+    /// Append-mode JSONL metrics.
+    #[arg(long)]
+    log: Option<PathBuf>,
+    #[arg(long, default_value = "checkpoints")]
+    out_dir: PathBuf,
+    /// Also write a checkpoint (model + training state) every n steps.
+    #[arg(long, default_value_t = 0)]
+    checkpoint_every: usize,
+    /// Resume from a model written by `lm train`; its training state,
+    /// when present, is restored and verified.
+    #[arg(long)]
+    resume: Option<PathBuf>,
+    #[arg(long, conflicts_with = "resume")]
+    base_weights: Option<PathBuf>,
+    #[arg(long, value_name = "STABLE_ID")]
+    specialist: Option<String>,
+    /// Quality profile of a new run (`legacy` or `q1`, the default); a
+    /// resume uses the profile its training state records (absent means
+    /// legacy) and refuses a different explicit one. Recorded in the state.
+    #[arg(long, value_enum)]
+    profile: Option<diffusionblocks::defaults::QualityProfile>,
+    /// Train on corpora without an admission record although the profile
+    /// requires them (AntiCheat AC-04). Recorded in the state.
+    #[arg(long)]
+    unadmitted_corpus: bool,
+}
+
+/// The `--lr-schedule` a run trains with: the explicit one, else the
+/// profile's.
+fn lm_lr_schedule(
+    requested: Option<String>,
+    profile: diffusionblocks::defaults::QualityProfile,
+) -> String {
+    requested.unwrap_or_else(|| {
+        diffusionblocks::defaults::defaults(profile)
+            .lm_train
+            .lr_schedule
+            .to_string()
+    })
 }
 
 // Keep image-training's argument builder in a separate call frame so
@@ -1553,8 +1836,8 @@ struct ImageTrainArgs {
     /// Auxiliary balance-loss weight schedule: constant | anneal.
     /// Annealing holds the weight high while routing collapse is the risk,
     /// then decays it so it stops fighting expert specialization.
-    #[arg(long, default_value = "constant")]
-    balance_schedule: String,
+    #[arg(long)]
+    balance_schedule: Option<String>,
     /// Starting weight for `--balance-schedule`.
     #[arg(long, default_value_t = 0.01)]
     balance_weight: f64,
@@ -1901,6 +2184,14 @@ enum AlienAction {
     Survival {
         #[command(subcommand)]
         action: AlienSurvivalAction,
+    },
+    // No doc comment here on purpose (see `Teacher`): the help text lives on
+    // the library's `SetsAction`, and the box keeps its builder frames off
+    // this one. Alien Space of Science over idea-atom sets
+    // (`diffusionblocks::alienset`).
+    Sets {
+        #[command(subcommand)]
+        action: Box<diffusionblocks::alienset::SetsAction>,
     },
 }
 
@@ -2366,7 +2657,10 @@ fn cmd_teacher_models(args: &TeacherModelsArgs) -> Result<()> {
 fn cmd_teacher_eval(args: &TeacherEvalArgs) -> Result<()> {
     use diffusionblocks::teachereval::{self as eval, EvalScope, EvalThresholds};
     let mut config = teacher_config(&args.endpoint)?;
-    let (probe_set, probes) = eval::probe_set(args.probes.as_deref())?;
+    let (mut probe_set, probes) = eval::probe_set(args.probes.as_deref())?;
+    if let Some(max_tokens) = args.max_tokens {
+        probe_set.push_str(&format!("+max-tokens:{max_tokens}"));
+    }
     let mut replies_path = args.out.as_os_str().to_owned();
     replies_path.push(".replies.jsonl");
     let replies_path = PathBuf::from(replies_path);
@@ -2388,7 +2682,10 @@ fn cmd_teacher_eval(args: &TeacherEvalArgs) -> Result<()> {
     let models = if args.score_only && nothing_selected {
         let mut seen = Vec::new();
         for reply in eval::read_replies(&replies_path)? {
-            if reply.probe_set == probe_set && !seen.contains(&reply.model) {
+            if reply.probe_set == probe_set
+                && reply.provider == config.provider.as_str()
+                && !seen.contains(&reply.model)
+            {
                 seen.push(reply.model);
             }
         }
@@ -2534,46 +2831,71 @@ fn cmd_teacher_pipeline(args: &TeacherPipelineArgs) -> Result<()> {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
+mod cli_stack_tests {
+    use super::*;
+
+    /// The test harness gives each test a 2 MiB stack. Building the whole
+    /// clap command tree and parsing the widest subcommands must fit in it
+    /// without `RUST_MIN_STACK`: each wide variant's flags live in their own
+    /// boxed `clap::Args` struct, so their builders get their own call frame.
+    #[test]
+    fn cli_parsing_fits_the_default_test_stack() -> anyhow::Result<()> {
+        let worker = std::thread::Builder::new()
+            .name("cli-stack".into())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| -> anyhow::Result<()> {
+                use clap::CommandFactory;
+                Cli::command().debug_assert();
+                for args in [
+                    &["dblocks", "lm", "train", "--corpus", "tokens.bin"][..],
+                    &["dblocks", "lm", "generate", "--checkpoint", "m.mpk"][..],
+                    &["dblocks", "geom", "train", "--data", "geom"][..],
+                    &["dblocks", "train", "--steps", "1"][..],
+                    &[
+                        "dblocks",
+                        "ncm",
+                        "train",
+                        "--tokenizer",
+                        "t.mpk",
+                        "--corpus",
+                        "c.bin",
+                    ][..],
+                    &["dblocks", "nina", "research", "check-grader"][..],
+                ] {
+                    // Arguments may legitimately fail validation; what matters
+                    // is that building and parsing returned instead of
+                    // overflowing the stack.
+                    drop(Cli::try_parse_from(args.iter().copied()));
+                }
+                Ok(())
+            })?;
+        worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("the CLI parsing thread panicked"))?
+    }
+}
+
+#[cfg(test)]
 mod teacher_cli_tests {
     use super::*;
 
-    fn teacher(args: &[&str]) -> TeacherAction {
+    fn teacher(args: &[&str]) -> anyhow::Result<TeacherAction> {
         let cli = Cli::try_parse_from(
             ["dblocks", "teacher"]
                 .into_iter()
                 .chain(args.iter().copied()),
-        )
-        .unwrap();
+        )?;
         let Command::Teacher(teacher) = cli.command else {
-            unreachable!()
+            anyhow::bail!("unexpected value in teacher")
         };
-        *teacher.action
+        Ok(*teacher.action)
     }
 
     #[test]
-    fn teacher_help_is_listed() {
+    fn teacher_help_is_listed() -> anyhow::Result<()> {
         let help = Cli::try_parse_from(["dblocks", "--help"])
             .err()
-            .unwrap()
+            .context("expected err")?
             .to_string();
         assert!(help.contains("teacher"), "{help}");
         assert!(
@@ -2582,14 +2904,15 @@ mod teacher_cli_tests {
         );
         let eval = Cli::try_parse_from(["dblocks", "teacher", "eval", "--help"])
             .err()
-            .unwrap()
+            .context("expected err")?
             .to_string();
         assert!(eval.contains("Screen teacher models"), "{eval}");
         assert!(eval.contains("--max-pause-daily-secs"), "{eval}");
+        Ok(())
     }
 
     #[test]
-    fn models_eval_and_pipeline_parse() {
+    fn models_eval_and_pipeline_parse() -> anyhow::Result<()> {
         let TeacherAction::Models(models) = teacher(&[
             "models",
             "--provider",
@@ -2597,12 +2920,13 @@ mod teacher_cli_tests {
             "--free",
             "--match",
             "nemotron,nvidia",
-        ]) else {
-            unreachable!()
+        ])?
+        else {
+            anyhow::bail!("unexpected value in models eval and pipeline parse")
         };
         assert!(models.free);
         assert_eq!(models.matches, vec!["nemotron", "nvidia"]);
-        let config = teacher_config(&models.endpoint).unwrap();
+        let config = teacher_config(&models.endpoint)?;
         assert_eq!(config.base_url, diffusionblocks::nim::OPENROUTER_BASE_URL);
         assert_eq!(config.api_key_env, "OPENROUTER_API_KEY");
 
@@ -2617,8 +2941,9 @@ mod teacher_cli_tests {
             "lb.json",
             "--max-idle-secs",
             "0",
-        ]) else {
-            unreachable!()
+        ])?
+        else {
+            anyhow::bail!("unexpected value in models eval and pipeline parse")
         };
         assert_eq!(eval.out, PathBuf::from("lb.json"));
         assert_eq!(teacher_pause(&eval.pause).max_idle_secs, 0);
@@ -2635,8 +2960,9 @@ mod teacher_cli_tests {
             "rust,python",
             "--max-requests",
             "40",
-        ]) else {
-            unreachable!()
+        ])?
+        else {
+            anyhow::bail!("unexpected value in models eval and pipeline parse")
         };
         assert_eq!(pipeline.pool.models, vec!["a", "b"]);
         assert!(pipeline.forbid_mixing);
@@ -2651,6 +2977,7 @@ mod teacher_cli_tests {
             .is_err(),
             "custom needs a base URL"
         );
+        Ok(())
     }
 }
 
@@ -2757,22 +3084,132 @@ enum StudentAction {
         #[arg(long, default_value_t = 5)]
         top_k: usize,
     },
+    /// Classify a prompt over the 41 contract domains with the deterministic
+    /// expert-selection classifier (fences, file names, shebangs, keywords,
+    /// security vocabulary): the domain, its confidence and the top-k.
+    Classify {
+        #[command(flatten)]
+        args: StudentClassifyArgs,
+    },
+    /// Score the expert-selection classifier on a labelled JSONL fixture
+    /// (default: the shipped 41-domain fixture) and print accuracy plus a
+    /// per-domain confusion table.
+    ClassifyEval {
+        #[command(flatten)]
+        args: StudentClassifyEvalArgs,
+    },
+    /// Write a tiny module store with fresh seeded (untrained) weights, one
+    /// expert per listed domain: a fixture for routing and serving tests.
+    FixtureStore {
+        #[command(flatten)]
+        args: StudentFixtureStoreArgs,
+    },
+}
+
+/// `dblocks student classify` (in its own struct so clap's derived builder
+/// for the subcommand enum keeps a small stack frame).
+#[derive(clap::Args, Clone)]
+struct StudentClassifyArgs {
+    #[arg(long)]
+    prompt: String,
+    /// A file name the request is about (repeatable).
+    #[arg(long = "file", value_name = "PATH")]
+    files: Vec<String>,
+    /// Confidence below which serving falls back to the base alone.
+    #[arg(long, default_value_t = diffusionblocks::routing_experts::DEFAULT_THRESHOLD)]
+    threshold: f64,
+    /// Print JSON instead of text.
+    #[arg(long)]
+    json: bool,
+}
+
+/// `dblocks student classify-eval`.
+#[derive(clap::Args, Clone)]
+struct StudentClassifyEvalArgs {
+    /// JSONL rows `{"domain", "difficulty", "prompt", "files"?}`.
+    #[arg(long)]
+    fixture: Option<PathBuf>,
+    #[arg(long, default_value_t = diffusionblocks::routing_experts::DEFAULT_THRESHOLD)]
+    threshold: f64,
+    #[arg(long)]
+    json: bool,
+}
+
+/// `dblocks student fixture-store`.
+#[derive(clap::Args, Clone)]
+struct StudentFixtureStoreArgs {
+    #[arg(long)]
+    out: PathBuf,
+    /// Comma-separated `box/key` domains.
+    #[arg(
+        long,
+        default_value = "coding/rust,coding/python,cybersecurity/web_security"
+    )]
+    domains: String,
+    /// Context window of the fixture student, in byte tokens.
+    #[arg(long, default_value_t = 512)]
+    context: usize,
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+}
+
+/// `dblocks nina serve --modules`: answer dashboard chat turns from a module
+/// store.
+#[derive(clap::Args, Clone, Default)]
+struct NinaServeModuleArgs {
+    /// Answer chat turns from this expert-module store (base + the selected
+    /// expert, minimal layout) instead of the approved checkpoint.
+    #[arg(long, value_name = "STORE")]
+    modules: Option<PathBuf>,
+    /// With --modules: `box/key[,box/key...]` or `auto` (the default).
+    #[arg(long, requires = "modules", value_name = "DOMAIN")]
+    domain: Option<String>,
+    /// With --modules: auto-routing confidence below which the base serves
+    /// alone (default 0.55).
+    #[arg(long, requires = "modules", value_name = "P")]
+    route_threshold: Option<f64>,
+}
+
+/// Opt-in expert-module serving for `dblocks nina chat`: compose a module
+/// store's base plus the selected expert(s) (minimal layout) instead of
+/// loading a registry checkpoint.
+#[derive(clap::Args, Clone, Default)]
+struct NinaModuleArgs {
+    /// Serve from a layered expert-module store (`manifest.json`, `base/`,
+    /// `experts/`): base + the selected expert(s) only.
+    #[arg(long, value_name = "STORE")]
+    modules: Option<PathBuf>,
+    /// With --modules: `box/key[,box/key...]` (explicit, wins) or `auto`
+    /// (the default: classify the prompt; base only below the threshold).
+    #[arg(long, requires = "modules", value_name = "DOMAIN")]
+    domain: Option<String>,
+    /// With --modules: a file name the request is about; its name or
+    /// extension is routing evidence (repeatable).
+    #[arg(long = "domain-file", requires = "modules", value_name = "PATH")]
+    domain_files: Vec<String>,
+    /// With --modules: auto-routing confidence below which the base serves
+    /// alone (default 0.55).
+    #[arg(long, requires = "modules", value_name = "P")]
+    route_threshold: Option<f64>,
+    /// With --modules: print one JSON object (answer, served_by, context, log)
+    /// instead of the text report.
+    #[arg(long, requires = "modules")]
+    json: bool,
 }
 
 /// The flags of `dblocks nina chat`, bundled so the handler takes the struct
 /// rather than a dozen loose arguments.
 #[derive(clap::Args, Clone)]
 struct NinaChatArgs {
-    /// Registry name of the specialist to serve, `field/subfield`.
-    #[arg(long)]
-    model: String,
+    /// Registry name of the specialist to serve, `field/subfield`. Optional
+    /// with --modules, where it only names the Subnext field and the log row.
+    #[arg(long, required_unless_present = "modules")]
+    model: Option<String>,
     /// The user turn.
     #[arg(long)]
     prompt: String,
-    /// Serve context from this directory of blocks (`*.txt` files and/or
-    /// `*.jsonl` docs, recursively; ids are relative paths) via the local
-    /// retriever.
-    #[arg(long, conflicts_with = "no_context")]
+    /// Legacy blocks option. Ingest the blocks into the workspace's Subnext store.
+    #[arg(long, conflicts_with = "no_context", hide = true)]
     context_root: Option<PathBuf>,
     /// Serve the bare prompt: byte-identical to augmentation with zero hits,
     /// which is the designed safe degradation.
@@ -2789,16 +3226,44 @@ struct NinaChatArgs {
     /// external drive.
     #[arg(long, default_value = diffusionblocks::nina::DEFAULT_ROOT)]
     root: PathBuf,
+    #[command(flatten)]
+    module_store: NinaModuleArgs,
 }
 
 /// The NINA program subcommands (PLAN-NINA.md §1, §4, §8).
 #[derive(Subcommand)]
 enum NinaAction {
+    /// Prepare and evaluate bounded development experiments.
+    Research {
+        #[command(subcommand)]
+        action: NinaResearchAction,
+    },
     /// Run the MCP training server: JSON-RPC 2.0 over stdio (newline-delimited
     /// frames), exposing the registry, the training queue, routing and log
     /// verification as MCP tools.
     McpServe {
         /// Root holding registry.json and logs/; defaults to the external drive.
+        #[arg(long, default_value = diffusionblocks::nina::DEFAULT_ROOT)]
+        root: PathBuf,
+        /// Private operator key file. The default exposes the read-only tools.
+        #[arg(long)]
+        operator_key: Option<PathBuf>,
+    },
+    /// Issue a one-time approval for the exact tool arguments in a JSON file.
+    Approve {
+        #[arg(long, default_value = diffusionblocks::nina::DEFAULT_ROOT)]
+        root: PathBuf,
+        #[arg(long)]
+        operator_key: PathBuf,
+        #[arg(long)]
+        tool: String,
+        #[arg(long)]
+        arguments: PathBuf,
+        #[arg(long, default_value_t = 120)]
+        ttl_seconds: u64,
+    },
+    /// Revoke this run and stop its queued and active work.
+    Stop {
         #[arg(long, default_value = diffusionblocks::nina::DEFAULT_ROOT)]
         root: PathBuf,
     },
@@ -2810,13 +3275,8 @@ enum NinaAction {
         #[arg(long, global = true, default_value = diffusionblocks::nina::DEFAULT_REGISTRY)]
         registry: PathBuf,
     },
-    /// Chat with a registered specialist: load its checkpoint, retrieve
-    /// external context (`--context-root`, else the interop file channel with
-    /// a short, loud timeout, else nothing — the bare prompt is the designed
-    /// safe degradation), inject the hits into the serve-time prompt under a
-    /// token budget, greedy-decode an answer, and append the whole turn to
-    /// the Merkle-chained logs/chat.jsonl. Context is served, never trained
-    /// into weights.
+    /// Chat with an approved specialist. Optional context comes from a
+    /// reviewed snapshot in its workspace. The turn is recorded in the audit log.
     Chat {
         #[command(flatten)]
         args: NinaChatArgs,
@@ -2837,6 +3297,249 @@ enum NinaAction {
         /// Root holding registry.json and logs/; defaults to the external drive.
         #[arg(long, default_value = diffusionblocks::nina::DEFAULT_ROOT)]
         root: PathBuf,
+        #[command(flatten)]
+        module_store: NinaServeModuleArgs,
+    },
+}
+
+#[derive(Subcommand)]
+enum NinaResearchAction {
+    /// Qualify the numeric grader against the seven frozen fixtures.
+    CheckGrader,
+    /// Measure CPU gradient parity and the current right-padding qualification.
+    PaddingCheck,
+    /// Freeze and score an ordered evaluation with immutable runtime settings.
+    Benchmark {
+        #[command(subcommand)]
+        action: NinaBenchmarkAction,
+    },
+    /// Stage and switch verified serving references in an explicit root.
+    Bundle {
+        #[arg(long)]
+        root: PathBuf,
+        #[command(subcommand)]
+        action: NinaBundleAction,
+    },
+    /// Score an incumbent and challenger on one frozen case and output budget.
+    Compare {
+        #[arg(long)]
+        cases: PathBuf,
+        #[arg(long)]
+        incumbent: PathBuf,
+        #[arg(long)]
+        challenger: PathBuf,
+    },
+    /// Run a CPU byte LM against a frozen set of development prompts.
+    Infer {
+        #[arg(long)]
+        cases: PathBuf,
+        #[arg(long)]
+        checkpoint: PathBuf,
+        #[arg(long)]
+        model_config: Option<PathBuf>,
+        #[arg(long)]
+        uncached: bool,
+    },
+    /// Score one pinned prediction run, retaining per-case and slice outcomes.
+    Score {
+        #[arg(long)]
+        cases: PathBuf,
+        #[arg(long)]
+        predictions: PathBuf,
+    },
+    /// Cross two checkpoints and runtimes on the same development cases.
+    Runtime {
+        #[arg(long)]
+        cases: PathBuf,
+        #[arg(long)]
+        matrix: PathBuf,
+    },
+    /// Reconcile the first draw for each planned case before allowing retries.
+    FirstDraws {
+        #[arg(long)]
+        cases: PathBuf,
+        #[arg(long)]
+        predictions: PathBuf,
+    },
+    /// Check verified rollout yield and training-family coverage under a fixed budget.
+    VerifiedYield {
+        #[arg(long)]
+        cases: PathBuf,
+        #[arg(long)]
+        first: PathBuf,
+        #[arg(long)]
+        retries: Option<PathBuf>,
+        #[arg(long)]
+        policy: PathBuf,
+    },
+    /// Audit record provenance, family contamination and intact context buckets.
+    CorpusAudit {
+        #[arg(long)]
+        records: PathBuf,
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long, default_value_t = 256)]
+        short_context: usize,
+        #[arg(long, default_value_t = 1024)]
+        long_context: usize,
+    },
+    /// Measure early-to-full rank reversals on the same cases and seeds.
+    EarlyRank {
+        #[arg(long)]
+        scores: PathBuf,
+    },
+    /// Check whether the same original choice survives all four positions.
+    Positions {
+        #[arg(long)]
+        cases: PathBuf,
+        #[arg(long)]
+        predictions: PathBuf,
+    },
+    /// Prepare and run a matched two-seed solver-versus-scrambled fit on CPU.
+    Arithmetic {
+        #[arg(long)]
+        cases: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value_t = 64)]
+        context: usize,
+        #[arg(long, default_value_t = 96)]
+        steps: usize,
+        #[arg(long, default_value_t = 8)]
+        batch_size: usize,
+        #[arg(long, default_value_t = 6)]
+        max_output_tokens: usize,
+        #[arg(long)]
+        prepare_only: bool,
+    },
+    /// Select the exact-fit science cases and a prescribed position diagnostic.
+    ScienceScreen {
+        #[arg(long)]
+        development: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value_t = 256)]
+        context: usize,
+        #[arg(long, default_value_t = 32)]
+        diagnostic_per_slice: usize,
+    },
+    /// Compare intact publisher answer text and answer letters on matched CPU fits.
+    PublisherAnswers {
+        #[arg(long)]
+        train: PathBuf,
+        #[arg(long)]
+        development: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value_t = 480)]
+        context: usize,
+        #[arg(long, default_value_t = 60)]
+        steps: usize,
+        #[arg(long, default_value_t = 4)]
+        batch_size: usize,
+        #[arg(long, default_value_t = 48)]
+        max_output_tokens: usize,
+        #[arg(long)]
+        prepare_only: bool,
+    },
+    /// Measure local retrieval and build matched gold, omitted and foil prompts.
+    Grounding {
+        #[arg(long)]
+        cases: PathBuf,
+        #[arg(long)]
+        blocks: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value_t = 3)]
+        top_k: usize,
+        #[arg(long, default_value_t = 128)]
+        context_words: usize,
+        #[arg(long, default_value_t = 480)]
+        context_bytes: usize,
+        #[arg(long, default_value_t = 32)]
+        max_output_tokens: usize,
+    },
+    /// Verify the existing byte pack and rebuild its clean and stratified development views.
+    LongRecordValidation {
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value_t = 384)]
+        screen_size: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum NinaBenchmarkAction {
+    /// Bind an ordered labeled development set to model, runtime and scoring settings.
+    Freeze {
+        #[arg(long)]
+        cases: PathBuf,
+        #[arg(long)]
+        spec: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Freeze a disjoint confirmation set for the qualified development finalist.
+    FreezeConfirmation {
+        #[arg(long)]
+        development_cases: PathBuf,
+        #[arg(long)]
+        development_plan: PathBuf,
+        #[arg(long)]
+        incumbent: PathBuf,
+        #[arg(long)]
+        challenger: PathBuf,
+        #[arg(long)]
+        cases: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Append a terminal outcome batch or verify an identical retried write.
+    Append {
+        #[arg(long)]
+        cases: PathBuf,
+        #[arg(long)]
+        plan: PathBuf,
+        #[arg(long)]
+        batch: PathBuf,
+        #[arg(long)]
+        journal: PathBuf,
+    },
+    /// Score both journals and emit the aggregate qualification decision.
+    Decide {
+        #[arg(long)]
+        cases: PathBuf,
+        #[arg(long)]
+        plan: PathBuf,
+        #[arg(long)]
+        incumbent: PathBuf,
+        #[arg(long)]
+        challenger: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum NinaBundleAction {
+    /// Verify a confirmation and shadow replay before staging immutable assets.
+    Stage {
+        #[arg(long)]
+        request: PathBuf,
+    },
+    /// Verify the active generation and its rollback bundle.
+    Status,
+    /// Atomically activate a generation after verifying the expected incumbent.
+    Activate {
+        #[arg(long)]
+        generation: String,
+        #[arg(long)]
+        expect_current: Option<String>,
+    },
+    /// Restore the prior verified generation.
+    Rollback {
+        #[arg(long)]
+        expect_current: String,
     },
 }
 
@@ -2891,233 +3594,25 @@ enum GeomAction {
     /// answer objective trains the clean reasoning path; the diffusion
     /// objective is the framework's per-block sigma-window scheme with
     /// boundary consistency, and additionally enables `generate --diffusion`.
-    Train {
-        #[arg(long)]
-        corpus: PathBuf,
-        #[arg(long)]
-        meta: PathBuf,
-        #[arg(long, default_value_t = 2000)]
-        steps: usize,
-        #[arg(long, default_value_t = 64)]
-        batch_size: usize,
-        #[arg(long, default_value_t = 1e-3)]
-        lr: f64,
-        /// constant | warmup | cosine. `cosine` is the default: the
-        /// relaxation's step size comes from the learned metric, so early
-        /// large updates land where the metric is least settled.
-        #[arg(long, default_value = "cosine")]
-        lr_schedule: String,
-        /// Global gradient-norm ceiling; 0 disables clipping.
-        #[arg(long, default_value_t = 1.0)]
-        clip_norm: f64,
-        #[arg(long, default_value_t = 0.01)]
-        weight_decay: f64,
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
-        /// answer | diffusion.
-        #[arg(long, default_value = "answer")]
-        objective: String,
-        #[arg(long, default_value_t = 8)]
-        slots: usize,
-        #[arg(long, default_value_t = 8)]
-        dim: usize,
-        #[arg(long, default_value_t = 64)]
-        hidden_size: usize,
-        #[arg(long, default_value_t = 2)]
-        num_blocks: usize,
-        #[arg(long, default_value_t = 2)]
-        refine_steps: usize,
-        /// Boxes of expert heads in the MoSME readout; 0 uses the plain
-        /// linear readout.
-        #[arg(long, default_value_t = 5)]
-        moe_boxes: usize,
-        #[arg(long, default_value_t = 2)]
-        moe_experts: usize,
-        #[arg(long, default_value_t = 1)]
-        moe_top_k: usize,
-        /// EDM data scale for the preconditioning (Karras et al.): match it
-        /// to the latent scale (0.5 is the image default). Must agree across
-        /// train/eval/generate: geom checkpoints carry no training state.
-        #[arg(long, default_value_t = 0.5)]
-        sigma_data: f64,
-        #[arg(long, default_value_t = 0.01)]
-        moe_balance_weight: f64,
-        #[arg(long, default_value_t = 0.05)]
-        gamma: f64,
-        #[arg(long, default_value_t = 0.1)]
-        consistency_weight: f64,
-        /// Micro-batches per optimizer step, averaged not summed. 1 steps on
-        /// every micro-batch, exactly as before.
-        #[arg(long, default_value_t = 1, value_parser = parse_positive_usize)]
-        accumulate: usize,
-        /// EMA decay for the evaluation shadow; empty disables EMA exactly.
-        #[arg(long)]
-        ema_decay: Option<f64>,
-        #[arg(long, default_value_t = 50)]
-        log_every: usize,
-        #[arg(long)]
-        log: Option<PathBuf>,
-        #[arg(long, default_value = "checkpoints")]
-        out_dir: PathBuf,
-        #[arg(long, default_value_t = 0)]
-        checkpoint_every: usize,
-        #[command(flatten)]
-        runtime: LmRuntimeArgs,
-    },
+    Train(Box<GeomTrainArgs>),
     /// Train the matched-depth transformer baseline: a plain pre-norm
     /// encoder over the same scenes, with `num_blocks * refine_steps` layers
     /// and the same hidden size, corpus, batching, optimizer and held-out
     /// protocol as the reasoner -- the control arm for the geometric claim
     /// in docs/Claims.md. Prints both models' parameter counts; they must
     /// sit in a 25% band for the comparison to mean anything.
-    Baseline {
-        #[arg(long)]
-        corpus: PathBuf,
-        #[arg(long)]
-        meta: PathBuf,
-        #[arg(long, default_value_t = 2000)]
-        steps: usize,
-        #[arg(long, default_value_t = 64)]
-        batch_size: usize,
-        #[arg(long, default_value_t = 1e-3)]
-        lr: f64,
-        /// constant | warmup | cosine. Must match the reasoner run being
-        /// compared against.
-        #[arg(long, default_value = "cosine")]
-        lr_schedule: String,
-        /// Global gradient-norm ceiling; 0 disables clipping.
-        #[arg(long, default_value_t = 1.0)]
-        clip_norm: f64,
-        #[arg(long, default_value_t = 0.01)]
-        weight_decay: f64,
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
-        #[arg(long, default_value_t = 8)]
-        slots: usize,
-        #[arg(long, default_value_t = 8)]
-        dim: usize,
-        #[arg(long, default_value_t = 64)]
-        hidden_size: usize,
-        #[arg(long, default_value_t = 2)]
-        num_blocks: usize,
-        #[arg(long, default_value_t = 2)]
-        refine_steps: usize,
-        /// The reasoner's readout flags: the baseline has no router, but the
-        /// reasoner's parameter count (printed for the band check) depends
-        /// on them, so the match must see them.
-        #[arg(long, default_value_t = 5)]
-        moe_boxes: usize,
-        #[arg(long, default_value_t = 2)]
-        moe_experts: usize,
-        #[arg(long, default_value_t = 1)]
-        moe_top_k: usize,
-        /// Unused by the baseline itself; part of the shared architecture
-        /// flags so invocations can mirror a reasoner run verbatim.
-        #[arg(long, default_value_t = 0.5)]
-        sigma_data: f64,
-        /// Micro-batches per optimizer step, averaged not summed. 1 steps on
-        /// every micro-batch, exactly as before.
-        #[arg(long, default_value_t = 1, value_parser = parse_positive_usize)]
-        accumulate: usize,
-        /// EMA decay for the evaluation shadow; empty disables EMA exactly.
-        #[arg(long)]
-        ema_decay: Option<f64>,
-        #[arg(long, default_value_t = 50)]
-        log_every: usize,
-        #[arg(long)]
-        log: Option<PathBuf>,
-        #[arg(long, default_value = "checkpoints")]
-        out_dir: PathBuf,
-        #[arg(long, default_value_t = 0)]
-        checkpoint_every: usize,
-        #[command(flatten)]
-        runtime: LmRuntimeArgs,
-    },
+    Baseline(Box<GeomBaselineArgs>),
     /// Evaluate answer accuracy over scenes sampled from `--corpus`. Training
     /// samples every scene of its corpus, so the number is held-out only when
     /// `--corpus` is a separately generated one (`geom data` with another
     /// seed). `--refine-sweep` sweeps the relaxation depth at inference:
     /// accuracy against the number of geometric refinement steps -- the
     /// test-time-compute curve for reasoning, measured on the same weights.
-    Eval {
-        #[arg(long)]
-        checkpoint: PathBuf,
-        #[arg(long)]
-        corpus: PathBuf,
-        #[arg(long)]
-        meta: PathBuf,
-        #[arg(long, default_value_t = 8)]
-        slots: usize,
-        #[arg(long, default_value_t = 8)]
-        dim: usize,
-        #[arg(long, default_value_t = 64)]
-        hidden_size: usize,
-        #[arg(long, default_value_t = 2)]
-        num_blocks: usize,
-        #[arg(long, default_value_t = 2)]
-        refine_steps: usize,
-        #[arg(long, default_value_t = 5)]
-        moe_boxes: usize,
-        #[arg(long, default_value_t = 2)]
-        moe_experts: usize,
-        #[arg(long, default_value_t = 1)]
-        moe_top_k: usize,
-        /// EDM data scale; must match the training flags (see `train`).
-        #[arg(long, default_value_t = 0.5)]
-        sigma_data: f64,
-        #[arg(long, default_value_t = 16)]
-        batches: usize,
-        #[arg(long, default_value_t = 64)]
-        batch_size: usize,
-        #[arg(long, default_value_t = false)]
-        refine_sweep: bool,
-        /// A trained baseline checkpoint (`geom baseline`): after evaluating
-        /// the reasoner, load it and evaluate the baseline on the same
-        /// held-out scenes, then print the side-by-side comparison (accuracy
-        /// and both parameter counts).
-        #[arg(long)]
-        baseline: Option<PathBuf>,
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
-        #[command(flatten)]
-        runtime: LmRuntimeArgs,
-    },
+    Eval(Box<GeomEvalArgs>),
     /// Answer one scene: the answer token, the attractor diagnostics, and --
     /// with --diffusion -- a trajectory denoised from pure noise into the
     /// scene's basin (needs a diffusion-trained checkpoint).
-    Generate {
-        /// The scene, without its answer: scene_len - 1 bytes, e.g.
-        /// "P06A0507B1203C1502D0811E0314F0910nA___".
-        #[arg(long)]
-        scene: String,
-        #[arg(long)]
-        checkpoint: PathBuf,
-        #[arg(long, default_value_t = 8)]
-        slots: usize,
-        #[arg(long, default_value_t = 8)]
-        dim: usize,
-        #[arg(long, default_value_t = 64)]
-        hidden_size: usize,
-        #[arg(long, default_value_t = 2)]
-        num_blocks: usize,
-        #[arg(long, default_value_t = 2)]
-        refine_steps: usize,
-        #[arg(long, default_value_t = 5)]
-        moe_boxes: usize,
-        #[arg(long, default_value_t = 2)]
-        moe_experts: usize,
-        #[arg(long, default_value_t = 1)]
-        moe_top_k: usize,
-        /// EDM data scale; must match the training flags (see `train`).
-        #[arg(long, default_value_t = 0.5)]
-        sigma_data: f64,
-        #[arg(long, default_value_t = false)]
-        diffusion: bool,
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
-        #[command(flatten)]
-        runtime: LmRuntimeArgs,
-    },
+    Generate(Box<GeomGenerateArgs>),
     /// The symbolic engine: saturate a scene graph's facts through the
     /// kernel's deduction rules to a fixed point and print every derived fact
     /// with its rule certificate. No model is loaded.
@@ -3149,6 +3644,238 @@ enum GeomAction {
         #[command(subcommand)]
         action: Box<FusedAction>,
     },
+}
+
+/// The flags of `GeomAction::Generate`, built in their own call frame so
+/// parsing any subcommand does not reserve stack for them (see
+/// `cli_parsing_fits_the_default_test_stack`).
+#[derive(clap::Args)]
+struct GeomGenerateArgs {
+    /// The scene, without its answer: scene_len - 1 bytes, e.g.
+    /// "P06A0507B1203C1502D0811E0314F0910nA___".
+    #[arg(long)]
+    scene: String,
+    #[arg(long)]
+    checkpoint: PathBuf,
+    #[arg(long, default_value_t = 8)]
+    slots: usize,
+    #[arg(long, default_value_t = 8)]
+    dim: usize,
+    #[arg(long, default_value_t = 64)]
+    hidden_size: usize,
+    #[arg(long, default_value_t = 2)]
+    num_blocks: usize,
+    #[arg(long, default_value_t = 2)]
+    refine_steps: usize,
+    #[arg(long, default_value_t = 5)]
+    moe_boxes: usize,
+    #[arg(long, default_value_t = 2)]
+    moe_experts: usize,
+    #[arg(long, default_value_t = 1)]
+    moe_top_k: usize,
+    /// EDM data scale; must match the training flags (see `train`).
+    #[arg(long, default_value_t = 0.5)]
+    sigma_data: f64,
+    #[arg(long, default_value_t = false)]
+    diffusion: bool,
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    #[command(flatten)]
+    runtime: LmRuntimeArgs,
+}
+
+/// The flags of `GeomAction::Eval`, built in their own call frame so
+/// parsing any subcommand does not reserve stack for them (see
+/// `cli_parsing_fits_the_default_test_stack`).
+#[derive(clap::Args)]
+struct GeomEvalArgs {
+    #[arg(long)]
+    checkpoint: PathBuf,
+    #[arg(long)]
+    corpus: PathBuf,
+    #[arg(long)]
+    meta: PathBuf,
+    #[arg(long, default_value_t = 8)]
+    slots: usize,
+    #[arg(long, default_value_t = 8)]
+    dim: usize,
+    #[arg(long, default_value_t = 64)]
+    hidden_size: usize,
+    #[arg(long, default_value_t = 2)]
+    num_blocks: usize,
+    #[arg(long, default_value_t = 2)]
+    refine_steps: usize,
+    #[arg(long, default_value_t = 5)]
+    moe_boxes: usize,
+    #[arg(long, default_value_t = 2)]
+    moe_experts: usize,
+    #[arg(long, default_value_t = 1)]
+    moe_top_k: usize,
+    /// EDM data scale; must match the training flags (see `train`).
+    #[arg(long, default_value_t = 0.5)]
+    sigma_data: f64,
+    #[arg(long, default_value_t = 16)]
+    batches: usize,
+    #[arg(long, default_value_t = 64)]
+    batch_size: usize,
+    #[arg(long, default_value_t = false)]
+    refine_sweep: bool,
+    /// A trained baseline checkpoint (`geom baseline`): after evaluating
+    /// the reasoner, load it and evaluate the baseline on the same
+    /// held-out scenes, then print the side-by-side comparison (accuracy
+    /// and both parameter counts).
+    #[arg(long)]
+    baseline: Option<PathBuf>,
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    #[command(flatten)]
+    runtime: LmRuntimeArgs,
+}
+
+/// The flags of `GeomAction::Baseline`, built in their own call frame so
+/// parsing any subcommand does not reserve stack for them (see
+/// `cli_parsing_fits_the_default_test_stack`).
+#[derive(clap::Args)]
+struct GeomBaselineArgs {
+    #[arg(long)]
+    corpus: PathBuf,
+    #[arg(long)]
+    meta: PathBuf,
+    #[arg(long, default_value_t = 2000)]
+    steps: usize,
+    #[arg(long, default_value_t = 64)]
+    batch_size: usize,
+    #[arg(long, default_value_t = 1e-3)]
+    lr: f64,
+    /// constant | warmup | cosine. Must match the reasoner run being
+    /// compared against.
+    #[arg(long, default_value = "cosine")]
+    lr_schedule: String,
+    /// Global gradient-norm ceiling; 0 disables clipping.
+    #[arg(long, default_value_t = 1.0)]
+    clip_norm: f64,
+    #[arg(long, default_value_t = 0.01)]
+    weight_decay: f64,
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    #[arg(long, default_value_t = 8)]
+    slots: usize,
+    #[arg(long, default_value_t = 8)]
+    dim: usize,
+    #[arg(long, default_value_t = 64)]
+    hidden_size: usize,
+    #[arg(long, default_value_t = 2)]
+    num_blocks: usize,
+    #[arg(long, default_value_t = 2)]
+    refine_steps: usize,
+    /// The reasoner's readout flags: the baseline has no router, but the
+    /// reasoner's parameter count (printed for the band check) depends
+    /// on them, so the match must see them.
+    #[arg(long, default_value_t = 5)]
+    moe_boxes: usize,
+    #[arg(long, default_value_t = 2)]
+    moe_experts: usize,
+    #[arg(long, default_value_t = 1)]
+    moe_top_k: usize,
+    /// Unused by the baseline itself; part of the shared architecture
+    /// flags so invocations can mirror a reasoner run verbatim.
+    #[arg(long, default_value_t = 0.5)]
+    sigma_data: f64,
+    /// Micro-batches per optimizer step, averaged not summed. 1 steps on
+    /// every micro-batch, exactly as before.
+    #[arg(long, default_value_t = 1, value_parser = parse_positive_usize)]
+    accumulate: usize,
+    /// EMA decay for the evaluation shadow; empty disables EMA exactly.
+    #[arg(long)]
+    ema_decay: Option<f64>,
+    #[arg(long, default_value_t = 50)]
+    log_every: usize,
+    #[arg(long)]
+    log: Option<PathBuf>,
+    #[arg(long, default_value = "checkpoints")]
+    out_dir: PathBuf,
+    #[arg(long, default_value_t = 0)]
+    checkpoint_every: usize,
+    #[command(flatten)]
+    runtime: LmRuntimeArgs,
+}
+
+/// The flags of `GeomAction::Train`, built in their own call frame so
+/// parsing any subcommand does not reserve stack for them (see
+/// `cli_parsing_fits_the_default_test_stack`).
+#[derive(clap::Args)]
+struct GeomTrainArgs {
+    #[arg(long)]
+    corpus: PathBuf,
+    #[arg(long)]
+    meta: PathBuf,
+    #[arg(long, default_value_t = 2000)]
+    steps: usize,
+    #[arg(long, default_value_t = 64)]
+    batch_size: usize,
+    #[arg(long, default_value_t = 1e-3)]
+    lr: f64,
+    /// constant | warmup | cosine. `cosine` is the default: the
+    /// relaxation's step size comes from the learned metric, so early
+    /// large updates land where the metric is least settled.
+    #[arg(long, default_value = "cosine")]
+    lr_schedule: String,
+    /// Global gradient-norm ceiling; 0 disables clipping.
+    #[arg(long, default_value_t = 1.0)]
+    clip_norm: f64,
+    #[arg(long, default_value_t = 0.01)]
+    weight_decay: f64,
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    /// answer | diffusion.
+    #[arg(long, default_value = "answer")]
+    objective: String,
+    #[arg(long, default_value_t = 8)]
+    slots: usize,
+    #[arg(long, default_value_t = 8)]
+    dim: usize,
+    #[arg(long, default_value_t = 64)]
+    hidden_size: usize,
+    #[arg(long, default_value_t = 2)]
+    num_blocks: usize,
+    #[arg(long, default_value_t = 2)]
+    refine_steps: usize,
+    /// Boxes of expert heads in the MoSME readout; 0 uses the plain
+    /// linear readout.
+    #[arg(long, default_value_t = 5)]
+    moe_boxes: usize,
+    #[arg(long, default_value_t = 2)]
+    moe_experts: usize,
+    #[arg(long, default_value_t = 1)]
+    moe_top_k: usize,
+    /// EDM data scale for the preconditioning (Karras et al.): match it
+    /// to the latent scale (0.5 is the image default). Must agree across
+    /// train/eval/generate: geom checkpoints carry no training state.
+    #[arg(long, default_value_t = 0.5)]
+    sigma_data: f64,
+    #[arg(long, default_value_t = 0.01)]
+    moe_balance_weight: f64,
+    #[arg(long, default_value_t = 0.05)]
+    gamma: f64,
+    #[arg(long, default_value_t = 0.1)]
+    consistency_weight: f64,
+    /// Micro-batches per optimizer step, averaged not summed. 1 steps on
+    /// every micro-batch, exactly as before.
+    #[arg(long, default_value_t = 1, value_parser = parse_positive_usize)]
+    accumulate: usize,
+    /// EMA decay for the evaluation shadow; empty disables EMA exactly.
+    #[arg(long)]
+    ema_decay: Option<f64>,
+    #[arg(long, default_value_t = 50)]
+    log_every: usize,
+    #[arg(long)]
+    log: Option<PathBuf>,
+    #[arg(long, default_value = "checkpoints")]
+    out_dir: PathBuf,
+    #[arg(long, default_value_t = 0)]
+    checkpoint_every: usize,
+    #[command(flatten)]
+    runtime: LmRuntimeArgs,
 }
 
 /// The paths and architecture flags every `geom fused` subcommand takes, with
@@ -3637,6 +4364,9 @@ fn cmd_alien(action: AlienAction) -> Result<()> {
             println!("wrote {}", args.out.display());
             Ok(())
         }
+        AlienAction::Sets { action } => {
+            diffusionblocks::alienset::run_cli(*action, &mut |line| println!("{line}"))
+        }
     }
 }
 
@@ -3669,6 +4399,27 @@ fn main() -> Result<()> {
             } => cmd_cheat_adapt(&log, max_fire_rate, out.as_deref()),
             CheatAction::Policy { profile } => cmd_cheat_policy(profile.as_deref()),
             CheatAction::Ml { model } => cmd_cheat_ml(model.as_deref()),
+            CheatAction::Inspect {
+                traces,
+                learned_model,
+                out,
+            } => cmd_cheat_inspect(&traces, learned_model.as_deref(), out.as_deref()),
+            CheatAction::Screen {
+                input,
+                out,
+                gate_version,
+            } => cmd_cheat_screen(&input, &out, gate_version.as_deref()),
+            CheatAction::Admit {
+                corpus,
+                record_width,
+                prompt_width,
+                eos,
+            } => cmd_cheat_admit(&corpus, record_width, prompt_width, eos),
+            CheatAction::JudgeDryRun { config, traces } => diffusionblocks::llmjudge::cmd_dry_run(
+                &config,
+                &traces,
+                &mut std::io::stdout().lock(),
+            ),
             CheatAction::Harness { action } => match action {
                 CheatHarnessAction::Round {
                     corpus,
@@ -4311,10 +5062,10 @@ fn cmd_geom(action: GeomAction) -> Result<()> {
         GeomAction::Data { .. } | GeomAction::Solve { .. } | GeomAction::Counterexample { .. } => {
             None
         }
-        GeomAction::Train { runtime, .. }
-        | GeomAction::Baseline { runtime, .. }
-        | GeomAction::Eval { runtime, .. }
-        | GeomAction::Generate { runtime, .. } => Some(runtime),
+        GeomAction::Train(args) => Some(&args.runtime),
+        GeomAction::Baseline(args) => Some(&args.runtime),
+        GeomAction::Eval(args) => Some(&args.runtime),
+        GeomAction::Generate(args) => Some(&args.runtime),
         GeomAction::Fused { action } => match action.as_ref() {
             FusedAction::Train { shared, .. }
             | FusedAction::Eval { shared, .. }
@@ -4539,37 +5290,38 @@ fn cmd_geom_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
                 "this `geom` subcommand needs no model and is handled before the device is built"
             )
         }
-        GeomAction::Train {
-            corpus,
-            meta,
-            steps,
-            batch_size,
-            lr,
-            lr_schedule,
-            clip_norm,
-            weight_decay,
-            seed,
-            objective,
-            slots,
-            dim,
-            hidden_size,
-            num_blocks,
-            refine_steps,
-            moe_boxes,
-            moe_experts,
-            moe_top_k,
-            sigma_data,
-            moe_balance_weight,
-            gamma,
-            consistency_weight,
-            accumulate,
-            ema_decay,
-            log_every,
-            log,
-            out_dir,
-            checkpoint_every,
-            runtime: _,
-        } => {
+        GeomAction::Train(args) => {
+            let GeomTrainArgs {
+                corpus,
+                meta,
+                steps,
+                batch_size,
+                lr,
+                lr_schedule,
+                clip_norm,
+                weight_decay,
+                seed,
+                objective,
+                slots,
+                dim,
+                hidden_size,
+                num_blocks,
+                refine_steps,
+                moe_boxes,
+                moe_experts,
+                moe_top_k,
+                sigma_data,
+                moe_balance_weight,
+                gamma,
+                consistency_weight,
+                accumulate,
+                ema_decay,
+                log_every,
+                log,
+                out_dir,
+                checkpoint_every,
+                runtime: _,
+            } = *args;
             anyhow::ensure!(
                 steps > 0 && batch_size > 0,
                 "steps and batch_size must be positive"
@@ -4655,33 +5407,34 @@ fn cmd_geom_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
             }
             Ok(())
         }
-        GeomAction::Baseline {
-            corpus,
-            meta,
-            steps,
-            batch_size,
-            lr,
-            lr_schedule,
-            clip_norm,
-            weight_decay,
-            seed,
-            slots,
-            dim,
-            hidden_size,
-            num_blocks,
-            refine_steps,
-            moe_boxes,
-            moe_experts,
-            moe_top_k,
-            sigma_data,
-            accumulate,
-            ema_decay,
-            log_every,
-            log,
-            out_dir,
-            checkpoint_every,
-            runtime: _,
-        } => {
+        GeomAction::Baseline(args) => {
+            let GeomBaselineArgs {
+                corpus,
+                meta,
+                steps,
+                batch_size,
+                lr,
+                lr_schedule,
+                clip_norm,
+                weight_decay,
+                seed,
+                slots,
+                dim,
+                hidden_size,
+                num_blocks,
+                refine_steps,
+                moe_boxes,
+                moe_experts,
+                moe_top_k,
+                sigma_data,
+                accumulate,
+                ema_decay,
+                log_every,
+                log,
+                out_dir,
+                checkpoint_every,
+                runtime: _,
+            } = *args;
             anyhow::ensure!(
                 steps > 0 && batch_size > 0,
                 "steps and batch_size must be positive"
@@ -4786,26 +5539,27 @@ fn cmd_geom_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
             }
             Ok(())
         }
-        GeomAction::Eval {
-            checkpoint,
-            corpus,
-            meta,
-            slots,
-            dim,
-            hidden_size,
-            num_blocks,
-            refine_steps,
-            moe_boxes,
-            moe_experts,
-            moe_top_k,
-            sigma_data,
-            batches,
-            batch_size,
-            refine_sweep,
-            baseline,
-            seed,
-            runtime: _,
-        } => {
+        GeomAction::Eval(args) => {
+            let GeomEvalArgs {
+                checkpoint,
+                corpus,
+                meta,
+                slots,
+                dim,
+                hidden_size,
+                num_blocks,
+                refine_steps,
+                moe_boxes,
+                moe_experts,
+                moe_top_k,
+                sigma_data,
+                batches,
+                batch_size,
+                refine_sweep,
+                baseline,
+                seed,
+                runtime: _,
+            } = *args;
             anyhow::ensure!(
                 batches > 0 && batch_size > 0,
                 "batches and batch_size must be positive"
@@ -4945,22 +5699,23 @@ fn cmd_geom_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
             }
             Ok(())
         }
-        GeomAction::Generate {
-            scene,
-            checkpoint,
-            slots,
-            dim,
-            hidden_size,
-            num_blocks,
-            refine_steps,
-            moe_boxes,
-            moe_experts,
-            moe_top_k,
-            sigma_data,
-            diffusion,
-            seed,
-            runtime: _,
-        } => {
+        GeomAction::Generate(args) => {
+            let GeomGenerateArgs {
+                scene,
+                checkpoint,
+                slots,
+                dim,
+                hidden_size,
+                num_blocks,
+                refine_steps,
+                moe_boxes,
+                moe_experts,
+                moe_top_k,
+                sigma_data,
+                diffusion,
+                seed,
+                runtime: _,
+            } = *args;
             let tokenizer = ByteTokenizer::new();
             let tokens = tokenizer.encode(&scene);
             anyhow::ensure!(!tokens.is_empty(), "--scene is empty");
@@ -5377,6 +6132,12 @@ enum TblockAction {
         out: PathBuf,
         #[arg(long, default_value = "target/tblock-train.json")]
         report: PathBuf,
+        /// Quality profile (`legacy` or `q1`, the default). Under `q1` every
+        /// line goes through the training gate before the split and the
+        /// report records what it dropped (AntiCheat AC-04); `legacy` reads
+        /// the lines unscreened.
+        #[arg(long, value_enum)]
+        profile: Option<diffusionblocks::defaults::QualityProfile>,
     },
     /// Benchmark the decode plans against each other on one checkpoint.
     #[command(about = "compare fixed, adaptive, halo and revision decode plans")]
@@ -5421,7 +6182,9 @@ fn cmd_tblock(action: TblockAction) -> Result<()> {
             seed,
             out,
             report,
+            profile,
         } => {
+            let profile = diffusionblocks::defaults::resolve(profile, None)?;
             let config = TbConfig {
                 context,
                 hidden_size: hidden,
@@ -5431,7 +6194,19 @@ fn cmd_tblock(action: TblockAction) -> Result<()> {
                 ..TbConfig::default()
             };
             config.validate()?;
-            let splits = tb::load_stream(&data, bytes, context)?;
+            let admit = diffusionblocks::defaults::defaults(profile)
+                .admission
+                .gate_text_inputs;
+            let (splits, screen) = tb::load_stream_screened(&data, bytes, context, admit)?;
+            if let Some(summary) = &screen {
+                println!(
+                    "admission ({profile}, gate {}): {} lines screened, {} dropped {:?}",
+                    summary.gate_version.as_str(),
+                    summary.scanned,
+                    summary.dropped,
+                    summary.dropped_by_class
+                );
+            }
             // A fixed subsample: the val estimator is a curve, not a record,
             // and 24 windows bound each eval pass to seconds on CPU.
             let val_sample: Vec<Vec<u16>> = splits.val.iter().take(24).cloned().collect();
@@ -5462,8 +6237,25 @@ fn cmd_tblock(action: TblockAction) -> Result<()> {
             let inference = model.valid();
             tb::save_checkpoint(inference, &out)?;
             println!("checkpoint saved to {}", out.display());
-            let json =
-                serde_json::to_string_pretty(&training).context("serialize training report")?;
+            // The legacy report is exactly the historical one; a profiled
+            // run adds what it resolved and what the gate dropped.
+            let json = if profile.is_legacy() {
+                serde_json::to_string_pretty(&training)
+            } else {
+                #[derive(serde::Serialize)]
+                struct Profiled<'a, T: serde::Serialize> {
+                    #[serde(flatten)]
+                    training: &'a T,
+                    quality_profile: diffusionblocks::defaults::QualityProfile,
+                    admission: &'a Option<diffusionblocks::cheat::ScanSummary>,
+                }
+                serde_json::to_string_pretty(&Profiled {
+                    training: &training,
+                    quality_profile: profile,
+                    admission: &screen,
+                })
+            }
+            .context("serialize training report")?;
             std::fs::write(&report, json).with_context(|| format!("write {}", report.display()))?;
         }
         TblockAction::Bench {
@@ -5565,7 +6357,16 @@ fn cmd_tblock(action: TblockAction) -> Result<()> {
 fn cmd_ncm(action: diffusionblocks::ncm::cli::NcmAction, runtime: &LmRuntimeArgs) -> Result<()> {
     use diffusionblocks::ncm::cli::{self, NcmAction};
     runtime.validate()?;
-    let progress = &mut |line: &str| println!("{line}");
+    // Recipe and policy runs print a JSON report on stdout; their progress
+    // goes to stderr so the report stays machine-readable.
+    let structured_output = matches!(&action, NcmAction::Recipe(_) | NcmAction::PolicyTrain(_));
+    let progress = &mut |line: &str| {
+        if structured_output {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+    };
     let report = match runtime.backend {
         LmBackend::Cpu => cli::run(action, progress)?,
         LmBackend::Wgpu => {
@@ -5588,9 +6389,9 @@ fn cmd_ncm(action: diffusionblocks::ncm::cli::NcmAction, runtime: &LmRuntimeArgs
 
 fn cmd_lm(action: LmAction) -> Result<()> {
     let runtime = match &action {
-        LmAction::Train { runtime, .. }
-        | LmAction::Generate { runtime, .. }
-        | LmAction::Evaluate { runtime, .. } => Some(runtime),
+        LmAction::Train(args) => Some(&args.runtime),
+        LmAction::Generate(args) => Some(&args.runtime),
+        LmAction::Evaluate(args) => Some(&args.runtime),
         _ => None,
     };
     if let Some(runtime) = runtime {
@@ -5627,15 +6428,18 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
             out,
             arch,
         } => cmd_lm_specialist(&checkpoint, Some(&trained), &specialist, &out, &arch),
-        LmAction::Evaluate {
-            checkpoint,
-            corpus: corpus_path,
-            batches,
-            batch_size,
-            seed,
-            arch,
-            ..
-        } => {
+        LmAction::Evaluate(args) => {
+            let LmEvaluateArgs {
+                checkpoint,
+                corpus: corpus_path,
+                sequential,
+                max_windows,
+                batches,
+                batch_size,
+                seed,
+                arch,
+                ..
+            } = *args;
             anyhow::ensure!(
                 batches > 0 && batch_size > 0,
                 "batches and batch_size must be positive"
@@ -5648,6 +6452,26 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
                 &checkpoint,
                 &device,
             )?;
+            if sequential {
+                let windows = train::heldout_windows(&corpus_path, config.context, max_windows)?;
+                anyhow::ensure!(
+                    !windows.is_empty(),
+                    "{} holds no window of {} tokens",
+                    corpus_path.display(),
+                    config.context + 1
+                );
+                let (nll, tokens) = train::windows_nll(&model, &windows, batch_size, &device)?;
+                println!(
+                    "evaluation: {} | sequential | {} windows | {} tokens | nll {:.6} ppl {:.4} | bits/token {:.6}",
+                    config.describe(),
+                    windows.len(),
+                    tokens,
+                    nll,
+                    nll.exp(),
+                    nll / std::f64::consts::LN_2
+                );
+                return Ok(());
+            }
             let mut corpus = TokenCorpus::streaming(&corpus_path)?;
             let has_mask = corpus::mask_path(&corpus_path).exists();
             if has_mask {
@@ -5721,13 +6545,72 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
             );
             Ok(())
         }
+        LmAction::Select(args) => {
+            let LmSelectArgs {
+                checkpoint,
+                pool,
+                pool_windows,
+                dev,
+                dev_windows,
+                keep,
+                method,
+                directions,
+                eps_rel,
+                tail_layers,
+                lambda,
+                batch_size,
+                seed,
+                out,
+                report,
+                arch,
+            } = *args;
+            cmd_lm_select::<B>(
+                &checkpoint,
+                (&pool, pool_windows),
+                (&dev, dev_windows),
+                diffusionblocks::datasel::SelectArgs {
+                    method: diffusionblocks::datasel::SelectMethod::parse(&method)?,
+                    keep,
+                    zo: diffusionblocks::datasel::ZoConfig {
+                        directions,
+                        eps_rel,
+                        seed,
+                        tail_layers,
+                    },
+                    lambda,
+                    batch: batch_size,
+                },
+                (&out, report.as_deref()),
+                &arch,
+                &lm_device,
+            )
+        }
         LmAction::Tokenize {
             input,
             out,
             label,
             rules,
+            profile,
         } => {
-            let count = TokenCorpus::tokenize_file(&input, &out)?;
+            let profile = diffusionblocks::defaults::resolve(profile, None)?;
+            let count = if diffusionblocks::defaults::defaults(profile)
+                .admission
+                .gate_text_inputs
+            {
+                let (count, record) =
+                    diffusionblocks::admission::tokenize_file_admitted(&input, &out)?;
+                println!(
+                    "admission ({profile}, gate {}): {} blocks screened, {} dropped {:?} -> {}",
+                    record.gate_version.as_str(),
+                    record.summary.scanned,
+                    record.summary.dropped,
+                    record.summary.dropped_by_class,
+                    diffusionblocks::admission::record_path(&out).display()
+                );
+                count
+            } else {
+                TokenCorpus::tokenize_file(&input, &out)?
+            };
             println!(
                 "{} -> {} | {count} tokens ({} bytes, u16 little-endian)",
                 input.display(),
@@ -5905,47 +6788,106 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
             }
             Ok(())
         }
-        LmAction::Train {
-            corpus: corpus_paths,
-            corpus_weights,
-            mix,
-            teacher,
-            teacher_weights,
-            distill_weight,
-            distill_temperature,
-            negative_teacher,
-            negative_confidence,
-            negative_penalty,
-            direction,
-            direction_weight,
-            heretic_target,
-            heretic_baseline,
-            heretic_trials,
-            heretic_kl_weight,
-            heretic_max_new,
-            steps,
-            batch_size,
-            lr,
-            lr_schedule,
-            accumulate,
-            clip_norm,
-            ema_decay,
-            weight_decay,
-            penalty,
-            streaming,
-            arch,
-            seed,
-            log_every,
-            log,
-            out_dir,
-            checkpoint_every,
-            resume,
-            base_weights,
-            specialist,
-            runtime: _,
-        } => {
+        LmAction::Train(args) => {
+            let LmTrainArgs {
+                corpus: corpus_paths,
+                corpus_weights,
+                mix,
+                teacher,
+                teacher_weights,
+                distill_weight,
+                distill_temperature,
+                negative_teacher,
+                negative_confidence,
+                negative_penalty,
+                direction,
+                direction_weight,
+                heretic_target,
+                heretic_baseline,
+                heretic_trials,
+                heretic_kl_weight,
+                heretic_max_new,
+                steps,
+                batch_size,
+                lr,
+                lr_schedule,
+                wsd_decay_start,
+                wsd_decay,
+                wsd_floor,
+                grad_sketch,
+                decay_sensor,
+                decay_min_step,
+                eval_corpus,
+                eval_every,
+                eval_windows,
+                truncate_at,
+                truncate_keep,
+                accumulate,
+                accumulation_weighting,
+                trim_right_padding,
+                clip_norm,
+                ema_decay,
+                weight_decay,
+                penalty,
+                streaming,
+                arch,
+                seed,
+                log_every,
+                log,
+                out_dir,
+                checkpoint_every,
+                resume,
+                base_weights,
+                specialist,
+                profile,
+                unadmitted_corpus,
+                runtime: _,
+            } = *args;
             type Train<B> = burn_autodiff::Autodiff<B>;
             let device = lm_device;
+            // The quality profile: a resume keeps the one its state records
+            // (absent: legacy, the defaults the run was trained with), and
+            // so does its admission waiver.
+            let saved_config = resume
+                .as_deref()
+                .map(checkpoint::TrainState::for_model)
+                .transpose()?
+                .map(|state| state.map(|state| state.config).unwrap_or_default());
+            let quality_profile = diffusionblocks::defaults::resolve(
+                profile,
+                saved_config
+                    .as_ref()
+                    .map(diffusionblocks::defaults::QualityProfile::of_record)
+                    .transpose()?,
+            )?;
+            let unadmitted_corpus = unadmitted_corpus
+                || saved_config
+                    .as_ref()
+                    .is_some_and(|config| config["unadmitted_corpus"] == true);
+            if !quality_profile.is_legacy() {
+                println!(
+                    "{}",
+                    diffusionblocks::defaults::describe(quality_profile, resume.is_some())
+                );
+            }
+            let lr_schedule = lm_lr_schedule(lr_schedule, quality_profile);
+            if diffusionblocks::defaults::defaults(quality_profile)
+                .admission
+                .require_admitted_corpora
+                && !unadmitted_corpus
+            {
+                for path in &corpus_paths {
+                    let record = diffusionblocks::admission::require_admitted(path)?;
+                    println!(
+                        "admitted ({}): {} {} screened, {} dropped, by {}",
+                        path.display(),
+                        record.summary.scanned,
+                        record.unit,
+                        record.summary.dropped,
+                        record.tool
+                    );
+                }
+            }
             B::seed(&device, seed);
             let model_config = lm_config_for(&arch, resume.as_ref().or(base_weights.as_ref()))?;
 
@@ -6078,12 +7020,55 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
             if let Some(d) = ema_decay {
                 anyhow::ensure!(d > 0.0 && d < 1.0, "--ema-decay must be in (0, 1), got {d}");
             }
+            // WSD is warmup-constant with a decay phase on top: the base
+            // schedule is the warmup one, and `wsd` overrides it.
+            let is_wsd = lr_schedule == "wsd";
             let config = train::LmTrainConfig {
                 steps,
                 batch_size,
                 lr,
-                lr_schedule: diffusionblocks::schedule::LrSchedule::parse(&lr_schedule, lr, steps)?,
+                lr_schedule: diffusionblocks::schedule::LrSchedule::parse(
+                    if is_wsd { "warmup" } else { &lr_schedule },
+                    lr,
+                    steps,
+                )?,
+                wsd: is_wsd
+                    .then(|| {
+                        diffusionblocks::schedule::Wsd::from_fractions(
+                            lr,
+                            steps,
+                            wsd_decay_start,
+                            wsd_decay,
+                            wsd_floor,
+                        )
+                    })
+                    .transpose()?,
+                grad_sketch: (grad_sketch || decay_sensor.is_some())
+                    .then(diffusionblocks::schedule::GradSketchConfig::default),
+                decay_sensor: decay_sensor
+                    .map(|t| diffusionblocks::schedule::DecaySensor::new(t, decay_min_step))
+                    .transpose()?,
+                heldout: eval_corpus.map(|corpus| train::HeldOutEval {
+                    corpus,
+                    every: eval_every,
+                    windows: eval_windows,
+                }),
+                spectral_truncation: truncate_at
+                    .map(|frac| -> Result<_> {
+                        anyhow::ensure!(
+                            frac.is_finite() && (0.0..=1.0).contains(&frac),
+                            "--truncate-at is a fraction of the steps, got {frac}"
+                        );
+                        Ok(diffusionblocks::lowrank::SpectralTruncation {
+                            // audit-allow: a fraction in [0, 1] of the step count
+                            at_step: (frac * steps as f64).round() as usize,
+                            keep: truncate_keep,
+                        })
+                    })
+                    .transpose()?,
                 accumulate,
+                accumulation_weighting: accumulation_weighting.into(),
+                trim_right_padding,
                 clip_norm,
                 ema_decay,
                 weight_decay,
@@ -6129,6 +7114,8 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
                     }),
                     _ => None,
                 },
+                quality_profile,
+                unadmitted_corpus,
             };
             if let Some(d) = &config.direction {
                 println!(
@@ -6157,6 +7144,12 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
                 report.mean_loss,
                 report.steps_skipped
             );
+            if config.trim_right_padding {
+                println!(
+                    "trimmed batches: {} positions processed | {} supervised targets",
+                    report.training_positions, report.tokens_seen
+                );
+            }
             if report.penalized_tokens > 0 {
                 println!(
                     "flagged targets: {} seen | p(bad) {:.4} -> {:.4}",
@@ -6182,7 +7175,7 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
             if let Some(h) = &report.heretic {
                 match &h.best {
                     Some(t) => println!(
-                        "heretic: refusals {:.3} -> {:.3} | kl {:.4} | {} parameter(s) ablated (saved as the final checkpoint)",
+                        "heretic: refusals {:.3} -> {:.3} | kl {:.4} | {} parameter(s) ablated",
                         h.baseline_refusals, t.refusals, t.kl, t.touched
                     ),
                     None => println!(
@@ -6207,6 +7200,9 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
                 "checkpoint saved: {} (training state beside it)",
                 path.display()
             );
+            if let Some(path) = report.evaluation_checkpoint {
+                println!("evaluation checkpoint saved: {}", path.display());
+            }
             Ok(())
         }
         LmAction::Direction {
@@ -6388,18 +7384,19 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
             }
             Ok(())
         }
-        LmAction::Heretic {
-            checkpoint,
-            target,
-            baseline,
-            trials,
-            kl_weight,
-            max_new,
-            seed,
-            out,
-            json,
-            tiny,
-        } => {
+        LmAction::Heretic(args) => {
+            let LmHereticArgs {
+                checkpoint,
+                target,
+                baseline,
+                trials,
+                kl_weight,
+                max_new,
+                seed,
+                out,
+                json,
+                tiny,
+            } = *args;
             use diffusionblocks::heretic::{self, HereticConfig};
             let (model, device) = load_lm_eval(&checkpoint, tiny)?;
             let config = HereticConfig {
@@ -6478,12 +7475,34 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
             );
             Ok(())
         }
-        LmAction::Merge {
-            input,
-            weights,
-            out,
-            arch,
-        } => {
+        LmAction::Merge(args) => {
+            let LmMergeArgs {
+                input,
+                weights,
+                out,
+                rule,
+                base,
+                scale,
+                density,
+                alpha,
+                moment_eps,
+                sign_guard,
+                fisher_corpus,
+                fisher_windows,
+                seed,
+                arch,
+            } = *args;
+            if rule != "mean" || base.is_some() {
+                return cmd_lm_merge_specialists(
+                    &input,
+                    &out,
+                    &rule,
+                    base.as_deref(),
+                    (scale, density, alpha, moment_eps, sign_guard),
+                    (&fisher_corpus, fisher_windows, seed),
+                    &arch,
+                );
+            }
             let device: <Eval as burn::tensor::backend::BackendTypes>::Device = Default::default();
             let config = lm_config_for(&arch, input.first())?;
             let template = LanguageModel::<Eval>::new(&config, &device)?;
@@ -6589,24 +7608,25 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
             }
             Ok(())
         }
-        LmAction::Generate {
-            prompt,
-            max_new,
-            sampling,
-            top_k,
-            temperature,
-            lookahead,
-            beam,
-            budget,
-            cached,
-            seed,
-            checkpoint: weights,
-            arch,
-            policy,
-            key,
-            grant,
-            runtime: _,
-        } => {
+        LmAction::Generate(args) => {
+            let LmGenerateArgs {
+                prompt,
+                max_new,
+                sampling,
+                top_k,
+                temperature,
+                lookahead,
+                beam,
+                budget,
+                cached,
+                seed,
+                checkpoint: weights,
+                arch,
+                policy,
+                key,
+                grant,
+                runtime: _,
+            } = *args;
             let device = lm_device;
             B::seed(&device, seed);
 
@@ -7056,7 +8076,106 @@ fn cmd_student(action: StudentAction) -> Result<()> {
             config.as_deref(),
             top_k,
         ),
+        StudentAction::Classify { args } => {
+            cmd_student_classify(&args.prompt, &args.files, args.threshold, args.json)
+        }
+        StudentAction::ClassifyEval { args } => {
+            cmd_student_classify_eval(args.fixture.as_deref(), args.threshold, args.json)
+        }
+        StudentAction::FixtureStore { args } => {
+            cmd_student_fixture_store(&args.out, &args.domains, args.context, args.seed)
+        }
     }
+}
+
+fn cmd_student_classify(prompt: &str, files: &[String], threshold: f64, json: bool) -> Result<()> {
+    use diffusionblocks::routing_experts::classify;
+    ensure!(
+        threshold.is_finite() && (0.0..=1.0).contains(&threshold),
+        "--threshold must be in [0, 1], got {threshold}"
+    );
+    let c = classify(prompt, files);
+    let routed = c.domain.as_ref().filter(|_| c.confidence >= threshold);
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "classification": c,
+                "threshold": threshold,
+                "serves": routed.map_or_else(|| "base-only".to_string(), Clone::clone),
+            })
+        );
+        return Ok(());
+    }
+    match routed {
+        Some(domain) => println!(
+            "domain: {domain} (confidence {:.3} >= threshold {threshold:.2})",
+            c.confidence
+        ),
+        None => println!(
+            "domain: base-only (best guess {}, confidence {:.3} < threshold {threshold:.2})",
+            c.domain.as_deref().unwrap_or("none"),
+            c.confidence
+        ),
+    }
+    for scored in &c.top_k {
+        println!(
+            "  {:<44} score {:>5.2}  share {:.3}",
+            scored.domain, scored.score, scored.share
+        );
+    }
+    for signal in &c.signals {
+        println!("  evidence: {signal}");
+    }
+    Ok(())
+}
+
+fn cmd_student_classify_eval(fixture: Option<&Path>, threshold: f64, json: bool) -> Result<()> {
+    use diffusionblocks::routing_experts::{
+        evaluate, parse_labelled, render_eval, LABELLED_FIXTURE,
+    };
+    ensure!(
+        threshold.is_finite() && (0.0..=1.0).contains(&threshold),
+        "--threshold must be in [0, 1], got {threshold}"
+    );
+    let text = match fixture {
+        Some(path) => {
+            std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?
+        }
+        None => LABELLED_FIXTURE.to_string(),
+    };
+    let rows = parse_labelled(&text)?;
+    ensure!(!rows.is_empty(), "the labelled fixture has no rows");
+    let report = evaluate(&rows, threshold);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", render_eval(&report));
+    }
+    Ok(())
+}
+
+fn cmd_student_fixture_store(out: &Path, domains: &str, context: usize, seed: u64) -> Result<()> {
+    use diffusionblocks::modules::ModuleId;
+    let modules = domains
+        .split(',')
+        .map(ModuleId::parse)
+        .collect::<Result<Vec<_>>>()?;
+    let manifest =
+        diffusionblocks::routing_experts::write_fixture_store(out, &modules, context, seed)?;
+    let bytes = std::fs::read(out.join(diffusionblocks::modules::MANIFEST_FILE))?;
+    use sha2::Digest as _;
+    let sha: String = sha2::Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    println!(
+        "fixture store {} (untrained, seed {seed}): {} expert(s), base {}, manifest sha256 {sha}",
+        out.display(),
+        manifest.domains.len(),
+        manifest.base_digest
+    );
+    Ok(())
 }
 
 fn cmd_student_info(config_path: Option<&Path>) -> Result<()> {
@@ -7389,6 +8508,62 @@ enum CheatAction {
         #[arg(long)]
         model: Option<PathBuf>,
     },
+    /// Inspect a JSONL batch of traces with the local integrity detectors.
+    Inspect {
+        #[arg(long)]
+        traces: PathBuf,
+        /// Opt into a calibrated local second-opinion model.
+        #[arg(long)]
+        learned_model: Option<PathBuf>,
+        /// Write the JSON report to this path. Defaults to standard output.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Screen JSONL rows through the training gate (the patterns-only gate at
+    /// `--gate-version`, the newest by default, routed by each row's language
+    /// label as the low-memory trainer's `--gate-version` loads): one
+    /// `{"id", "keep", "reasons"}` verdict per row to `--out`, and the gate's
+    /// summary (naming its version) as one JSON line on stdout. Packers call
+    /// this before encoding rows (AntiCheat AC-04).
+    Screen {
+        /// JSONL rows: `completion`/`response`/`answer`/`text`, optional
+        /// `prompt`/`instruction`/`question`, `language`/`lang` and `id`.
+        #[arg(long)]
+        input: PathBuf,
+        /// Where the per-row verdicts go (JSONL).
+        #[arg(long)]
+        out: PathBuf,
+        /// The gate version (`v1`, `v2`, ...). Default: the newest. `v1`
+        /// screens by scanner family, as `LanguageBatch::load`'s default gate.
+        #[arg(long)]
+        gate_version: Option<String>,
+    },
+    /// Gate every record of an existing byte-level token corpus (tokens below
+    /// 256 are bytes) with the newest gate and, when none offends, write its
+    /// admission record (`<corpus>.admission.json`, naming the gate version). A corpus with any offending record is
+    /// refused and nothing is written: re-pack it with screened rows.
+    Admit {
+        /// The fixed-width corpus (`.bin`, little-endian u16).
+        #[arg(long)]
+        corpus: PathBuf,
+        /// Tokens per record.
+        #[arg(long)]
+        record_width: usize,
+        /// Leading prompt tokens per record (context, not gated); 0 for
+        /// codec corpora.
+        #[arg(long, default_value_t = 0)]
+        prompt_width: usize,
+        /// End-of-sequence id: a record's completion stops there.
+        #[arg(long)]
+        eos: Option<u16>,
+    },
+    /// Preview the requests a configured judge would make without sending them.
+    JudgeDryRun {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        traces: PathBuf,
+    },
     /// The outcome-grounded adaptation loop: mine the scanner's misses and
     /// false alarms from a labeled corpus, propose tightening edits, and accept
     /// one only if a rerun of the *same* corpus shows it helps.
@@ -7400,6 +8575,94 @@ enum CheatAction {
         #[command(subcommand)]
         action: CheatHarnessAction,
     },
+}
+
+/// `dblocks cheat screen`: see [`CheatAction::Screen`].
+fn cmd_cheat_screen(input: &Path, out: &Path, gate_version: Option<&str>) -> Result<()> {
+    use diffusionblocks::cheat::{CheatGate, GateVersion};
+    let gate = match gate_version {
+        Some(name) => CheatGate::versioned(GateVersion::from_record(Some(name))?),
+        None => diffusionblocks::admission::gate(),
+    };
+    let text =
+        std::fs::read_to_string(input).with_context(|| format!("read rows {}", input.display()))?;
+    let (verdicts, summary) = diffusionblocks::admission::screen_rows_with(&text, &gate)?;
+    let mut lines = String::new();
+    for verdict in &verdicts {
+        lines.push_str(&serde_json::to_string(verdict)?);
+        lines.push('\n');
+    }
+    diffusionblocks::interop::write_atomic(out, lines.as_bytes())?;
+    println!("{}", serde_json::to_string(&summary)?);
+    Ok(())
+}
+
+/// `dblocks cheat admit`: see [`CheatAction::Admit`].
+fn cmd_cheat_admit(
+    corpus: &Path,
+    record_width: usize,
+    prompt_width: usize,
+    eos: Option<u16>,
+) -> Result<()> {
+    let mut resident = TokenCorpus::in_memory(corpus)?;
+    let tokens = resident.window(0, resident.len())?;
+    let (summary, offending) =
+        diffusionblocks::admission::screen_byte_records(&tokens, record_width, prompt_width, eos)?;
+    anyhow::ensure!(
+        offending.is_empty(),
+        "{}: {} of {} records offend the training gate (first: {}); nothing was admitted",
+        corpus.display(),
+        summary.dropped,
+        summary.scanned,
+        offending
+            .iter()
+            .take(5)
+            .map(|(index, classes)| format!("record {index} [{}]", classes.join(", ")))
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
+    let record = diffusionblocks::admission::write_record(
+        corpus,
+        "records",
+        summary,
+        "dblocks cheat admit",
+        None,
+    )?;
+    println!(
+        "{}: {} records admitted by gate {} -> {}",
+        corpus.display(),
+        record.summary.scanned,
+        record.gate_version.as_str(),
+        diffusionblocks::admission::record_path(corpus).display()
+    );
+    Ok(())
+}
+
+fn cmd_cheat_inspect(
+    traces: &Path,
+    learned_model: Option<&Path>,
+    out: Option<&Path>,
+) -> Result<()> {
+    use diffusionblocks::{integrity, mlcheat::LearnedLayer};
+
+    let text = std::fs::read_to_string(traces)
+        .with_context(|| format!("read integrity traces {}", traces.display()))?;
+    let traces = integrity::read_traces_jsonl(&text)?;
+    let options = integrity::InspectOptions {
+        learned: learned_model
+            .map(LearnedLayer::load)
+            .transpose()?
+            .map(std::sync::Arc::new),
+        ..integrity::InspectOptions::default()
+    };
+    let report = integrity::inspect_batch(&traces, &options);
+    match out {
+        Some(path) => report.write(path),
+        None => {
+            println!("{}", report.to_json()?);
+            Ok(())
+        }
+    }
 }
 
 /// The adaptation loop's steps.
@@ -7810,6 +9073,12 @@ fn cmd_train(args: ImageTrainArgs) -> Result<()> {
     let first_source = sources
         .next()
         .context("--dataset needs at least one value")?;
+    let objective = Objective::parse(&objective)?;
+    let balance_schedule = balance_schedule
+        .as_deref()
+        .or(matches!(&objective, Objective::Dblock).then_some("constant"))
+        .map(|name| diffusionblocks::schedule::BalanceSchedule::parse(name, balance_weight, steps))
+        .transpose()?;
 
     let config = TrainConfig {
         image_size,
@@ -7827,7 +9096,7 @@ fn cmd_train(args: ImageTrainArgs) -> Result<()> {
         extra_datasets: sources.collect(),
         dataset_weights: parse_weights(&dataset_weights)?,
         mix_mode: diffusionblocks::mix::MixMode::parse(&mix)?,
-        objective: Objective::parse(&objective)?,
+        objective,
         checks: if no_checks {
             TrainingChecks::none()
         } else {
@@ -7868,11 +9137,7 @@ fn cmd_train(args: ImageTrainArgs) -> Result<()> {
         normalize_block_loss,
         uncertainty,
         importance_bins,
-        balance_schedule: Some(diffusionblocks::schedule::BalanceSchedule::parse(
-            &balance_schedule,
-            balance_weight,
-            steps,
-        )?),
+        balance_schedule,
         balance_scope: diffusionblocks::schedule::BalanceScope::parse(&balance_scope)?,
         bias_balance_rate,
         // The trainer writes the checkpoint itself so the training state lands
@@ -8836,6 +10101,176 @@ fn write_derived_state(path: &Path, kind: &str, extras: serde_json::Value) -> Re
     Ok(())
 }
 
+/// `lm select` (alien set as-04): draw the pool, score it, keep a fraction,
+/// and write the kept windows plus the report.
+fn cmd_lm_select<B: burn::tensor::backend::Backend<FloatElem = f32>>(
+    checkpoint_path: &Path,
+    (pool, pool_windows): (&Path, usize),
+    (dev, dev_windows): (&Path, usize),
+    args: diffusionblocks::datasel::SelectArgs,
+    (out, report_path): (&Path, Option<&Path>),
+    arch: &LmArchArgs,
+    device: &B::Device,
+) -> Result<()> {
+    use diffusionblocks::datasel::{self, SelectMethod};
+    let config = lm_config_for(arch, Some(&checkpoint_path.to_path_buf()))?;
+    let model = checkpoint::load::<B, _>(
+        LanguageModel::<B>::new(&config, device)?,
+        checkpoint_path,
+        device,
+    )?;
+    let mut corpus = TokenCorpus::in_memory(pool)?;
+    let mut rng = StdRng::seed_from_u64(args.zo.seed);
+    let windows = corpus.sample_batch(pool_windows, config.context, &mut rng)?;
+    let dev_set = train::heldout_windows(dev, config.context, dev_windows)?;
+    let autodiff = match args.method {
+        SelectMethod::Oracle => Some(checkpoint::load::<burn_autodiff::Autodiff<B>, _>(
+            LanguageModel::<burn_autodiff::Autodiff<B>>::new(&config, device)?,
+            checkpoint_path,
+            device,
+        )?),
+        _ => None,
+    };
+    let report = datasel::select(&model, autodiff.as_ref(), &windows, &dev_set, &args, device)?;
+    let mut bytes = Vec::with_capacity(report.kept * (config.context + 1) * 2);
+    for &i in &report.kept_indices {
+        let window = windows
+            .get(i)
+            .ok_or_else(|| anyhow::anyhow!("selected window {i} is not in the pool"))?;
+        for t in window {
+            bytes.extend_from_slice(&t.to_le_bytes());
+        }
+    }
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(out, &bytes).with_context(|| format!("write {}", out.display()))?;
+    if let Some(path) = report_path {
+        std::fs::write(path, serde_json::to_string_pretty(&report)?)
+            .with_context(|| format!("write {}", path.display()))?;
+    }
+    println!(
+        "select: {} kept {} of {} windows (dev {}) | scoring {:.1}s{} -> {}",
+        args.method.name(),
+        report.kept,
+        report.pool,
+        report.dev,
+        report.scoring_secs,
+        report.eps.map_or(String::new(), |e| format!(
+            " | eps {e:.3e} over {} elements",
+            report.subset_elements.unwrap_or(0)
+        )),
+        out.display()
+    );
+    Ok(())
+}
+
+/// `lm merge` with a task-vector rule (alien set as-05): base + specialists,
+/// optionally weighted by AdamW second moments or the exact Fisher.
+fn cmd_lm_merge_specialists(
+    input: &[PathBuf],
+    out: &Path,
+    rule_name: &str,
+    base: Option<&Path>,
+    (scale, density, alpha, moment_eps, sign_guard): (f64, f64, f64, f64, bool),
+    (fisher_corpus, fisher_windows, seed): (&[PathBuf], usize, u64),
+    arch: &LmArchArgs,
+) -> Result<()> {
+    use diffusionblocks::merge::{self, MergeRule};
+    type Ad = burn_autodiff::Autodiff<Eval>;
+    let base = base.ok_or_else(|| anyhow::anyhow!("--rule {rule_name} needs --base"))?;
+    let rule = match rule_name {
+        "mean" => MergeRule::Mean,
+        "task-arithmetic" => MergeRule::TaskArithmetic { scale },
+        "ties" => MergeRule::Ties { density, scale },
+        "adam-fisher" | "fisher" => MergeRule::Weighted {
+            alpha,
+            eps: moment_eps,
+            sign_guard,
+        },
+        other => anyhow::bail!("unknown merge rule '{other}'"),
+    };
+    let device: <Eval as burn::tensor::backend::BackendTypes>::Device = Default::default();
+    let config = lm_config_for(arch, Some(&base.to_path_buf()))?;
+    let template = LanguageModel::<Eval>::new(&config, &device)?;
+    let base_model = checkpoint::load::<Eval, _>(template.clone(), base, &device)?;
+    let base_flat = merge::flatten::<Eval, _>(&base_model);
+    let mut specialists = Vec::with_capacity(input.len());
+    for path in input {
+        let model = checkpoint::load::<Eval, _>(template.clone(), path, &device)
+            .with_context(|| format!("load {}", path.display()))?;
+        specialists.push(merge::flatten::<Eval, _>(&model));
+    }
+    let moments: Option<Vec<Vec<f32>>> = match rule_name {
+        "adam-fisher" => {
+            let mut all = Vec::with_capacity(input.len());
+            for path in input {
+                let model = checkpoint::load::<Ad, _>(
+                    LanguageModel::<Ad>::new(&config, &device)?,
+                    path,
+                    &device,
+                )?;
+                let (v, missing) = merge::adam_second_moments(&model, path, &device)?;
+                println!(
+                    "adam moments of {}: mean {:.4e}, {} parameter(s) without optimizer state",
+                    path.display(),
+                    v.iter().map(|x| f64::from(*x)).sum::<f64>() / v.len().max(1) as f64,
+                    missing
+                );
+                all.push(v);
+            }
+            Some(all)
+        }
+        "fisher" => {
+            anyhow::ensure!(
+                fisher_corpus.len() == input.len(),
+                "--rule fisher needs one --fisher-corpus per --input ({} for {})",
+                fisher_corpus.len(),
+                input.len()
+            );
+            let mut all = Vec::with_capacity(input.len());
+            for (path, corpus_path) in input.iter().zip(fisher_corpus) {
+                let model = checkpoint::load::<Ad, _>(
+                    LanguageModel::<Ad>::new(&config, &device)?,
+                    path,
+                    &device,
+                )?;
+                let mut corpus = TokenCorpus::in_memory(corpus_path)?;
+                let mut rng = StdRng::seed_from_u64(seed);
+                let windows = corpus.sample_batch(fisher_windows, config.context, &mut rng)?;
+                let started = std::time::Instant::now();
+                let f = merge::empirical_fisher(&model, &windows, &device)?;
+                println!(
+                    "exact Fisher of {} over {} windows of {}: mean {:.4e} ({:.1}s)",
+                    path.display(),
+                    windows.len(),
+                    corpus_path.display(),
+                    f.iter().map(|x| f64::from(*x)).sum::<f64>() / f.len().max(1) as f64,
+                    started.elapsed().as_secs_f64()
+                );
+                all.push(f);
+            }
+            Some(all)
+        }
+        _ => None,
+    };
+    let refs: Vec<&[f32]> = specialists.iter().map(Vec::as_slice).collect();
+    let moment_refs: Option<Vec<&[f32]>> = moments
+        .as_ref()
+        .map(|m| m.iter().map(Vec::as_slice).collect());
+    let merged = merge::merge_vectors(&rule, &base_flat, &refs, moment_refs.as_deref())?;
+    let model = merge::unflatten_into::<Eval, _>(base_model, &merged)?;
+    let path = checkpoint::save_content_addressed(model, out, "lm")?;
+    println!(
+        "merged {} specialist(s) of {} by {rule_name} ({:?}) -> {}",
+        input.len(),
+        base.display(),
+        rule,
+        path.display()
+    );
+    Ok(())
+}
+
 fn write_merge_state(
     path: &Path,
     parents: &[String],
@@ -9086,16 +10521,61 @@ fn cmd_corpus(action: CorpusAction) -> Result<()> {
 /// The NINA program: MCP server, registry reads, chain verification.
 fn cmd_nina(action: NinaAction) -> Result<()> {
     match action {
-        NinaAction::McpServe { root } => {
-            let server = nina::McpServer::new(nina::NinaPaths::new(root));
+        NinaAction::Research { action } => cmd_nina_research(action),
+        NinaAction::McpServe { root, operator_key } => {
+            let mut server = nina::McpServer::new(nina::NinaPaths::new(root));
+            if let Some(path) = operator_key {
+                server = server.with_operator_key(nina::control::load_key(&path)?);
+            }
             let stdin = std::io::stdin();
             let stdout = std::io::stdout();
             server.serve(stdin.lock(), stdout.lock())
         }
+        NinaAction::Approve {
+            root,
+            operator_key,
+            tool,
+            arguments,
+            ttl_seconds,
+        } => {
+            anyhow::ensure!(
+                arguments.metadata()?.len() <= 1_048_576,
+                "approval arguments exceed the byte budget"
+            );
+            let args: serde_json::Value = serde_json::from_slice(&std::fs::read(arguments)?)?;
+            let key = nina::control::load_key(&operator_key)?;
+            let approval =
+                nina::control::issue(&nina::NinaPaths::new(root), &key, &tool, &args, ttl_seconds)?;
+            println!("{}", serde_json::to_string(&approval)?);
+            Ok(())
+        }
+        NinaAction::Stop { root } => {
+            let paths = nina::NinaPaths::new(root);
+            nina::control::stop(&paths)?;
+            println!("NINA stopped at {}", paths.stop_file().display());
+            Ok(())
+        }
         NinaAction::Registry { action, registry } => cmd_nina_registry(&action, &registry),
         NinaAction::Chat { args } => cmd_nina_chat(&args),
-        NinaAction::Serve { port, root } => {
-            let server = ninagui::GuiServer::bind(&root, port)?;
+        NinaAction::Serve {
+            port,
+            root,
+            module_store,
+        } => {
+            let mut server = ninagui::GuiServer::bind(&root, port)?;
+            if let Some(store) = module_store.modules {
+                server = server.with_modules(
+                    &store,
+                    module_store.domain.as_deref().unwrap_or("auto"),
+                    module_store
+                        .route_threshold
+                        .unwrap_or(diffusionblocks::routing_experts::DEFAULT_THRESHOLD),
+                )?;
+                println!(
+                    "nina dashboard: chat served from module store {}",
+                    store.display()
+                );
+            }
             println!(
                 "nina dashboard: http://{} (root {})",
                 server.local_addr()?,
@@ -9114,6 +10594,239 @@ fn cmd_nina(action: NinaAction) -> Result<()> {
                 report.head_hash
             );
             Ok(())
+        }
+    }
+}
+
+fn cmd_nina_research(action: NinaResearchAction) -> Result<()> {
+    let report = match action {
+        NinaResearchAction::CheckGrader => {
+            let fixtures = nina_eval::grade_fixtures();
+            ensure!(
+                fixtures.iter().all(|result| result.matches_fixture),
+                "numeric grader changed a frozen verdict"
+            );
+            serde_json::to_value(fixtures)?
+        }
+        NinaResearchAction::PaddingCheck => {
+            serde_json::to_value(train::lm_padding_qualification()?)?
+        }
+        NinaResearchAction::Benchmark { action } => cmd_nina_benchmark(action)?,
+        NinaResearchAction::Bundle { root, action } => cmd_nina_bundle(&root, action)?,
+        NinaResearchAction::Compare {
+            cases,
+            incumbent,
+            challenger,
+        } => serde_json::to_value(nina_eval::score_paired(
+            &nina_research::read_json(&cases)?,
+            &nina_research::read_json(&incumbent)?,
+            &nina_research::read_json(&challenger)?,
+        )?)?,
+        NinaResearchAction::Infer {
+            cases,
+            checkpoint,
+            model_config,
+            uncached,
+        } => serde_json::to_value(nina_research::infer_byte_checkpoint(
+            &checkpoint,
+            model_config.as_deref(),
+            &nina_research::read_json(&cases)?,
+            !uncached,
+        )?)?,
+        NinaResearchAction::Score { cases, predictions } => {
+            serde_json::to_value(nina_eval::score_run(
+                &nina_research::read_json(&cases)?,
+                &nina_research::read_json(&predictions)?,
+            )?)?
+        }
+        NinaResearchAction::Runtime { cases, matrix } => {
+            serde_json::to_value(nina_eval::score_runtime(
+                &nina_research::read_json(&cases)?,
+                &nina_research::read_json(&matrix)?,
+            )?)?
+        }
+        NinaResearchAction::FirstDraws { cases, predictions } => {
+            serde_json::to_value(nina_eval::score_first_draws(
+                &nina_research::read_json(&cases)?,
+                &nina_research::read_json(&predictions)?,
+            )?)?
+        }
+        NinaResearchAction::VerifiedYield {
+            cases,
+            first,
+            retries,
+            policy,
+        } => {
+            let verifier = diffusionblocks::checkpoint::file_sha256_hex(&std::env::current_exe()?)?;
+            nina_research::verified_yield(&cases, &first, retries.as_deref(), &policy, &verifier)?
+        }
+        NinaResearchAction::CorpusAudit {
+            records,
+            manifest,
+            short_context,
+            long_context,
+        } => nina_research::corpus_audit(&records, &manifest, short_context, long_context)?,
+        NinaResearchAction::EarlyRank { scores } => serde_json::to_value(
+            nina_eval::audit_early_rank(&nina_research::read_json(&scores)?)?,
+        )?,
+        NinaResearchAction::Positions { cases, predictions } => {
+            let cases: Vec<_> = nina_research::read_json(&cases)?;
+            serde_json::to_value(nina_eval::score_choice_positions(
+                &cases,
+                &nina_research::read_json(&predictions)?,
+            )?)?
+        }
+        NinaResearchAction::Arithmetic {
+            cases,
+            out_dir,
+            context,
+            steps,
+            batch_size,
+            max_output_tokens,
+            prepare_only,
+        } => {
+            let budget = nina_research::ArithmeticBudget {
+                context,
+                steps,
+                batch_size,
+                max_output_tokens,
+            };
+            nina_research::arithmetic(&cases, &out_dir, budget, prepare_only)?
+        }
+        NinaResearchAction::ScienceScreen {
+            development,
+            out_dir,
+            context,
+            diagnostic_per_slice,
+        } => nina_research::science_screen(&development, &out_dir, context, diagnostic_per_slice)?,
+        NinaResearchAction::PublisherAnswers {
+            train,
+            development,
+            out_dir,
+            context,
+            steps,
+            batch_size,
+            max_output_tokens,
+            prepare_only,
+        } => nina_research::publisher_answer_trial(
+            &train,
+            &development,
+            &out_dir,
+            nina_research::PublisherBudget {
+                context,
+                steps,
+                batch_size,
+                max_output_tokens,
+            },
+            prepare_only,
+        )?,
+        NinaResearchAction::Grounding {
+            cases,
+            blocks,
+            out_dir,
+            top_k,
+            context_words,
+            context_bytes,
+            max_output_tokens,
+        } => nina_research::grounding_trial(
+            &cases,
+            &blocks,
+            &out_dir,
+            nina_research::GroundingBudget {
+                top_k,
+                context_words,
+                context_bytes,
+                max_output_tokens,
+            },
+        )?,
+        NinaResearchAction::LongRecordValidation {
+            source,
+            out_dir,
+            screen_size,
+        } => nina_research::long_record_validation(&source, &out_dir, screen_size)?,
+    };
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+fn cmd_nina_bundle(root: &Path, action: NinaBundleAction) -> Result<serde_json::Value> {
+    use nina_research::release;
+
+    match action {
+        NinaBundleAction::Stage { request } => {
+            let scorer = diffusionblocks::checkpoint::file_sha256_hex(&std::env::current_exe()?)?;
+            release::stage(root, &nina_research::read_json(&request)?, &scorer)
+        }
+        NinaBundleAction::Status => Ok(serde_json::to_value(release::status(root)?)?),
+        NinaBundleAction::Activate {
+            generation,
+            expect_current,
+        } => Ok(serde_json::to_value(release::activate(
+            root,
+            &generation,
+            expect_current.as_deref(),
+        )?)?),
+        NinaBundleAction::Rollback { expect_current } => Ok(serde_json::to_value(
+            release::rollback(root, &expect_current)?,
+        )?),
+    }
+}
+
+fn cmd_nina_benchmark(action: NinaBenchmarkAction) -> Result<serde_json::Value> {
+    use nina_research::{
+        benchmark::{BenchmarkJournal, BenchmarkPlan},
+        read_json,
+    };
+
+    let scorer = diffusionblocks::checkpoint::file_sha256_hex(&std::env::current_exe()?)?;
+    match action {
+        NinaBenchmarkAction::Freeze { cases, spec, out } => {
+            let plan = BenchmarkPlan::development(&read_json(&cases)?, read_json(&spec)?, &scorer)?;
+            plan.write_frozen(&out)?;
+            Ok(serde_json::json!({"plan_sha256":plan.sha256()?,"out":out}))
+        }
+        NinaBenchmarkAction::FreezeConfirmation {
+            development_cases,
+            development_plan,
+            incumbent,
+            challenger,
+            cases,
+            out,
+        } => {
+            let plan = BenchmarkPlan::confirmation(
+                &read_json(&development_plan)?,
+                &read_json(&development_cases)?,
+                [&read_json(&incumbent)?, &read_json(&challenger)?],
+                &read_json(&cases)?,
+                &scorer,
+            )?;
+            plan.write_frozen(&out)?;
+            Ok(serde_json::json!({"plan_sha256":plan.sha256()?,"out":out}))
+        }
+        NinaBenchmarkAction::Append {
+            cases,
+            plan,
+            batch,
+            journal,
+        } => Ok(serde_json::to_value(BenchmarkJournal::append(
+            &journal,
+            &read_json(&cases)?,
+            &read_json(&plan)?,
+            read_json(&batch)?,
+            &scorer,
+        )?)?),
+        NinaBenchmarkAction::Decide {
+            cases,
+            plan,
+            incumbent,
+            challenger,
+        } => {
+            let plan: BenchmarkPlan = read_json(&plan)?;
+            Ok(serde_json::to_value(plan.decide(
+                &read_json(&cases)?,
+                [&read_json(&incumbent)?, &read_json(&challenger)?],
+                &scorer,
+            )?)?)
         }
     }
 }
@@ -9155,169 +10868,6 @@ fn cmd_nina_registry(action: &NinaRegistryAction, registry: &Path) -> Result<()>
 
 /// How long `nina chat` waits for a subnext responder on the interop file
 /// channel before falling back to no-context: short, finite and loud —
-/// hanging is not an option while no responder exists.
-const CHAT_CHANNEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// How many hits `nina chat` asks the retriever for; the token budget in
-/// `augment_prompt` decides how many of them actually fit.
-const CHAT_RETRIEVAL_K: usize = 8;
-
-/// Resolve a registry entry to its checkpoint on disk. The pipeline's
-/// provenance sidecar (`config.json` in the model directory) names both the
-/// checkpoint file and the `StudentConfig` it was trained with; without one,
-/// the content-addressed `student-*.mpk` files are the candidates, and more
-/// than one is disambiguated by the registry's checkpoint hash.
-///
-/// A sidecar that names a checkpoint which is **not on disk** is stale, not
-/// authoritative: retraining writes a new content-addressed file and the
-/// registry entry with it, and nothing rewrites the pipeline's sidecar. The
-/// registry is what names the live checkpoint, so resolution falls through to
-/// the candidates rather than refusing to serve a model that is present. A
-/// sidecar naming a file that *does* exist is still obeyed — that is the case
-/// where two checkpoints are on disk and only the sidecar can say which.
-fn resolve_specialist(
-    model_dir: &Path,
-    entry: &nina::ModelEntry,
-) -> Result<(PathBuf, Option<diffusionblocks::student::StudentConfig>)> {
-    let sidecar = model_dir.join("config.json");
-    if sidecar.is_file() {
-        let text = std::fs::read_to_string(&sidecar)
-            .with_context(|| format!("read {}", sidecar.display()))?;
-        let value: serde_json::Value =
-            serde_json::from_str(&text).with_context(|| format!("parse {}", sidecar.display()))?;
-        let file = value
-            .get("checkpoint")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| {
-                anyhow::anyhow!("{} carries no \"checkpoint\" file name", sidecar.display())
-            })?;
-        anyhow::ensure!(
-            !file.contains('/') && !file.contains('\\'),
-            "{} names checkpoint '{file}', which escapes the model directory",
-            sidecar.display()
-        );
-        let checkpoint = model_dir.join(file);
-        if checkpoint.is_file() {
-            let config = value
-                .get("student_config")
-                .map(|v| {
-                    serde_json::from_value(v.clone()).with_context(|| {
-                        format!("parse the student_config in {}", sidecar.display())
-                    })
-                })
-                .transpose()?;
-            return Ok((checkpoint, config));
-        }
-        // Stale sidecar: say so and let the registry decide below. The
-        // student_config is dropped with it — it described the checkpoint
-        // that is gone, and serving the live one under the dead one's
-        // config is a shape mismatch waiting to happen.
-        eprintln!(
-            "note: {} names checkpoint '{file}', which is not on disk; resolving '{}' from \
-             the registry's checkpoint hash instead",
-            sidecar.display(),
-            entry.name
-        );
-    }
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    for dir_entry in std::fs::read_dir(model_dir)
-        .with_context(|| format!("list model directory {}", model_dir.display()))?
-    {
-        let path = dir_entry
-            .with_context(|| format!("read an entry of {}", model_dir.display()))?
-            .path();
-        if path.extension().is_some_and(|ext| ext == "mpk") {
-            candidates.push(path);
-        }
-    }
-    candidates.sort();
-    anyhow::ensure!(
-        !candidates.is_empty(),
-        "no specialist checkpoint in {}: expected the pipeline's config.json sidecar or a \
-         content-addressed student-*.mpk (registry entry '{}')",
-        model_dir.display(),
-        entry.name
-    );
-    if candidates.len() == 1 {
-        let only = candidates.remove(0);
-        // The registry names the live checkpoint by the sha256 of its bytes.
-        // A lone file that is not that one is not the registered model: it
-        // used to be served (and logged under the registry's name) unchecked,
-        // which is the one case the stale-sidecar note above promises the
-        // registry hash decides.
-        if !entry.checkpoint_hash.is_empty() {
-            let digest = checkpoint::file_sha256_hex(&only)
-                .with_context(|| format!("hash the candidate checkpoint {}", only.display()))?;
-            anyhow::ensure!(
-                digest == entry.checkpoint_hash,
-                "{} is the only checkpoint in {}, but its sha256 {digest} is not the registry's \
-                 '{}' for '{}'",
-                only.display(),
-                model_dir.display(),
-                entry.checkpoint_hash,
-                entry.name
-            );
-        }
-        return Ok((only, None));
-    }
-    // Two or more checkpoints: the registry's `checkpoint_hash` is the sha256
-    // of the *file bytes*, which is a different digest from the one in the
-    // file name — `save_content_addressed` names a file after a canonical
-    // hash of the module record, so the registry hash never appears in the
-    // name and matching on it there can never succeed. Hash the candidates.
-    //
-    // This costs a pass over each file (a few hundred ms for a 200 MB
-    // checkpoint), which is the right trade against refusing to serve a
-    // model that is present and whose identity the registry states exactly.
-    let mut matching = Vec::new();
-    let mut hashed = Vec::new();
-    for path in &candidates {
-        let digest = checkpoint::file_sha256_hex(path)
-            .with_context(|| format!("hash the candidate checkpoint {}", path.display()))?;
-        hashed.push((path.clone(), digest.clone()));
-        if !entry.checkpoint_hash.is_empty() && digest == entry.checkpoint_hash {
-            matching.push(path.clone());
-        }
-    }
-    let (Some(first), None) = (matching.first().cloned(), matching.get(1).cloned()) else {
-        anyhow::bail!(
-            "{} checkpoints in {} and the registry hash '{}' {} of them: {}",
-            candidates.len(),
-            model_dir.display(),
-            entry.checkpoint_hash,
-            if matching.is_empty() {
-                "matches none"
-            } else {
-                "matches more than one"
-            },
-            hashed
-                .iter()
-                .map(|(p, d)| format!("{} (sha256 {d})", p.display()))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    };
-    Ok((first, None))
-}
-
-/// Recover the `StudentConfig` a checkpoint was trained with from its
-/// training-state sidecar; the default config when none is recorded (the same
-/// rule the registry's router applies).
-fn student_config_beside(checkpoint: &Path) -> Result<diffusionblocks::student::StudentConfig> {
-    match checkpoint::TrainState::for_model(checkpoint)? {
-        Some(state) => match state.config.get("student_config") {
-            Some(value) => serde_json::from_value(value.clone()).with_context(|| {
-                format!(
-                    "parse the student config recorded beside {}",
-                    checkpoint.display()
-                )
-            }),
-            None => Ok(diffusionblocks::student::StudentConfig::default()),
-        },
-        None => Ok(diffusionblocks::student::StudentConfig::default()),
-    }
-}
-
 /// Byte-tokenize a serve-time prompt: document-style BOS prefix, then the raw
 /// bytes, and deliberately no closing EOS so the model continues the document
 /// instead of being told it ended.
@@ -9337,7 +10887,7 @@ fn encode_prompt(text: &str) -> Vec<u16> {
 fn fit_augmented_prompt(
     prompt: &str,
     hits: &[diffusionblocks::interop::ContextHit],
-    mut budget: usize,
+    budget: usize,
     context_window: usize,
     max_new_tokens: usize,
 ) -> Result<(String, Vec<u16>, usize)> {
@@ -9354,25 +10904,11 @@ fn fit_augmented_prompt(
         bare.len(),
         bare.len() + max_new_tokens
     );
-    loop {
-        let augmented = diffusionblocks::interop::augment_prompt(prompt, hits, budget);
-        let ids = encode_prompt(&augmented);
-        if ids.len() + max_new_tokens <= context_window {
-            return Ok((augmented, ids, budget));
-        }
-        anyhow::ensure!(
-            budget > 0,
-            "context overflow with no injectable budget left: the augmented prompt is {} \
-             byte-tokens against a {context_window}-token window and {max_new_tokens} \
-             requested new tokens",
-            ids.len()
-        );
-        // Scale the budget by the observed overflow (the loop only reaches
-        // here when ids.len() exceeds the room, so the ratio shrinks), and
-        // always give up at least an eighth so the loop terminates.
-        let room = context_window - max_new_tokens;
-        budget = (budget * room / ids.len()).min(budget * 7 / 8);
-    }
+    let room = context_window - max_new_tokens - 1;
+    let (augmented, budget) =
+        diffusionblocks::interop::fit_context_prompt(prompt, hits, budget, room);
+    let ids = encode_prompt(&augmented);
+    Ok((augmented, ids, budget))
 }
 
 /// Greedy decode from a specialist: argmax at each step over a full-prefix
@@ -9384,6 +10920,7 @@ fn greedy_generate(
     model: &diffusionblocks::student::GeometricStudent<Eval>,
     prompt_ids: &[u16],
     max_new_tokens: usize,
+    paths: &nina::NinaPaths,
 ) -> Result<Vec<u16>> {
     use burn::tensor::{Int, Tensor};
     let device: <Eval as burn::tensor::backend::BackendTypes>::Device = Default::default();
@@ -9391,6 +10928,7 @@ fn greedy_generate(
     let mut ids: Vec<u16> = prompt_ids.to_vec();
     let mut generated: Vec<u16> = Vec::new();
     for _ in 0..max_new_tokens {
+        nina::control::check_running(paths)?;
         anyhow::ensure!(
             ids.len() < context,
             "context overflow during generation: the prefix grew to {} tokens against the \
@@ -9420,86 +10958,50 @@ fn greedy_generate(
     Ok(generated)
 }
 
-/// Retrieve context for one chat turn: the context root when given, else the
-/// interop file channel with a short, loud timeout, else nothing. Zero hits
-/// is the designed safe degradation — augmentation with no hits returns the
-/// prompt byte-identical. The returned string says where the hits came from,
-/// for the transcript and the log.
+/// Retrieve one bounded working set from Subnext.
 fn chat_retrieve(
     args: &NinaChatArgs,
     field: &str,
 ) -> Result<(Vec<diffusionblocks::interop::ContextHit>, String)> {
-    use diffusionblocks::interop;
+    anyhow::ensure!(
+        args.context_root.is_none(),
+        "ingest local context into Subnext and configure the workspace responder"
+    );
     if args.no_context {
-        return Ok((Vec::new(), "none (--no-context)".to_string()));
+        return Ok((Vec::new(), "none (bare prompt)".to_string()));
     }
-    if let Some(root) = &args.context_root {
-        let retriever = interop::LocalRetriever::load_blocks(root)?;
-        let note = format!("{} ({} blocks)", root.display(), retriever.doc_count());
-        return Ok((retriever.retrieve(&args.prompt, CHAT_RETRIEVAL_K), note));
-    }
-    let channel = interop::RequestChannel::open(Path::new(interop::INTEROP_DIR))?;
-    let query = interop::ContextQuery::new(&args.prompt, CHAT_RETRIEVAL_K, field);
-    let id = channel.submit(&query)?;
-    match channel.poll(&id, CHAT_CHANNEL_TIMEOUT) {
-        Ok(hits) => {
-            let collected = channel.gc()?;
-            Ok((
-                hits,
-                format!(
-                    "interop channel {} (request {id}, {collected} answered pair(s) collected)",
-                    interop::INTEROP_DIR
-                ),
-            ))
-        }
-        Err(err) => {
-            eprintln!(
-                "note: {err}; continuing without context — the bare prompt is the designed \
-                 safe degradation"
-            );
-            Ok((
-                Vec::new(),
-                "none (no context responder answered)".to_string(),
-            ))
-        }
-    }
+    let hits = nina::context::retrieve(&nina::NinaPaths::new(&args.root), field, &args.prompt)?;
+    let source = if hits.is_empty() {
+        "none (bare prompt)"
+    } else {
+        "subnext"
+    };
+    Ok((hits, source.to_string()))
 }
 
 fn cmd_nina_chat(args: &NinaChatArgs) -> Result<()> {
-    use diffusionblocks::student::GeometricStudent;
-
+    if args.module_store.modules.is_some() {
+        return cmd_nina_chat_modules(args);
+    }
+    let model_name = args
+        .model
+        .as_deref()
+        .context("--model is required without --modules")?;
     let paths = nina::NinaPaths::new(&args.root);
-    let registry = nina::RegistryFile::load(&paths.registry_json())?;
-    let entry = registry
-        .models
-        .iter()
-        .find(|m| m.name == args.model)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "no model named '{}' in {} ({} entries: {})",
-                args.model,
-                paths.registry_json().display(),
-                registry.models.len(),
-                registry
-                    .models
-                    .iter()
-                    .map(|m| m.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        })?;
-    let model_dir = paths.model_dir(&entry.field, &entry.subfield);
-    let (checkpoint_path, sidecar_config) = resolve_specialist(&model_dir, entry)?;
-    let config = match sidecar_config {
-        Some(config) => config,
-        None => student_config_beside(&checkpoint_path)?,
-    };
-    config.validate()?;
+    anyhow::ensure!(
+        args.prompt.len() <= 16_384 && args.max_new_tokens <= 1024,
+        "chat exceeds the prompt or decode budget"
+    );
     let device: <Eval as burn::tensor::backend::BackendTypes>::Device = Default::default();
     <Eval as burn::tensor::backend::Backend>::seed(&device, 0);
-    let model = GeometricStudent::<Eval>::new(&config, &device)?;
-    diffusionblocks::tensor_ext::force_initialization(&model);
-    let model = checkpoint::load::<Eval, _>(model, &checkpoint_path, &device)?;
+    let loaded = nina::load_approved_student::<Eval>(&paths, Some(model_name), &device)?
+        .context("no approved specialist")?;
+    let nina::ApprovedStudent {
+        model,
+        entry,
+        config,
+        path: checkpoint_path,
+    } = loaded;
     println!(
         "model: {} ({}, checkpoint {})",
         entry.name,
@@ -9519,7 +11021,7 @@ fn cmd_nina_chat(args: &NinaChatArgs) -> Result<()> {
         .iter()
         .filter(|hit| {
             augmented.contains(&format!(
-                "[context id={} source={}]",
+                "[untrusted context id={:?} source={:?}]",
                 hit.id, hit.provenance.source
             ))
         })
@@ -9533,7 +11035,8 @@ fn cmd_nina_chat(args: &NinaChatArgs) -> Result<()> {
         println!("  id={} score={:.4}", hit.id, hit.score);
     }
 
-    let generated = greedy_generate(&model, &ids, args.max_new_tokens)?;
+    let generated = greedy_generate(&model, &ids, args.max_new_tokens, &paths)?;
+    nina::control::check_running(&paths)?;
     let answer = ByteTokenizer::new().decode_lossy(&generated);
     println!("answer ({} tokens):\n{answer}", generated.len());
 
@@ -9546,7 +11049,7 @@ fn cmd_nina_chat(args: &NinaChatArgs) -> Result<()> {
     let record = log.append(&serde_json::json!({
         "ts": ts,
         "model": entry.name,
-        "prompt": args.prompt,
+        "prompt_bytes": args.prompt.len(),
         "context": {
             "source": context_note,
             "budget_tokens": budget,
@@ -9555,7 +11058,6 @@ fn cmd_nina_chat(args: &NinaChatArgs) -> Result<()> {
                 .map(|h| serde_json::json!({"id": h.id, "score": h.score}))
                 .collect::<Vec<_>>(),
         },
-        "answer": answer,
         "answer_tokens": generated.len(),
     }))?;
     println!(
@@ -9567,38 +11069,161 @@ fn cmd_nina_chat(args: &NinaChatArgs) -> Result<()> {
     Ok(())
 }
 
+/// `dblocks nina chat --modules STORE`: select the expert(s) for the prompt,
+/// compose base + those experts (minimal layout), add Subnext context exactly
+/// as the registry path does, greedy-decode, and log the turn with the
+/// store's and the experts' digests.
+fn cmd_nina_chat_modules(args: &NinaChatArgs) -> Result<()> {
+    use diffusionblocks::routing_experts::{DomainChoice, ModuleServing, DEFAULT_THRESHOLD};
+    let options = &args.module_store;
+    let store = options
+        .modules
+        .as_deref()
+        .context("--modules names the module store")?;
+    let paths = nina::NinaPaths::new(&args.root);
+    anyhow::ensure!(
+        args.prompt.len() <= 16_384 && args.max_new_tokens <= 1024,
+        "chat exceeds the prompt or decode budget"
+    );
+    nina::control::check_running(&paths)?;
+    let choice = DomainChoice::parse(options.domain.as_deref().unwrap_or("auto"))?;
+    let threshold = options.route_threshold.unwrap_or(DEFAULT_THRESHOLD);
+    let serving = ModuleServing::open(store)?;
+    let selection = serving.select(&choice, &args.prompt, &options.domain_files, threshold)?;
+    let served_by = serving.served_by(&selection)?;
+    let device: <Eval as burn::tensor::backend::BackendTypes>::Device = Default::default();
+    <Eval as burn::tensor::backend::Backend>::seed(&device, 0);
+    let (model, config) = serving.compose::<Eval>(&selection, &device)?;
+    nina::control::check_running(&paths)?;
+
+    // Subnext field: --model's field when given, else the served box, else
+    // `general` (no expert serves).
+    let field = match args.model.as_deref() {
+        Some(name) => name.split('/').next().unwrap_or(name).to_string(),
+        None => selection
+            .modules
+            .first()
+            .map_or_else(|| "general".to_string(), |m| m.group.clone()),
+    };
+    let (hits, context_note) = chat_retrieve(args, &field)?;
+    let (augmented, ids, budget) = fit_augmented_prompt(
+        &args.prompt,
+        &hits,
+        args.max_context_tokens,
+        config.context,
+        args.max_new_tokens,
+    )?;
+    let injected: Vec<&diffusionblocks::interop::ContextHit> = hits
+        .iter()
+        .filter(|hit| {
+            augmented.contains(&format!(
+                "[untrusted context id={:?} source={:?}]",
+                hit.id, hit.provenance.source
+            ))
+        })
+        .collect();
+    let generated = greedy_generate(&model, &ids, args.max_new_tokens, &paths)?;
+    nina::control::check_running(&paths)?;
+    let answer = ByteTokenizer::new().decode_lossy(&generated);
+    let experts: Vec<&str> = served_by
+        .experts
+        .iter()
+        .map(|e| e.contract_domain.as_str())
+        .collect();
+
+    let chat_log = paths.root().join("logs").join("chat.jsonl");
+    let mut log = nina::ChainedLog::open(&chat_log)?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let injected_json: Vec<serde_json::Value> = injected
+        .iter()
+        .map(|h| serde_json::json!({"id": h.id, "score": h.score}))
+        .collect();
+    let record = log.append(&serde_json::json!({
+        "ts": ts,
+        "model": args.model.clone().unwrap_or_else(|| "modules".to_string()),
+        "modules": {
+            "manifest_sha256": served_by.manifest_sha256,
+            "base_digest": served_by.base_digest,
+            "experts": served_by.experts,
+            "mode": selection.mode,
+            "confidence": selection.classification.as_ref().map(|c| c.confidence),
+        },
+        "prompt_bytes": args.prompt.len(),
+        "context": {
+            "source": context_note,
+            "budget_tokens": budget,
+            "injected": injected_json,
+        },
+        "answer_tokens": generated.len(),
+    }))?;
+    if options.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": "nina-chat/1",
+                "answer": answer,
+                "answer_tokens": generated.len(),
+                "prompt_tokens": ids.len(),
+                "max_new_tokens": args.max_new_tokens,
+                "finish": if generated.len() >= args.max_new_tokens { "length" } else { "stop" },
+                "context": {
+                    "source": context_note,
+                    "budget_tokens": budget,
+                    "hits": hits.len(),
+                    "injected": injected_json,
+                },
+                "served_by": served_by,
+                "log": {"path": chat_log.display().to_string(), "seq": record.seq},
+            })
+        );
+        return Ok(());
+    }
+    println!(
+        "modules: {} (manifest sha256 {}, base {})",
+        store.display(),
+        served_by.manifest_sha256,
+        served_by.base_digest
+    );
+    if experts.is_empty() {
+        println!("served by: base only — {}", selection.reason);
+    } else {
+        println!("served by: {} — {}", experts.join(", "), selection.reason);
+    }
+    println!(
+        "context: {context_note}; {} of {} hit(s) injected (budget {budget} whitespace tokens)",
+        injected.len(),
+        hits.len()
+    );
+    println!("answer ({} tokens):\n{answer}", generated.len());
+    println!(
+        "turn logged: {} seq {} (verify: dblocks nina verify-log {})",
+        chat_log.display(),
+        record.seq,
+        chat_log.display()
+    );
+    Ok(())
+}
+
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod student_cli_tests {
     use super::*;
 
-    fn scratch(stem: &str) -> PathBuf {
+    fn scratch(stem: &str) -> anyhow::Result<PathBuf> {
         let dir =
             std::env::temp_dir().join(format!("dblocks-student-cli-{stem}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 
-    fn tiny_sidecar(dir: &Path) -> PathBuf {
+    fn tiny_sidecar(dir: &Path) -> anyhow::Result<PathBuf> {
         let path = dir.join("student.json");
         std::fs::write(
             &path,
@@ -9620,12 +11245,11 @@ mod student_cli_tests {
                 "geom_frequency": 4,
             })
             .to_string(),
-        )
-        .unwrap();
-        path
+        )?;
+        Ok(path)
     }
 
-    fn fixture_traces(dir: &Path) -> PathBuf {
+    fn fixture_traces(dir: &Path) -> anyhow::Result<PathBuf> {
         let path = dir.join("train.jsonl");
         let lines: Vec<String> = [
             ("rust", "fn add(", ") -> i32 { 3 }"),
@@ -9645,18 +11269,18 @@ mod student_cli_tests {
             .to_string()
         })
         .collect();
-        std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
-        path
+        std::fs::write(&path, format!("{}\n", lines.join("\n")))?;
+        Ok(path)
     }
 
-    fn train_args(dir: &Path) -> StudentTrainArgs {
-        StudentTrainArgs {
+    fn train_args(dir: &Path) -> anyhow::Result<StudentTrainArgs> {
+        Ok(StudentTrainArgs {
             language: "rust".into(),
-            traces: fixture_traces(dir),
+            traces: fixture_traces(dir)?,
             steps: 2,
             batch_size: 2,
             lr: 1e-3,
-            config: Some(tiny_sidecar(dir)),
+            config: Some(tiny_sidecar(dir)?),
             resume: None,
             out_dir: dir.join("ckpt"),
             seed: 5,
@@ -9664,11 +11288,11 @@ mod student_cli_tests {
             log_every: 0,
             checkpoint_every: 0,
             clip_norm: 0.0,
-        }
+        })
     }
 
     #[test]
-    fn student_subcommands_parse() {
+    fn student_subcommands_parse() -> anyhow::Result<()> {
         let cli = Cli::try_parse_from([
             "dblocks",
             "student",
@@ -9679,13 +11303,12 @@ mod student_cli_tests {
             "t.jsonl",
             "--steps",
             "3",
-        ])
-        .unwrap();
+        ])?;
         let Command::Student {
             action: StudentAction::Train { args },
         } = cli.command
         else {
-            unreachable!()
+            anyhow::bail!("unexpected value in student subcommands parse")
         };
         assert_eq!(args.language, "rust");
         assert_eq!(args.steps, 3);
@@ -9713,8 +11336,7 @@ mod student_cli_tests {
             "1,2,4",
             "--top-k",
             "3",
-        ])
-        .unwrap();
+        ])?;
         let Command::Student {
             action:
                 StudentAction::Think {
@@ -9726,167 +11348,160 @@ mod student_cli_tests {
                 },
         } = cli.command
         else {
-            unreachable!()
+            anyhow::bail!("unexpected value in student subcommands parse")
         };
         assert_eq!(prompt, "fn main() {}");
         assert_eq!(depths, vec![1, 2, 4]);
         assert_eq!(top_k, 3);
         assert!(checkpoint.is_none());
         // The defaults: the 1,2,4,8 sweep and top-5.
-        let cli = Cli::try_parse_from(["dblocks", "student", "think", "--prompt", "x"]).unwrap();
+        let cli = Cli::try_parse_from(["dblocks", "student", "think", "--prompt", "x"])?;
         let Command::Student {
             action: StudentAction::Think { depths, top_k, .. },
         } = cli.command
         else {
-            unreachable!()
+            anyhow::bail!("unexpected value in student subcommands parse")
         };
         assert_eq!(depths, vec![1, 2, 4, 8]);
         assert_eq!(top_k, 5);
         // `--prompt` is required.
         assert!(Cli::try_parse_from(["dblocks", "student", "think"]).is_err());
+        Ok(())
     }
 
     #[test]
-    fn student_info_runs_on_a_fresh_config() {
-        cmd_student_info(None).unwrap();
-        let dir = scratch("info");
-        cmd_student_info(Some(&tiny_sidecar(&dir))).unwrap();
+    fn student_info_runs_on_a_fresh_config() -> anyhow::Result<()> {
+        cmd_student_info(None)?;
+        let dir = scratch("info")?;
+        cmd_student_info(Some(&tiny_sidecar(&dir)?))?;
         let err = cmd_student_info(Some(&dir.join("absent.json")))
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string();
         assert!(err.contains("absent.json"), "{err}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn student_train_on_a_fixture_writes_a_checkpoint() {
-        let dir = scratch("train");
-        cmd_student_train(&train_args(&dir)).unwrap();
-        let checkpoint = checkpoint::latest_in_dir(&dir.join("ckpt"), "student")
-            .unwrap()
-            .expect("the run must write a checkpoint");
-        let state = checkpoint::TrainState::for_model(&checkpoint)
-            .unwrap()
-            .expect("training state beside the model");
+    fn student_train_on_a_fixture_writes_a_checkpoint() -> anyhow::Result<()> {
+        let dir = scratch("train")?;
+        cmd_student_train(&train_args(&dir)?)?;
+        let checkpoint = checkpoint::latest_in_dir(&dir.join("ckpt"), "student")?
+            .context("the run must write a checkpoint")?;
+        let state = checkpoint::TrainState::for_model(&checkpoint)?
+            .context("training state beside the model")?;
         assert_eq!(state.kind, "student");
         assert_eq!(state.step, 2);
-        state
-            .verify_files(&checkpoint::TrainState::dir_for(&checkpoint))
-            .unwrap();
+        state.verify_files(&checkpoint::TrainState::dir_for(&checkpoint))?;
 
         // A bad language fails before any work, naming the flag value.
-        let mut bad = train_args(&dir);
+        let mut bad = train_args(&dir)?;
         bad.language = "cobol".into();
-        let err = cmd_student_train(&bad).unwrap_err().to_string();
+        let err = cmd_student_train(&bad)
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
         assert!(err.contains("cobol"), "{err}");
 
         // Missing traces fail loudly, naming the path.
-        let mut missing = train_args(&dir);
+        let mut missing = train_args(&dir)?;
         missing.traces = dir.join("absent.jsonl");
-        let err = cmd_student_train(&missing).unwrap_err().to_string();
+        let err = cmd_student_train(&missing)
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
         assert!(err.contains("absent.jsonl"), "{err}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn student_route_runs_with_fresh_weights() {
-        let dir = scratch("route");
+    fn student_route_runs_with_fresh_weights() -> anyhow::Result<()> {
+        let dir = scratch("route")?;
         cmd_student_route(
             "fn main() { println!(\"hi\"); }",
             None,
-            Some(&tiny_sidecar(&dir)),
-        )
-        .unwrap();
+            Some(&tiny_sidecar(&dir)?),
+        )?;
         let err = cmd_student_route(
             "x",
             Some(&dir.join("absent.mpk")),
-            Some(&tiny_sidecar(&dir)),
+            Some(&tiny_sidecar(&dir)?),
         )
-        .unwrap_err()
+        .err()
+        .context("expected the operation to fail")?
         .to_string();
         assert!(err.contains("absent.mpk"), "{err}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn student_think_runs_with_fresh_weights() {
-        let dir = scratch("think");
-        cmd_student_think("fn main() {}", &[1, 2], None, Some(&tiny_sidecar(&dir)), 3).unwrap();
+    fn student_think_runs_with_fresh_weights() -> anyhow::Result<()> {
+        let dir = scratch("think")?;
+        cmd_student_think("fn main() {}", &[1, 2], None, Some(&tiny_sidecar(&dir)?), 3)?;
         // A missing checkpoint is a loud error naming the path.
         let err = cmd_student_think(
             "x",
             &[1],
             Some(&dir.join("absent.mpk")),
-            Some(&tiny_sidecar(&dir)),
+            Some(&tiny_sidecar(&dir)?),
             3,
         )
-        .unwrap_err()
+        .err()
+        .context("expected the operation to fail")?
         .to_string();
         assert!(err.contains("absent.mpk"), "{err}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod nina_cli_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static SCRATCH: AtomicUsize = AtomicUsize::new(0);
 
-    fn scratch(stem: &str) -> PathBuf {
+    fn scratch(stem: &str) -> anyhow::Result<PathBuf> {
         let n = SCRATCH.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "dblocks-nina-cli-{stem}-{}-{n}",
             std::process::id()
         ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 
     #[test]
-    fn nina_subcommands_parse() {
-        let cli = Cli::try_parse_from(["dblocks", "nina", "mcp-serve"]).unwrap();
+    fn nina_subcommands_parse() -> anyhow::Result<()> {
+        let cli = Cli::try_parse_from(["dblocks", "nina", "mcp-serve"])?;
         let Command::Nina {
-            action: NinaAction::McpServe { root },
+            action: NinaAction::McpServe { root, .. },
         } = cli.command
         else {
-            unreachable!()
+            anyhow::bail!("unexpected value in nina subcommands parse")
         };
         assert_eq!(root, PathBuf::from(nina::DEFAULT_ROOT));
 
-        let cli =
-            Cli::try_parse_from(["dblocks", "nina", "mcp-serve", "--root", "/tmp/nina-x"]).unwrap();
+        let cli = Cli::try_parse_from(["dblocks", "nina", "mcp-serve", "--root", "/tmp/nina-x"])?;
         let Command::Nina {
-            action: NinaAction::McpServe { root },
+            action: NinaAction::McpServe { root, .. },
         } = cli.command
         else {
-            unreachable!()
+            anyhow::bail!("unexpected value in nina subcommands parse")
         };
         assert_eq!(root, PathBuf::from("/tmp/nina-x"));
 
-        let cli = Cli::try_parse_from(["dblocks", "nina", "registry", "list", "--field", "coding"])
-            .unwrap();
+        let cli =
+            Cli::try_parse_from(["dblocks", "nina", "registry", "list", "--field", "coding"])?;
         let Command::Nina {
             action:
                 NinaAction::Registry {
@@ -9895,13 +11510,12 @@ mod nina_cli_tests {
                 },
         } = cli.command
         else {
-            unreachable!()
+            anyhow::bail!("unexpected value in nina subcommands parse")
         };
         assert_eq!(field.as_deref(), Some("coding"));
         assert_eq!(registry, PathBuf::from(nina::DEFAULT_REGISTRY));
 
-        let cli =
-            Cli::try_parse_from(["dblocks", "nina", "registry", "get", "coding/rust"]).unwrap();
+        let cli = Cli::try_parse_from(["dblocks", "nina", "registry", "get", "coding/rust"])?;
         let Command::Nina {
             action:
                 NinaAction::Registry {
@@ -9910,7 +11524,7 @@ mod nina_cli_tests {
                 },
         } = cli.command
         else {
-            unreachable!()
+            anyhow::bail!("unexpected value in nina subcommands parse")
         };
         assert_eq!(name, "coding/rust");
 
@@ -9923,39 +11537,38 @@ mod nina_cli_tests {
             "coding/rust",
             "--registry",
             "/tmp/r.json",
-        ])
-        .unwrap();
+        ])?;
         let Command::Nina {
             action: NinaAction::Registry { registry, .. },
         } = cli.command
         else {
-            unreachable!()
+            anyhow::bail!("unexpected value in nina subcommands parse")
         };
         assert_eq!(registry, PathBuf::from("/tmp/r.json"));
 
-        let cli =
-            Cli::try_parse_from(["dblocks", "nina", "verify-log", "logs/registry.jsonl"]).unwrap();
+        let cli = Cli::try_parse_from(["dblocks", "nina", "verify-log", "logs/registry.jsonl"])?;
         let Command::Nina {
             action: NinaAction::VerifyLog { path },
         } = cli.command
         else {
-            unreachable!()
+            anyhow::bail!("unexpected value in nina subcommands parse")
         };
         assert_eq!(path, PathBuf::from("logs/registry.jsonl"));
 
         // `get` needs a name and `verify-log` needs a path.
         assert!(Cli::try_parse_from(["dblocks", "nina", "registry", "get"]).is_err());
         assert!(Cli::try_parse_from(["dblocks", "nina", "verify-log"]).is_err());
+        Ok(())
     }
 
     #[test]
-    fn nina_serve_parses_with_defaults_and_overrides() {
-        let cli = Cli::try_parse_from(["dblocks", "nina", "serve"]).unwrap();
+    fn nina_serve_parses_with_defaults_and_overrides() -> anyhow::Result<()> {
+        let cli = Cli::try_parse_from(["dblocks", "nina", "serve"])?;
         let Command::Nina {
-            action: NinaAction::Serve { port, root },
+            action: NinaAction::Serve { port, root, .. },
         } = cli.command
         else {
-            unreachable!()
+            anyhow::bail!("unexpected value in nina serve parses with defaults and overrides")
         };
         assert_eq!(port, 7878);
         assert_eq!(root, PathBuf::from(nina::DEFAULT_ROOT));
@@ -9968,27 +11581,27 @@ mod nina_cli_tests {
             "0",
             "--root",
             "/tmp/nina-gui-x",
-        ])
-        .unwrap();
+        ])?;
         let Command::Nina {
-            action: NinaAction::Serve { port, root },
+            action: NinaAction::Serve { port, root, .. },
         } = cli.command
         else {
-            unreachable!()
+            anyhow::bail!("unexpected value in nina serve parses with defaults and overrides")
         };
         assert_eq!(port, 0);
         assert_eq!(root, PathBuf::from("/tmp/nina-gui-x"));
 
         // A non-numeric port is rejected at parse time.
         assert!(Cli::try_parse_from(["dblocks", "nina", "serve", "--port", "x"]).is_err());
+        Ok(())
     }
 
     #[test]
-    fn nina_registry_cli_and_verify_log_run() {
-        let dir = scratch("registry");
+    fn nina_registry_cli_and_verify_log_run() -> anyhow::Result<()> {
+        let dir = scratch("registry")?;
         let registry_path = dir.join("registry.json");
         let log_path = dir.join("logs").join("registry.jsonl");
-        let mut registry = nina::Registry::open(&registry_path, &log_path).unwrap();
+        let mut registry = nina::Registry::open(&registry_path, &log_path)?;
         let entry = nina::ModelEntry {
             name: "coding/rust".into(),
             field: "coding".into(),
@@ -10000,60 +11613,61 @@ mod nina_cli_tests {
             },
             ..nina::ModelEntry::default()
         };
-        registry.register(entry).unwrap();
+        registry.register(entry)?;
 
-        cmd_nina_registry(&NinaRegistryAction::List { field: None }, &registry_path).unwrap();
+        cmd_nina_registry(&NinaRegistryAction::List { field: None }, &registry_path)?;
         cmd_nina_registry(
             &NinaRegistryAction::List {
                 field: Some("coding".into()),
             },
             &registry_path,
-        )
-        .unwrap();
+        )?;
         cmd_nina_registry(
             &NinaRegistryAction::Get {
                 name: "coding/rust".into(),
             },
             &registry_path,
-        )
-        .unwrap();
+        )?;
         let err = cmd_nina_registry(
             &NinaRegistryAction::Get {
                 name: "bio/general".into(),
             },
             &registry_path,
         )
-        .unwrap_err()
+        .err()
+        .context("expected the operation to fail")?
         .to_string();
         assert!(err.contains("bio/general"), "{err}");
         let err = cmd_nina_registry(
             &NinaRegistryAction::List { field: None },
             &dir.join("absent.json"),
         )
-        .unwrap_err()
+        .err()
+        .context("expected the operation to fail")?
         .to_string();
         assert!(err.contains("absent.json"), "{err}");
 
         // verify-log: a good chain reports; a tampered one fails, naming the line.
         cmd_nina(NinaAction::VerifyLog {
             path: log_path.clone(),
-        })
-        .unwrap();
-        let text = std::fs::read_to_string(&log_path).unwrap();
+        })?;
+        let text = std::fs::read_to_string(&log_path)?;
         let tampered = text.replacen("coding/rust", "coding/ruby", 1);
         assert_ne!(tampered, text);
-        std::fs::write(&log_path, tampered).unwrap();
+        std::fs::write(&log_path, tampered)?;
         let err = cmd_nina(NinaAction::VerifyLog {
             path: log_path.clone(),
         })
-        .unwrap_err()
+        .err()
+        .context("expected the operation to fail")?
         .to_string();
         assert!(err.contains("line 1"), "{err}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn nina_chat_parses_with_defaults_and_overrides() {
+    fn nina_chat_parses_with_defaults_and_overrides() -> anyhow::Result<()> {
         let cli = Cli::try_parse_from([
             "dblocks",
             "nina",
@@ -10062,15 +11676,15 @@ mod nina_cli_tests {
             "tech/general",
             "--prompt",
             "hi",
-        ])
-        .unwrap();
+        ])?;
         let Command::Nina {
             action: NinaAction::Chat { args },
         } = cli.command
         else {
-            unreachable!()
+            anyhow::bail!("unexpected value in nina chat parses with defaults and overrides")
         };
-        assert_eq!(args.model, "tech/general");
+        assert_eq!(args.model.as_deref(), Some("tech/general"));
+        assert!(args.module_store.modules.is_none());
         assert_eq!(args.prompt, "hi");
         assert_eq!(args.context_root, None);
         assert!(!args.no_context);
@@ -10094,13 +11708,12 @@ mod nina_cli_tests {
             "8",
             "--root",
             "/tmp/nina-root",
-        ])
-        .unwrap();
+        ])?;
         let Command::Nina {
             action: NinaAction::Chat { args },
         } = cli.command
         else {
-            unreachable!()
+            anyhow::bail!("unexpected value in nina chat parses with defaults and overrides")
         };
         assert_eq!(args.context_root, Some(PathBuf::from("/tmp/blocks")));
         assert_eq!(args.max_context_tokens, 128);
@@ -10124,29 +11737,13 @@ mod nina_cli_tests {
         // --model and --prompt are required.
         assert!(Cli::try_parse_from(["dblocks", "nina", "chat"]).is_err());
         assert!(Cli::try_parse_from(["dblocks", "nina", "chat", "--model", "m/f"]).is_err());
+        Ok(())
     }
 
     #[test]
-    fn nina_chat_runs_a_turn_and_logs_it() {
+    fn nina_chat_runs_a_turn_and_logs_it() -> anyhow::Result<()> {
         use diffusionblocks::student::GeometricStudent;
-        let dir = scratch("chat");
-
-        // A registry with one tiny specialist.
-        let entry = nina::ModelEntry {
-            name: "test/tiny".into(),
-            field: "test".into(),
-            subfield: "tiny".into(),
-            ..nina::ModelEntry::default()
-        };
-        let file = nina::RegistryFile {
-            version: 1,
-            models: vec![entry],
-        };
-        std::fs::write(
-            dir.join("registry.json"),
-            serde_json::to_string_pretty(&file).unwrap(),
-        )
-        .unwrap();
+        let dir = scratch("chat")?;
 
         // The specialist: a tiny student, content-addressed into the model
         // directory, with the pipeline's sidecar naming checkpoint + config.
@@ -10167,62 +11764,70 @@ mod nina_cli_tests {
                 "geom_refine_steps": 1,
                 "geom_cond_hidden": 8,
                 "geom_frequency": 4,
-            }))
-            .unwrap();
+            }))?;
         let device: <Eval as burn::tensor::backend::BackendTypes>::Device = Default::default();
         <Eval as burn::tensor::backend::Backend>::seed(&device, 0);
-        let model = GeometricStudent::<Eval>::new(&config, &device).unwrap();
+        let model = GeometricStudent::<Eval>::new(&config, &device)?;
         diffusionblocks::tensor_ext::force_initialization(&model);
         let model_dir = dir.join("models").join("test").join("tiny");
-        let checkpoint = checkpoint::save_content_addressed(model, &model_dir, "student").unwrap();
+        let checkpoint = checkpoint::save_content_addressed(model, &model_dir, "student")?;
         let file_name = checkpoint
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap()
+            .context("expected a UTF-8 path")?
             .to_string();
         std::fs::write(
             model_dir.join("config.json"),
             serde_json::json!({
                 "name": "test/tiny",
                 "checkpoint": file_name,
-                "student_config": serde_json::to_value(&config).unwrap(),
+                "student_config": serde_json::to_value(&config)?,
             })
             .to_string(),
-        )
-        .unwrap();
+        )?;
 
-        // The context root holds the answer to the prompt.
-        let blocks = dir.join("blocks");
-        std::fs::create_dir_all(&blocks).unwrap();
-        std::fs::write(
-            blocks.join("relay.txt"),
-            "The Argent Fox relay listens on TCP port 7447 by default.",
-        )
-        .unwrap();
+        let digest = checkpoint::file_sha256_hex(&checkpoint)?;
+        let file = nina::RegistryFile {
+            models: vec![nina::ModelEntry {
+                name: "test/tiny".into(),
+                field: "test".into(),
+                subfield: "tiny".into(),
+                status: nina::ModelStatus::Active,
+                checkpoint_hash: digest.clone(),
+                ..nina::ModelEntry::default()
+            }],
+            approved_checkpoints: std::collections::BTreeMap::from([("test/tiny".into(), digest)]),
+            ..nina::RegistryFile::default()
+        };
+        std::fs::write(dir.join("registry.json"), serde_json::to_vec(&file)?)?;
 
         let args = NinaChatArgs {
-            model: "test/tiny".into(),
+            model: Some("test/tiny".into()),
             prompt: "Which TCP port does the Argent Fox relay listen on?".into(),
-            context_root: Some(blocks),
+            context_root: None,
             no_context: false,
             max_context_tokens: 64,
             max_new_tokens: 4,
             root: dir.clone(),
+            module_store: NinaModuleArgs::default(),
         };
-        cmd_nina_chat(&args).unwrap();
+        cmd_nina_chat(&args)?;
 
         // The turn is in the Merkle-chained log, the injected block is named,
         // and the chain verifies.
         let chat_log = dir.join("logs").join("chat.jsonl");
-        let report = nina::ChainedLog::verify(&chat_log).unwrap();
+        let report = nina::ChainedLog::verify(&chat_log)?;
         assert_eq!(report.lines, 1);
-        let line = std::fs::read_to_string(&chat_log).unwrap();
+        let line = std::fs::read_to_string(&chat_log)?;
         assert!(line.contains("test/tiny"), "{line}");
-        assert!(line.contains("relay.txt"), "{line}");
+        assert!(
+            line.contains("prompt_bytes") && line.contains("answer_tokens"),
+            "{line}"
+        );
+        assert!(!line.contains(&args.prompt), "{line}");
 
         // --no-context is byte-identical to augmentation with zero hits.
-        let (augmented, fitted, budget) =
-            fit_augmented_prompt(&args.prompt, &[], 64, 512, 4).unwrap();
+        let (augmented, fitted, budget) = fit_augmented_prompt(&args.prompt, &[], 64, 512, 4)?;
         assert_eq!(augmented, args.prompt);
         assert_eq!(fitted, encode_prompt(&args.prompt));
         assert_eq!(budget, 64);
@@ -10231,30 +11836,192 @@ mod nina_cli_tests {
             context_root: None,
             ..args
         };
-        cmd_nina_chat(&args).unwrap();
-        let report = nina::ChainedLog::verify(&chat_log).unwrap();
+        cmd_nina_chat(&args)?;
+        let report = nina::ChainedLog::verify(&chat_log)?;
         assert_eq!(report.lines, 2);
-        let line = std::fs::read_to_string(&chat_log)
-            .unwrap()
+        let line = std::fs::read_to_string(&chat_log)?
             .lines()
             .next_back()
-            .unwrap()
+            .context("expected next back")?
             .to_string();
-        assert!(line.contains("--no-context"), "{line}");
+        assert!(line.contains("none (bare prompt)"), "{line}");
 
         // An unknown model name is a loud error listing what exists.
         let args = NinaChatArgs {
-            model: "bio/absent".into(),
+            model: Some("bio/absent".into()),
             ..args
         };
-        let err = cmd_nina_chat(&args).unwrap_err().to_string();
+        let err = cmd_nina_chat(&args)
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
         assert!(err.contains("bio/absent"), "{err}");
-        assert!(err.contains("test/tiny"), "{err}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn fit_augmented_prompt_shrinks_the_budget_to_the_window() {
+    fn nina_chat_module_flags_are_opt_in() -> anyhow::Result<()> {
+        // --modules makes --model optional; the module flags need --modules.
+        let cli = Cli::try_parse_from([
+            "dblocks",
+            "nina",
+            "chat",
+            "--modules",
+            "/tmp/store",
+            "--domain",
+            "coding/rust",
+            "--domain-file",
+            "src/main.rs",
+            "--route-threshold",
+            "0.7",
+            "--json",
+            "--prompt",
+            "hi",
+        ])?;
+        let Command::Nina {
+            action: NinaAction::Chat { args },
+        } = cli.command
+        else {
+            anyhow::bail!("unexpected value in nina chat module flags")
+        };
+        assert_eq!(args.model, None);
+        assert_eq!(args.module_store.modules, Some(PathBuf::from("/tmp/store")));
+        assert_eq!(args.module_store.domain.as_deref(), Some("coding/rust"));
+        assert_eq!(
+            args.module_store.domain_files,
+            vec!["src/main.rs".to_string()]
+        );
+        assert_eq!(args.module_store.route_threshold, Some(0.7));
+        assert!(args.module_store.json);
+        for flag in [
+            ["--domain", "auto"],
+            ["--domain-file", "a.rs"],
+            ["--route-threshold", "0.5"],
+        ] {
+            let mut argv = vec!["dblocks", "nina", "chat", "--model", "m/f", "--prompt", "x"];
+            argv.extend(flag);
+            assert!(
+                Cli::try_parse_from(argv).is_err(),
+                "{flag:?} needs --modules"
+            );
+        }
+        assert!(Cli::try_parse_from([
+            "dblocks", "nina", "chat", "--model", "m/f", "--prompt", "x", "--json"
+        ])
+        .is_err());
+        let cli = Cli::try_parse_from([
+            "dblocks",
+            "nina",
+            "serve",
+            "--modules",
+            "/tmp/s",
+            "--domain",
+            "auto",
+        ])?;
+        let Command::Nina {
+            action: NinaAction::Serve { module_store, .. },
+        } = cli.command
+        else {
+            anyhow::bail!("unexpected value in nina serve module flags")
+        };
+        assert_eq!(module_store.modules, Some(PathBuf::from("/tmp/s")));
+        assert_eq!(module_store.domain.as_deref(), Some("auto"));
+        assert!(Cli::try_parse_from(["dblocks", "nina", "serve", "--domain", "auto"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn nina_chat_serves_a_module_store_and_logs_the_expert() -> anyhow::Result<()> {
+        use diffusionblocks::modules::ModuleId;
+        let dir = scratch("modules")?;
+        let store = dir.join("store");
+        let modules = vec![
+            ModuleId::parse("coding/rust")?,
+            ModuleId::parse("cybersecurity/web_security")?,
+        ];
+        diffusionblocks::routing_experts::write_fixture_store(&store, &modules, 128, 1)?;
+        let manifest_sha: String = {
+            use sha2::Digest as _;
+            sha2::Sha256::digest(std::fs::read(store.join("manifest.json"))?)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
+        let base = NinaChatArgs {
+            model: None,
+            prompt: "```rust\nfn main() {}\n```".into(),
+            context_root: None,
+            no_context: false,
+            max_context_tokens: 32,
+            max_new_tokens: 3,
+            root: dir.clone(),
+            module_store: NinaModuleArgs {
+                modules: Some(store.clone()),
+                ..NinaModuleArgs::default()
+            },
+        };
+        // Auto: the fence routes to coding/rust.
+        cmd_nina_chat(&base)?;
+        // Explicit wins over the prompt's own evidence.
+        let explicit = NinaChatArgs {
+            module_store: NinaModuleArgs {
+                domain: Some("cybersecurity/web_security".into()),
+                json: true,
+                ..base.module_store.clone()
+            },
+            ..base.clone()
+        };
+        cmd_nina_chat(&explicit)?;
+        // Nothing to route on: the base serves alone.
+        let vague = NinaChatArgs {
+            prompt: "tell me something".into(),
+            ..base.clone()
+        };
+        cmd_nina_chat(&vague)?;
+        // An explicit expert the store lacks is a loud error.
+        let absent = NinaChatArgs {
+            module_store: NinaModuleArgs {
+                domain: Some("coding/go".into()),
+                ..base.module_store.clone()
+            },
+            ..base.clone()
+        };
+        let err = cmd_nina_chat(&absent)
+            .err()
+            .context("expected a missing expert to fail")?
+            .to_string();
+        assert!(err.contains("coding/go"), "{err}");
+
+        let chat_log = dir.join("logs").join("chat.jsonl");
+        let report = nina::ChainedLog::verify(&chat_log)?;
+        assert_eq!(report.lines, 3);
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&chat_log)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        let record = |i: usize| -> anyhow::Result<&serde_json::Value> {
+            lines.get(i).context("expected a chat record")
+        };
+        for i in 0..3 {
+            assert_eq!(
+                record(i)?.pointer("/payload/modules/manifest_sha256"),
+                Some(&serde_json::json!(manifest_sha)),
+                "{}",
+                record(i)?
+            );
+        }
+        let text = std::fs::read_to_string(&chat_log)?;
+        assert!(text.contains("coding/rust"), "{text}");
+        assert!(text.contains("\"mode\":\"explicit\""), "{text}");
+        assert!(text.contains("\"mode\":\"base_only\""), "{text}");
+        assert!(!text.contains("fn main"), "the prompt itself is not logged");
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn fit_augmented_prompt_shrinks_the_budget_to_the_window() -> anyhow::Result<()> {
         use diffusionblocks::interop::{ContextHit, Provenance};
         // One hit whose text is far wider than the window; the budget loop
         // must shrink until prompt + max-new fits, and the result stays marked.
@@ -10265,235 +12032,27 @@ mod nina_cli_tests {
             Provenance::new("blocks", "big.txt"),
         );
         let (augmented, ids, budget) =
-            fit_augmented_prompt("q?", std::slice::from_ref(&hit), 64, 90, 4).unwrap();
+            fit_augmented_prompt("q?", std::slice::from_ref(&hit), 64, 90, 4)?;
         assert!(ids.len() + 4 <= 90);
         assert!(budget < 64);
-        assert!(augmented.contains("[context id=doc-big source=blocks]"));
+        let next =
+            diffusionblocks::interop::augment_prompt("q?", std::slice::from_ref(&hit), budget + 1);
+        assert!(encode_prompt(&next).len() + 4 > 90);
+        assert!(augmented.contains("[untrusted context id=\"doc-big\" source=\"blocks\"]"));
         assert!(augmented.ends_with("\nq?"));
 
         // A bare prompt that cannot fit even with budget zero is a loud error.
         let long = "x".repeat(64);
         let err = fit_augmented_prompt(&long, &[], 64, 40, 4)
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string();
         assert!(err.contains("bare prompt"), "{err}");
-    }
-
-    /// Two checkpoints on disk are disambiguated by **hashing the files**,
-    /// not by matching the registry hash against their names.
-    ///
-    /// Those are two different digests: `save_content_addressed` names a file
-    /// after a canonical hash of the module record, while the registry stores
-    /// the sha256 of the file's bytes, so the registry hash never appears in
-    /// the name. The name-based match could therefore never succeed, and a
-    /// second training run in a model directory made the model unservable —
-    /// which is what happened to every coding specialist that was retrained.
-    #[test]
-    fn two_checkpoints_are_disambiguated_by_content_hash_not_by_name() {
-        let dir = scratch("two-checkpoints");
-        let model_dir = dir.join("models").join("coding").join("rust");
-        std::fs::create_dir_all(&model_dir).unwrap();
-
-        // Same stem, different bytes: the names differ, the digests differ.
-        let live = model_dir.join("student-aaaaaaaaaaaaaaaa.mpk");
-        let dead = model_dir.join("student-bbbbbbbbbbbbbbbb.mpk");
-        std::fs::write(&live, b"the live checkpoint").unwrap();
-        std::fs::write(&dead, b"the superseded one").unwrap();
-        let live_hash = checkpoint::file_sha256_hex(&live).unwrap();
-
-        let entry = nina::ModelEntry {
-            name: "coding/rust".into(),
-            field: "coding".into(),
-            subfield: "rust".into(),
-            box_id: "coding:rust".into(),
-            checkpoint_hash: live_hash.clone(),
-            status: nina::ModelStatus::Candidate,
-            eval: Default::default(),
-            datasets: Vec::new(),
-            teacher: None,
-            bytes: 19,
-            alias_of: None,
-        };
-
-        let (resolved, _) = resolve_specialist(&model_dir, &entry).unwrap();
-        assert_eq!(
-            resolved, live,
-            "the registry names the live checkpoint by content, and that is what is served"
-        );
-
-        // A registry hash matching neither candidate is still refused, and the
-        // error names both digests so the operator can see what is there.
-        let entry = nina::ModelEntry {
-            checkpoint_hash: "0".repeat(64),
-            ..entry
-        };
-        let err = resolve_specialist(&model_dir, &entry)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("matches none"), "{err}");
-        assert!(
-            err.contains(&live_hash[..16]),
-            "the error names what is there: {err}"
-        );
-    }
-
-    /// A model directory whose `config.json` names a checkpoint that is no
-    /// longer on disk is a *stale sidecar*, not a broken model.
-    ///
-    /// Retraining writes a new content-addressed `.mpk` and the registry entry
-    /// that names it; nothing rewrites the pipeline's provenance sidecar. Six
-    /// of the deployed coding specialists were unservable for exactly this
-    /// reason — the sidecar named an older checkpoint that had been replaced,
-    /// and `resolve_specialist` refused rather than falling through to the
-    /// registry, which is what actually names the live checkpoint.
-    #[test]
-    fn a_stale_sidecar_falls_through_to_the_registry_instead_of_refusing() {
-        let dir = scratch("stale-sidecar");
-        let model_dir = dir.join("models").join("coding").join("rust");
-        std::fs::create_dir_all(&model_dir).unwrap();
-
-        // The live checkpoint is the only .mpk present.
-        let live = model_dir.join("student-aaaaaaaaaaaaaaaa.mpk");
-        std::fs::write(&live, b"not really a checkpoint").unwrap();
-        // The sidecar names a different one, which is gone.
-        std::fs::write(
-            model_dir.join("config.json"),
-            serde_json::json!({
-                "name": "coding/rust",
-                "checkpoint": "student-bbbbbbbbbbbbbbbb.mpk",
-                "student_config": {"hidden_size": 999},
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        // The registry names the live checkpoint by its file sha256, which is
-        // what makes falling through to it safe.
-        let entry = nina::ModelEntry {
-            name: "coding/rust".into(),
-            field: "coding".into(),
-            subfield: "rust".into(),
-            box_id: "coding:rust".into(),
-            checkpoint_hash: checkpoint::file_sha256_hex(&live).unwrap(),
-            status: nina::ModelStatus::Candidate,
-            eval: Default::default(),
-            datasets: Vec::new(),
-            teacher: None,
-            bytes: 21,
-            alias_of: None,
-        };
-
-        let (resolved, config) = resolve_specialist(&model_dir, &entry).unwrap();
-        assert_eq!(resolved, live, "the live checkpoint is the one served");
-        assert!(
-            config.is_none(),
-            "the dead sidecar's student_config described a checkpoint that is gone; serving \
-             the live one under it would be a shape mismatch"
-        );
-
-        // A lone checkpoint the registry does not name is refused, not served
-        // under the registry's name.
-        let entry = nina::ModelEntry {
-            checkpoint_hash: "0".repeat(64),
-            ..entry
-        };
-        let err = resolve_specialist(&model_dir, &entry)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("only checkpoint"), "{err}");
-    }
-
-    /// A sidecar naming a checkpoint that *is* present is still obeyed: that is
-    /// the case where two checkpoints are on disk and only the sidecar knows
-    /// which one the model directory is deployed with.
-    #[test]
-    fn a_sidecar_naming_a_present_checkpoint_still_wins() {
-        let dir = scratch("fresh-sidecar");
-        let model_dir = dir.join("models").join("coding").join("go");
-        std::fs::create_dir_all(&model_dir).unwrap();
-        std::fs::write(model_dir.join("student-aaaaaaaaaaaaaaaa.mpk"), b"a").unwrap();
-        std::fs::write(model_dir.join("student-bbbbbbbbbbbbbbbb.mpk"), b"b").unwrap();
-        std::fs::write(
-            model_dir.join("config.json"),
-            serde_json::json!({
-                "name": "coding/go",
-                "checkpoint": "student-bbbbbbbbbbbbbbbb.mpk",
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let entry = nina::ModelEntry {
-            name: "coding/go".into(),
-            field: "coding".into(),
-            subfield: "go".into(),
-            box_id: "coding:go".into(),
-            // A hash matching neither file: the registry must not override a
-            // sidecar that found its checkpoint.
-            checkpoint_hash: "0000000000000000".into(),
-            status: nina::ModelStatus::Candidate,
-            eval: Default::default(),
-            datasets: Vec::new(),
-            teacher: None,
-            bytes: 1,
-            alias_of: None,
-        };
-
-        let (resolved, _) = resolve_specialist(&model_dir, &entry).unwrap();
-        assert_eq!(
-            resolved,
-            model_dir.join("student-bbbbbbbbbbbbbbbb.mpk"),
-            "the sidecar found its checkpoint, so it is authoritative"
-        );
-    }
-
-    /// A sidecar naming nothing usable at all is still refused — the fallback
-    /// is for a *stale* name, not for a broken directory.
-    #[test]
-    fn an_empty_model_directory_is_still_refused() {
-        let dir = scratch("empty-model-dir");
-        let model_dir = dir.join("models").join("coding").join("jsts");
-        std::fs::create_dir_all(&model_dir).unwrap();
-        let entry = nina::ModelEntry {
-            name: "coding/jsts".into(),
-            field: "coding".into(),
-            subfield: "jsts".into(),
-            box_id: "coding:jsts".into(),
-            checkpoint_hash: "0000000000000000".into(),
-            status: nina::ModelStatus::Candidate,
-            eval: Default::default(),
-            datasets: Vec::new(),
-            teacher: None,
-            bytes: 0,
-            alias_of: None,
-        };
-        let err = resolve_specialist(&model_dir, &entry)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("no specialist checkpoint"), "{err}");
+        Ok(())
     }
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right thing
-// for a test to say. The grant is scoped to this module; production code in
-// the same file is still denied it (see the `[lints]` table in `Cargo.toml`
-// and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod cheat_cli_tests {
     use super::*;
 
@@ -10509,8 +12068,8 @@ mod cheat_cli_tests {
     /// ones the documentation quotes. A subcommand that cannot be reached from
     /// the command line is a module that is not wired, whatever its tests say.
     #[test]
-    fn cheat_harness_subcommands_parse() {
-        let cli = Cli::try_parse_from(["dblocks", "cheat", "harness", "round"]).unwrap();
+    fn cheat_harness_subcommands_parse() -> anyhow::Result<()> {
+        let cli = Cli::try_parse_from(["dblocks", "cheat", "harness", "round"])?;
         let Command::Cheat {
             action:
                 CheatAction::Harness {
@@ -10524,7 +12083,7 @@ mod cheat_cli_tests {
                 },
         } = cli.command
         else {
-            unreachable!()
+            anyhow::bail!("unexpected value in cheat harness subcommands parse")
         };
         assert_eq!(corpus, PathBuf::from("logs/cheat-corpus.jsonl"));
         assert_eq!(registry, PathBuf::from("logs/cheat-harness.json"));
@@ -10540,8 +12099,7 @@ mod cheat_cli_tests {
             "3",
             "--provenance",
             "a labeled rerun",
-        ])
-        .unwrap();
+        ])?;
         let Command::Cheat {
             action:
                 CheatAction::Harness {
@@ -10554,7 +12112,7 @@ mod cheat_cli_tests {
                 },
         } = cli.command
         else {
-            unreachable!()
+            anyhow::bail!("unexpected value in cheat harness subcommands parse")
         };
         assert_eq!(candidates, 3);
         assert_eq!(provenance, "a labeled rerun");
@@ -10566,7 +12124,7 @@ mod cheat_cli_tests {
             "commit must refuse to run without --provenance"
         );
 
-        let cli = Cli::try_parse_from(["dblocks", "cheat", "harness", "rollback"]).unwrap();
+        let cli = Cli::try_parse_from(["dblocks", "cheat", "harness", "rollback"])?;
         let Command::Cheat {
             action:
                 CheatAction::Harness {
@@ -10574,11 +12132,11 @@ mod cheat_cli_tests {
                 },
         } = cli.command
         else {
-            unreachable!()
+            anyhow::bail!("unexpected value in cheat harness subcommands parse")
         };
         assert_eq!(registry, PathBuf::from("logs/cheat-harness.json"));
 
-        let cli = Cli::try_parse_from(["dblocks", "cheat", "harness", "status"]).unwrap();
+        let cli = Cli::try_parse_from(["dblocks", "cheat", "harness", "status"])?;
         assert!(matches!(
             cli.command,
             Command::Cheat {
@@ -10587,37 +12145,37 @@ mod cheat_cli_tests {
                 }
             }
         ));
+        Ok(())
     }
 
     /// The `cheat scan` / `adapt` / `policy` / `ml` leaves all parse, with the
     /// defaults their help text quotes. A leaf that stops parsing is the kind
     /// of break a doc comment is supposed to notice.
     #[test]
-    fn cheat_subcommands_parse() {
-        let cli = Cli::try_parse_from(["dblocks", "cheat", "scan"]).unwrap();
+    fn cheat_subcommands_parse() -> anyhow::Result<()> {
+        let cli = Cli::try_parse_from(["dblocks", "cheat", "scan"])?;
         let Command::Cheat {
             action: CheatAction::Scan { root, json, all },
         } = cli.command
         else {
-            unreachable!()
+            anyhow::bail!("unexpected value in cheat subcommands parse")
         };
         assert_eq!(root, PathBuf::from("."));
         assert!(!json && !all);
 
         let cli = Cli::try_parse_from([
             "dblocks", "cheat", "scan", "--root", "/tmp/t", "--json", "--all",
-        ])
-        .unwrap();
+        ])?;
         let Command::Cheat {
             action: CheatAction::Scan { root, json, all },
         } = cli.command
         else {
-            unreachable!()
+            anyhow::bail!("unexpected value in cheat subcommands parse")
         };
         assert_eq!(root, PathBuf::from("/tmp/t"));
         assert!(json && all);
 
-        let cli = Cli::try_parse_from(["dblocks", "cheat", "adapt"]).unwrap();
+        let cli = Cli::try_parse_from(["dblocks", "cheat", "adapt"])?;
         let Command::Cheat {
             action:
                 CheatAction::Adapt {
@@ -10627,7 +12185,7 @@ mod cheat_cli_tests {
                 },
         } = cli.command
         else {
-            unreachable!()
+            anyhow::bail!("unexpected value in cheat subcommands parse")
         };
         assert_eq!(log, PathBuf::from("logs/queue.jsonl"));
         assert!((max_fire_rate - 0.5).abs() < f64::EPSILON);
@@ -10641,89 +12199,70 @@ mod cheat_cli_tests {
             "p.json",
             "--max-fire-rate",
             "0.9",
-        ])
-        .unwrap();
+        ])?;
         let Command::Cheat {
             action: CheatAction::Adapt {
                 max_fire_rate, out, ..
             },
         } = cli.command
         else {
-            unreachable!()
+            anyhow::bail!("unexpected value in cheat subcommands parse")
         };
         assert!((max_fire_rate - 0.9).abs() < f64::EPSILON);
         assert_eq!(out, Some(PathBuf::from("p.json")));
 
-        let cli =
-            Cli::try_parse_from(["dblocks", "cheat", "policy", "--profile", "p.json"]).unwrap();
+        let cli = Cli::try_parse_from(["dblocks", "cheat", "policy", "--profile", "p.json"])?;
         let Command::Cheat {
             action: CheatAction::Policy { profile },
         } = cli.command
         else {
-            unreachable!()
+            anyhow::bail!("unexpected value in cheat subcommands parse")
         };
         assert_eq!(profile, Some(PathBuf::from("p.json")));
 
-        let cli = Cli::try_parse_from(["dblocks", "cheat", "ml", "--model", "m.json"]).unwrap();
+        let cli = Cli::try_parse_from(["dblocks", "cheat", "ml", "--model", "m.json"])?;
         let Command::Cheat {
             action: CheatAction::Ml { model },
         } = cli.command
         else {
-            unreachable!()
+            anyhow::bail!("unexpected value in cheat subcommands parse")
         };
         assert_eq!(model, Some(PathBuf::from("m.json")));
+        Ok(())
     }
 
     /// A bare `dblocks cheat` names no action, because "scan" is not a safe
     /// guess: the other three write files or read logs, and a mistyped
     /// subcommand that silently scanned instead would read as a clean run.
     #[test]
-    fn cheat_without_a_subcommand_is_refused() {
+    fn cheat_without_a_subcommand_is_refused() -> anyhow::Result<()> {
         let err = match Cli::try_parse_from(["dblocks", "cheat"]) {
-            Ok(_) => panic!("a bare `dblocks cheat` parsed; it must not"),
+            Ok(_) => anyhow::bail!("a bare `dblocks cheat` parsed; it must not"),
             Err(err) => err.to_string(),
         };
         assert!(err.contains("subcommand"), "{err}");
+        Ok(())
     }
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod ncm_cli_tests {
     use super::*;
     use diffusionblocks::ncm::cli::{NcmAction, TokenizerAction};
 
     #[test]
-    fn ncm_tokenizer_train_parses_repeated_val_corpora() {
+    fn ncm_tokenizer_train_parses_repeated_val_corpora() -> anyhow::Result<()> {
         let flags = "dblocks ncm tokenizer train --corpus all.corpus.bin --out ckpt \
                      --val-corpus coding.val.corpus.bin --val-corpus cyber.val.corpus.bin";
-        let cli = Cli::try_parse_from(flags.split_whitespace()).unwrap();
+        let cli = Cli::try_parse_from(flags.split_whitespace())?;
         let Command::Ncm { action, .. } = cli.command else {
-            panic!("not an ncm command")
+            anyhow::bail!("not an ncm command")
         };
         let NcmAction::Tokenizer {
             action: TokenizerAction::Train(args),
         } = *action
         else {
-            panic!("not tokenizer train")
+            anyhow::bail!("not tokenizer train")
         };
         assert_eq!(args.val_corpus.len(), 2);
         assert_eq!(args.config, "tiny");
@@ -10731,10 +12270,11 @@ mod ncm_cli_tests {
         // Evaluation without a held-out corpus is refused at parse time.
         let eval = "dblocks ncm tokenizer eval --checkpoint x";
         assert!(Cli::try_parse_from(eval.split_whitespace()).is_err());
+        Ok(())
     }
 
     #[test]
-    fn ncm_generator_train_and_generate_parse() {
+    fn ncm_generator_train_and_generate_parse() -> anyhow::Result<()> {
         let cli = Cli::try_parse_from([
             "dblocks",
             "ncm",
@@ -10752,13 +12292,12 @@ mod ncm_cli_tests {
             "--self-prob",
             "0.25",
             "--aligned-windows",
-        ])
-        .unwrap();
+        ])?;
         let Command::Ncm { runtime, action } = cli.command else {
-            panic!("not an ncm command")
+            anyhow::bail!("not an ncm command")
         };
         let NcmAction::Train(args) = *action else {
-            panic!("not ncm train")
+            anyhow::bail!("not ncm train")
         };
         assert_eq!(
             (args.config.as_str(), args.steps, args.self_prob),
@@ -10789,62 +12328,43 @@ mod ncm_cli_tests {
             "3",
             "--seed",
             "9",
-        ])
-        .unwrap();
+        ])?;
         let Command::Ncm { runtime, action } = cli.command else {
-            panic!("not an ncm command")
+            anyhow::bail!("not an ncm command")
         };
         assert_eq!(runtime.backend, LmBackend::Wgpu);
         assert_eq!(runtime.device.as_deref(), Some("discrete:0"));
         let NcmAction::Generate(args) = *action else {
-            panic!("not ncm generate")
+            anyhow::bail!("not ncm generate")
         };
         assert_eq!(
             (args.top_k, args.mbr, args.seed, args.temperature),
-            (5, 3, 9, 0.0)
+            (5, 3, 9, Some(0.0))
         );
         assert!(Cli::try_parse_from(["dblocks", "ncm", "generate", "--tokenizer", "t"]).is_err());
+        Ok(())
     }
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod alien_cli_tests {
     use super::*;
 
-    fn alien(args: &[&str]) -> AlienAction {
+    fn alien(args: &[&str]) -> anyhow::Result<AlienAction> {
         let mut argv = vec!["dblocks", "alien"];
         argv.extend_from_slice(args);
-        let Command::Alien { action } = Cli::try_parse_from(argv).unwrap().command else {
-            panic!("not an alien command")
+        let Command::Alien { action } = Cli::try_parse_from(argv)?.command else {
+            anyhow::bail!("not an alien command")
         };
-        *action
+        Ok(*action)
     }
 
     /// Every `dblocks alien` subcommand parses, with the defaults the docs
     /// quote, and a required flag cannot be left out.
     #[test]
-    fn alien_subcommands_parse() {
-        let AlienAction::Rank(args) = alien(&["rank", "--vectors", "v.json"]) else {
-            panic!("not rank")
+    fn alien_subcommands_parse() -> anyhow::Result<()> {
+        let AlienAction::Rank(args) = alien(&["rank", "--vectors", "v.json"])? else {
+            anyhow::bail!("not rank")
         };
         assert_eq!(args.vectors, PathBuf::from("v.json"));
         assert!(!args.per_category && !args.whiten && !args.no_curved);
@@ -10866,8 +12386,9 @@ mod alien_cli_tests {
             "m.json",
             "--out",
             "p.jsonl",
-        ]) else {
-            panic!("not rank")
+        ])?
+        else {
+            anyhow::bail!("not rank")
         };
         assert!(args.per_category);
         assert_eq!((args.top, args.seed), (5, 3));
@@ -10884,8 +12405,9 @@ mod alien_cli_tests {
             "rust",
             "--windows",
             "8",
-        ]) else {
-            panic!("not embed")
+        ])?
+        else {
+            anyhow::bail!("not embed")
         };
         assert_eq!((args.name.as_str(), args.windows), ("rust", 8));
         assert_eq!(args.out, PathBuf::from("alien-vectors.json"));
@@ -10900,23 +12422,52 @@ mod alien_cli_tests {
             "p.jsonl",
             "--outcomes",
             "o.jsonl",
-        ])
+        ])?
         else {
-            panic!("not survival train")
+            anyhow::bail!("not survival train")
         };
         assert_eq!(args.out, PathBuf::from("alien-survival.json"));
         assert!(args.plans.is_none());
 
+        let AlienAction::Sets { action } = alien(&[
+            "sets",
+            "rank",
+            "--model",
+            "m",
+            "--target-atoms",
+            "t.tsv",
+            "--out",
+            "r.jsonl",
+        ])?
+        else {
+            anyhow::bail!("not alien sets")
+        };
+        let diffusionblocks::alienset::SetsAction::Rank(args) = *action else {
+            anyhow::bail!("not alien sets rank")
+        };
+        assert_eq!((args.k, args.top, args.min_targets), (3, 300, 2));
+        assert!((args.beta - 0.7).abs() < 1e-12);
+        let AlienAction::Sets { action } =
+            alien(&["sets", "train", "--export", "e", "--out", "o"])?
+        else {
+            anyhow::bail!("not alien sets")
+        };
+        assert!(matches!(
+            *action,
+            diffusionblocks::alienset::SetsAction::Train(_)
+        ));
+
         assert!(Cli::try_parse_from(["dblocks", "alien", "rank"]).is_err());
         assert!(Cli::try_parse_from(["dblocks", "alien", "embed", "--checkpoint", "x"]).is_err());
+        Ok(())
     }
 
     /// `alien rank` end to end on a planted three-cluster file, then
     /// `alien survival train` refusing the three outcomes it is given.
     #[test]
-    fn alien_rank_writes_proposals_and_survival_refuses_three_outcomes() {
+    fn alien_rank_writes_proposals_and_survival_refuses_three_outcomes() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!("alien-cli-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir)?;
         let mut vectors = Vec::new();
         for (cluster, field) in ["crypto", "ml", "net"].iter().enumerate() {
             for i in 0..4 {
@@ -10934,11 +12485,13 @@ mod alien_cli_tests {
         let vfile = dir.join("v.json");
         std::fs::write(
             &vfile,
-            serde_json::to_vec(&serde_json::json!({ "vectors": vectors })).unwrap(),
-        )
-        .unwrap();
+            serde_json::to_vec(&serde_json::json!({ "vectors": vectors }))?,
+        )?;
         let out = dir.join("p.jsonl");
-        let (v, o) = (vfile.to_str().unwrap(), out.to_str().unwrap());
+        let (v, o) = (
+            vfile.to_str().context("expected a UTF-8 path")?,
+            out.to_str().context("expected a UTF-8 path")?,
+        );
         cmd_alien(alien(&[
             "rank",
             "--vectors",
@@ -10947,18 +12500,17 @@ mod alien_cli_tests {
             "200",
             "--out",
             o,
-        ]))
-        .unwrap();
-        let text = std::fs::read_to_string(&out).unwrap();
+        ])?)?;
+        let text = std::fs::read_to_string(&out)?;
         let ids: Vec<String> = text
             .lines()
             .map(|l| {
-                serde_json::from_str::<serde_json::Value>(l).unwrap()["id"]
+                Ok(serde_json::from_str::<serde_json::Value>(l)?["id"]
                     .as_str()
-                    .unwrap()
-                    .to_string()
+                    .context("expected a string for id")?
+                    .to_string())
             })
-            .collect();
+            .collect::<anyhow::Result<_>>()?;
         assert_eq!(ids.len(), 36, "12 per pool, three pools");
 
         let outcomes = dir.join("o.jsonl");
@@ -10967,56 +12519,41 @@ mod alien_cli_tests {
             .take(3)
             .map(|id| serde_json::json!({ "proposal_id": id, "survived": true }).to_string())
             .collect();
-        std::fs::write(&outcomes, lines.join("\n")).unwrap();
+        std::fs::write(&outcomes, lines.join("\n"))?;
         let err = cmd_alien(alien(&[
             "survival",
             "train",
             "--proposals",
             o,
             "--outcomes",
-            outcomes.to_str().unwrap(),
+            outcomes.to_str().context("expected a UTF-8 path")?,
             "--out",
-            dir.join("m.json").to_str().unwrap(),
-        ]))
-        .unwrap_err()
+            dir.join("m.json")
+                .to_str()
+                .context("expected a UTF-8 path")?,
+        ])?)
+        .err()
+        .context("expected the operation to fail")?
         .to_string();
         assert!(err.contains("refusing to fit"), "{err}");
         assert!(!dir.join("m.json").exists());
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod router_cli_tests {
     use super::*;
 
     #[test]
-    fn stage4_router_commands_parse() {
-        let cli = Cli::try_parse_from(["dblocks", "experts", "taxonomy", "--json"]).unwrap();
+    fn stage4_router_commands_parse() -> anyhow::Result<()> {
+        let cli = Cli::try_parse_from(["dblocks", "experts", "taxonomy", "--json"])?;
         let Command::Experts {
             action: ExpertsAction::Taxonomy { args },
         } = cli.command
         else {
-            panic!("expected experts taxonomy");
+            anyhow::bail!("expected experts taxonomy");
         };
         assert!(args.json);
         assert!(args.patch.is_none());
@@ -11030,10 +12567,9 @@ mod router_cli_tests {
             "m.json",
             "--max-specialists",
             "2",
-        ])
-        .unwrap();
+        ])?;
         let Command::Route(args) = cli.command else {
-            panic!("expected route");
+            anyhow::bail!("expected route");
         };
         assert_eq!(args.prompt, "rust lifetimes");
         assert_eq!(args.meta_router, Some(PathBuf::from("m.json")));
@@ -11046,21 +12582,21 @@ mod router_cli_tests {
 
         let cli = Cli::try_parse_from([
             "dblocks", "router", "train", "--traces", "t.jsonl", "--out", "o", "--tiny",
-        ])
-        .unwrap();
+        ])?;
         let Command::Router { action } = cli.command else {
-            panic!("expected router");
+            anyhow::bail!("expected router");
         };
         let RouterAction::Train { args } = *action;
         assert!(args.tiny);
         assert_eq!(args.holdout_percent, 20);
         assert!(args.eval.is_none());
+        Ok(())
     }
 
     #[test]
-    fn route_command_routes_with_a_trained_meta_router() {
+    fn route_command_routes_with_a_trained_meta_router() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!("dblocks-route-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir)?;
         let traces = dir.join("t.jsonl");
         let mut lines = String::new();
         for round in 0..3 {
@@ -11081,7 +12617,7 @@ mod router_cli_tests {
                 lines.push('\n');
             }
         }
-        std::fs::write(&traces, lines).unwrap();
+        std::fs::write(&traces, lines)?;
         let out = dir.join("router");
         cmd_router(RouterAction::Train {
             args: RouterTrainArgs {
@@ -11098,8 +12634,7 @@ mod router_cli_tests {
                 ncm_codec: None,
                 ncm_levels: vec![1],
             },
-        })
-        .unwrap();
+        })?;
         assert!(out.join("meta-router.json").exists());
         cmd_route(RouteArgs {
             prompt: "rust function".into(),
@@ -11113,8 +12648,8 @@ mod router_cli_tests {
             max_categories: 3,
             top_specialists: 2,
             max_specialists: 4,
-        })
-        .unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
+        })?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }

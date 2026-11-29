@@ -4183,25 +4183,6 @@ const LEGACY_INDEX: &str = r#"{
 }"#;
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
 
@@ -4222,10 +4203,10 @@ mod tests {
     }
 
     #[test]
-    fn trace_validation_and_normalization() {
+    fn trace_validation_and_normalization() -> anyhow::Result<()> {
         let t = Taxonomy::builtin();
         let ok = r#"{"id":"a","text":"x","categories":[{"id":"coding","weight":0.667},{"id":"data","weight":0.333}]}"#;
-        let traces = parse_traces(ok, &t).unwrap();
+        let traces = parse_traces(ok, &t)?;
         let sum: f64 = traces[0].categories.iter().map(|c| c.weight).sum();
         assert!((sum - 1.0).abs() < 1e-15);
         assert_eq!(traces[0].gold_top(), Some("coding"));
@@ -4242,11 +4223,13 @@ mod tests {
         }
         let dup = format!("{ok}\n{ok}");
         assert!(parse_traces(&dup, &t)
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string()
             .contains("duplicate"));
         let none = r#"{"id":"n","text":"pasta","categories":[]}"#;
-        assert_eq!(parse_traces(none, &t).unwrap()[0].gold_top(), None);
+        assert_eq!(parse_traces(none, &t)?[0].gold_top(), None);
+        Ok(())
     }
 
     #[test]
@@ -4259,7 +4242,7 @@ mod tests {
     }
 
     #[test]
-    fn meta_router_learns_the_fixture_and_round_trips() {
+    fn meta_router_learns_the_fixture_and_round_trips() -> anyhow::Result<()> {
         let taxonomy = Taxonomy::builtin();
         let mut meta = HashedMetaRouter::new(
             &taxonomy,
@@ -4270,31 +4253,39 @@ mod tests {
                 ..MetaTrainConfig::default()
             },
             MetaPolicy::default(),
-        )
-        .unwrap();
+        )?;
         // Untrained: abstains.
-        assert!(meta.decide("rust", None).unwrap().unsure.is_some());
-        let report = meta.train(&fixture_traces()).unwrap();
-        let first = report.loss_curve.first().copied().unwrap();
-        let last = report.loss_curve.last().copied().unwrap();
+        assert!(meta.decide("rust", None)?.unsure.is_some());
+        let report = meta.train(&fixture_traces())?;
+        let first = report
+            .loss_curve
+            .first()
+            .copied()
+            .context("expected a first item")?;
+        let last = report
+            .loss_curve
+            .last()
+            .copied()
+            .context("expected a last item")?;
         assert!(last < first, "loss must fall: {first} -> {last}");
-        let eval = evaluate_meta(&meta, &fixture_traces(), None).unwrap();
+        let eval = evaluate_meta(&meta, &fixture_traces(), None)?;
         assert!(eval.top1_accuracy > 0.9, "training-set fit: {eval:?}");
-        let d = meta.decide("write a rust function", None).unwrap();
+        let d = meta.decide("write a rust function", None)?;
         assert_eq!(d.engaged.first().map(|e| e.0.as_str()), Some("coding"));
-        let back = HashedMetaRouter::from_json(&meta.to_json().unwrap()).unwrap();
+        let back = HashedMetaRouter::from_json(&meta.to_json()?)?;
         assert_eq!(back, meta);
 
         // Corrupt files are refused.
-        let mut v: serde_json::Value = serde_json::from_str(&meta.to_json().unwrap()).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(&meta.to_json()?)?;
         v["version"] = serde_json::json!(META_ROUTER_VERSION + 1);
         assert!(HashedMetaRouter::from_json(&v.to_string()).is_err());
-        let mut v: serde_json::Value = serde_json::from_str(&meta.to_json().unwrap()).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(&meta.to_json()?)?;
         v["weights"] = serde_json::json!([1.0]);
         assert!(HashedMetaRouter::from_json(&v.to_string()).is_err());
-        let mut v: serde_json::Value = serde_json::from_str(&meta.to_json().unwrap()).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(&meta.to_json()?)?;
         v["temperature"] = serde_json::json!(0.0);
         assert!(HashedMetaRouter::from_json(&v.to_string()).is_err());
+        Ok(())
     }
 
     #[test]
@@ -4325,7 +4316,7 @@ mod tests {
     }
 
     #[test]
-    fn eval_metrics_read_as_specified() {
+    fn eval_metrics_read_as_specified() -> anyhow::Result<()> {
         struct Fixed(MetaDecision, Vec<String>);
         impl MetaRouter for Fixed {
             fn name(&self) -> &str {
@@ -4352,25 +4343,25 @@ mod tests {
             "{\"id\":\"1\",\"text\":\"a\",\"categories\":[{\"id\":\"coding\",\"weight\":1.0}]}\n\
              {\"id\":\"2\",\"text\":\"b\",\"categories\":[{\"id\":\"math\",\"weight\":1.0}]}",
             &t,
-        )
-        .unwrap();
-        let e = evaluate_meta(&router, &traces, Some("coding")).unwrap();
+        )?;
+        let e = evaluate_meta(&router, &traces, Some("coding"))?;
         assert_eq!(e.samples, 2);
         assert_eq!(e.top1_correct, 1);
         assert!((e.mean_set_f1 - 2.0 / 3.0).abs() < 1e-12, "{e:?}");
         assert!((e.mean_weight_l1 - 1.0).abs() < 1e-12, "{e:?}");
         assert!((e.majority_top1_accuracy - 0.5).abs() < 1e-12);
         assert_eq!(majority_category(&traces).as_deref(), Some("coding"));
+        Ok(())
     }
 
     #[test]
-    fn plans_satisfy_every_invariant() {
-        let router = fixture_router().unwrap();
+    fn plans_satisfy_every_invariant() -> anyhow::Result<()> {
+        let router = fixture_router()?;
         let bounds = *router.bounds();
         let mut routed = 0;
         for prompt in FIXTURE_PROMPTS {
-            let plan = router.route(prompt).unwrap();
-            validate_plan(&plan, &bounds).unwrap();
+            let plan = router.route(prompt)?;
+            validate_plan(&plan, &bounds)?;
             if plan.unsure.is_none() {
                 routed += 1;
                 // Every layer is in the trace.
@@ -4385,9 +4376,7 @@ mod tests {
             }
         }
         assert!(routed >= 3, "the fixture must route most prompts");
-        let plan = router
-            .route("rust function to read a file line by line")
-            .unwrap();
+        let plan = router.route("rust function to read a file line by line")?;
         assert_eq!(
             plan.categories.first().map(|c| c.0.as_str()),
             Some("coding")
@@ -4398,18 +4387,17 @@ mod tests {
             .filter(|s| s.1 == "coding")
             .all(|s| s.0.starts_with("coding/")));
         // The out-of-scope prompt abstains.
-        let pasta = router.route("a pasta recipe please").unwrap();
+        let pasta = router.route("a pasta recipe please")?;
         assert!(pasta.unsure.is_some(), "{pasta:?}");
+        Ok(())
     }
 
     #[test]
-    fn the_validator_rejects_planted_violations() {
-        let router = fixture_router().unwrap();
+    fn the_validator_rejects_planted_violations() -> anyhow::Result<()> {
+        let router = fixture_router()?;
         let bounds = *router.bounds();
-        let plan = router
-            .route("rust function to read a file line by line")
-            .unwrap();
-        validate_plan(&plan, &bounds).unwrap();
+        let plan = router.route("rust function to read a file line by line")?;
+        validate_plan(&plan, &bounds)?;
 
         let mut orphan = plan.clone();
         orphan.specialists[0].1 = "math".into();
@@ -4443,10 +4431,11 @@ mod tests {
         let mut unsure_but_routed = plan;
         unsure_but_routed.unsure = Some("x".into());
         assert!(validate_plan(&unsure_but_routed, &bounds).is_err());
+        Ok(())
     }
 
     #[test]
-    fn budget_bounds_hold_and_drop_whole_categories() {
+    fn budget_bounds_hold_and_drop_whole_categories() -> anyhow::Result<()> {
         let taxonomy = Taxonomy::builtin();
         let mut meta = HashedMetaRouter::new(
             &taxonomy,
@@ -4457,9 +4446,8 @@ mod tests {
                 ..MetaTrainConfig::default()
             },
             MetaPolicy::default(),
-        )
-        .unwrap();
-        meta.train(&fixture_traces()).unwrap();
+        )?;
+        meta.train(&fixture_traces())?;
         let bounds = RouteBounds {
             max_categories: 3,
             top_specialists_per_category: 3,
@@ -4470,12 +4458,10 @@ mod tests {
             Box::new(meta),
             Catalogue::from_roster(&taxonomy),
             bounds,
-        )
-        .unwrap();
-        let plan = router
-            .route("write a python script for modular inverse in number theory homework")
-            .unwrap();
-        validate_plan(&plan, &bounds).unwrap();
+        )?;
+        let plan =
+            router.route("write a python script for modular inverse in number theory homework")?;
+        validate_plan(&plan, &bounds)?;
         if plan.unsure.is_none() {
             assert_eq!(plan.specialists.len(), 1);
             assert_eq!(
@@ -4485,10 +4471,11 @@ mod tests {
             );
             assert!((plan.categories[0].1 - 1.0).abs() < 1e-12);
         }
+        Ok(())
     }
 
     #[test]
-    fn mosme_l2_masks_disabled_specialists_exactly() {
+    fn mosme_l2_masks_disabled_specialists_exactly() -> anyhow::Result<()> {
         let taxonomy = Taxonomy::builtin();
         let mut catalogue = Catalogue::from_roster(&taxonomy);
         for s in &mut catalogue.specialists {
@@ -4497,23 +4484,19 @@ mod tests {
             }
         }
         let l2 =
-            MosmeCategoryRouter::uniform_prior(&catalogue, &taxonomy, 3, FeatureConfig::tiny())
-                .unwrap();
+            MosmeCategoryRouter::uniform_prior(&catalogue, &taxonomy, 3, FeatureConfig::tiny())?;
         assert!(!l2.is_trained());
         let q = RouteQuery {
             prompt: "rust",
             context: None,
         };
-        let gates = l2.route(&q, "coding").unwrap().unwrap();
+        let gates = l2.route(&q, "coding")?.context("expected a value")?;
         assert_eq!(gates.len(), 3, "top-k");
         assert!(gates.iter().all(|(id, _)| id != "coding/rust"), "{gates:?}");
         for (_, g) in &gates {
             assert!((g - 1.0 / 3.0).abs() < 1e-6, "uniform prior: {gates:?}");
         }
-        assert!(
-            l2.route(&q, "networking").unwrap().is_none(),
-            "no box, no answer"
-        );
+        assert!(l2.route(&q, "networking")?.is_none(), "no box, no answer");
         // The spec is the catalogue's servable categories, in taxonomy order.
         let ids: Vec<&str> = l2.spec().boxes.iter().map(|b| b.id.as_str()).collect();
         assert_eq!(
@@ -4527,10 +4510,11 @@ mod tests {
                 "science"
             ]
         );
+        Ok(())
     }
 
     #[test]
-    fn traffic_router_promotes_a_box_readout() {
+    fn traffic_router_promotes_a_box_readout() -> anyhow::Result<()> {
         let taxonomy = Taxonomy::builtin();
         let catalogue = Catalogue::from_roster(&taxonomy);
         let traffic = vec![
@@ -4542,25 +4526,26 @@ mod tests {
         let r = TrafficCategoryRouter::from_box_traffic(
             "probe", "coding", &traffic, &taxonomy, &catalogue, 2,
         )
-        .unwrap();
+        .context("expected a value")?;
         let q = RouteQuery {
             prompt: "x",
             context: None,
         };
-        let gates = r.route(&q, "coding").unwrap().unwrap();
+        let gates = r.route(&q, "coding")?.context("expected a value")?;
         assert_eq!(gates.len(), 2);
         assert_eq!(gates[0].0, "coding/rust");
         assert_eq!(gates[1].0, "coding/jsts");
         assert!((gates[0].1 - 2.0 / 3.0).abs() < 1e-12);
-        assert!(r.route(&q, "math").unwrap().is_none());
+        assert!(r.route(&q, "math")?.is_none());
         assert!(TrafficCategoryRouter::from_box_traffic(
             "probe", "math", &traffic, &taxonomy, &catalogue, 2
         )
         .is_none());
+        Ok(())
     }
 
     #[test]
-    fn catalogue_from_registry_respects_status_and_reports_unmapped() {
+    fn catalogue_from_registry_respects_status_and_reports_unmapped() -> anyhow::Result<()> {
         use crate::nina::ModelEntry;
         let taxonomy = Taxonomy::builtin();
         let entry = |name: &str, status: ModelStatus| ModelEntry {
@@ -4580,10 +4565,23 @@ mod tests {
         };
         let strict = Catalogue::from_registry(&file, &taxonomy, false);
         assert_eq!(strict.specialists.len(), 2);
-        assert!(strict.get("coding/rust").unwrap().enabled);
-        assert!(!strict.get("pentest/recon").unwrap().enabled);
+        assert!(
+            strict
+                .get("coding/rust")
+                .context("expected the requested entry")?
+                .enabled
+        );
+        assert!(
+            !strict
+                .get("pentest/recon")
+                .context("expected the requested entry")?
+                .enabled
+        );
         assert_eq!(
-            strict.get("pentest/recon").unwrap().category,
+            strict
+                .get("pentest/recon")
+                .context("expected the requested entry")?
+                .category,
             "cyber-offensive"
         );
         assert_eq!(
@@ -4593,27 +4591,33 @@ mod tests {
             strict.unmapped
         );
         let open = Catalogue::from_registry(&file, &taxonomy, true);
-        assert!(open.get("pentest/recon").unwrap().enabled);
+        assert!(
+            open.get("pentest/recon")
+                .context("expected the requested entry")?
+                .enabled
+        );
+        Ok(())
     }
 
     #[test]
-    fn untrained_meta_router_makes_the_whole_router_abstain() {
-        let router = LayeredRouter::from_config(&LayeredRouterConfig::default()).unwrap();
-        let plan = router.route("rust").unwrap();
+    fn untrained_meta_router_makes_the_whole_router_abstain() -> anyhow::Result<()> {
+        let router = LayeredRouter::from_config(&LayeredRouterConfig::default())?;
+        let plan = router.route("rust")?;
         assert!(plan
             .unsure
             .as_deref()
-            .unwrap()
+            .context("expected as deref")?
             .contains("no trained meta-router"));
-        validate_plan(&plan, router.bounds()).unwrap();
+        validate_plan(&plan, router.bounds())?;
         assert_eq!(plan.trace.len(), 1);
         assert_eq!(plan.trace[0].layer, RouteLayer::L3Meta);
+        Ok(())
     }
 
     #[test]
-    fn train_router_files_writes_model_and_report() {
+    fn train_router_files_writes_model_and_report() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!("hrouter-train-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir)?;
         let traces_path = dir.join("traces.jsonl");
         let mut lines = String::new();
         // Repeat the fixture under fresh ids so a holdout split has members.
@@ -4623,11 +4627,11 @@ mod tests {
                     id: format!("{}-{round}", t.id),
                     ..t
                 };
-                lines.push_str(&serde_json::to_string(&t).unwrap());
+                lines.push_str(&serde_json::to_string(&t)?);
                 lines.push('\n');
             }
         }
-        std::fs::write(&traces_path, lines).unwrap();
+        std::fs::write(&traces_path, lines)?;
         let out = dir.join("out");
         let outcome = train_router_files(
             std::slice::from_ref(&traces_path),
@@ -4642,18 +4646,18 @@ mod tests {
                 encoders: Vec::new(),
             },
             &Taxonomy::builtin(),
-        )
-        .unwrap();
+        )?;
         assert!(outcome.refit);
         assert!(outcome.pooled.is_empty());
         assert!(outcome.render().contains("before tuning"));
         assert!(outcome.eval_traces > 0 && outcome.train_traces > 0);
         assert!((0.0..=1.0).contains(&outcome.eval.top1_accuracy));
         assert!((0.0..=1.0).contains(&outcome.eval.mean_set_f1));
-        let loaded = HashedMetaRouter::load(&outcome.model_path).unwrap();
+        let loaded = HashedMetaRouter::load(&outcome.model_path)?;
         assert!(loaded.trained_samples > 0);
         assert!(outcome.report_path.exists());
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
@@ -4677,7 +4681,7 @@ mod tests {
     }
 
     #[test]
-    fn none_margin_moves_the_abstention_boundary() {
+    fn none_margin_moves_the_abstention_boundary() -> anyhow::Result<()> {
         let s = |v: &[(&str, f64)]| v.iter().map(|(a, b)| ((*a).to_string(), *b)).collect();
         let base = MetaPolicy {
             confidence_floor: 0.0,
@@ -4705,13 +4709,13 @@ mod tests {
         // An old policy without the field still parses, at margin 0.
         let old: MetaPolicy = serde_json::from_str(
             r#"{"max_categories":3,"engage_ratio":0.3,"confidence_floor":0.25}"#,
-        )
-        .unwrap();
+        )?;
         assert_eq!(old.none_margin, 0.0);
+        Ok(())
     }
 
     #[test]
-    fn tuning_uses_calibration_and_never_lowers_the_objective() {
+    fn tuning_uses_calibration_and_never_lowers_the_objective() -> anyhow::Result<()> {
         let taxonomy = Taxonomy::builtin();
         let mut traces = Vec::new();
         for round in 0..6 {
@@ -4731,32 +4735,32 @@ mod tests {
                 ..MetaTrainConfig::default()
             },
             MetaPolicy::default(),
-        )
-        .unwrap();
-        meta.train(&traces).unwrap();
+        )?;
+        meta.train(&traces)?;
         let (_, calibration) = meta.calibration_split(&traces);
-        let tuning = tune_policy(&meta, &calibration).unwrap();
+        let tuning = tune_policy(&meta, &calibration)?;
         assert!(
             tuning.calibration_oos > 0 && tuning.calibration_in_scope > 0,
             "{tuning:?}"
         );
         assert_eq!(tuning.grid_points, 25 * 13);
         assert!(tuning.chosen_objective >= tuning.default_objective);
-        tuning.chosen.validate().unwrap();
+        tuning.chosen.validate()?;
         // Deterministic.
-        assert_eq!(tune_policy(&meta, &calibration).unwrap(), tuning);
+        assert_eq!(tune_policy(&meta, &calibration)?, tuning);
         // Without out-of-scope calibration traces the default is kept.
         let in_scope: Vec<RouterTrace> = calibration
             .into_iter()
             .filter(|t| !t.categories.is_empty())
             .collect();
-        let kept = tune_policy(&meta, &in_scope).unwrap();
+        let kept = tune_policy(&meta, &in_scope)?;
         assert_eq!(kept.chosen, MetaPolicy::default());
         assert!(kept.note.contains("not tuned"), "{}", kept.note);
+        Ok(())
     }
 
     #[test]
-    fn eval_breakdown_separates_in_scope_oos_and_combo() {
+    fn eval_breakdown_separates_in_scope_oos_and_combo() -> anyhow::Result<()> {
         struct Fixed;
         impl MetaRouter for Fixed {
             fn name(&self) -> &str {
@@ -4789,9 +4793,8 @@ mod tests {
              {\"id\":\"5\",\"text\":\"weather\",\"categories\":[]}\n\
              {\"id\":\"6\",\"text\":\"rust maths\",\"categories\":[{\"id\":\"coding\",\"weight\":0.5},{\"id\":\"math\",\"weight\":0.5}]}",
             &t,
-        )
-        .unwrap();
-        let e = evaluate_meta(&Fixed, &traces, None).unwrap();
+        )?;
+        let e = evaluate_meta(&Fixed, &traces, None)?;
         assert_eq!((e.in_scope_top1.hits, e.in_scope_top1.n), (3, 4));
         assert_eq!((e.in_scope_routed.hits, e.in_scope_routed.n), (3, 4));
         assert_eq!(
@@ -4808,41 +4811,50 @@ mod tests {
         assert!((e.balanced_accuracy - (0.5 * 0.75 + 0.5 * 0.5)).abs() < 1e-12);
         let styles: Vec<&str> = e.by_style.iter().map(|s| s.style.as_str()).collect();
         assert_eq!(styles, vec!["short", "single", "oos", "combo"]);
-        let math = e.by_category.iter().find(|(c, _)| c == "math").unwrap();
+        let math = e
+            .by_category
+            .iter()
+            .find(|(c, _)| c == "math")
+            .context("expected a matching item")?;
         assert_eq!((math.1.hits, math.1.n), (0, 1));
+        Ok(())
     }
 
     #[test]
-    fn several_trace_files_read_as_one_set() {
+    fn several_trace_files_read_as_one_set() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!("hrouter-multi-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir)?;
         let a = dir.join("a.jsonl");
         let b = dir.join("b.jsonl");
-        std::fs::write(&a, "{\"id\":\"1\",\"text\":\"x\",\"categories\":[]}\n").unwrap();
+        std::fs::write(&a, "{\"id\":\"1\",\"text\":\"x\",\"categories\":[]}\n")?;
         std::fs::write(
             &b,
             "{\"id\":\"2\",\"text\":\"y\",\"categories\":[],\"style\":\"oos\"}\n",
-        )
-        .unwrap();
+        )?;
         let t = Taxonomy::builtin();
-        let all = read_trace_files(&[a.clone(), b.clone()], &t).unwrap();
+        let all = read_trace_files(&[a.clone(), b.clone()], &t)?;
         assert_eq!(all.len(), 2);
         assert_eq!(all[1].style.as_deref(), Some("oos"));
         let err = read_trace_files(&[a.clone(), a], &t)
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string();
         assert!(err.contains("repeats an id"), "{err}");
         assert!(read_trace_files(&[], &t).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn encoder_without_a_sidecar_is_refused_and_loader_dispatches() {
+    fn encoder_without_a_sidecar_is_refused_and_loader_dispatches() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!("hrouter-enc-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir)?;
         let bare = dir.join("lm-bare.mpk");
-        std::fs::write(&bare, b"not a checkpoint").unwrap();
-        let err = LmEncoder::load(&bare).err().unwrap().to_string();
+        std::fs::write(&bare, b"not a checkpoint")?;
+        let err = LmEncoder::load(&bare)
+            .err()
+            .context("expected err")?
+            .to_string();
         assert!(err.contains("sidecar"), "{err}");
 
         let taxonomy = Taxonomy::builtin();
@@ -4855,37 +4867,34 @@ mod tests {
                 ..MetaTrainConfig::default()
             },
             MetaPolicy::default(),
-        )
-        .unwrap();
-        meta.train(&fixture_traces()).unwrap();
+        )?;
+        meta.train(&fixture_traces())?;
         let path = dir.join("meta-router.json");
-        meta.save(&path).unwrap();
-        let loaded = load_meta_router(&path).unwrap();
+        meta.save(&path)?;
+        let loaded = load_meta_router(&path)?;
         assert_eq!(loaded.name(), "hashed-softmax");
-        assert_eq!(
-            loaded.decide("rust", None).unwrap(),
-            meta.decide("rust", None).unwrap()
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(loaded.decide("rust", None)?, meta.decide("rust", None)?);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn squash_and_rich_feature_presets() {
+    fn squash_and_rich_feature_presets() -> anyhow::Result<()> {
         assert_eq!(squash_repeats("sooo  slooow!!"), "so  slow!!");
         assert_eq!(squash_repeats("kubernetes"), "kubernetes");
-        let squash = FeatureConfig::preset("squash", false).unwrap();
+        let squash = FeatureConfig::preset("squash", false)?;
         assert!(squash.squash_repeats && !squash.word_boundary_grams);
         assert_eq!(
             featurize("hellooo wooorld", None, &squash),
             featurize("helo world", None, &squash)
         );
-        let base = FeatureConfig::preset("base", false).unwrap();
+        let base = FeatureConfig::preset("base", false)?;
         assert_eq!(base, FeatureConfig::default());
         assert_ne!(
             featurize("hellooo", None, &base),
             featurize("helo", None, &base)
         );
-        let rich = FeatureConfig::preset("rich", false).unwrap();
+        let rich = FeatureConfig::preset("rich", false)?;
         assert!(rich.squash_repeats && rich.word_boundary_grams);
         assert_eq!(rich.hash_bits, base.hash_bits + 2);
         assert_ne!(
@@ -4895,14 +4904,15 @@ mod tests {
         );
         assert!(FeatureConfig::preset("bogus", false).is_err());
         // A model saved before the fields existed loads with both off.
-        let old: FeatureConfig = serde_json::from_str(r#"{"hash_bits":12}"#).unwrap();
+        let old: FeatureConfig = serde_json::from_str(r#"{"hash_bits":12}"#)?;
         assert!(!old.squash_repeats && !old.word_boundary_grams);
+        Ok(())
     }
 
     #[test]
-    fn external_calibration_is_used_and_may_not_overlap_the_eval() {
+    fn external_calibration_is_used_and_may_not_overlap_the_eval() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!("hrouter-extcal-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir)?;
         let write = |name: &str, rounds: std::ops::Range<usize>| {
             let mut lines = String::new();
             for round in rounds {
@@ -4912,17 +4922,17 @@ mod tests {
                         text: format!("{} ({name} {round})", t.text),
                         ..t
                     };
-                    lines.push_str(&serde_json::to_string(&t).unwrap());
+                    lines.push_str(&serde_json::to_string(&t)?);
                     lines.push('\n');
                 }
             }
             let path = dir.join(format!("{name}.jsonl"));
-            std::fs::write(&path, lines).unwrap();
-            path
+            std::fs::write(&path, lines)?;
+            Ok::<_, anyhow::Error>(path)
         };
-        let train = write("train", 0..3);
-        let cal = write("cal", 0..1);
-        let eval = write("eval", 0..1);
+        let train = write("train", 0..3)?;
+        let cal = write("cal", 0..1)?;
+        let eval = write("eval", 0..1)?;
         let out = dir.join("out");
         fn options<'a>(
             eval: &'a Path,
@@ -4945,8 +4955,7 @@ mod tests {
             std::slice::from_ref(&train),
             &options(&eval, &cal_files, &out),
             &Taxonomy::builtin(),
-        )
-        .unwrap();
+        )?;
         assert_eq!(outcome.calibration_traces, fixture_traces().len());
         assert_eq!(outcome.train.calibration_samples, fixture_traces().len());
         assert_eq!(
@@ -4963,10 +4972,12 @@ mod tests {
             &options(&eval, &leaky, &out),
             &Taxonomy::builtin(),
         )
-        .unwrap_err()
+        .err()
+        .context("expected the operation to fail")?
         .to_string();
         assert!(err.contains("leak"), "{err}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]

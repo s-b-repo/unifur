@@ -1103,41 +1103,23 @@ fn message_of(v: &serde_json::Value) -> Option<String> {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
 
     /// A fresh, empty root for private directories, unique per test.
-    fn scratch_root(tag: &str) -> PathBuf {
+    fn scratch_root(tag: &str) -> anyhow::Result<PathBuf> {
         let n = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
         let root =
             std::env::temp_dir().join(format!("unifur-lint-test-{tag}-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        root
+        std::fs::create_dir_all(&root)?;
+        Ok(root)
     }
 
-    fn assert_empty_and_remove(root: &Path) {
-        let left: Vec<_> = std::fs::read_dir(root).unwrap().collect();
+    fn assert_empty_and_remove(root: &Path) -> anyhow::Result<()> {
+        let left: Vec<_> = std::fs::read_dir(root)?.collect();
         assert!(left.is_empty(), "private directories left behind: {left:?}");
-        std::fs::remove_dir(root).unwrap();
+        std::fs::remove_dir(root)?;
+        Ok(())
     }
 
     const fn stand_in(
@@ -1162,7 +1144,7 @@ mod tests {
     }
 
     #[test]
-    fn test_registry_covers_languages_and_never_uses_a_shell() {
+    fn test_registry_covers_languages_and_never_uses_a_shell() -> anyhow::Result<()> {
         let shells = [
             "sh", "bash", "zsh", "dash", "ksh", "fish", "cmd", "cmd.exe", "busybox", "env",
         ];
@@ -1190,7 +1172,11 @@ mod tests {
                 ..
             } = l.input
             {
-                let at = l.args.iter().position(|a| *a == flag).unwrap();
+                let at = l
+                    .args
+                    .iter()
+                    .position(|a| *a == flag)
+                    .context("expected position")?;
                 assert_eq!(
                     l.args.get(at + 1),
                     Some(&"<name>"),
@@ -1199,7 +1185,7 @@ mod tests {
                 );
             }
             if l.program == "pwsh" {
-                let command = l.args.last().unwrap();
+                let command = l.args.last().context("expected a last item")?;
                 assert!(
                     command.contains("./snippet.ps1"),
                     "pwsh may name only the generated file"
@@ -1248,13 +1234,17 @@ mod tests {
                 lang.as_str()
             );
         }
-        let clippy = registry().iter().find(|l| l.tool == "clippy").unwrap();
+        let clippy = registry()
+            .iter()
+            .find(|l| l.tool == "clippy")
+            .context("expected a matching item")?;
         assert_eq!(clippy.program, "clippy-driver");
         assert!(clippy.args.contains(&"clippy::all"));
+        Ok(())
     }
 
     #[test]
-    fn test_missing_tool_is_unavailable_never_clean() {
+    fn test_missing_tool_is_unavailable_never_clean() -> anyhow::Result<()> {
         let ghost = stand_in(
             "unifur-no-such-linter-7f3a",
             &[],
@@ -1262,7 +1252,9 @@ mod tests {
             Output::LineCount,
         );
         assert!(!available(&ghost));
-        let err = run(&ghost, "x", Duration::from_secs(1)).unwrap_err();
+        let err = run(&ghost, "x", Duration::from_secs(1))
+            .err()
+            .context("expected the operation to fail")?;
         assert!(err.to_string().contains("not installed"), "{err}");
         let outcomes = lint_with([ghost].iter(), "x", &RunOptions::default());
         assert_eq!(outcomes.len(), 1);
@@ -1274,10 +1266,11 @@ mod tests {
             assert_eq!(o.status, LintStatus::Unavailable, "{}", l.tool);
             assert!(!o.clean());
         }
+        Ok(())
     }
 
     #[test]
-    fn test_executing_tool_is_refused_without_opt_in() {
+    fn test_executing_tool_is_refused_without_opt_in() -> anyhow::Result<()> {
         let mut exec = stand_in(
             "true",
             &[],
@@ -1286,7 +1279,9 @@ mod tests {
         );
         exec.executes_code = true;
         if available(&exec) {
-            let err = run(&exec, "x", Duration::from_secs(5)).unwrap_err();
+            let err = run(&exec, "x", Duration::from_secs(5))
+                .err()
+                .context("expected the operation to fail")?;
             assert!(err.to_string().contains("refusing"), "{err}");
             let o = &lint_with(std::iter::once(&exec), "x", &RunOptions::default())[0];
             assert_eq!(o.status, LintStatus::Refused);
@@ -1295,18 +1290,19 @@ mod tests {
                 allow_executing: true,
                 ..RunOptions::default()
             };
-            assert!(run_with(&exec, "x", &allowed).unwrap().clean());
+            assert!(run_with(&exec, "x", &allowed)?.clean());
         } else {
             assert_eq!(
                 lint_with(std::iter::once(&exec), "x", &RunOptions::default())[0].status,
                 LintStatus::Unavailable
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_stdin_round_trip_and_cleanup() {
-        let root = scratch_root("cat");
+    fn test_stdin_round_trip_and_cleanup() -> anyhow::Result<()> {
+        let root = scratch_root("cat")?;
         let cat = stand_in(
             "cat",
             &[],
@@ -1322,21 +1318,22 @@ mod tests {
         };
         if available(&cat) {
             let big = "line\n".repeat(50_000);
-            let o = run_with(&cat, &big, &opts).unwrap();
+            let o = run_with(&cat, &big, &opts)?;
             assert_eq!(o.status, LintStatus::Completed);
             assert_eq!(o.diagnostics, 50_000);
             assert_eq!(o.messages.len(), opts.max_messages);
-            let empty = run_with(&cat, "", &opts).unwrap();
+            let empty = run_with(&cat, "", &opts)?;
             assert!(empty.clean());
         } else {
             assert!(run_with(&cat, "x", &opts).is_err());
         }
-        assert_empty_and_remove(&root);
+        assert_empty_and_remove(&root)?;
+        Ok(())
     }
 
     #[test]
-    fn test_temp_file_is_private_and_removed_even_on_error() {
-        let root = scratch_root("ls");
+    fn test_temp_file_is_private_and_removed_even_on_error() -> anyhow::Result<()> {
+        let root = scratch_root("ls")?;
         let opts = RunOptions {
             temp_root: Some(root.clone()),
             ..RunOptions::default()
@@ -1348,7 +1345,7 @@ mod tests {
             Output::LineCount,
         );
         if available(&ls) {
-            let o = run_with(&ls, "secret", &opts).unwrap();
+            let o = run_with(&ls, "secret", &opts)?;
             assert_eq!(o.diagnostics, 1);
             #[cfg(unix)]
             assert!(o.messages[0].starts_with("-rw-------"), "{:?}", o.messages);
@@ -1362,15 +1359,18 @@ mod tests {
             Output::Json,
         );
         if available(&unreadable) {
-            let err = run_with(&unreadable, "x", &opts).unwrap_err();
+            let err = run_with(&unreadable, "x", &opts)
+                .err()
+                .context("expected the operation to fail")?;
             assert!(err.to_string().contains("refusing to score"), "{err}");
         }
-        assert_empty_and_remove(&root);
+        assert_empty_and_remove(&root)?;
+        Ok(())
     }
 
     #[test]
-    fn test_timeout_kills_the_child() {
-        let root = scratch_root("sleep");
+    fn test_timeout_kills_the_child() -> anyhow::Result<()> {
+        let root = scratch_root("sleep")?;
         let sleeper = stand_in(
             "sleep",
             &["30"],
@@ -1384,7 +1384,7 @@ mod tests {
         };
         if available(&sleeper) {
             let start = Instant::now();
-            let o = run_with(&sleeper, "x", &opts).unwrap();
+            let o = run_with(&sleeper, "x", &opts)?;
             assert!(o.timed_out);
             assert_eq!(o.status, LintStatus::TimedOut);
             assert!(!o.clean());
@@ -1399,7 +1399,8 @@ mod tests {
                 LintStatus::Unavailable
             );
         }
-        assert_empty_and_remove(&root);
+        assert_empty_and_remove(&root)?;
+        Ok(())
     }
 
     #[test]
@@ -1444,21 +1445,21 @@ mod tests {
     }
 
     #[test]
-    fn test_output_shapes_are_counted() {
+    fn test_output_shapes_are_counted() -> anyhow::Result<()> {
         let l = |output| stand_in("x", &[], Input::TempFile { ext: "x" }, output);
         let ruff = r#"[{"code":"F401","message":"`os` imported but unused","fix":{"edits":[{"content":""}]}}]"#;
-        assert_eq!(parse_output(&l(Output::Json), ruff, false).unwrap().0, 1);
+        assert_eq!(parse_output(&l(Output::Json), ruff, false)?.0, 1);
         let eslint = r#"[{"filePath":"a.js","messages":[{"ruleId":"no-unused-vars","message":"x"},{"ruleId":"eqeqeq","message":"y"}]}]"#;
-        assert_eq!(parse_output(&l(Output::Json), eslint, false).unwrap().0, 2);
+        assert_eq!(parse_output(&l(Output::Json), eslint, false)?.0, 2);
         let pyright = r#"{"version":"1","generalDiagnostics":[{"message":"m","rule":"reportX"}],"summary":{"errorCount":1}}"#;
-        assert_eq!(parse_output(&l(Output::Json), pyright, false).unwrap().0, 1);
+        assert_eq!(parse_output(&l(Output::Json), pyright, false)?.0, 1);
         let rubocop = r#"{"files":[{"path":"a.rb","offenses":[{"cop_name":"Style/X","message":"m"}]}],"summary":{"offense_count":1}}"#;
-        assert_eq!(parse_output(&l(Output::Json), rubocop, false).unwrap().0, 1);
+        assert_eq!(parse_output(&l(Output::Json), rubocop, false)?.0, 1);
         let phpstan = r#"{"totals":{"errors":0,"file_errors":2},"files":{"a.php":{"errors":2,"messages":[{"message":"a"},{"message":"b"}]}},"errors":[]}"#;
-        assert_eq!(parse_output(&l(Output::Json), phpstan, false).unwrap().0, 2);
+        assert_eq!(parse_output(&l(Output::Json), phpstan, false)?.0, 2);
         let sarif =
             r#"{"version":"2.1.0","runs":[{"results":[{"ruleId":"R1","message":{"text":"t"}}]}]}"#;
-        let (n, msgs) = parse_output(&l(Output::Sarif), sarif, false).unwrap();
+        let (n, msgs) = parse_output(&l(Output::Sarif), sarif, false)?;
         assert_eq!(n, 1);
         assert_eq!(msgs, vec!["[R1] t".to_string()]);
         let rustc = concat!(
@@ -1467,11 +1468,8 @@ mod tests {
             r#"{"$message_type":"diagnostic","message":"1 warning emitted","level":"warning","spans":[]}"#,
             "\n"
         );
-        assert_eq!(
-            parse_output(&l(Output::JsonLines), rustc, true).unwrap().0,
-            1
-        );
-        assert_eq!(parse_output(&l(Output::Json), "[]", true).unwrap().0, 0);
+        assert_eq!(parse_output(&l(Output::JsonLines), rustc, true)?.0, 1);
+        assert_eq!(parse_output(&l(Output::Json), "[]", true)?.0, 0);
         assert!(parse_output(&l(Output::Json), "", true).is_err());
         assert!(parse_output(
             &l(Output::Json),
@@ -1479,33 +1477,27 @@ mod tests {
             false
         )
         .is_err());
-        assert_eq!(parse_output(&l(Output::JsonLines), "", true).unwrap().0, 0);
+        assert_eq!(parse_output(&l(Output::JsonLines), "", true)?.0, 0);
         assert!(parse_output(&l(Output::JsonLines), "", false).is_err());
         let located = "# snippet\n./snippet.go:5:2: x declared and not used\nsnippet.ts(3,7): error TS2322\nfoo at line 4, column 1.\nchatter\n";
-        assert_eq!(
-            parse_output(&l(Output::Located), located, false).unwrap().0,
-            3
-        );
+        assert_eq!(parse_output(&l(Output::Located), located, false)?.0, 3);
         assert!(parse_output(&l(Output::Located), "panic: boom\n", false).is_err());
         assert_eq!(
-            parse_output(&l(Output::ExitCodeOnly), "Errors parsing x", false)
-                .unwrap()
-                .0,
+            parse_output(&l(Output::ExitCodeOnly), "Errors parsing x", false)?.0,
             1
         );
         assert_eq!(
-            parse_output(&l(Output::ExitCodeOnly), "No syntax errors", true)
-                .unwrap()
-                .0,
+            parse_output(&l(Output::ExitCodeOnly), "No syntax errors", true)?.0,
             0
         );
+        Ok(())
     }
 
     /// Real linters, when installed: a known-bad snippet must never come back
     /// as a clean pass, and rustc (present wherever this crate builds) must
     /// actually report.
     #[test]
-    fn test_installed_linters_never_pass_a_bad_snippet() {
+    fn test_installed_linters_never_pass_a_bad_snippet() -> anyhow::Result<()> {
         let bad: &[(Lang, &str)] = &[
             (Lang::Rust, "pub fn f() { let x = 1; }\n"),
             (
@@ -1518,7 +1510,7 @@ mod tests {
             (Lang::JavaScript, "function f( {\n"),
             (
                 Lang::Python,
-                "import os\n\nvalue: int = \"text\"\nassert value\n",
+                "import os\nimport hashlib\nvalue: int = 'text'\nhashlib.md5(b'sample')\n",
             ),
             (Lang::Shell, "rm $1\n"),
             (Lang::PowerShell, "Write-Host 'x'\n"),
@@ -1551,9 +1543,10 @@ mod tests {
         }
         if let Some(rustc) = for_lang(Lang::Rust).find(|l| l.tool == "rustc") {
             if available(rustc) {
-                let ok = run_with(rustc, "pub fn f() -> u32 { 1 }\n", &opts).unwrap();
+                let ok = run_with(rustc, "pub fn f() -> u32 { 1 }\n", &opts)?;
                 assert!(ok.clean(), "{ok:?}");
             }
         }
+        Ok(())
     }
 }

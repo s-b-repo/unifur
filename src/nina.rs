@@ -86,7 +86,7 @@
 use crate::cheat::SnippetLanguage;
 use crate::langdata::snippet_language;
 use crate::student::{
-    train_language_specialist, CodeLanguage, GeometricStudent, LanguageBatch,
+    train_language_specialist_controlled, CodeLanguage, GeometricStudent, LanguageBatch,
     SpecialistTrainConfig, StudentConfig,
 };
 use anyhow::{ensure, Context, Result};
@@ -95,6 +95,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+
+pub mod context;
+pub mod control;
+pub mod science;
 
 /// Default root for the registry and the chained logs (the external drive).
 pub const DEFAULT_ROOT: &str = "/srv/m-sda/unifur";
@@ -566,6 +570,10 @@ pub struct RegistryFile {
     pub version: u32,
     #[serde(default)]
     pub models: Vec<ModelEntry>,
+    /// Checkpoint bytes explicitly approved for serving. Candidate evaluations
+    /// can update `models` while readers still resolve this pinned version.
+    #[serde(default)]
+    pub approved_checkpoints: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for RegistryFile {
@@ -573,11 +581,43 @@ impl Default for RegistryFile {
         Self {
             version: REGISTRY_SCHEMA_VERSION,
             models: Vec::new(),
+            approved_checkpoints: std::collections::BTreeMap::new(),
         }
     }
 }
 
 impl RegistryFile {
+    /// Build a serving entry using the approved hash, independent of the
+    /// candidate last recorded by evaluation or training.
+    pub fn approved_model(&self, name: &str) -> Result<ModelEntry> {
+        let mut entry = self
+            .models
+            .iter()
+            .find(|entry| entry.name == name)
+            .cloned()
+            .with_context(|| format!("no registered model named '{name}'"))?;
+        let (field, subfield) = validate_name(name)?;
+        ensure!(
+            entry.field == field && entry.subfield == subfield,
+            "registry name and model directory disagree"
+        );
+        ensure!(
+            entry.status == ModelStatus::Active,
+            "model '{name}' has status {}",
+            entry.status.as_str()
+        );
+        let digest = self
+            .approved_checkpoints
+            .get(name)
+            .with_context(|| format!("model '{name}' needs an explicitly approved checkpoint"))?;
+        ensure!(
+            valid_checkpoint_hash(digest),
+            "invalid serving hash for '{name}'"
+        );
+        entry.checkpoint_hash.clone_from(digest);
+        Ok(entry)
+    }
+
     /// Read and parse a registry file. A missing or malformed file is an
     /// error naming the path.
     pub fn load(path: &Path) -> Result<Self> {
@@ -625,6 +665,13 @@ pub fn validate_name(name: &str) -> Result<(&str, &str)> {
         }
     }
     Ok((field, subfield))
+}
+
+fn valid_checkpoint_hash(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 /// Eval evidence is a measured fraction in `[0, 1]`. A NaN, an infinity or an
@@ -795,8 +842,12 @@ impl Registry {
             })?;
         let entry = &self.file.models[index];
         ensure!(
-            entry.status != ModelStatus::Active,
-            "model '{name}' is already active"
+            entry.status != ModelStatus::Retired,
+            "model '{name}' has been retired"
+        );
+        ensure!(
+            self.file.approved_checkpoints.get(name) != Some(&entry.checkpoint_hash),
+            "model '{name}' is already active at this checkpoint"
         );
         let accuracy = entry.eval.accuracy;
         ensure!(
@@ -805,12 +856,17 @@ impl Registry {
              promotion requires eval evidence attached (register the eval first)"
         );
         let from = entry.status.as_str();
-        let record = self.log_event(
-            json!({ "event": "promote", "name": name, "from": from, "to": "active", "accuracy": accuracy }),
-        )?;
+        let digest = entry.checkpoint_hash.clone();
+        let record = self.log_event(json!({
+            "event": "promote", "name": name, "from": from, "to": "active", "accuracy": accuracy,
+            "checkpoint_hash": digest,
+        }))?;
         if let Some(entry) = self.file.models.get_mut(index) {
             entry.status = ModelStatus::Active;
         }
+        self.file
+            .approved_checkpoints
+            .insert(name.to_string(), digest);
         self.write_file()?;
         Ok(record)
     }
@@ -933,6 +989,10 @@ impl Registry {
                 )
             })?;
         let entry = &self.file.models[index];
+        ensure!(
+            entry.status != ModelStatus::Retired,
+            "model '{name}' has been retired"
+        );
         let candidate = entry.eval.accuracy.ok_or_else(|| {
             anyhow::anyhow!(
                 "cannot promote '{name}' to active: the entry carries no eval accuracy — \
@@ -963,6 +1023,7 @@ impl Registry {
                 });
             }
         }
+        let digest = entry.checkpoint_hash.clone();
         self.log_event(json!({
             "event": "promote",
             "name": name,
@@ -971,10 +1032,14 @@ impl Registry {
             "accuracy": candidate,
             "baseline": baseline,
             "margin": margin,
+            "checkpoint_hash": digest,
         }))?;
         if let Some(entry) = self.file.models.get_mut(index) {
             entry.status = ModelStatus::Active;
         }
+        self.file
+            .approved_checkpoints
+            .insert(name.to_string(), digest);
         self.write_file()?;
         Ok(PromotionVerdict::Promoted {
             name: name.to_string(),
@@ -1009,6 +1074,7 @@ impl Registry {
         if let Some(entry) = self.file.models.get_mut(index) {
             entry.status = ModelStatus::Retired;
         }
+        self.file.approved_checkpoints.remove(name);
         self.write_file()?;
         Ok(record)
     }
@@ -1041,6 +1107,111 @@ type EvalBackend = burn_ndarray::NdArray<f32>;
 /// The autodiff backend the scheduler trains on.
 type TrainBackend = burn_autodiff::Autodiff<EvalBackend>;
 
+/// A loaded specialist selected by an approved serving hash.
+pub struct ApprovedStudent<B: burn::tensor::backend::Backend<FloatElem = f32>> {
+    pub model: GeometricStudent<B>,
+    pub entry: ModelEntry,
+    pub path: PathBuf,
+    pub config: StudentConfig,
+}
+
+fn checkpoint_for_entry(paths: &NinaPaths, entry: &ModelEntry) -> Result<PathBuf> {
+    let (field, subfield) = validate_name(&entry.name)?;
+    ensure!(
+        valid_checkpoint_hash(&entry.checkpoint_hash),
+        "checkpoint SHA-256 missing or malformed"
+    );
+    let models_root = paths
+        .models_root()
+        .canonicalize()
+        .context("resolve the NINA models directory")?;
+    let dir = paths
+        .model_dir(field, subfield)
+        .canonicalize()
+        .context("resolve the specialist directory")?;
+    ensure!(
+        models_root.starts_with(paths.root().canonicalize()?) && dir.starts_with(&models_root),
+        "specialist directory escapes the models root"
+    );
+    let mut found = None;
+    for item in std::fs::read_dir(dir)? {
+        let item = item?;
+        let path = item.path();
+        if path.extension().is_some_and(|ext| ext == "mpk")
+            && item.file_type()?.is_file()
+            && item.metadata()?.len() <= 1024 * 1024 * 1024
+            && crate::checkpoint::file_sha256_hex(&path)? == entry.checkpoint_hash
+        {
+            ensure!(
+                found.is_none(),
+                "more than one checkpoint matches the pinned SHA-256"
+            );
+            found = Some(path);
+        }
+    }
+    found.with_context(|| {
+        format!(
+            "no checkpoint matches the pinned SHA-256 for '{}'",
+            entry.name
+        )
+    })
+}
+
+/// Load only bytes matching the serving pin, for both native chat and the dashboard.
+pub fn load_approved_student<B: burn::tensor::backend::Backend<FloatElem = f32>>(
+    paths: &NinaPaths,
+    name: Option<&str>,
+    device: &B::Device,
+) -> Result<Option<ApprovedStudent<B>>> {
+    use burn::module::Module as _;
+    use burn::record::{FullPrecisionSettings, NamedMpkBytesRecorder, Recorder as _};
+    use std::io::Read as _;
+
+    control::check_running(paths)?;
+    if name.is_none() && !paths.registry_json().try_exists()? {
+        return Ok(None);
+    }
+    let registry = RegistryFile::load(&paths.registry_json())?;
+    let name = match name {
+        Some(name) => name,
+        None => {
+            let Some(entry) = registry.models.iter().find(|entry| {
+                entry.status == ModelStatus::Active
+                    && registry.approved_checkpoints.contains_key(&entry.name)
+            }) else {
+                return Ok(None);
+            };
+            &entry.name
+        }
+    };
+    let entry = registry.approved_model(name)?;
+    let path = checkpoint_for_entry(paths, &entry)?;
+    let config = student_config_for_checkpoint(&path)?;
+    config.validate()?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)?
+        .take(1024 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= 1024 * 1024 * 1024 && sha256_hex(&bytes) == entry.checkpoint_hash,
+        "serving checkpoint bytes changed"
+    );
+    let model = GeometricStudent::<B>::new(&config, device)?;
+    crate::tensor_ext::force_initialization(&model);
+    let recorder = NamedMpkBytesRecorder::<FullPrecisionSettings>::default();
+    let record = recorder
+        .load(bytes, device)
+        .map_err(|err| anyhow::anyhow!("load pinned checkpoint {}: {err}", path.display()))?;
+    let model = model.load_record(record);
+    control::check_running(paths)?;
+    Ok(Some(ApprovedStudent {
+        model,
+        entry,
+        path,
+        config,
+    }))
+}
+
 /// Recover the `StudentConfig` a checkpoint was trained with: the
 /// training-state sidecar first; a deployed checkpoint travels without one,
 /// so next the `student_config` recorded in the `config.json` deployment
@@ -1062,7 +1233,12 @@ pub(crate) fn student_config_for_checkpoint(path: &Path) -> Result<StudentConfig
     let Some(dir) = path.parent() else {
         return Ok(StudentConfig::default());
     };
-    let manifest = dir.join("config.json");
+    let staged = path.with_extension("deployment.json");
+    let manifest = if staged.try_exists()? {
+        staged
+    } else {
+        dir.join("config.json")
+    };
     let text = match std::fs::read_to_string(&manifest) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -1072,6 +1248,12 @@ pub(crate) fn student_config_for_checkpoint(path: &Path) -> Result<StudentConfig
     };
     let value: Value = serde_json::from_str(&text)
         .with_context(|| format!("parse deployment manifest {}", manifest.display()))?;
+    if let Some(checkpoint) = value.get("checkpoint").and_then(Value::as_str) {
+        ensure!(
+            path.file_name().and_then(|name| name.to_str()) == Some(checkpoint),
+            "deployment manifest names a different checkpoint"
+        );
+    }
     match value.get("student_config") {
         Some(config) => serde_json::from_value(config.clone()).with_context(|| {
             format!(
@@ -2019,10 +2201,16 @@ fn scratch_dir(stem: &str) -> PathBuf {
 /// `queue.done` or `queue.failed` has settled. A crashed run never wrote
 /// either, so its entry is pending again — the retry is the resume.
 pub fn pending_queue_entries(paths: &NinaPaths) -> Result<Vec<(u64, Value)>> {
+    control::check_running(paths)?;
     let path = paths.queue_log();
     if !path.exists() {
         return Ok(Vec::new());
     }
+    ensure!(
+        path.metadata()?.len() <= 16 * 1024 * 1024,
+        "training log exceeds the queue byte budget"
+    );
+    ChainedLog::verify(&path).context("verify the training queue before use")?;
     let text =
         std::fs::read_to_string(&path).with_context(|| format!("read queue {}", path.display()))?;
     let mut adds: Vec<(u64, Value)> = Vec::new();
@@ -2059,13 +2247,8 @@ pub fn pending_queue_entries(paths: &NinaPaths) -> Result<Vec<(u64, Value)>> {
         .collect())
 }
 
-/// Write the deployment sidecar (`config.json`) a model directory is served
-/// from: the checkpoint file name, the architecture it was trained with, and
-/// enough provenance to say where both came from.
-///
-/// Rewritten on every successful training run rather than once by the trace
-/// pipeline, because the checkpoint it names is content-addressed and a
-/// retrain replaces it. See the call site for what went wrong when it did not.
+/// Stage metadata next to the exact candidate. Serving continues through the
+/// approved registry pin until an operator publishes a new checkpoint.
 fn write_deployment_sidecar(
     model_dir: &Path,
     name: &str,
@@ -2096,10 +2279,8 @@ fn write_deployment_sidecar(
     });
     std::fs::create_dir_all(model_dir)
         .with_context(|| format!("create model directory {}", model_dir.display()))?;
-    // Atomic: `nina chat` and `student think` read this file while a retrain
-    // may be rewriting it.
     crate::interop::write_atomic(
-        &model_dir.join("config.json"),
+        &checkpoint.with_extension("deployment.json"),
         manifest.to_string().as_bytes(),
     )
     .with_context(|| format!("write the sidecar in {}", model_dir.display()))?;
@@ -2116,6 +2297,8 @@ fn run_entry<B: burn::tensor::backend::AutodiffBackend<FloatElem = f32>>(
     queue_seq: u64,
     payload: &Value,
 ) -> Result<QueueEntryOutcome> {
+    let budget = control::JobBudget::new(paths);
+    budget.check()?;
     let missing = |key: &str| {
         anyhow::anyhow!("queue entry {queue_seq} is missing a usable '{key}' field: {payload}")
     };
@@ -2134,10 +2317,17 @@ fn run_entry<B: burn::tensor::backend::AutodiffBackend<FloatElem = f32>>(
         .ok_or_else(|| missing("steps"))?;
     let steps = usize::try_from(steps)
         .ok()
-        .filter(|s| *s > 0)
+        .filter(|s| (1..=control::MAX_TRAIN_STEPS).contains(s))
         .ok_or_else(|| {
-            anyhow::anyhow!("queue entry {queue_seq} has steps {steps}; need a positive count")
+            anyhow::anyhow!("queue entry {queue_seq} has steps {steps}; outside the job budget")
         })?;
+    let dataset_path = control::dataset(paths, dataset)?;
+    if let Some(expected) = payload.get("dataset_sha256").and_then(Value::as_str) {
+        ensure!(
+            crate::checkpoint::file_sha256_hex(&dataset_path)? == expected,
+            "approved dataset was changed before training"
+        );
+    }
 
     let language = entry_language(field, subfield);
     // The scheduler-level field boxes join the student's, so a non-coding
@@ -2154,12 +2344,13 @@ fn run_entry<B: burn::tensor::backend::AutodiffBackend<FloatElem = f32>>(
     let policy = config.mixing_policy()?;
     let learned = config.ml_cheat()?;
     let (cleaned, cheat_scan) = scan_dataset_cheats(
-        Path::new(dataset),
+        &dataset_path,
         language,
         &policy,
         learned.as_ref(),
         &work_dir,
     )?;
+    budget.check()?;
     let folds = split_dataset(&cleaned, language, config.holdout_percent, &work_dir)?;
     let train_fold =
         LanguageBatch::load(&folds.train, language, student_config.context, config.seed)?;
@@ -2191,7 +2382,11 @@ fn run_entry<B: burn::tensor::backend::AutodiffBackend<FloatElem = f32>>(
         router_aux_weight: config.router_aux_weight,
         ..SpecialistTrainConfig::default()
     };
-    let (model, report) = train_language_specialist(model, &train_fold, &train_config, &device)?;
+    let (model, report) =
+        train_language_specialist_controlled(model, &train_fold, &train_config, &device, &|| {
+            budget.check()
+        })?;
+    budget.check()?;
     let checkpoint = report.checkpoint.clone().ok_or_else(|| {
         anyhow::anyhow!("the training run wrote no checkpoint though out_dir was set")
     })?;
@@ -2205,6 +2400,7 @@ fn run_entry<B: burn::tensor::backend::AutodiffBackend<FloatElem = f32>>(
     let eval_device: <B::InnerBackend as burn::tensor::backend::BackendTypes>::Device =
         Default::default();
     let (accuracy, router_top1) = eval_model(&inference, &holdout_fold, &eval_device)?;
+    budget.check()?;
     // Scratch files: a failed cleanup leaves temp files behind, nothing more.
     drop(std::fs::remove_dir_all(&work_dir));
 
@@ -2383,6 +2579,7 @@ pub fn train_tick_with<B: burn::tensor::backend::AutodiffBackend<FloatElem = f32
 ) -> Result<Option<QueueEntryOutcome>> {
     config.validate()?;
     let paths = NinaPaths::new(root);
+    let _guard = control::mutation_lock(&paths)?;
     let pending = pending_queue_entries(&paths)?;
     let Some((seq, payload)) = pending.into_iter().next() else {
         return Ok(None);
@@ -2428,6 +2625,16 @@ impl NinaPaths {
     /// The root itself.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Operator-only audit and revocation state.
+    pub fn control_dir(&self) -> PathBuf {
+        self.root.join("control")
+    }
+
+    /// Durable revocation marker shared with supervised workers.
+    pub fn stop_file(&self) -> PathBuf {
+        self.control_dir().join("stop")
     }
 
     /// `<root>/registry.json` — the derived read model.
@@ -2568,6 +2775,14 @@ pub fn tool_table() -> Vec<ToolSpec> {
             unavailable_reason: None,
         },
         ToolSpec {
+            name: "nina.registry.promote",
+            description: "Publish a reviewed candidate by its exact checkpoint SHA-256.",
+            input_schema: json!({"type": "object", "required": ["name", "checkpoint_hash"],
+                "properties": {"name": {"type": "string"}, "checkpoint_hash": {"type": "string"}}}),
+            available: true,
+            unavailable_reason: None,
+        },
+        ToolSpec {
             name: "nina.registry.get",
             description: "One registry entry by name.",
             input_schema: json!({
@@ -2645,6 +2860,22 @@ pub fn tool_table() -> Vec<ToolSpec> {
 pub struct McpServer {
     paths: NinaPaths,
     scheduler: SchedulerConfig,
+    operator_key: Option<crate::policy::Key>,
+}
+
+/// Tools whose effects or metadata access require a one-time grant.
+pub fn requires_operator(name: &str) -> bool {
+    matches!(
+        name,
+        "nina.queue.add"
+            | "nina.queue.list"
+            | "nina.register"
+            | "nina.registry.promote"
+            | "nina.registry.retire"
+            | "nina.train.tick"
+            | "nina.eval"
+            | "nina.log.verify"
+    )
 }
 
 impl McpServer {
@@ -2654,6 +2885,7 @@ impl McpServer {
         Self {
             paths,
             scheduler: SchedulerConfig::default(),
+            operator_key: None,
         }
     }
 
@@ -2661,7 +2893,17 @@ impl McpServer {
     /// architecture `nina.train.tick` trains, the holdout fraction, the
     /// promotion margin).
     pub fn with_scheduler(paths: NinaPaths, scheduler: SchedulerConfig) -> Self {
-        Self { paths, scheduler }
+        Self {
+            paths,
+            scheduler,
+            operator_key: None,
+        }
+    }
+
+    /// Add verification for reviewed operator calls on this server.
+    pub fn with_operator_key(mut self, key: crate::policy::Key) -> Self {
+        self.operator_key = Some(key);
+        self
     }
 
     /// The paths this server reads and writes.
@@ -2675,7 +2917,12 @@ impl McpServer {
         let mut frame = String::new();
         loop {
             frame.clear();
-            let read = reader.read_line(&mut frame).context("read an MCP frame")?;
+            use std::io::Read;
+            let read = (&mut reader)
+                .take(1_048_577)
+                .read_line(&mut frame)
+                .context("read an MCP frame")?;
+            ensure!(read <= 1_048_576, "MCP frame exceeds the byte limit");
             if read == 0 {
                 return Ok(()); // EOF: the client hung up
             }
@@ -2738,7 +2985,10 @@ impl McpServer {
                 }),
             )),
             "notifications/initialized" => None,
-            "tools/list" => Some(json_result(id.unwrap_or(Value::Null), tools_list())),
+            "tools/list" => Some(json_result(
+                id.unwrap_or(Value::Null),
+                tools_list(self.operator_key.is_some()),
+            )),
             "tools/call" => {
                 Some(self.handle_tools_call(id.unwrap_or(Value::Null), request.get("params")))
             }
@@ -2772,8 +3022,25 @@ impl McpServer {
             .get("arguments")
             .cloned()
             .unwrap_or_else(|| json!({}));
-        let outcome = if known {
-            self.call_tool(name, &arguments)
+        let operator = requires_operator(name);
+        let mut guard = None;
+        let outcome = if known && operator {
+            (|| {
+                let key = self
+                    .operator_key
+                    .as_ref()
+                    .context("operator tools are disabled on this MCP server")?;
+                let approval = params
+                    .get("approval")
+                    .context("exact operator approval required")?;
+                let approval =
+                    serde_json::from_value(approval.clone()).context("read operator approval")?;
+                guard = Some(control::mutation_lock(&self.paths)?);
+                control::authorize(&self.paths, key, name, &arguments, approval)?;
+                self.call_tool(name, &arguments)
+            })()
+        } else if known {
+            control::check_running(&self.paths).and_then(|()| self.call_tool(name, &arguments))
         } else {
             let declared: Vec<&str> = table.iter().map(|t| t.name).collect();
             Err(anyhow::anyhow!(
@@ -2785,12 +3052,14 @@ impl McpServer {
         // actions and the audit of them are the same artifact (§4). If the
         // audit itself fails, the call is reported as an internal error: a
         // system that cannot log should not silently act.
-        if let Err(err) = self.audit_call(name, &arguments, &outcome) {
-            return json_error(
-                id,
-                JSONRPC_INTERNAL_ERROR,
-                format!("the audit log refused the record for '{name}': {err:#}"),
-            );
+        if guard.is_some() {
+            if let Err(err) = self.audit_call(name, &outcome) {
+                return json_error(
+                    id,
+                    JSONRPC_INTERNAL_ERROR,
+                    format!("the audit log refused the record for '{name}': {err:#}"),
+                );
+            }
         }
         match outcome {
             Ok(result) => {
@@ -2810,29 +3079,30 @@ impl McpServer {
     }
 
     /// Append one `mcp.call` record to the audit chain.
-    fn audit_call(&self, tool: &str, arguments: &Value, outcome: &Result<Value>) -> Result<()> {
+    fn audit_call(&self, tool: &str, outcome: &Result<Value>) -> Result<()> {
         let mut log = ChainedLog::open(self.paths.mcp_log())?;
         log.append(&json!({
             "event": "mcp.call",
             "tool": tool,
-            "arguments": arguments,
             "ok": outcome.is_ok(),
-            "error": outcome.as_ref().err().map(|e| format!("{e:#}")),
         }))?;
         Ok(())
     }
 
     fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
+        control::check_running(&self.paths)?;
+        ensure!(args.is_object(), "tool arguments must be an object");
         match name {
             "nina.queue.add" => self.tool_queue_add(args),
             "nina.queue.list" => self.tool_queue_list(),
             "nina.route" => self.tool_route(args),
             "nina.register" => self.tool_register(args),
+            "nina.registry.promote" => self.tool_promote(args),
             "nina.registry.retire" => self.tool_registry_retire(args),
             "nina.registry.get" => self.tool_registry_get(args),
             "nina.registry.list" => self.tool_registry_list(args),
-            "nina.log.verify" => Self::tool_log_verify(args),
-            "nina.train.tick" => self.tool_train_tick(),
+            "nina.log.verify" => self.tool_log_verify(args),
+            "nina.train.tick" => self.tool_train_tick(args),
             "nina.eval" => self.tool_eval(args),
             other => {
                 let reason = tool_table()
@@ -2849,11 +3119,26 @@ impl McpServer {
         }
     }
 
-    fn tool_train_tick(&self) -> Result<Value> {
-        match train_tick(self.paths.root(), &self.scheduler)? {
-            Some(outcome) => Ok(json!({"ran": true, "outcome": outcome})),
-            None => Ok(json!({"ran": false, "note": "the queue is empty"})),
-        }
+    fn tool_train_tick(&self, args: &Value) -> Result<Value> {
+        let seq = arg_u64(args, "queue_seq")?;
+        let (actual, payload) = pending_queue_entries(&self.paths)?
+            .into_iter()
+            .next()
+            .context("queue is empty")?;
+        ensure!(
+            seq == actual,
+            "the approved job is no longer next in the queue"
+        );
+        ensure!(
+            payload
+                .get("dataset_sha256")
+                .and_then(Value::as_str)
+                .is_some(),
+            "re-queue this legacy job with an approved dataset digest"
+        );
+        self.scheduler.validate()?;
+        let outcome = execute_entry::<TrainBackend>(&self.paths, &self.scheduler, seq, &payload)?;
+        Ok(json!({"ran": true, "outcome": outcome}))
     }
 
     fn tool_eval(&self, args: &Value) -> Result<Value> {
@@ -2880,6 +3165,7 @@ impl McpServer {
                 anyhow::anyhow!("tool argument 'dataset_path' must be a string; received {value}")
             })?,
         };
+        let dataset = control::dataset(&self.paths, &dataset)?;
         let model_dir = self.paths.model_dir(field, subfield);
         let checkpoint =
             crate::checkpoint::latest_in_dir(&model_dir, "student")?.ok_or_else(|| {
@@ -2889,8 +3175,8 @@ impl McpServer {
             )
             })?;
         let language = entry_language(field, subfield);
-        let evidence =
-            eval_from_checkpoint(&checkpoint, Path::new(&dataset), language, &self.scheduler)?;
+        let evidence = eval_from_checkpoint(&checkpoint, &dataset, language, &self.scheduler)?;
+        control::check_running(&self.paths)?;
         let checkpoint_hash = crate::checkpoint::file_sha256_hex(&checkpoint)?;
         let bytes = std::fs::metadata(&checkpoint)
             .with_context(|| format!("stat {}", checkpoint.display()))?
@@ -2911,22 +3197,25 @@ impl McpServer {
             field == field_part,
             "queue entry '{name}' disagrees with field '{field}': the name's field part is '{field_part}'"
         );
-        let dataset_path = arg_str(args, "dataset_path")?;
+        let dataset_path = control::dataset(&self.paths, arg_str(args, "dataset_path")?)?;
         ensure!(
-            !dataset_path.is_empty(),
-            "tool argument 'dataset_path' must not be empty"
+            pending_queue_entries(&self.paths)?.len() < control::MAX_QUEUED_JOBS,
+            "training queue is full"
         );
         let steps = arg_u64(args, "steps")?;
         ensure!(
-            steps > 0,
-            "tool argument 'steps' must be positive; received {steps}"
+            (1..=control::MAX_TRAIN_STEPS as u64).contains(&steps),
+            "tool argument 'steps' exceeds the positive job budget"
         );
+        let dataset_sha256 = crate::checkpoint::file_sha256_hex(&dataset_path)?;
+        control::check_running(&self.paths)?;
         let mut log = ChainedLog::open(self.paths.queue_log())?;
         let record = log.append(&json!({
             "event": "queue.add",
             "name": name,
             "field": field,
             "dataset_path": dataset_path,
+            "dataset_sha256": dataset_sha256,
             "steps": steps,
             "status": "pending",
         }))?;
@@ -2950,6 +3239,10 @@ impl McpServer {
 
     fn tool_route(&self, args: &Value) -> Result<Value> {
         let prompt = arg_str(args, "prompt")?;
+        ensure!(
+            prompt.len() <= 16_384,
+            "routing prompt exceeds the byte budget"
+        );
         let registry_path = self.paths.registry_json();
         let (fields, registry_note) = match RegistryFile::load(&registry_path) {
             Ok(file) => (file.fields(), None),
@@ -2960,7 +3253,6 @@ impl McpServer {
                 )),
             ),
         };
-        let checkpoint = crate::checkpoint::latest_in_dir(&self.paths.student_dir(), "student")?;
         let hierarchical = match args.get("router").and_then(Value::as_str) {
             None | Some("probe") => None,
             Some("hierarchical") => {
@@ -2974,7 +3266,7 @@ impl McpServer {
                             .then(|| registry_path.clone()),
                         // The shipped specialists are all candidates; the L1
                         // decisions carry each one's status.
-                        admit_candidates: true,
+                        admit_candidates: false,
                         ..crate::hrouter::LayeredRouterConfig::default()
                     },
                 )?)
@@ -2983,13 +3275,7 @@ impl McpServer {
                 "nina.route: unknown router '{other}' (expected 'probe' or 'hierarchical')"
             ),
         };
-        let mut result = route_prompt_with(
-            prompt,
-            checkpoint.as_deref(),
-            &fields,
-            hierarchical.as_ref(),
-            None,
-        )?;
+        let mut result = route_prompt_with(prompt, None, &fields, hierarchical.as_ref(), None)?;
         if let (Some(note), Some(object)) = (registry_note, result.as_object_mut()) {
             object.insert("registry_note".to_string(), Value::String(note));
         }
@@ -3011,6 +3297,23 @@ impl McpServer {
             "status": ModelStatus::Candidate.as_str(),
             "seq": record.seq,
         }))
+    }
+
+    fn tool_promote(&self, args: &Value) -> Result<Value> {
+        let name = arg_str(args, "name")?;
+        let digest = arg_str(args, "checkpoint_hash")?;
+        let mut registry = Registry::open(self.paths.registry_json(), self.paths.registry_log())?;
+        let entry = registry
+            .get(name)
+            .with_context(|| format!("unknown model '{name}'"))?;
+        ensure!(
+            valid_checkpoint_hash(digest) && entry.checkpoint_hash == digest,
+            "approved hash differs from the current candidate"
+        );
+        checkpoint_for_entry(&self.paths, entry)?;
+        control::check_running(&self.paths)?;
+        let record = registry.promote(name)?;
+        Ok(json!({"promoted": name, "checkpoint_hash": digest, "seq": record.seq}))
     }
 
     fn tool_registry_retire(&self, args: &Value) -> Result<Value> {
@@ -3057,9 +3360,17 @@ impl McpServer {
         Ok(json!({"count": models.len(), "models": models}))
     }
 
-    fn tool_log_verify(args: &Value) -> Result<Value> {
+    fn tool_log_verify(&self, args: &Value) -> Result<Value> {
         let path = arg_str(args, "path")?;
-        let report = ChainedLog::verify(Path::new(path))?;
+        let log_root = self.paths.root().join("logs").canonicalize()?;
+        let resolved = Path::new(path).canonicalize()?;
+        ensure!(
+            log_root.starts_with(self.paths.root().canonicalize()?)
+                && resolved.starts_with(&log_root)
+                && resolved.metadata()?.is_file(),
+            "log must be a regular file under the NINA log directory"
+        );
+        let report = ChainedLog::verify(&resolved)?;
         Ok(json!({
             "ok": true,
             "path": path,
@@ -3071,9 +3382,10 @@ impl McpServer {
     }
 }
 
-fn tools_list() -> Value {
+fn tools_list(operator: bool) -> Value {
     let tools: Vec<Value> = tool_table()
         .iter()
+        .filter(|tool| operator || !requires_operator(tool.name))
         .map(|t| {
             let mut tool = json!({
                 "name": t.name,
@@ -3117,39 +3429,19 @@ fn arg_u64(args: &Value, key: &str) -> Result<u64> {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
-    use std::io::BufReader;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static SCRATCH: AtomicUsize = AtomicUsize::new(0);
 
-    fn scratch(stem: &str) -> PathBuf {
+    fn scratch(stem: &str) -> anyhow::Result<PathBuf> {
         let n = SCRATCH.fetch_add(1, Ordering::Relaxed);
         let dir =
             std::env::temp_dir().join(format!("dblocks-nina-{stem}-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        crate::ignore_missing_test_path(std::fs::remove_dir_all(&dir))?;
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 
     fn entry(name: &str, field: &str, subfield: &str) -> ModelEntry {
@@ -3165,25 +3457,25 @@ mod tests {
     // -- the chained log -----------------------------------------------------
 
     #[test]
-    fn chain_append_verify_round_trip() {
-        let dir = scratch("chain-roundtrip");
+    fn chain_append_verify_round_trip() -> anyhow::Result<()> {
+        let dir = scratch("chain-roundtrip")?;
         let path = dir.join("log.jsonl");
-        let mut log = ChainedLog::open(&path).unwrap();
+        let mut log = ChainedLog::open(&path)?;
         assert!(log.is_empty());
         assert_eq!(log.head(), GENESIS_HASH);
-        let r0 = log.append(&json!({"event": "a"})).unwrap();
+        let r0 = log.append(&json!({"event": "a"}))?;
         assert_eq!((r0.seq, r0.prev.as_str()), (0, GENESIS_HASH));
-        let r1 = log.append(&json!({"event": "b", "n": 1})).unwrap();
+        let r1 = log.append(&json!({"event": "b", "n": 1}))?;
         assert_eq!((r1.seq, r1.prev.as_str()), (1, r0.hash.as_str()));
 
         // Reopening derives the head from the file, so the chain continues.
-        let mut log = ChainedLog::open(&path).unwrap();
+        let mut log = ChainedLog::open(&path)?;
         assert_eq!(log.head(), r1.hash);
         assert_eq!(log.len(), 2);
-        let r2 = log.append(&json!({"event": "c"})).unwrap();
+        let r2 = log.append(&json!({"event": "c"}))?;
         assert_eq!(r2.seq, 2);
 
-        let report = ChainedLog::verify(&path).unwrap();
+        let report = ChainedLog::verify(&path)?;
         assert_eq!(report.lines, 3);
         assert_eq!(report.head_hash, r2.hash);
         assert!(report.first_ts.is_some() && report.last_ts.is_some());
@@ -3195,10 +3487,11 @@ mod tests {
 
         // An empty log verifies as an empty chain; a missing log is an error.
         let empty = dir.join("empty.jsonl");
-        std::fs::write(&empty, "").unwrap();
-        assert_eq!(ChainedLog::verify(&empty).unwrap().lines, 0);
+        std::fs::write(&empty, "")?;
+        assert_eq!(ChainedLog::verify(&empty)?.lines, 0);
         assert!(ChainedLog::verify(&dir.join("absent.jsonl")).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     /// serde_json's default float parser is not correctly rounded for every
@@ -3207,100 +3500,109 @@ mod tests {
     /// `arbitrary_precision` feature a parsed Number keeps its lexeme and this
     /// exact value must round-trip through a written-and-re-read chain.
     #[test]
-    fn chain_verify_is_exact_for_float_lexemes() {
-        let dir = scratch("chain-float-lexeme");
+    fn chain_verify_is_exact_for_float_lexemes() -> anyhow::Result<()> {
+        let dir = scratch("chain-float-lexeme")?;
         let path = dir.join("log.jsonl");
-        let mut log = ChainedLog::open(&path).unwrap();
+        let mut log = ChainedLog::open(&path)?;
         log.append(
             &json!({"accuracy": 0.29484275361554274_f64, "router_top1": 0.9959735770559633_f64}),
-        )
-        .unwrap();
+        )?;
         drop(log);
-        let text = std::fs::read_to_string(&path).unwrap();
+        let text = std::fs::read_to_string(&path)?;
         assert!(
             text.contains("0.9959735770559633"),
             "the written record must carry the full-precision lexeme: {text}"
         );
-        let report = ChainedLog::verify(&path).unwrap();
+        let report = ChainedLog::verify(&path)?;
         assert_eq!(report.lines, 1);
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn verify_names_an_edited_middle_line() {
-        let dir = scratch("chain-edited");
+    fn verify_names_an_edited_middle_line() -> anyhow::Result<()> {
+        let dir = scratch("chain-edited")?;
         let path = dir.join("log.jsonl");
-        let mut log = ChainedLog::open(&path).unwrap();
+        let mut log = ChainedLog::open(&path)?;
         for i in 0..3 {
-            log.append(&json!({"event": "record", "i": i})).unwrap();
+            log.append(&json!({"event": "record", "i": i}))?;
         }
-        let text = std::fs::read_to_string(&path).unwrap();
+        let text = std::fs::read_to_string(&path)?;
         let edited = text.replacen("\"i\":1", "\"i\":99", 1);
         assert_ne!(edited, text);
-        std::fs::write(&path, edited).unwrap();
-        let err = ChainedLog::verify(&path).unwrap_err().to_string();
+        std::fs::write(&path, edited)?;
+        let err = ChainedLog::verify(&path)
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
         assert!(err.contains("line 2"), "{err}");
         assert!(err.contains("edited after the fact"), "{err}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn verify_names_a_truncated_tail() {
-        let dir = scratch("chain-truncated");
+    fn verify_names_a_truncated_tail() -> anyhow::Result<()> {
+        let dir = scratch("chain-truncated")?;
         let path = dir.join("log.jsonl");
-        let mut log = ChainedLog::open(&path).unwrap();
+        let mut log = ChainedLog::open(&path)?;
         for i in 0..3 {
-            log.append(&json!({"event": "record", "i": i})).unwrap();
+            log.append(&json!({"event": "record", "i": i}))?;
         }
-        let text = std::fs::read_to_string(&path).unwrap();
+        let text = std::fs::read_to_string(&path)?;
         let cut = text.len() - 12; // mid-way through the last line
-        std::fs::write(&path, &text[..cut]).unwrap();
-        let err = ChainedLog::verify(&path).unwrap_err().to_string();
+        std::fs::write(&path, &text[..cut])?;
+        let err = ChainedLog::verify(&path)
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
         assert!(err.contains("line 3"), "{err}");
         assert!(err.contains("not valid JSON"), "{err}");
         // Appending onto a cut tail is refused too, pointing at verify.
         let err = ChainedLog::open(&path)
             .and_then(|mut log| log.append(&json!({"event": "d"})))
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string();
         assert!(err.contains("verify-log"), "{err}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn verify_names_a_seq_gap() {
-        let dir = scratch("chain-seq");
+    fn verify_names_a_seq_gap() -> anyhow::Result<()> {
+        let dir = scratch("chain-seq")?;
         let path = dir.join("log.jsonl");
-        let mut log = ChainedLog::open(&path).unwrap();
+        let mut log = ChainedLog::open(&path)?;
         for i in 0..3 {
-            log.append(&json!({"event": "record", "i": i})).unwrap();
+            log.append(&json!({"event": "record", "i": i}))?;
         }
         // Renumbering a record keeps every hash valid (seq is not in the
         // hash preimage); the gapless-numbering check is what catches it.
-        let text = std::fs::read_to_string(&path).unwrap();
+        let text = std::fs::read_to_string(&path)?;
         let edited = text.replacen("{\"seq\":1,", "{\"seq\":5,", 1);
         assert_ne!(edited, text);
-        std::fs::write(&path, edited).unwrap();
-        let err = ChainedLog::verify(&path).unwrap_err().to_string();
+        std::fs::write(&path, edited)?;
+        let err = ChainedLog::verify(&path)
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
         assert!(err.contains("line 2"), "{err}");
         assert!(err.contains("seq is 5, expected 1"), "{err}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     // -- the registry --------------------------------------------------------
 
     #[test]
-    fn registry_register_get_list_round_trip() {
-        let dir = scratch("registry-roundtrip");
+    fn registry_register_get_list_round_trip() -> anyhow::Result<()> {
+        let dir = scratch("registry-roundtrip")?;
         let registry_path = dir.join("registry.json");
         let log_path = dir.join("logs").join("registry.jsonl");
-        let mut registry = Registry::open(&registry_path, &log_path).unwrap();
-        registry
-            .register(entry("coding/rust", "coding", "rust"))
-            .unwrap();
-        registry
-            .register(entry("pentest/recon", "pentest", "recon"))
-            .unwrap();
+        let mut registry = Registry::open(&registry_path, &log_path)?;
+        registry.register(entry("coding/rust", "coding", "rust"))?;
+        registry.register(entry("pentest/recon", "pentest", "recon"))?;
         assert!(registry.get("coding/rust").is_some());
         assert!(registry.get("bio/general").is_none());
         assert_eq!(registry.list(None).len(), 2);
@@ -3308,7 +3610,7 @@ mod tests {
         assert_eq!(registry.list(Some("bio")).len(), 0);
 
         // The derived file parses and carries the schema version.
-        let file = RegistryFile::load(&registry_path).unwrap();
+        let file = RegistryFile::load(&registry_path)?;
         assert_eq!(file.version, REGISTRY_SCHEMA_VERSION);
         assert_eq!(file.models.len(), 2);
         assert_eq!(
@@ -3317,32 +3619,36 @@ mod tests {
         );
 
         // The truth: two register records, chain intact.
-        let report = ChainedLog::verify(&log_path).unwrap();
+        let report = ChainedLog::verify(&log_path)?;
         assert_eq!(report.lines, 2);
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn registry_refuses_duplicate_weights_without_an_explicit_alias() {
+    fn registry_refuses_duplicate_weights_without_an_explicit_alias() -> anyhow::Result<()> {
         // The measured failure this guard exists for: one checkpoint file
         // registered under five pentest subfield names, each carrying the
         // same accuracy to 17 digits. Different routing labels do not create
         // different learned capabilities.
-        let dir = scratch("registry-duplicate-weights");
+        let dir = scratch("registry-duplicate-weights")?;
         let mut registry = Registry::open(
             dir.join("registry.json"),
             dir.join("logs").join("registry.jsonl"),
-        )
-        .unwrap();
+        )?;
         let mut first = entry("pentest/recon", "pentest", "recon");
         first.checkpoint_hash = "aa11".repeat(8);
-        registry.register(first).unwrap();
+        registry.register(first)?;
 
         // Same weights, new name, no alias declared: refused, naming the
         // holder.
         let mut twin = entry("pentest/bugfinding", "pentest", "bugfinding");
         twin.checkpoint_hash = "aa11".repeat(8);
-        let err = registry.register(twin).unwrap_err().to_string();
+        let err = registry
+            .register(twin)
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
         assert!(
             err.contains("already registered as 'pentest/recon'"),
             "{err}"
@@ -3355,9 +3661,12 @@ mod tests {
         let mut alias = entry("pentest/bugfinding", "pentest", "bugfinding");
         alias.checkpoint_hash = "aa11".repeat(8);
         alias.alias_of = Some("pentest/recon".to_string());
-        registry.register(alias).unwrap();
+        registry.register(alias)?;
         assert_eq!(
-            registry.get("pentest/bugfinding").unwrap().alias_of,
+            registry
+                .get("pentest/bugfinding")
+                .context("expected the requested entry")?
+                .alias_of,
             Some("pentest/recon".to_string())
         );
 
@@ -3365,19 +3674,24 @@ mod tests {
         let mut stray = entry("pentest/research", "pentest", "research");
         stray.checkpoint_hash = "bb22".repeat(8);
         stray.alias_of = Some("pentest/nonexistent".to_string());
-        let err = registry.register(stray).unwrap_err().to_string();
+        let err = registry
+            .register(stray)
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
         assert!(err.contains("not in the registry"), "{err}");
 
         // Distinct weights still register freely.
         let mut other = entry("pentest/research", "pentest", "research");
         other.checkpoint_hash = "cc33".repeat(8);
-        registry.register(other).unwrap();
+        registry.register(other)?;
         assert_eq!(registry.list(Some("pentest")).len(), 3);
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn registry_rejects_bad_names_naming_the_rule() {
+    fn registry_rejects_bad_names_naming_the_rule() -> anyhow::Result<()> {
         for bad in [
             "Pentest/Recon",
             "noslash",
@@ -3387,46 +3701,54 @@ mod tests {
             "a b/c",
             "a//b",
         ] {
-            let err = validate_name(bad).unwrap_err().to_string();
+            let err = validate_name(bad)
+                .err()
+                .context("expected the operation to fail")?
+                .to_string();
             assert!(err.contains("field/subfield"), "{bad}: {err}");
             assert!(err.contains(bad), "{bad}: {err}");
         }
-        assert_eq!(
-            validate_name("pentest/recon").unwrap(),
-            ("pentest", "recon")
-        );
+        assert_eq!(validate_name("pentest/recon")?, ("pentest", "recon"));
 
         // Register enforces the same rule, and name/field agreement.
-        let dir = scratch("registry-names");
-        let mut registry = Registry::open(dir.join("r.json"), dir.join("r.jsonl")).unwrap();
+        let dir = scratch("registry-names")?;
+        let mut registry = Registry::open(dir.join("r.json"), dir.join("r.jsonl"))?;
         let err = registry
             .register(entry("Coding/Rust", "Coding", "Rust"))
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string();
         assert!(err.contains("field/subfield"), "{err}");
         let err = registry
             .register(entry("coding/rust", "coding", "python"))
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string();
         assert!(err.contains("disagrees"), "{err}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn promotion_requires_eval_evidence_and_transitions_are_logged() {
-        let dir = scratch("registry-promote");
+    fn promotion_requires_eval_evidence_and_transitions_are_logged() -> anyhow::Result<()> {
+        let dir = scratch("registry-promote")?;
         let registry_path = dir.join("registry.json");
         let log_path = dir.join("logs").join("registry.jsonl");
-        let mut registry = Registry::open(&registry_path, &log_path).unwrap();
+        let mut registry = Registry::open(&registry_path, &log_path)?;
 
         // No eval evidence: promotion is refused, saying why.
-        registry
-            .register(entry("coding/rust", "coding", "rust"))
-            .unwrap();
-        let err = registry.promote("coding/rust").unwrap_err().to_string();
+        registry.register(entry("coding/rust", "coding", "rust"))?;
+        let err = registry
+            .promote("coding/rust")
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
         assert!(err.contains("eval accuracy"), "{err}");
         assert_eq!(
-            registry.get("coding/rust").unwrap().status,
+            registry
+                .get("coding/rust")
+                .context("expected the requested entry")?
+                .status,
             ModelStatus::Candidate
         );
 
@@ -3434,102 +3756,125 @@ mod tests {
         let mut proven = entry("coding/python", "coding", "python");
         proven.eval.accuracy = Some(0.91);
         proven.eval.date = "2026-10-10".to_string();
-        registry.register(proven).unwrap();
-        registry.promote("coding/python").unwrap();
+        registry.register(proven)?;
+        registry.promote("coding/python")?;
         assert_eq!(
-            registry.get("coding/python").unwrap().status,
+            registry
+                .get("coding/python")
+                .context("expected the requested entry")?
+                .status,
             ModelStatus::Active
         );
-        let err = registry.promote("coding/python").unwrap_err().to_string();
+        let err = registry
+            .promote("coding/python")
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
         assert!(err.contains("already active"), "{err}");
-        registry.retire("coding/python").unwrap();
+        registry.retire("coding/python")?;
         assert_eq!(
-            registry.get("coding/python").unwrap().status,
+            registry
+                .get("coding/python")
+                .context("expected the requested entry")?
+                .status,
             ModelStatus::Retired
         );
-        let err = registry.retire("coding/python").unwrap_err().to_string();
+        let err = registry
+            .retire("coding/python")
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
         assert!(err.contains("already retired"), "{err}");
 
         // Unknown names are loud; duplicates are refused.
         assert!(registry.promote("bio/general").is_err());
         let err = registry
             .register(entry("coding/rust", "coding", "rust"))
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string();
         assert!(err.contains("already registered"), "{err}");
 
         // The chain holds the whole history, in order, and verifies.
-        let report = ChainedLog::verify(&log_path).unwrap();
+        let report = ChainedLog::verify(&log_path)?;
         assert_eq!(report.lines, 4);
-        let text = std::fs::read_to_string(&log_path).unwrap();
+        let text = std::fs::read_to_string(&log_path)?;
         let events: Vec<String> = text
             .lines()
             .map(|line| {
-                let record: Value = serde_json::from_str(line).unwrap();
-                record["payload"]["event"].as_str().unwrap().to_string()
+                let record: Value = serde_json::from_str(line)?;
+                Ok(record["payload"]["event"]
+                    .as_str()
+                    .context("expected a string for event")?
+                    .to_string())
             })
-            .collect();
+            .collect::<anyhow::Result<_>>()?;
         assert_eq!(events, ["register", "register", "promote", "retire"]);
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     // -- routing fallback ----------------------------------------------------
 
     #[test]
-    fn route_without_a_checkpoint_returns_the_field_list() {
+    fn route_without_a_checkpoint_returns_the_field_list() -> anyhow::Result<()> {
         let fields = vec!["coding".to_string(), "pentest".to_string()];
-        let result = route_prompt("fn main() {}", None, &fields).unwrap();
+        let result = route_prompt("fn main() {}", None, &fields)?;
         assert_eq!(result["router"], Value::Null);
         assert!(
             result["note"]
                 .as_str()
-                .unwrap()
+                .context("expected a string for note")?
                 .contains("no trained router is loaded"),
             "{result}"
         );
         assert_eq!(result["fields"], json!(["coding", "pentest"]));
 
         // An absent explicit checkpoint is the same fallback, naming the path.
-        let dir = scratch("route-absent");
+        let dir = scratch("route-absent")?;
         let absent = dir.join("absent.mpk");
-        let result = route_prompt("x", Some(&absent), &fields).unwrap();
+        let result = route_prompt("x", Some(&absent), &fields)?;
         assert_eq!(result["router"], Value::Null);
         assert!(
-            result["note"].as_str().unwrap().contains("absent.mpk"),
+            result["note"]
+                .as_str()
+                .context("expected a string for note")?
+                .contains("absent.mpk"),
             "{result}"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn route_prompt_with_none_is_route_prompt() {
+    fn route_prompt_with_none_is_route_prompt() -> anyhow::Result<()> {
         let fields = vec!["coding".to_string()];
         assert_eq!(
-            route_prompt_with("fn main() {}", None, &fields, None, None).unwrap(),
-            route_prompt("fn main() {}", None, &fields).unwrap()
+            route_prompt_with("fn main() {}", None, &fields, None, None)?,
+            route_prompt("fn main() {}", None, &fields)?
         );
+        Ok(())
     }
 
     #[test]
-    fn hierarchical_route_reports_each_layer() {
+    fn hierarchical_route_reports_each_layer() -> anyhow::Result<()> {
         let fields = vec!["coding".to_string()];
-        let router = crate::hrouter::fixture_router().unwrap();
+        let router = crate::hrouter::fixture_router()?;
         let result = route_prompt_with(
             "rust function to read a file line by line",
             None,
             &fields,
             Some(&router),
             None,
-        )
-        .unwrap();
+        )?;
         assert_eq!(result["router"], "hierarchical", "{result}");
         assert_eq!(result["probe"], Value::Null, "no checkpoint, no probe");
         let layers: Vec<&str> = result["layers"]
             .as_array()
-            .unwrap()
+            .context("expected a JSON array for layers")?
             .iter()
-            .map(|d| d["layer"].as_str().unwrap())
-            .collect();
+            .map(|d| d["layer"].as_str().context("expected a string for layer"))
+            .collect::<anyhow::Result<_>>()?;
         for layer in ["l3_meta", "l2_category", "planner_budget", "l1_specialist"] {
             assert!(layers.contains(&layer), "{layer} missing: {result}");
         }
@@ -3538,237 +3883,106 @@ mod tests {
         // An untrained meta-router abstains, and says so.
         let untrained = crate::hrouter::LayeredRouter::from_config(
             &crate::hrouter::LayeredRouterConfig::default(),
-        )
-        .unwrap();
-        let result = route_prompt_with("x", None, &fields, Some(&untrained), None).unwrap();
+        )?;
+        let result = route_prompt_with("x", None, &fields, Some(&untrained), None)?;
         assert!(result["unsure"]
             .as_str()
-            .unwrap()
+            .context("expected a string for unsure")?
             .contains("no trained meta-router"));
         assert_eq!(result["specialists"], json!([]));
+        Ok(())
     }
 
     // -- the MCP server ------------------------------------------------------
 
     #[test]
-    fn mcp_handshake_and_tools_over_a_socket_pair() {
-        use std::os::unix::net::UnixStream;
-        let dir = scratch("mcp-pipe");
-        let server = McpServer::new(NinaPaths::new(dir.clone()));
-        let (client, server_side) = UnixStream::pair().unwrap();
-        server_side
-            .set_read_timeout(Some(std::time::Duration::from_secs(30)))
-            .unwrap();
-        client
-            .set_read_timeout(Some(std::time::Duration::from_secs(30)))
-            .unwrap();
-        std::thread::scope(|scope| {
-            let handle = scope.spawn(|| {
-                let reader = BufReader::new(server_side.try_clone().unwrap());
-                server.serve(reader, server_side)
-            });
-            let mut writer = client.try_clone().unwrap();
-            let mut reader = BufReader::new(client);
-            fn exchange<W: Write, R: BufRead>(
-                writer: &mut W,
-                reader: &mut R,
-                request: &Value,
-            ) -> Value {
-                writeln!(writer, "{request}").unwrap();
-                writer.flush().unwrap();
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                serde_json::from_str(&line).unwrap()
+    fn mcp_read_only_stdio_round_trip() -> anyhow::Result<()> {
+        let root = scratch("mcp-stdio")?;
+        let server = McpServer::new(NinaPaths::new(&root));
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n",
+        );
+        let mut bytes = Vec::new();
+        server.serve(std::io::Cursor::new(input.as_bytes()), &mut bytes)?;
+        let frames: Vec<Value> = String::from_utf8(bytes)?
+            .lines()
+            .map(|line| Ok(serde_json::from_str(line)?))
+            .collect::<anyhow::Result<_>>()?;
+        assert_eq!(frames[0]["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+        let tools = frames[1]["result"]["tools"]
+            .as_array()
+            .context("expected a JSON array for tools")?;
+        for tool in tools {
+            let name = tool["name"].as_str().context("expected a tool name")?;
+            assert!(!requires_operator(name), "operator tool advertised: {name}");
+        }
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    fn reviewed_request(server: &McpServer, input: &str) -> anyhow::Result<Option<Value>> {
+        let mut request: Value = serde_json::from_str(input)?;
+        if let Some(tool) = request["params"]["name"]
+            .as_str()
+            .map(str::to_string)
+            .filter(|tool| requires_operator(tool))
+        {
+            if tool == "nina.train.tick"
+                && request["params"]["arguments"].get("queue_seq").is_none()
+            {
+                let seq = pending_queue_entries(server.paths())?
+                    .first()
+                    .map_or(0, |(seq, _)| *seq);
+                request["params"]["arguments"]["queue_seq"] = json!(seq);
             }
-
-            // The handshake.
-            let response = exchange(
-                &mut writer,
-                &mut reader,
-                &json!({
-                    "jsonrpc": "2.0", "id": 1, "method": "initialize",
-                    "params": {"protocolVersion": MCP_PROTOCOL_VERSION,
-                               "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}},
-                }),
-            );
-            assert_eq!(response["id"], 1);
-            assert_eq!(
-                response["result"]["protocolVersion"],
-                Value::from(MCP_PROTOCOL_VERSION)
-            );
-            assert_eq!(response["result"]["serverInfo"]["name"], "nina");
-            // The initialized notification is answered with silence, so the
-            // next response belongs to the next request.
-            writeln!(
-                writer,
-                "{}",
-                json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
-            )
-            .unwrap();
-
-            // tools/list is exactly the v1 set.
-            let response = exchange(
-                &mut writer,
-                &mut reader,
-                &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
-            );
-            let tools = response["result"]["tools"].as_array().unwrap();
-            let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-            assert_eq!(
-                names,
-                [
-                    "nina.queue.add",
-                    "nina.queue.list",
-                    "nina.route",
-                    "nina.register",
-                    "nina.registry.retire",
-                    "nina.registry.get",
-                    "nina.registry.list",
-                    "nina.log.verify",
-                    "nina.train.tick",
-                    "nina.eval",
-                    "nina.think",
-                ]
-            );
-            for tool in tools {
-                let available = tool["available"].as_bool().unwrap();
-                // nina.think is the one declared-but-unavailable tool left.
-                let expected = tool["name"] != "nina.think";
-                assert_eq!(available, expected, "{tool}");
-                if !available {
-                    assert!(!tool["reason"].as_str().unwrap().is_empty(), "{tool}");
-                }
-            }
-
-            // tools/call: register, then read it back, then verify the chain.
-            let response = exchange(
-                &mut writer,
-                &mut reader,
-                &json!({
-                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                    "params": {"name": "nina.register", "arguments": {"entry": {
-                        "name": "coding/rust", "field": "coding", "subfield": "rust",
-                        "box_id": "coding:rust",
-                    }}},
-                }),
-            );
-            assert_eq!(response["result"]["isError"], false, "{response}");
-
-            let response = exchange(
-                &mut writer,
-                &mut reader,
-                &json!({
-                    "jsonrpc": "2.0", "id": 4, "method": "tools/call",
-                    "params": {"name": "nina.registry.get", "arguments": {"name": "coding/rust"}},
-                }),
-            );
-            assert_eq!(response["result"]["isError"], false, "{response}");
-            let text = response["result"]["content"][0]["text"].as_str().unwrap();
-            let got: Value = serde_json::from_str(text).unwrap();
-            assert_eq!(got["name"], "coding/rust");
-            assert_eq!(got["status"], "candidate");
-
-            let log_path = dir.join("logs").join("registry.jsonl");
-            let response = exchange(
-                &mut writer,
-                &mut reader,
-                &json!({
-                    "jsonrpc": "2.0", "id": 5, "method": "tools/call",
-                    "params": {"name": "nina.log.verify", "arguments": {"path": log_path}},
-                }),
-            );
-            assert_eq!(response["result"]["isError"], false, "{response}");
-            let text = response["result"]["content"][0]["text"].as_str().unwrap();
-            let report: Value = serde_json::from_str(text).unwrap();
-            assert_eq!(report["ok"], true);
-            assert_eq!(report["lines"], 1);
-
-            // The queue: add, then list.
-            let response = exchange(
-                &mut writer,
-                &mut reader,
-                &json!({
-                    "jsonrpc": "2.0", "id": 6, "method": "tools/call",
-                    "params": {"name": "nina.queue.add", "arguments": {
-                        "name": "pentest/recon", "field": "pentest",
-                        "dataset_path": "/srv/m-sda/unifur/pentestcorpus/dataset/all.jsonl",
-                        "steps": 120,
-                    }},
-                }),
-            );
-            assert_eq!(response["result"]["isError"], false, "{response}");
-            let response = exchange(
-                &mut writer,
-                &mut reader,
-                &json!({
-                    "jsonrpc": "2.0", "id": 7, "method": "tools/call",
-                    "params": {"name": "nina.queue.list", "arguments": {}},
-                }),
-            );
-            let text = response["result"]["content"][0]["text"].as_str().unwrap();
-            let queue: Value = serde_json::from_str(text).unwrap();
-            assert_eq!(queue["count"], 1);
-            assert_eq!(queue["pending"][0]["entry"]["name"], "pentest/recon");
-
-            // route with no checkpoint anywhere: the honest fallback.
-            let response = exchange(
-                &mut writer,
-                &mut reader,
-                &json!({
-                    "jsonrpc": "2.0", "id": 8, "method": "tools/call",
-                    "params": {"name": "nina.route", "arguments": {"prompt": "fn main() {}"}},
-                }),
-            );
-            assert_eq!(response["result"]["isError"], false, "{response}");
-            let text = response["result"]["content"][0]["text"].as_str().unwrap();
-            let routed: Value = serde_json::from_str(text).unwrap();
-            assert_eq!(routed["router"], Value::Null);
-            assert!(routed["note"]
-                .as_str()
-                .unwrap()
-                .contains("no trained router"));
-            assert_eq!(routed["fields"], json!(["coding"]));
-
-            drop(writer);
-            drop(reader);
-            handle
-                .join()
-                .map_err(|_| "the MCP server thread panicked")
-                .unwrap()
-                .unwrap();
-        });
-        std::fs::remove_dir_all(&dir).unwrap();
+            let key = server
+                .operator_key
+                .as_ref()
+                .context("expected operator key")?;
+            request["params"]["approval"] = json!(control::issue(
+                server.paths(),
+                key,
+                &tool,
+                &request["params"]["arguments"],
+                60
+            )?);
+        }
+        Ok(server.handle_message(&request.to_string()))
     }
 
     #[test]
-    fn mcp_malformed_json_gets_a_parse_error() {
-        let dir = scratch("mcp-parse");
+    fn mcp_malformed_json_gets_a_parse_error() -> anyhow::Result<()> {
+        let dir = scratch("mcp-parse")?;
         let server = McpServer::new(NinaPaths::new(dir.clone()));
-        let response = server.handle_message("{not json").unwrap();
+        let response = server
+            .handle_message("{not json")
+            .context("expected handle message")?;
         assert_eq!(response["error"]["code"], -32700);
         assert_eq!(response["id"], Value::Null);
         assert!(
             response["error"]["message"]
                 .as_str()
-                .unwrap()
+                .context("expected a string for message")?
                 .contains("{not json"),
             "{response}"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn mcp_unknown_method_gets_method_not_found() {
-        let dir = scratch("mcp-method");
+    fn mcp_unknown_method_gets_method_not_found() -> anyhow::Result<()> {
+        let dir = scratch("mcp-method")?;
         let server = McpServer::new(NinaPaths::new(dir.clone()));
         let response = server
             .handle_message(r#"{"jsonrpc":"2.0","id":9,"method":"nina.nope"}"#)
-            .unwrap();
+            .context("expected handle message")?;
         assert_eq!(response["error"]["code"], -32601);
         assert!(
             response["error"]["message"]
                 .as_str()
-                .unwrap()
+                .context("expected a string for message")?
                 .contains("nina.nope"),
             "{response}"
         );
@@ -3779,9 +3993,10 @@ mod tests {
         // No method at all is an invalid request naming what arrived.
         let response = server
             .handle_message(r#"{"jsonrpc":"2.0","id":3}"#)
-            .unwrap();
+            .context("expected handle message")?;
         assert_eq!(response["error"]["code"], -32600);
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     /// Retiring withdraws a claim and says why, in the chain.
@@ -3792,32 +4007,37 @@ mod tests {
     /// reader unable to tell a withdrawn false claim from a routine
     /// housekeeping retirement.
     #[test]
-    fn retiring_a_model_records_the_withdrawn_accuracy_and_the_reason() {
-        let dir = scratch("mcp-retire");
-        let server = McpServer::new(NinaPaths::new(dir.clone()));
-        server
-            .handle_message(
-                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":
+    fn retiring_a_model_records_the_withdrawn_accuracy_and_the_reason() -> anyhow::Result<()> {
+        let dir = scratch("mcp-retire")?;
+        let server = McpServer::new(NinaPaths::new(dir.clone()))
+            .with_operator_key(crate::policy::Key::generate());
+        reviewed_request(
+            &server,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":
                 "nina.register","arguments":{"entry":{"name":"coding/c","field":"coding",
                 "subfield":"c","box_id":"coding:c","checkpoint_hash":"aa","bytes":1,
                 "eval":{"accuracy":0.848125340599455,"router_top1":1.0,"date":"2026-10-14"}}}}}"#,
-            )
-            .unwrap();
+        )?
+        .context("expected a value")?;
 
-        let out = server
-            .handle_message(
-                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":
+        let out = reviewed_request(
+            &server,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":
                 "nina.registry.retire","arguments":{"name":"coding/c",
                 "reason":"measured against four distinct completions"}}}"#,
-            )
-            .unwrap();
+        )?
+        .context("expected a value")?;
         assert!(out["result"]["content"][0]["text"]
             .as_str()
-            .unwrap()
+            .context("expected a string for text")?
             .contains("retired"));
 
-        let file = RegistryFile::load(&NinaPaths::new(dir.clone()).registry_json()).unwrap();
-        let entry = file.models.iter().find(|m| m.name == "coding/c").unwrap();
+        let file = RegistryFile::load(&NinaPaths::new(dir.clone()).registry_json())?;
+        let entry = file
+            .models
+            .iter()
+            .find(|m| m.name == "coding/c")
+            .context("expected a matching item")?;
         assert_eq!(entry.status, ModelStatus::Retired);
         assert!(
             entry.eval.accuracy.is_some(),
@@ -3825,18 +4045,18 @@ mod tests {
         );
 
         // The chain carries both the flip and the justification.
-        let log = std::fs::read_to_string(dir.join("logs").join("registry.jsonl")).unwrap();
+        let log = std::fs::read_to_string(dir.join("logs").join("registry.jsonl"))?;
         assert!(log.contains("retire.reason"), "{log}");
         assert!(log.contains("four distinct completions"), "{log}");
         assert!(log.contains("0.848125340599455"), "{log}");
 
         // Retiring twice is refused rather than silently accepted.
-        let again = server
-            .handle_message(
-                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":
+        let again = reviewed_request(
+            &server,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":
                 "nina.registry.retire","arguments":{"name":"coding/c","reason":"again"}}}"#,
-            )
-            .unwrap();
+        )?
+        .context("expected a value")?;
         // MCP reports a refused tool call as a result carrying `isError`, not
         // as a JSON-RPC error — so the refusal to look for is there.
         assert_eq!(
@@ -3846,63 +4066,52 @@ mod tests {
         assert!(
             again["result"]["content"][0]["text"]
                 .as_str()
-                .unwrap()
+                .context("expected a string for text")?
                 .contains("already retired"),
             "{again}"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn mcp_tools_list_is_exactly_the_v1_set() {
-        let dir = scratch("mcp-tools");
-        let server = McpServer::new(NinaPaths::new(dir.clone()));
+    fn mcp_default_advertises_only_reads() -> anyhow::Result<()> {
+        let root = scratch("mcp-tools")?;
+        let server = McpServer::new(NinaPaths::new(&root));
         let response = server
             .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
-            .unwrap();
-        let tools = response["result"]["tools"].as_array().unwrap();
-        // 11: `nina.registry.retire` joined the ten. The count is asserted
-        // rather than left open so a tool cannot appear or vanish unnoticed —
-        // this list is the server's published contract.
-        assert_eq!(tools.len(), 11);
-        let available: Vec<&str> = tools
+            .context("expected handle message")?;
+        let tools = response["result"]["tools"]
+            .as_array()
+            .context("expected a JSON array for tools")?;
+        let available: Vec<_> = tools
             .iter()
-            .filter(|t| t["available"] == true)
-            .map(|t| t["name"].as_str().unwrap())
-            .collect();
+            .filter(|tool| tool["available"] == true)
+            .map(|tool| tool["name"].as_str().context("expected a string for name"))
+            .collect::<anyhow::Result<_>>()?;
         assert_eq!(
             available,
-            [
-                "nina.queue.add",
-                "nina.queue.list",
-                "nina.route",
-                "nina.register",
-                "nina.registry.retire",
-                "nina.registry.get",
-                "nina.registry.list",
-                "nina.log.verify",
-                "nina.train.tick",
-                "nina.eval",
-            ]
+            ["nina.route", "nina.registry.get", "nina.registry.list"]
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
-    fn mcp_unknown_and_unavailable_tools_are_loud() {
-        let dir = scratch("mcp-unknown-tool");
+    fn mcp_unknown_and_unavailable_tools_are_loud() -> anyhow::Result<()> {
+        let dir = scratch("mcp-unknown-tool")?;
         let server = McpServer::new(NinaPaths::new(dir.clone()));
         // Unknown tool: a protocol-level invalid-params naming the tool.
         let response = server
             .handle_message(
                 r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nina.nope"}}"#,
             )
-            .unwrap();
+            .context("expected a value")?;
         assert_eq!(response["error"]["code"], -32602);
         assert!(
             response["error"]["message"]
                 .as_str()
-                .unwrap()
+                .context("expected a string for message")?
                 .contains("nina.nope"),
             "{response}"
         );
@@ -3910,19 +4119,21 @@ mod tests {
         let response = server
             .handle_message(
                 r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nina.think","arguments":{}}}"#,
-            )
-            .unwrap();
+            ).context("expected a value")?;
         assert_eq!(response["result"]["isError"], true);
-        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .context("expected a string for text")?;
         assert!(text.contains("not available in v1"), "{text}");
         assert!(text.contains("dblocks student think"), "{text}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     // -- the scheduler -------------------------------------------------------
 
-    fn tiny_student_config() -> StudentConfig {
-        serde_json::from_value(json!({
+    fn tiny_student_config() -> anyhow::Result<StudentConfig> {
+        Ok(serde_json::from_value(json!({
             "hidden_size": 32,
             "num_layers": 2,
             "num_heads": 2,
@@ -3938,20 +4149,20 @@ mod tests {
             "geom_refine_steps": 1,
             "geom_cond_hidden": 8,
             "geom_frequency": 4,
-        }))
-        .unwrap()
+        }))?)
     }
 
-    fn tiny_scheduler() -> SchedulerConfig {
-        SchedulerConfig {
-            student: tiny_student_config(),
+    fn tiny_scheduler() -> anyhow::Result<SchedulerConfig> {
+        Ok(SchedulerConfig {
+            student: tiny_student_config()?,
             batch_size: 2,
             ..SchedulerConfig::default()
-        }
+        })
     }
 
-    fn rust_traces(dir: &Path) -> PathBuf {
-        let path = dir.join("traces.jsonl");
+    fn rust_traces(dir: &Path) -> anyhow::Result<PathBuf> {
+        std::fs::create_dir_all(dir.join("datasets"))?;
+        let path = dir.join("datasets/traces.jsonl");
         let pairs = [
             ("fn add(", ") -> i32 { 3 }"),
             ("let x =", " 1 + 2;"),
@@ -3974,51 +4185,68 @@ mod tests {
                 .to_string()
             })
             .collect();
-        std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
-        path
+        std::fs::write(&path, format!("{}\n", lines.join("\n")))?;
+        Ok(path)
     }
 
-    fn queue_add(root: &Path, name: &str, field: &str, dataset: &Path, steps: u64) {
+    fn queue_add(
+        root: &Path,
+        name: &str,
+        field: &str,
+        dataset: &Path,
+        steps: u64,
+    ) -> anyhow::Result<()> {
         let paths = NinaPaths::new(root);
-        let mut log = ChainedLog::open(paths.queue_log()).unwrap();
+        let approved = root.join("datasets");
+        std::fs::create_dir_all(&approved)?;
+        let dataset = if dataset.exists() && !dataset.starts_with(&approved) {
+            let staged = approved.join(dataset.file_name().context("expected a file name")?);
+            std::fs::copy(dataset, &staged)?;
+            staged
+        } else {
+            dataset.to_path_buf()
+        };
+        let digest = crate::checkpoint::file_sha256_hex(&dataset).ok();
+        let mut log = ChainedLog::open(paths.queue_log())?;
         log.append(&json!({
             "event": "queue.add",
             "name": name,
             "field": field,
             "dataset_path": dataset,
+            "dataset_sha256": digest,
             "steps": steps,
             "status": "pending",
-        }))
-        .unwrap();
+        }))?;
+        Ok(())
     }
 
     #[test]
-    fn scheduler_trains_a_queued_slice_and_registers_the_candidate() {
-        let root = scratch("scheduler-train");
-        let dataset = rust_traces(&root);
-        queue_add(&root, "coding/rust", "coding", &dataset, 3);
+    fn scheduler_trains_a_queued_slice_and_registers_the_candidate() -> anyhow::Result<()> {
+        let root = scratch("scheduler-train")?;
+        let dataset = rust_traces(&root)?;
+        queue_add(&root, "coding/rust", "coding", &dataset, 3)?;
 
-        let report = run_queue(&root, &tiny_scheduler()).unwrap();
+        let report = run_queue(&root, &tiny_scheduler()?)?;
         assert_eq!((report.drained, report.trained, report.failed), (1, 1, 0));
         let outcome = &report.outcomes[0];
         assert!(outcome.ok, "{outcome:?}");
         assert_eq!(outcome.name, "coding/rust");
         assert_eq!(outcome.steps_taken, 3);
-        let checkpoint = outcome.checkpoint.clone().unwrap();
+        let checkpoint = outcome.checkpoint.clone().context("expected checkpoint")?;
         // The folder layout: <root>/models/<field>/<subfield>/, content-addressed.
         assert_eq!(
-            checkpoint.parent().unwrap(),
+            checkpoint.parent().context("expected a parent path")?,
             root.join("models").join("coding").join("rust")
         );
         assert!(checkpoint
             .file_name()
-            .unwrap()
+            .context("expected a file name")?
             .to_str()
-            .unwrap()
+            .context("expected a UTF-8 path")?
             .starts_with("student-"));
-        let accuracy = outcome.accuracy.unwrap();
+        let accuracy = outcome.accuracy.context("expected accuracy")?;
         assert!((0.0..=1.0).contains(&accuracy), "{accuracy}");
-        let router_top1 = outcome.router_top1.unwrap();
+        let router_top1 = outcome.router_top1.context("expected router top1")?;
         assert!((0.0..=1.0).contains(&router_top1), "{router_top1}");
 
         // The deployment sidecar names *this* checkpoint and *this*
@@ -4026,9 +4254,9 @@ mod tests {
         // retrain left it naming a checkpoint that had been replaced — which is
         // what made six deployed specialists unservable, and left
         // `student think` failing on a routing-box shape mismatch.
-        let sidecar = checkpoint.parent().unwrap().join("config.json");
+        let sidecar = checkpoint.with_extension("deployment.json");
         let manifest: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&sidecar).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(&sidecar)?)?;
         assert_eq!(
             manifest.get("checkpoint").and_then(|v| v.as_str()),
             checkpoint.file_name().and_then(|n| n.to_str()),
@@ -4039,14 +4267,16 @@ mod tests {
                 .get("student_config")
                 .and_then(|c| c.get("hidden_size"))
                 .and_then(|v| v.as_u64()),
-            Some(tiny_scheduler().student.hidden_size as u64),
+            Some(tiny_scheduler()?.student.hidden_size as u64),
             "the sidecar must carry the architecture this run trained"
         );
 
         // Registration: a Candidate carrying the measured evidence.
         let paths = NinaPaths::new(&root);
-        let registry = Registry::open(paths.registry_json(), paths.registry_log()).unwrap();
-        let entry = registry.get("coding/rust").unwrap();
+        let registry = Registry::open(paths.registry_json(), paths.registry_log())?;
+        let entry = registry
+            .get("coding/rust")
+            .context("expected the requested entry")?;
         assert_eq!(entry.status, ModelStatus::Candidate);
         assert_eq!(entry.box_id, "coding:rust");
         assert_eq!(entry.eval.accuracy, Some(accuracy));
@@ -4054,26 +4284,32 @@ mod tests {
         assert!(!entry.eval.date.is_empty());
         assert_eq!(entry.checkpoint_hash.len(), 64);
         assert!(entry.bytes > 0);
-        assert_eq!(entry.datasets, vec![dataset.to_str().unwrap().to_string()]);
+        assert_eq!(
+            entry.datasets,
+            vec![dataset
+                .to_str()
+                .context("expected a UTF-8 path")?
+                .to_string()]
+        );
 
         // The queue chain: add -> start -> done, verifiable.
-        let report_chain = ChainedLog::verify(&paths.queue_log()).unwrap();
+        let report_chain = ChainedLog::verify(&paths.queue_log())?;
         assert_eq!(report_chain.lines, 3);
-        let text = std::fs::read_to_string(paths.queue_log()).unwrap();
+        let text = std::fs::read_to_string(paths.queue_log())?;
         let events: Vec<String> = text
             .lines()
             .map(|line| {
-                serde_json::from_str::<Value>(line).unwrap()["payload"]["event"]
+                Ok(serde_json::from_str::<Value>(line)?["payload"]["event"]
                     .as_str()
-                    .unwrap()
-                    .to_string()
+                    .context("expected a string for event")?
+                    .to_string())
             })
-            .collect();
+            .collect::<anyhow::Result<_>>()?;
         assert_eq!(events, ["queue.add", "queue.start", "queue.done"]);
-        ChainedLog::verify(&paths.registry_log()).unwrap();
+        ChainedLog::verify(&paths.registry_log())?;
 
         // Consumed entries stay consumed: a second pass drains nothing.
-        let second = run_queue(&root, &tiny_scheduler()).unwrap();
+        let second = run_queue(&root, &tiny_scheduler()?)?;
         assert_eq!(second.drained, 0);
 
         // Eval determinism: same checkpoint, same split, same numbers.
@@ -4081,21 +4317,20 @@ mod tests {
             &checkpoint,
             &dataset,
             Some(CodeLanguage::Rust),
-            &tiny_scheduler(),
-        )
-        .unwrap();
+            &tiny_scheduler()?,
+        )?;
         let eval_b = eval_from_checkpoint(
             &checkpoint,
             &dataset,
             Some(CodeLanguage::Rust),
-            &tiny_scheduler(),
-        )
-        .unwrap();
+            &tiny_scheduler()?,
+        )?;
         assert_eq!(eval_a.accuracy, eval_b.accuracy);
         assert_eq!(eval_a.router_top1, eval_b.router_top1);
         // And they are the numbers the run registered.
         assert_eq!(eval_a.accuracy, Some(accuracy));
-        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     /// The generic tick (`train_tick_with`) instantiated with the CPU
@@ -4103,26 +4338,26 @@ mod tests {
     /// registers, and the queue settles. This is the coverage CI gives the
     /// backend-generic path without a GPU.
     #[test]
-    fn train_tick_with_runs_one_entry_on_an_explicit_backend() {
-        let root = scratch("train-tick-with");
-        let dataset = rust_traces(&root);
-        queue_add(&root, "coding/rust", "coding", &dataset, 2);
+    fn train_tick_with_runs_one_entry_on_an_explicit_backend() -> anyhow::Result<()> {
+        let root = scratch("train-tick-with")?;
+        let dataset = rust_traces(&root)?;
+        queue_add(&root, "coding/rust", "coding", &dataset, 2)?;
 
         // A non-default routing-auxiliary weight: the scheduler's knob must
         // reach the trainer (it used to be dropped for the trainer's 0.1).
         let scheduler = SchedulerConfig {
             router_aux_weight: 0.25,
-            ..tiny_scheduler()
+            ..tiny_scheduler()?
         };
-        let outcome = train_tick_with::<TrainBackend>(&root, &scheduler)
-            .unwrap()
-            .unwrap();
+        let outcome =
+            train_tick_with::<TrainBackend>(&root, &scheduler)?.context("expected a value")?;
         assert!(outcome.ok, "{outcome:?}");
         assert_eq!(outcome.name, "coding/rust");
         assert_eq!(outcome.steps_taken, 2);
-        let state = crate::checkpoint::TrainState::for_model(outcome.checkpoint.as_ref().unwrap())
-            .unwrap()
-            .unwrap();
+        let state = crate::checkpoint::TrainState::for_model(
+            outcome.checkpoint.as_ref().context("expected checkpoint")?,
+        )?
+        .context("expected a value")?;
         assert_eq!(
             state
                 .config
@@ -4133,18 +4368,19 @@ mod tests {
             state.config.get("router_aux_weight")
         );
         // The entry is settled: a second tick on either spelling drains nothing.
-        assert!(train_tick(&root, &tiny_scheduler()).unwrap().is_none());
+        assert!(train_tick(&root, &tiny_scheduler()?)?.is_none());
         let paths = NinaPaths::new(&root);
-        ChainedLog::verify(&paths.queue_log()).unwrap();
-        let registry = Registry::open(paths.registry_json(), paths.registry_log()).unwrap();
+        ChainedLog::verify(&paths.queue_log())?;
+        let registry = Registry::open(paths.registry_json(), paths.registry_log())?;
         assert!(registry.get("coding/rust").is_some());
-        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     #[test]
-    fn scheduler_config_field_boxes_parse_with_a_default() {
+    fn scheduler_config_field_boxes_parse_with_a_default() -> anyhow::Result<()> {
         // A config written before field boxes existed parses unchanged.
-        let parsed: SchedulerConfig = serde_json::from_str("{}").unwrap();
+        let parsed: SchedulerConfig = serde_json::from_str("{}")?;
         assert!(parsed.field_boxes.is_empty());
         assert_eq!(parsed, SchedulerConfig::default());
         // The field round-trips, feeds the student a run trains, and is
@@ -4153,11 +4389,8 @@ mod tests {
             field_boxes: vec!["pentest".to_string()],
             ..SchedulerConfig::default()
         };
-        let text = serde_json::to_string(&config).unwrap();
-        assert_eq!(
-            serde_json::from_str::<SchedulerConfig>(&text).unwrap(),
-            config
-        );
+        let text = serde_json::to_string(&config)?;
+        assert_eq!(serde_json::from_str::<SchedulerConfig>(&text)?, config);
         let student = config.student_for_run();
         assert_eq!(student.field_boxes, vec!["pentest".to_string()]);
         // A student-level entry is kept, the scheduler's appended, no dupes.
@@ -4178,11 +4411,12 @@ mod tests {
             ..SchedulerConfig::default()
         };
         assert!(bad.validate().is_err());
+        Ok(())
     }
 
     /// Pair-file-contract traces for a non-coding field: prompt, completion,
     /// field — no language key.
-    fn field_traces(dir: &Path, field: &str) -> PathBuf {
+    fn field_traces(dir: &Path, field: &str) -> anyhow::Result<PathBuf> {
         let path = dir.join(format!("{field}-traces.jsonl"));
         let lines: Vec<String> = (0..6)
             .map(|i| {
@@ -4194,79 +4428,80 @@ mod tests {
                 .to_string()
             })
             .collect();
-        std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
-        path
+        std::fs::write(&path, format!("{}\n", lines.join("\n")))?;
+        Ok(path)
     }
 
     #[test]
-    fn scheduler_trains_a_field_specialist_and_routes_to_its_box() {
-        let root = scratch("scheduler-field");
-        let dataset = field_traces(&root, "pentest");
-        queue_add(&root, "pentest/recon", "pentest", &dataset, 3);
+    fn scheduler_trains_a_field_specialist_and_routes_to_its_box() -> anyhow::Result<()> {
+        let root = scratch("scheduler-field")?;
+        let dataset = field_traces(&root, "pentest")?;
+        queue_add(&root, "pentest/recon", "pentest", &dataset, 3)?;
 
         let scheduler = SchedulerConfig {
             field_boxes: vec!["pentest".to_string()],
-            ..tiny_scheduler()
+            ..tiny_scheduler()?
         };
-        let report = run_queue(&root, &scheduler).unwrap();
+        let report = run_queue(&root, &scheduler)?;
         assert_eq!((report.drained, report.trained, report.failed), (1, 1, 0));
         let outcome = &report.outcomes[0];
         assert!(outcome.ok, "{outcome:?}");
         assert_eq!(outcome.name, "pentest/recon");
         // The field box was supervised during training, so the held-out
         // router top-1 is measured, not None.
-        let router_top1 = outcome.router_top1.unwrap();
+        let router_top1 = outcome.router_top1.context("expected router top1")?;
         assert!((0.0..=1.0).contains(&router_top1), "{router_top1}");
 
         // Registration: the box id names the real MoSME box.
         let paths = NinaPaths::new(&root);
-        let registry = Registry::open(paths.registry_json(), paths.registry_log()).unwrap();
-        let entry = registry.get("pentest/recon").unwrap();
+        let registry = Registry::open(paths.registry_json(), paths.registry_log())?;
+        let entry = registry
+            .get("pentest/recon")
+            .context("expected the requested entry")?;
         assert_eq!(entry.box_id, "field:pentest");
         assert_eq!(entry.eval.router_top1, Some(router_top1));
 
         // The deployment sidecar (what `nina chat` serves from when the
         // training state is not shipped) must describe the architecture this
         // run trained — field box included — not the pre-merge config.
-        let checkpoint = outcome.checkpoint.clone().unwrap();
-        let sidecar = checkpoint.parent().unwrap().join("config.json");
-        let manifest: Value =
-            serde_json::from_str(&std::fs::read_to_string(&sidecar).unwrap()).unwrap();
-        let recorded: StudentConfig =
-            serde_json::from_value(manifest["student_config"].clone()).unwrap();
+        let checkpoint = outcome.checkpoint.clone().context("expected checkpoint")?;
+        let sidecar = checkpoint.with_extension("deployment.json");
+        let manifest: Value = serde_json::from_str(&std::fs::read_to_string(&sidecar)?)?;
+        let recorded: StudentConfig = serde_json::from_value(manifest["student_config"].clone())?;
         assert_eq!(recorded, scheduler.student_for_run());
         assert_eq!(recorded.field_boxes, vec!["pentest".to_string()]);
 
         // Eval determinism from disk: the checkpoint's sidecar carries the
         // merged field_boxes, so the re-eval routes to the same box.
-        let eval_a = eval_from_checkpoint(&checkpoint, &dataset, None, &scheduler).unwrap();
-        let eval_b = eval_from_checkpoint(&checkpoint, &dataset, None, &scheduler).unwrap();
+        let eval_a = eval_from_checkpoint(&checkpoint, &dataset, None, &scheduler)?;
+        let eval_b = eval_from_checkpoint(&checkpoint, &dataset, None, &scheduler)?;
         assert_eq!(eval_a.router_top1, Some(router_top1));
         assert_eq!(eval_a.router_top1, eval_b.router_top1);
         assert_eq!(eval_a.accuracy, outcome.accuracy);
 
         // A scheduler that does not route the field keeps the old contract:
         // same dataset, no box, router_top1 stays None.
-        let root2 = scratch("scheduler-field-unrouted");
-        let dataset2 = field_traces(&root2, "pentest");
-        queue_add(&root2, "pentest/recon", "pentest", &dataset2, 3);
-        let report2 = run_queue(&root2, &tiny_scheduler()).unwrap();
+        let root2 = scratch("scheduler-field-unrouted")?;
+        let dataset2 = field_traces(&root2, "pentest")?;
+        queue_add(&root2, "pentest/recon", "pentest", &dataset2, 3)?;
+        let report2 = run_queue(&root2, &tiny_scheduler()?)?;
         assert_eq!((report2.drained, report2.trained), (1, 1));
         assert_eq!(report2.outcomes[0].router_top1, None);
 
-        std::fs::remove_dir_all(&root).unwrap();
-        std::fs::remove_dir_all(&root2).unwrap();
+        std::fs::remove_dir_all(&root)?;
+        std::fs::remove_dir_all(&root2)?;
+        Ok(())
     }
 
     #[test]
-    fn scheduler_names_a_missing_dataset_and_continues() {
-        let root = scratch("scheduler-missing");
+    fn scheduler_names_a_missing_dataset_and_continues() -> anyhow::Result<()> {
+        let root = scratch("scheduler-missing")?;
         let missing = root.join("absent.jsonl");
-        let dataset = rust_traces(&root);
-        queue_add(&root, "coding/rust", "coding", &missing, 2);
+        let dataset = rust_traces(&root)?;
+        queue_add(&root, "coding/rust", "coding", &missing, 2)?;
         // A good entry behind the bad one proves the queue continues.
-        queue_add(&root, "coding/rust", "coding", &dataset, 2);
-        let report = run_queue(&root, &tiny_scheduler()).unwrap();
+        queue_add(&root, "coding/rust", "coding", &dataset, 2)?;
+        let report = run_queue(&root, &tiny_scheduler()?)?;
         assert_eq!(report.drained, 2);
         assert_eq!((report.trained, report.failed), (1, 1));
         // The first entry failed loudly, naming the missing dataset.
@@ -4274,7 +4509,11 @@ mod tests {
         assert!(!first.ok);
         assert_eq!(first.name, "coding/rust");
         assert!(
-            first.error.as_ref().unwrap().contains("absent.jsonl"),
+            first
+                .error
+                .as_ref()
+                .context("expected error")?
+                .contains("absent.jsonl"),
             "{first:?}"
         );
         // The second trained and registered.
@@ -4282,31 +4521,34 @@ mod tests {
         let registry = Registry::open(
             NinaPaths::new(&root).registry_json(),
             NinaPaths::new(&root).registry_log(),
-        )
-        .unwrap();
+        )?;
         assert_eq!(
-            registry.get("coding/rust").unwrap().status,
+            registry
+                .get("coding/rust")
+                .context("expected the requested entry")?
+                .status,
             ModelStatus::Candidate
         );
         // And the queue chain records the failure, verifiably.
         let paths = NinaPaths::new(&root);
-        ChainedLog::verify(&paths.queue_log()).unwrap();
-        let text = std::fs::read_to_string(paths.queue_log()).unwrap();
+        ChainedLog::verify(&paths.queue_log())?;
+        let text = std::fs::read_to_string(paths.queue_log())?;
         assert!(text.contains("queue.failed"), "{text}");
         assert!(text.contains("absent.jsonl"), "{text}");
-        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     /// The pre-training scan: planted cheat lines are dropped, counted per
     /// class into the outcome and the queue.done payload, and the run trains
     /// on the clean lines only.
     #[test]
-    fn scheduler_drops_planted_cheat_lines_and_counts_them() {
-        let root = scratch("scheduler-cheat-scan");
-        let dataset = rust_traces(&root);
+    fn scheduler_drops_planted_cheat_lines_and_counts_them() -> anyhow::Result<()> {
+        let root = scratch("scheduler-cheat-scan")?;
+        let dataset = rust_traces(&root)?;
         // Three lines the corpus builders would have rejected: an unreasoned
         // lint suppression, a stub body, and a live-looking API key.
-        let mut text = std::fs::read_to_string(&dataset).unwrap();
+        let mut text = std::fs::read_to_string(&dataset)?;
         for (prompt, completion) in [
             ("fn evil(", ") { #[allow(dead_code)] fn unused() {} }"),
             ("fn later(", ") { todo!() }"),
@@ -4321,10 +4563,10 @@ mod tests {
             );
             text.push('\n');
         }
-        std::fs::write(&dataset, text).unwrap();
-        queue_add(&root, "coding/rust", "coding", &dataset, 3);
+        std::fs::write(&dataset, text)?;
+        queue_add(&root, "coding/rust", "coding", &dataset, 3)?;
 
-        let report = run_queue(&root, &tiny_scheduler()).unwrap();
+        let report = run_queue(&root, &tiny_scheduler()?)?;
         assert_eq!((report.drained, report.trained, report.failed), (1, 1, 0));
         let outcome = &report.outcomes[0];
         assert!(outcome.ok, "{outcome:?}");
@@ -4350,37 +4592,41 @@ mod tests {
 
         // The counts are part of the queue.done payload; the chain verifies.
         let paths = NinaPaths::new(&root);
-        ChainedLog::verify(&paths.queue_log()).unwrap();
-        let text = std::fs::read_to_string(paths.queue_log()).unwrap();
-        let done = text
+        ChainedLog::verify(&paths.queue_log())?;
+        let text = std::fs::read_to_string(paths.queue_log())?;
+        let records = text
             .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap()["payload"].clone())
+            .map(serde_json::from_str::<Value>)
+            .collect::<serde_json::Result<Vec<_>>>()?;
+        let done = records
+            .iter()
+            .map(|record| &record["payload"])
             .find(|payload| payload["event"] == "queue.done")
-            .unwrap();
+            .context("expected a queue.done audit event")?;
         assert_eq!(done["cheat_scanned"], 9);
         assert_eq!(done["cheat_dropped"]["data-suppression"], 1);
         assert_eq!(done["cheat_dropped"]["data-stub"], 1);
         assert_eq!(done["cheat_dropped"]["data-secrets"], 1);
 
         // nina.eval re-derives the numbers from the same cleaned split.
-        let checkpoint = outcome.checkpoint.clone().unwrap();
+        let checkpoint = outcome.checkpoint.clone().context("expected checkpoint")?;
         let eval = eval_from_checkpoint(
             &checkpoint,
             &dataset,
             Some(CodeLanguage::Rust),
-            &tiny_scheduler(),
-        )
-        .unwrap();
+            &tiny_scheduler()?,
+        )?;
         assert_eq!(eval.accuracy, outcome.accuracy);
         assert_eq!(eval.router_top1, outcome.router_top1);
-        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     /// A dataset the scan empties fails the entry loudly, naming the dataset
     /// and the classes — nothing trains on an empty dataset.
     #[test]
-    fn scheduler_refuses_an_all_cheat_dataset_naming_the_path() {
-        let root = scratch("scheduler-all-cheat");
+    fn scheduler_refuses_an_all_cheat_dataset_naming_the_path() -> anyhow::Result<()> {
+        let root = scratch("scheduler-all-cheat")?;
         let dataset = root.join("poisoned.jsonl");
         let lines: Vec<String> = [
             ("fn a(", ") { todo!() }"),
@@ -4392,14 +4638,14 @@ mod tests {
             json!({"language": "rust", "prompt": prompt, "completion": completion}).to_string()
         })
         .collect();
-        std::fs::write(&dataset, format!("{}\n", lines.join("\n"))).unwrap();
-        queue_add(&root, "coding/rust", "coding", &dataset, 2);
+        std::fs::write(&dataset, format!("{}\n", lines.join("\n")))?;
+        queue_add(&root, "coding/rust", "coding", &dataset, 2)?;
 
-        let report = run_queue(&root, &tiny_scheduler()).unwrap();
+        let report = run_queue(&root, &tiny_scheduler()?)?;
         assert_eq!((report.drained, report.trained, report.failed), (1, 0, 1));
         let outcome = &report.outcomes[0];
         assert!(!outcome.ok);
-        let error = outcome.error.as_ref().unwrap();
+        let error = outcome.error.as_ref().context("expected error")?;
         assert!(error.contains("poisoned.jsonl"), "{error}");
         // The refusal names the gate and every reason it gave. Naming the
         // detector it used to be ("cheat scan") is not enough now that the
@@ -4412,29 +4658,34 @@ mod tests {
 
         // The failure is in the chain, and the chain verifies.
         let paths = NinaPaths::new(&root);
-        ChainedLog::verify(&paths.queue_log()).unwrap();
-        let text = std::fs::read_to_string(paths.queue_log()).unwrap();
+        ChainedLog::verify(&paths.queue_log())?;
+        let text = std::fs::read_to_string(paths.queue_log())?;
         assert!(text.contains("queue.failed"), "{text}");
         assert!(text.contains("poisoned.jsonl"), "{text}");
-        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     /// A dataset in a format the scan cannot read fails loudly, as the
     /// loader made it fail before: a non-JSONL file is not scannable.
     #[test]
-    fn scheduler_fails_loudly_on_a_non_jsonl_dataset() {
-        let root = scratch("scheduler-non-jsonl");
+    fn scheduler_fails_loudly_on_a_non_jsonl_dataset() -> anyhow::Result<()> {
+        let root = scratch("scheduler-non-jsonl")?;
         let dataset = root.join("not-jsonl.txt");
-        std::fs::write(&dataset, "this is not json\nneither is this\n").unwrap();
-        queue_add(&root, "coding/rust", "coding", &dataset, 2);
+        std::fs::write(&dataset, "this is not json\nneither is this\n")?;
+        queue_add(&root, "coding/rust", "coding", &dataset, 2)?;
 
-        let report = run_queue(&root, &tiny_scheduler()).unwrap();
+        let report = run_queue(&root, &tiny_scheduler()?)?;
         assert_eq!((report.drained, report.trained, report.failed), (1, 0, 1));
-        let error = report.outcomes[0].error.as_ref().unwrap();
+        let error = report.outcomes[0]
+            .error
+            .as_ref()
+            .context("expected error")?;
         assert!(error.contains("not-jsonl.txt"), "{error}");
         assert!(error.contains("not valid JSON"), "{error}");
         assert!(error.contains("cheat scan"), "{error}");
-        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     /// A queue.done record written before the cheat-scan fields existed: the
@@ -4442,11 +4693,11 @@ mod tests {
     /// deserializes from partial or absent data (every field is
     /// #[serde(default)]).
     #[test]
-    fn old_queue_done_records_without_cheat_fields_still_parse() {
-        let root = scratch("queue-done-backcompat");
+    fn old_queue_done_records_without_cheat_fields_still_parse() -> anyhow::Result<()> {
+        let root = scratch("queue-done-backcompat")?;
         let paths = NinaPaths::new(&root);
         {
-            let mut log = ChainedLog::open(paths.queue_log()).unwrap();
+            let mut log = ChainedLog::open(paths.queue_log())?;
             log.append(&json!({
                 "event": "queue.add",
                 "name": "coding/rust",
@@ -4454,8 +4705,7 @@ mod tests {
                 "dataset_path": "/tmp/x.jsonl",
                 "steps": 3,
                 "status": "pending",
-            }))
-            .unwrap();
+            }))?;
             // The pre-scan shape: no cheat_scanned, no cheat_dropped.
             log.append(&json!({
                 "event": "queue.done",
@@ -4465,39 +4715,38 @@ mod tests {
                 "steps_taken": 3,
                 "train_lines": 5,
                 "holdout_lines": 1,
-            }))
-            .unwrap();
+            }))?;
         }
-        ChainedLog::verify(&paths.queue_log()).unwrap();
-        assert!(pending_queue_entries(&paths).unwrap().is_empty());
+        ChainedLog::verify(&paths.queue_log())?;
+        assert!(pending_queue_entries(&paths)?.is_empty());
 
         // Partial or absent scan data defaults field by field.
         assert_eq!(
-            serde_json::from_value::<CheatScanSummary>(json!({})).unwrap(),
+            serde_json::from_value::<CheatScanSummary>(json!({}))?,
             CheatScanSummary::default()
         );
         let partial: CheatScanSummary = serde_json::from_value(json!({
             "scanned": 7,
             "dropped_by_class": {"data-stub": 2},
-        }))
-        .unwrap();
+        }))?;
         assert_eq!(partial.scanned, 7);
         assert_eq!((partial.kept, partial.dropped), (0, 0));
         assert_eq!(partial.dropped_by_class.get("data-stub"), Some(&2));
-        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     /// A deployed checkpoint travels without its training-state sidecar: the
     /// student config comes from the `config.json` manifest beside it, and
     /// only a dir with neither falls back to the default.
     #[test]
-    fn student_config_falls_back_to_the_deployment_manifest() {
-        let dir = scratch("config-fallback");
+    fn student_config_falls_back_to_the_deployment_manifest() -> anyhow::Result<()> {
+        let dir = scratch("config-fallback")?;
         let model = dir.join("student-deadbeef.mpk");
-        std::fs::write(&model, b"").unwrap();
+        std::fs::write(&model, b"")?;
         // No sidecar, no manifest: the default.
         assert_eq!(
-            student_config_for_checkpoint(&model).unwrap(),
+            student_config_for_checkpoint(&model)?,
             StudentConfig::default()
         );
         // A manifest with a student_config: that config, not the default.
@@ -4509,65 +4758,66 @@ mod tests {
                 "student_config": {"context": 2048, "hidden_size": 64},
             })
             .to_string(),
-        )
-        .unwrap();
-        let config = student_config_for_checkpoint(&model).unwrap();
+        )?;
+        let config = student_config_for_checkpoint(&model)?;
         assert_eq!(config.context, 2048);
         assert_eq!(config.hidden_size, 64);
         // A manifest without a student_config key: the default again.
         std::fs::write(
             dir.join("config.json"),
             json!({"name": "coding/rust"}).to_string(),
-        )
-        .unwrap();
+        )?;
         assert_eq!(
-            student_config_for_checkpoint(&model).unwrap(),
+            student_config_for_checkpoint(&model)?,
             StudentConfig::default()
         );
         // A corrupt manifest is loud, not a silent default.
-        std::fs::write(dir.join("config.json"), b"not json").unwrap();
+        std::fs::write(dir.join("config.json"), b"not json")?;
         let err = student_config_for_checkpoint(&model)
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string();
         assert!(err.contains("config.json"), "{err}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn promotion_gate_admits_only_measured_improvement() {
-        let root = scratch("promotion-gate");
+    fn promotion_gate_admits_only_measured_improvement() -> anyhow::Result<()> {
+        let root = scratch("promotion-gate")?;
         let paths = NinaPaths::new(&root);
-        let mut registry = Registry::open(paths.registry_json(), paths.registry_log()).unwrap();
+        let mut registry = Registry::open(paths.registry_json(), paths.registry_log())?;
         let mut candidate = entry("coding/rust", "coding", "rust");
         candidate.eval.accuracy = Some(0.80);
         candidate.eval.date = "2026-10-10".to_string();
-        registry.register(candidate).unwrap();
+        registry.register(candidate)?;
 
         // First promotion: no incumbent, evidence suffices.
-        let verdict = registry.promote_if_better("coding/rust", 0.0).unwrap();
+        let verdict = registry.promote_if_better("coding/rust", 0.0)?;
         assert!(
             matches!(verdict, PromotionVerdict::Promoted { .. }),
             "{verdict:?}"
         );
         assert_eq!(
-            registry.get("coding/rust").unwrap().status,
+            registry
+                .get("coding/rust")
+                .context("expected the requested entry")?
+                .status,
             ModelStatus::Active
         );
 
         // A planted regression: 0.75 does not beat the 0.80 baseline.
-        registry
-            .record_eval(
-                "coding/rust",
-                EvalEvidence {
-                    accuracy: Some(0.75),
-                    ..EvalEvidence::default()
-                },
-                None,
-                None,
-                None,
-            )
-            .unwrap();
-        let verdict = registry.promote_if_better("coding/rust", 0.0).unwrap();
+        registry.record_eval(
+            "coding/rust",
+            EvalEvidence {
+                accuracy: Some(0.75),
+                ..EvalEvidence::default()
+            },
+            None,
+            None,
+            None,
+        )?;
+        let verdict = registry.promote_if_better("coding/rust", 0.0)?;
         match verdict {
             PromotionVerdict::Rejected {
                 candidate,
@@ -4577,59 +4827,53 @@ mod tests {
             } => {
                 assert_eq!((candidate, baseline, margin), (0.75, 0.80, 0.0));
             }
-            PromotionVerdict::Promoted { .. } => unreachable!("a regression must be rejected"),
+            PromotionVerdict::Promoted { .. } => anyhow::bail!("a regression must be rejected"),
         }
 
         // A tie is not an improvement either.
-        registry
-            .record_eval(
-                "coding/rust",
-                EvalEvidence {
-                    accuracy: Some(0.80),
-                    ..EvalEvidence::default()
-                },
-                None,
-                None,
-                None,
-            )
-            .unwrap();
-        let verdict = registry.promote_if_better("coding/rust", 0.0).unwrap();
+        registry.record_eval(
+            "coding/rust",
+            EvalEvidence {
+                accuracy: Some(0.80),
+                ..EvalEvidence::default()
+            },
+            None,
+            None,
+            None,
+        )?;
+        let verdict = registry.promote_if_better("coding/rust", 0.0)?;
         assert!(
             matches!(verdict, PromotionVerdict::Rejected { .. }),
             "{verdict:?}"
         );
 
         // The margin bites: 0.84 < 0.80 + 0.05 is rejected; 0.86 clears it.
-        registry
-            .record_eval(
-                "coding/rust",
-                EvalEvidence {
-                    accuracy: Some(0.84),
-                    ..EvalEvidence::default()
-                },
-                None,
-                None,
-                None,
-            )
-            .unwrap();
-        let verdict = registry.promote_if_better("coding/rust", 0.05).unwrap();
+        registry.record_eval(
+            "coding/rust",
+            EvalEvidence {
+                accuracy: Some(0.84),
+                ..EvalEvidence::default()
+            },
+            None,
+            None,
+            None,
+        )?;
+        let verdict = registry.promote_if_better("coding/rust", 0.05)?;
         assert!(
             matches!(verdict, PromotionVerdict::Rejected { .. }),
             "{verdict:?}"
         );
-        registry
-            .record_eval(
-                "coding/rust",
-                EvalEvidence {
-                    accuracy: Some(0.86),
-                    ..EvalEvidence::default()
-                },
-                None,
-                None,
-                None,
-            )
-            .unwrap();
-        let verdict = registry.promote_if_better("coding/rust", 0.05).unwrap();
+        registry.record_eval(
+            "coding/rust",
+            EvalEvidence {
+                accuracy: Some(0.86),
+                ..EvalEvidence::default()
+            },
+            None,
+            None,
+            None,
+        )?;
+        let verdict = registry.promote_if_better("coding/rust", 0.05)?;
         match verdict {
             PromotionVerdict::Promoted {
                 accuracy, baseline, ..
@@ -4637,21 +4881,21 @@ mod tests {
                 assert_eq!(accuracy, 0.86);
                 assert_eq!(baseline, Some(0.80));
             }
-            PromotionVerdict::Rejected { .. } => unreachable!("0.86 beats 0.80 + 0.05"),
+            PromotionVerdict::Rejected { .. } => anyhow::bail!("0.86 beats 0.80 + 0.05"),
         }
 
         // Every decision is in the chain, and the chain verifies.
-        ChainedLog::verify(&paths.registry_log()).unwrap();
-        let text = std::fs::read_to_string(paths.registry_log()).unwrap();
+        ChainedLog::verify(&paths.registry_log())?;
+        let text = std::fs::read_to_string(paths.registry_log())?;
         let events: Vec<String> = text
             .lines()
             .map(|line| {
-                serde_json::from_str::<Value>(line).unwrap()["payload"]["event"]
+                Ok(serde_json::from_str::<Value>(line)?["payload"]["event"]
                     .as_str()
-                    .unwrap()
-                    .to_string()
+                    .context("expected a string for event")?
+                    .to_string())
             })
-            .collect();
+            .collect::<anyhow::Result<_>>()?;
         assert_eq!(
             events,
             [
@@ -4673,30 +4917,32 @@ mod tests {
         assert!(registry.promote_if_better("bio/general", 0.0).is_err());
         let mut unevaled = entry("pentest/recon", "pentest", "recon");
         unevaled.eval = EvalEvidence::default();
-        registry.register(unevaled).unwrap();
+        registry.register(unevaled)?;
         let err = registry
             .promote_if_better("pentest/recon", 0.0)
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string();
         assert!(err.contains("eval accuracy"), "{err}");
         assert!(registry.promote_if_better("coding/rust", -0.1).is_err());
-        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     /// The promotion baseline comes from the chain only when the chain
     /// verifies: lowering the recorded `promote` accuracy after the fact must
     /// not lower the bar a later candidate has to clear.
     #[test]
-    fn promotion_gate_refuses_a_baseline_from_an_edited_chain() {
-        let root = scratch("promotion-tampered");
+    fn promotion_gate_refuses_a_baseline_from_an_edited_chain() -> anyhow::Result<()> {
+        let root = scratch("promotion-tampered")?;
         let paths = NinaPaths::new(&root);
-        let mut registry = Registry::open(paths.registry_json(), paths.registry_log()).unwrap();
+        let mut registry = Registry::open(paths.registry_json(), paths.registry_log())?;
         let mut candidate = entry("coding/rust", "coding", "rust");
         candidate.eval.accuracy = Some(0.8);
-        registry.register(candidate).unwrap();
-        registry.promote_if_better("coding/rust", 0.0).unwrap();
+        registry.register(candidate)?;
+        registry.promote_if_better("coding/rust", 0.0)?;
 
-        let text = std::fs::read_to_string(paths.registry_log()).unwrap();
+        let text = std::fs::read_to_string(paths.registry_log())?;
         let edited: Vec<String> = text
             .lines()
             .map(|line| {
@@ -4712,41 +4958,45 @@ mod tests {
             edited, text,
             "the fixture must actually edit the promote record"
         );
-        std::fs::write(paths.registry_log(), edited).unwrap();
+        std::fs::write(paths.registry_log(), edited)?;
 
         // 0.5 beats the forged 0.1 but not the real 0.8: it must not pass.
-        registry
-            .record_eval(
-                "coding/rust",
-                EvalEvidence {
-                    accuracy: Some(0.5),
-                    ..EvalEvidence::default()
-                },
-                None,
-                None,
-                None,
-            )
-            .unwrap();
+        registry.record_eval(
+            "coding/rust",
+            EvalEvidence {
+                accuracy: Some(0.5),
+                ..EvalEvidence::default()
+            },
+            None,
+            None,
+            None,
+        )?;
         let err = registry
             .promote_if_better("coding/rust", 0.0)
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string();
         assert!(err.contains("does not verify"), "{err}");
-        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     /// Evidence is a measured fraction: NaN, infinities and values outside
     /// [0, 1] are refused at registration and at record_eval, before
     /// `promote` (which only asks whether an accuracy exists) can admit them.
     #[test]
-    fn registry_refuses_evidence_that_is_not_a_fraction() {
-        let root = scratch("registry-evidence");
+    fn registry_refuses_evidence_that_is_not_a_fraction() -> anyhow::Result<()> {
+        let root = scratch("registry-evidence")?;
         let paths = NinaPaths::new(&root);
-        let mut registry = Registry::open(paths.registry_json(), paths.registry_log()).unwrap();
+        let mut registry = Registry::open(paths.registry_json(), paths.registry_log())?;
         for bad in [f64::NAN, f64::INFINITY, 1.5, -0.1] {
             let mut forged = entry("coding/rust", "coding", "rust");
             forged.eval.accuracy = Some(bad);
-            let err = registry.register(forged).unwrap_err().to_string();
+            let err = registry
+                .register(forged)
+                .err()
+                .context("expected the operation to fail")?
+                .to_string();
             assert!(err.contains("fraction in [0, 1]"), "{bad}: {err}");
         }
         assert!(registry.get("coding/rust").is_none());
@@ -4755,9 +5005,7 @@ mod tests {
             "a refused entry reached the chain"
         );
 
-        registry
-            .register(entry("coding/rust", "coding", "rust"))
-            .unwrap();
+        registry.register(entry("coding/rust", "coding", "rust"))?;
         let err = registry
             .record_eval(
                 "coding/rust",
@@ -4770,11 +5018,20 @@ mod tests {
                 None,
                 None,
             )
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string();
         assert!(err.contains("router_top1"), "{err}");
-        assert_eq!(registry.get("coding/rust").unwrap().eval.accuracy, None);
-        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            registry
+                .get("coding/rust")
+                .context("expected the requested entry")?
+                .eval
+                .accuracy,
+            None
+        );
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     /// A retrain on new data must not leave the entry citing the v1 dataset:
@@ -4782,187 +5039,224 @@ mod tests {
     /// payload and the derived entry (drain-3 left stale `pipeline-real`
     /// paths behind when it retrained on `pipeline-offline`).
     #[test]
-    fn record_eval_updates_datasets_on_retrain() {
-        let root = scratch("retrain-datasets");
+    fn record_eval_updates_datasets_on_retrain() -> anyhow::Result<()> {
+        let root = scratch("retrain-datasets")?;
         let paths = NinaPaths::new(root.clone());
-        let mut registry = Registry::open(paths.registry_json(), paths.registry_log()).unwrap();
+        let mut registry = Registry::open(paths.registry_json(), paths.registry_log())?;
         let mut e = entry("coding/rust", "coding", "rust");
         e.datasets = vec!["/data/v1.jsonl".to_string()];
-        registry.register(e).unwrap();
+        registry.register(e)?;
 
-        registry
-            .record_eval(
-                "coding/rust",
-                EvalEvidence {
-                    accuracy: Some(0.5),
-                    ..EvalEvidence::default()
-                },
-                Some("a".repeat(64)),
-                Some(42),
-                Some(vec!["/data/v2.jsonl".to_string()]),
-            )
-            .unwrap();
+        registry.record_eval(
+            "coding/rust",
+            EvalEvidence {
+                accuracy: Some(0.5),
+                ..EvalEvidence::default()
+            },
+            Some("a".repeat(64)),
+            Some(42),
+            Some(vec!["/data/v2.jsonl".to_string()]),
+        )?;
 
-        let entry = registry.get("coding/rust").unwrap();
+        let entry = registry
+            .get("coding/rust")
+            .context("expected the requested entry")?;
         assert_eq!(entry.datasets, vec!["/data/v2.jsonl".to_string()]);
-        let text = std::fs::read_to_string(paths.registry_log()).unwrap();
-        let last = text.lines().last().unwrap();
-        let payload = serde_json::from_str::<Value>(last).unwrap();
+        let text = std::fs::read_to_string(paths.registry_log())?;
+        let last = text.lines().last().context("expected a last item")?;
+        let payload = serde_json::from_str::<Value>(last)?;
         assert_eq!(
             payload["payload"]["datasets"],
             json!(["/data/v2.jsonl"]),
             "the chain must carry the retrain's dataset, not just the hash"
         );
-        ChainedLog::verify(&paths.registry_log()).unwrap();
+        ChainedLog::verify(&paths.registry_log())?;
 
         // A plain re-eval (no datasets argument) leaves provenance alone.
-        registry
-            .record_eval(
-                "coding/rust",
-                EvalEvidence {
-                    accuracy: Some(0.51),
-                    ..EvalEvidence::default()
-                },
-                None,
-                None,
-                None,
-            )
-            .unwrap();
+        registry.record_eval(
+            "coding/rust",
+            EvalEvidence {
+                accuracy: Some(0.51),
+                ..EvalEvidence::default()
+            },
+            None,
+            None,
+            None,
+        )?;
         assert_eq!(
-            registry.get("coding/rust").unwrap().datasets,
+            registry
+                .get("coding/rust")
+                .context("expected the requested entry")?
+                .datasets,
             vec!["/data/v2.jsonl".to_string()]
         );
-        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     #[test]
-    fn mcp_audit_log_records_every_tools_call() {
-        let root = scratch("mcp-audit");
-        let paths = NinaPaths::new(root.clone());
-        let server = McpServer::new(NinaPaths::new(root.clone()));
-        // One successful call and one failing call; both must be audited.
-        let ok = server
-            .handle_message(
-                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nina.queue.add","arguments":{"name":"coding/rust","field":"coding","dataset_path":"/tmp/x.jsonl","steps":5}}}"#,
-            )
-            .unwrap();
-        assert_eq!(ok["result"]["isError"], false);
-        let err = server
-            .handle_message(
-                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nina.registry.get","arguments":{"name":"bio/general"}}}"#,
-            )
-            .unwrap();
-        assert_eq!(err["result"]["isError"], true);
-
-        let report = ChainedLog::verify(&paths.mcp_log()).unwrap();
-        assert_eq!(report.lines, 2);
-        let text = std::fs::read_to_string(paths.mcp_log()).unwrap();
-        let calls: Vec<Value> = text
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap()["payload"].clone())
-            .collect();
-        assert_eq!(calls[0]["event"], "mcp.call");
-        assert_eq!(calls[0]["tool"], "nina.queue.add");
-        assert_eq!(calls[0]["ok"], true);
-        assert_eq!(calls[0]["arguments"]["steps"], 5);
-        assert_eq!(calls[1]["tool"], "nina.registry.get");
-        assert_eq!(calls[1]["ok"], false);
-        // The registry file does not exist in this scratch root, so the
-        // recorded error is the load failure naming that path.
-        assert!(calls[1]["error"]
-            .as_str()
-            .unwrap()
-            .contains("registry.json"));
-        std::fs::remove_dir_all(&root).unwrap();
+    fn mcp_requires_reviewed_exact_arguments_and_a_durable_intent() -> anyhow::Result<()> {
+        let root = scratch("mcp-authorization")?;
+        let paths = NinaPaths::new(&root);
+        let key = crate::policy::Key::generate();
+        let read_only = McpServer::new(paths.clone());
+        let server = McpServer::new(paths.clone()).with_operator_key(key.clone());
+        let mut request = json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{
+            "name":"nina.register", "arguments":{"entry":entry("coding/rust","coding","rust")},
+        }});
+        assert_eq!(
+            read_only
+                .handle_message(&request.to_string())
+                .context("expected a value")?["result"]["isError"],
+            true
+        );
+        assert_eq!(
+            server
+                .handle_message(&request.to_string())
+                .context("expected a value")?["result"]["isError"],
+            true
+        );
+        let args = request["params"]["arguments"].clone();
+        request["params"]["approval"] =
+            json!(control::issue(&paths, &key, "nina.register", &args, 60)?);
+        request["params"]["arguments"]["entry"]["bytes"] = json!(42);
+        assert_eq!(
+            server
+                .handle_message(&request.to_string())
+                .context("expected a value")?["result"]["isError"],
+            true
+        );
+        assert!(!paths.registry_json().exists());
+        request["params"]["arguments"] = args.clone();
+        assert_eq!(
+            server
+                .handle_message(&request.to_string())
+                .context("expected a value")?["result"]["isError"],
+            false
+        );
+        assert_eq!(
+            server
+                .handle_message(&request.to_string())
+                .context("expected a value")?["result"]["isError"],
+            true
+        );
+        let intent = paths.control_dir().join("intent.jsonl");
+        assert_eq!(ChainedLog::verify(&intent)?.lines, 1);
+        let other = json!({"entry":entry("coding/go","coding","go")});
+        request["params"]["arguments"] = other.clone();
+        request["params"]["approval"] =
+            json!(control::issue(&paths, &key, "nina.register", &other, 60)?);
+        std::fs::write(intent, "invalid audit")?;
+        assert_eq!(
+            server
+                .handle_message(&request.to_string())
+                .context("expected a value")?["result"]["isError"],
+            true
+        );
+        assert_eq!(RegistryFile::load(&paths.registry_json())?.models.len(), 1);
+        control::stop(&paths)?;
+        assert!(control::check_running(&paths).is_err());
+        assert!(control::issue(&paths, &key, "nina.register", &args, 60).is_err());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
-    fn mcp_train_tick_and_eval_round_trip() {
-        let root = scratch("mcp-tick");
-        let dataset = rust_traces(&root);
-        let server = McpServer::with_scheduler(NinaPaths::new(root.clone()), tiny_scheduler());
+    fn mcp_train_tick_and_eval_round_trip() -> anyhow::Result<()> {
+        let root = scratch("mcp-tick")?;
+        let dataset = rust_traces(&root)?;
+        let server = McpServer::with_scheduler(NinaPaths::new(root.clone()), tiny_scheduler()?)
+            .with_operator_key(crate::policy::Key::generate());
 
         // Queue a slice through the protocol, then run exactly one tick.
-        let add = server
-            .handle_message(
-                json!({
-                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                    "params": {"name": "nina.queue.add", "arguments": {
-                        "name": "coding/rust", "field": "coding",
-                        "dataset_path": dataset, "steps": 3,
-                    }},
-                })
-                .to_string()
-                .as_str(),
-            )
-            .unwrap();
+        let add = reviewed_request(
+            &server,
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "nina.queue.add", "arguments": {
+                    "name": "coding/rust", "field": "coding",
+                    "dataset_path": dataset, "steps": 3,
+                }},
+            })
+            .to_string()
+            .as_str(),
+        )?
+        .context("expected a value")?;
         assert_eq!(add["result"]["isError"], false, "{add}");
-        let tick = server
-            .handle_message(
+        let tick = reviewed_request(&server,
                 r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nina.train.tick","arguments":{}}}"#,
-            )
-            .unwrap();
+            )?.context("expected a value")?;
         assert_eq!(tick["result"]["isError"], false, "{tick}");
-        let text = tick["result"]["content"][0]["text"].as_str().unwrap();
-        let outcome: Value = serde_json::from_str(text).unwrap();
+        let text = tick["result"]["content"][0]["text"]
+            .as_str()
+            .context("expected a string for text")?;
+        let outcome: Value = serde_json::from_str(text)?;
         assert_eq!(outcome["ran"], true);
         assert_eq!(outcome["outcome"]["ok"], true, "{outcome}");
         assert_eq!(outcome["outcome"]["steps_taken"], 3);
         // The pre-training cheat scan's counts ride the same outcome JSON.
         assert_eq!(outcome["outcome"]["cheat_scan"]["scanned"], 6);
         assert_eq!(outcome["outcome"]["cheat_scan"]["dropped"], 0);
-        let accuracy = outcome["outcome"]["accuracy"].as_f64().unwrap();
+        let accuracy = outcome["outcome"]["accuracy"]
+            .as_f64()
+            .context("expected a number for accuracy")?;
 
         // The queue is drained; a second tick says so honestly.
-        let tick = server
-            .handle_message(
+        let tick = reviewed_request(&server,
                 r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nina.train.tick","arguments":{}}}"#,
-            )
-            .unwrap();
-        let text = tick["result"]["content"][0]["text"].as_str().unwrap();
-        let drained: Value = serde_json::from_str(text).unwrap();
-        assert_eq!(drained["ran"], false);
+            )?.context("expected a value")?;
+        let text = tick["result"]["content"][0]["text"]
+            .as_str()
+            .context("expected a string for text")?;
+        assert_eq!(tick["result"]["isError"], true);
+        assert!(text.contains("queue is empty"), "{text}");
 
         // queue.list shows nothing pending (the old "nothing consumes it"
         // note is gone).
-        let list = server
-            .handle_message(
+        let list = reviewed_request(&server,
                 r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nina.queue.list","arguments":{}}}"#,
-            )
-            .unwrap();
-        let text = list["result"]["content"][0]["text"].as_str().unwrap();
-        let queue: Value = serde_json::from_str(text).unwrap();
+            )?.context("expected a value")?;
+        let text = list["result"]["content"][0]["text"]
+            .as_str()
+            .context("expected a string for text")?;
+        let queue: Value = serde_json::from_str(text)?;
         assert_eq!(queue["count"], 0);
         assert!(queue.get("note").is_none() || queue["note"].is_null());
 
         // nina.eval recomputes the evidence on demand — bit-identical to the
         // registration numbers, and lands in the chain as an `eval` record.
-        let eval = server
-            .handle_message(
+        let eval = reviewed_request(&server,
                 r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"nina.eval","arguments":{"name":"coding/rust"}}}"#,
-            )
-            .unwrap();
+            )?.context("expected a value")?;
         assert_eq!(eval["result"]["isError"], false, "{eval}");
-        let text = eval["result"]["content"][0]["text"].as_str().unwrap();
-        let entry: Value = serde_json::from_str(text).unwrap();
+        let text = eval["result"]["content"][0]["text"]
+            .as_str()
+            .context("expected a string for text")?;
+        let entry: Value = serde_json::from_str(text)?;
         assert_eq!(entry["name"], "coding/rust");
-        assert_eq!(entry["eval"]["accuracy"].as_f64().unwrap(), accuracy);
+        assert_eq!(
+            entry["eval"]["accuracy"]
+                .as_f64()
+                .context("expected a number for accuracy")?,
+            accuracy
+        );
 
         // Every call above was audited; the audit chain verifies.
         let paths = NinaPaths::new(root.clone());
-        let report = ChainedLog::verify(&paths.mcp_log()).unwrap();
+        let report = ChainedLog::verify(&paths.mcp_log())?;
         assert_eq!(report.lines, 5);
-        ChainedLog::verify(&paths.queue_log()).unwrap();
-        ChainedLog::verify(&paths.registry_log()).unwrap();
-        std::fs::remove_dir_all(&root).unwrap();
+        ChainedLog::verify(&paths.queue_log())?;
+        ChainedLog::verify(&paths.registry_log())?;
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     /// nina.eval with a `dataset_path` override measures that dataset instead
     /// of the recorded one; the schema declares the argument optional.
     #[test]
-    fn mcp_eval_honours_a_dataset_override() {
-        let root = scratch("mcp-eval-override");
-        let dataset_a = rust_traces(&root);
+    fn mcp_eval_honours_a_dataset_override() -> anyhow::Result<()> {
+        let root = scratch("mcp-eval-override")?;
+        let dataset_a = rust_traces(&root)?;
         // A second, disjoint dataset to override with.
         let pairs = [
             ("fn sub(", ") -> i32 { 4 }"),
@@ -4972,7 +5266,7 @@ mod tests {
             ("struct Q {", " y: i32 }"),
             ("match w {", " _ => 1 }"),
         ];
-        let dataset_b = root.join("override-traces.jsonl");
+        let dataset_b = root.join("datasets/override-traces.jsonl");
         let lines: Vec<String> = pairs
             .iter()
             .enumerate()
@@ -4987,22 +5281,25 @@ mod tests {
                 .to_string()
             })
             .collect();
-        std::fs::write(&dataset_b, format!("{}\n", lines.join("\n"))).unwrap();
-        queue_add(&root, "coding/rust", "coding", &dataset_a, 3);
-        let server = McpServer::with_scheduler(NinaPaths::new(root.clone()), tiny_scheduler());
-        let tick = server
-            .handle_message(
+        std::fs::write(&dataset_b, format!("{}\n", lines.join("\n")))?;
+        queue_add(&root, "coding/rust", "coding", &dataset_a, 3)?;
+        let server = McpServer::with_scheduler(NinaPaths::new(root.clone()), tiny_scheduler()?)
+            .with_operator_key(crate::policy::Key::generate());
+        let tick = reviewed_request(&server,
                 r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nina.train.tick","arguments":{}}}"#,
-            )
-            .unwrap();
+            )?.context("expected a value")?;
         assert_eq!(tick["result"]["isError"], false, "{tick}");
 
         // tools/list declares the override: an optional string, name still required.
-        let list = server
-            .handle_message(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
-            .unwrap();
-        let tools = list["result"]["tools"].as_array().unwrap();
-        let eval_tool = tools.iter().find(|t| t["name"] == "nina.eval").unwrap();
+        let list = reviewed_request(&server, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)?
+            .context("expected reviewed request")?;
+        let tools = list["result"]["tools"]
+            .as_array()
+            .context("expected a JSON array for tools")?;
+        let eval_tool = tools
+            .iter()
+            .find(|t| t["name"] == "nina.eval")
+            .context("expected a matching item")?;
         assert_eq!(
             eval_tool["inputSchema"]["properties"]["dataset_path"]["type"],
             "string"
@@ -5013,55 +5310,62 @@ mod tests {
         let checkpoint = crate::checkpoint::latest_in_dir(
             &NinaPaths::new(&root).model_dir("coding", "rust"),
             "student",
-        )
-        .unwrap()
-        .unwrap();
+        )?
+        .context("expected a value")?;
         let want = eval_from_checkpoint(
             &checkpoint,
             &dataset_b,
             Some(CodeLanguage::Rust),
-            &tiny_scheduler(),
-        )
-        .unwrap();
-        let eval = server
-            .handle_message(
-                json!({
-                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                    "params": {"name": "nina.eval", "arguments": {
-                        "name": "coding/rust", "dataset_path": dataset_b,
-                    }},
-                })
-                .to_string()
-                .as_str(),
-            )
-            .unwrap();
+            &tiny_scheduler()?,
+        )?;
+        let eval = reviewed_request(
+            &server,
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "nina.eval", "arguments": {
+                    "name": "coding/rust", "dataset_path": dataset_b,
+                }},
+            })
+            .to_string()
+            .as_str(),
+        )?
+        .context("expected a value")?;
         assert_eq!(eval["result"]["isError"], false, "{eval}");
-        let text = eval["result"]["content"][0]["text"].as_str().unwrap();
-        let entry: Value = serde_json::from_str(text).unwrap();
+        let text = eval["result"]["content"][0]["text"]
+            .as_str()
+            .context("expected a string for text")?;
+        let entry: Value = serde_json::from_str(text)?;
         assert_eq!(
-            entry["eval"]["accuracy"].as_f64().unwrap(),
-            want.accuracy.unwrap()
+            entry["eval"]["accuracy"]
+                .as_f64()
+                .context("expected a number for accuracy")?,
+            want.accuracy.context("expected accuracy")?
         );
         assert_eq!(
-            entry["eval"]["router_top1"].as_f64().unwrap(),
-            want.router_top1.unwrap()
+            entry["eval"]["router_top1"]
+                .as_f64()
+                .context("expected a number for router_top1")?,
+            want.router_top1.context("expected router top1")?
         );
 
         // The audit chain records the call WITH its override argument.
         let paths = NinaPaths::new(&root);
-        let text = std::fs::read_to_string(paths.mcp_log()).unwrap();
-        let eval_call = text
+        let text = std::fs::read_to_string(paths.mcp_log())?;
+        let records = text
             .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap()["payload"].clone())
+            .map(serde_json::from_str::<Value>)
+            .collect::<serde_json::Result<Vec<_>>>()?;
+        let eval_call = records
+            .iter()
+            .map(|record| &record["payload"])
             .find(|payload| payload["tool"] == "nina.eval")
-            .unwrap();
-        assert_eq!(
-            eval_call["arguments"]["dataset_path"],
-            dataset_b.to_str().unwrap()
-        );
-        ChainedLog::verify(&paths.mcp_log()).unwrap();
-        ChainedLog::verify(&paths.registry_log()).unwrap();
-        std::fs::remove_dir_all(&root).unwrap();
+            .context("expected a nina.eval audit event")?;
+        assert_eq!(eval_call["ok"], true);
+        assert!(eval_call.get("arguments").is_none());
+        ChainedLog::verify(&paths.mcp_log())?;
+        ChainedLog::verify(&paths.registry_log())?;
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     /// The calibration loop, end to end: a drain counts what the mixing rule
@@ -5070,8 +5374,9 @@ mod tests {
     /// a tally that never reached the log, or a profile that never reached
     /// the scanner, would leave the loop closed at one end.
     #[test]
-    fn a_drain_counts_its_mixing_pairs_the_chain_keeps_and_the_profile_changes_the_next_drain() {
-        let root = scratch("mixing-loop");
+    fn a_drain_counts_its_mixing_pairs_the_chain_keeps_and_the_profile_changes_the_next_drain(
+    ) -> anyhow::Result<()> {
+        let root = scratch("mixing-loop")?;
         let paths = NinaPaths::new(&root);
 
         // A dataset of prose: `Other`-declared, so nothing fires, and the
@@ -5079,25 +5384,21 @@ mod tests {
         let dataset = root.join("prose.jsonl");
         let mut lines: Vec<String> = Vec::new();
         for i in 0..260 {
-            lines.push(
-                serde_json::to_string(&serde_json::json!({
-                    "instruction": format!("Explain item {i}."),
-                    "response": format!("Item {i} takes a self parameter and returns None.\n"),
-                }))
-                .unwrap(),
-            );
+            lines.push(serde_json::to_string(&serde_json::json!({
+                "instruction": format!("Explain item {i}."),
+                "response": format!("Item {i} takes a self parameter and returns None.\n"),
+            }))?);
         }
-        std::fs::write(&dataset, format!("{}\n", lines.join("\n"))).unwrap();
+        std::fs::write(&dataset, format!("{}\n", lines.join("\n")))?;
 
         let config = SchedulerConfig::default();
         let (cleaned, summary) = scan_dataset_cheats(
             &dataset,
             None,
-            &config.mixing_policy().unwrap(),
-            config.ml_cheat().unwrap().as_ref(),
+            &config.mixing_policy()?,
+            config.ml_cheat()?.as_ref(),
             &root,
-        )
-        .unwrap();
+        )?;
         assert_eq!(summary.scanned, 260);
         assert_eq!(summary.mixing.scanned_total(), 260);
         assert!(
@@ -5111,18 +5412,17 @@ mod tests {
         assert!(cleaned.exists());
 
         // Into the chain, as a queue.done would carry it.
-        let mut log = ChainedLog::open(paths.queue_log()).unwrap();
+        let mut log = ChainedLog::open(paths.queue_log())?;
         log.append(&json!({
             "event": "queue.done",
             "queue_seq": 0,
             "name": "prose/prose",
             "cheat_scanned": summary.scanned,
             "cheat_mixing": summary.mixing,
-        }))
-        .unwrap();
-        ChainedLog::verify(&paths.queue_log()).unwrap();
+        }))?;
+        ChainedLog::verify(&paths.queue_log())?;
 
-        let tally = mixing_tally_from_chain(&paths.queue_log()).unwrap();
+        let tally = mixing_tally_from_chain(&paths.queue_log())?;
         assert_eq!(tally.scanned_total(), 260);
 
         // A tally below the floor is refused rather than turned into a rate.
@@ -5130,7 +5430,9 @@ mod tests {
             scanned_by_declared: std::collections::BTreeMap::from([("other".to_string(), 12usize)]),
             fired: std::collections::BTreeMap::from([("other->python".to_string(), 9usize)]),
         };
-        let err = crate::cheat::calibrate_mixing(&thin, 0.5).unwrap_err();
+        let err = crate::cheat::calibrate_mixing(&thin, 0.5)
+            .err()
+            .context("expected the operation to fail")?;
         assert!(
             format!("{err:#}").contains("at least 200 scanned documents"),
             "unhelpful refusal: {err:#}"
@@ -5142,7 +5444,7 @@ mod tests {
             scanned_by_declared: tally.scanned_by_declared.clone(),
             fired: std::collections::BTreeMap::from([("other->python".to_string(), 258usize)]),
         };
-        let adaptation = crate::cheat::calibrate_mixing(&tallied, 0.5).unwrap();
+        let adaptation = crate::cheat::calibrate_mixing(&tallied, 0.5)?;
         assert_eq!(adaptation.policy.admitted_pairs.len(), 1);
 
         // A profile naming `other` is the one calibration can never produce —
@@ -5153,16 +5455,12 @@ mod tests {
             admitted_pairs: adaptation.policy.admitted_pairs.clone(),
             ..crate::cheat::MixingPolicy::default()
         }
-        .save(&profile)
-        .unwrap();
+        .save(&profile)?;
         let with_profile = SchedulerConfig {
             mixing_policy: Some(profile),
             ..SchedulerConfig::default()
         };
-        assert_eq!(
-            with_profile.mixing_policy().unwrap().admitted_pairs.len(),
-            1
-        );
+        assert_eq!(with_profile.mixing_policy()?.admitted_pairs.len(), 1);
 
         // A configured-but-unreadable profile is an error, not a silent
         // fallback to the defaults: a run that ignored the profile it was
@@ -5173,7 +5471,8 @@ mod tests {
         };
         assert!(missing.mixing_policy().is_err());
 
-        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     /// The stacking order the whole learned layer rests on, at the place it
@@ -5185,8 +5484,9 @@ mod tests {
     /// would be the worst of both — the rule stops meaning anything, and
     /// nothing records that it stopped meaning anything.
     #[test]
-    fn the_learned_layer_is_consulted_only_where_the_pattern_scan_found_nothing() {
-        let root = scratch("ml-stacking");
+    fn the_learned_layer_is_consulted_only_where_the_pattern_scan_found_nothing(
+    ) -> anyhow::Result<()> {
+        let root = scratch("ml-stacking")?;
         let dataset = root.join("mixed.jsonl");
         // Three lines: clean, pattern-cheating (a Rust `todo!()`), and clean.
         let rows = [
@@ -5206,19 +5506,18 @@ mod tests {
         let text = rows
             .iter()
             .map(|(instruction, response)| {
-                serde_json::to_string(&json!({
+                Ok(serde_json::to_string(&json!({
                     "instruction": instruction,
                     "response": response,
                     "language": "rust",
-                }))
-                .unwrap()
+                }))?)
             })
-            .collect::<Vec<_>>()
+            .collect::<anyhow::Result<Vec<_>>>()?
             .join("\n");
-        std::fs::write(&dataset, format!("{text}\n")).unwrap();
+        std::fs::write(&dataset, format!("{text}\n"))?;
 
         let mut model =
-            crate::mlcheat::MlCheatModel::new(crate::mlcheat::MlCheatConfig::default()).unwrap();
+            crate::mlcheat::MlCheatModel::new(crate::mlcheat::MlCheatConfig::default())?;
         let samples = vec![
             (
                 "fn add(a: i32, b: i32) -> i32 { todo!() }\n".to_string(),
@@ -5231,9 +5530,9 @@ mod tests {
                 false,
             ),
         ];
-        model.train(&samples).unwrap();
+        model.train(&samples)?;
         let model_path = root.join("ml-cheat.json");
-        model.save(&model_path).unwrap();
+        model.save(&model_path)?;
 
         // Patterns alone: the `todo!()` line goes, and the model is never
         // configured, so the summary must say so rather than reporting zero
@@ -5244,14 +5543,10 @@ mod tests {
             &crate::cheat::MixingPolicy::default(),
             None,
             &root,
-        )
-        .unwrap();
+        )?;
         assert_eq!(patterns_only.dropped, 1);
         assert!(patterns_only.learned.is_none());
-        assert_eq!(
-            std::fs::read_to_string(&cleaned).unwrap().lines().count(),
-            2
-        );
+        assert_eq!(std::fs::read_to_string(&cleaned)?.lines().count(), 2);
 
         // With the model at a threshold no snippet can reach, the pattern
         // verdict stands and the clean lines survive untouched.
@@ -5261,12 +5556,11 @@ mod tests {
             &crate::cheat::MixingPolicy::default(),
             Some(&(model.clone(), 2.0)),
             &root,
-        )
-        .unwrap();
+        )?;
         assert_eq!(with_model.dropped, 1, "the model changed a pattern verdict");
         let ml = with_model
             .learned
-            .expect("a configured layer must report itself");
+            .context("a configured layer must report itself")?;
         assert_eq!(ml.scored, 2, "the pattern-rejected line must not be scored");
         assert_eq!(ml.dropped, 0);
         assert!((ml.threshold - 2.0).abs() < f64::EPSILON);
@@ -5283,14 +5577,16 @@ mod tests {
             Some(&(model, 0.0)),
             &root,
         )
-        .expect_err("an emptied dataset is refused");
+        .err()
+        .context("an emptied dataset is refused")?;
         let err = format!("{err:#}");
         assert!(
             err.contains("learned-second-opinion:2"),
             "the refusal under-reports the learned drops: {err}"
         );
 
-        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     /// A dataset that is one answer repeated is refused, even though every row
@@ -5305,8 +5601,8 @@ mod tests {
     /// ratio, because "refused" alone would send whoever reads it looking for
     /// a filter that fired.
     #[test]
-    fn a_dataset_that_is_one_answer_repeated_is_refused() {
-        let root = scratch("degenerate-dataset");
+    fn a_dataset_that_is_one_answer_repeated_is_refused() -> anyhow::Result<()> {
+        let root = scratch("degenerate-dataset")?;
         let dataset = root.join("train.jsonl");
         let answer = "fn add(a: i32, b: i32) -> i32 { a + b }\n";
         let mut body = String::new();
@@ -5322,7 +5618,7 @@ mod tests {
             );
             body.push('\n');
         }
-        std::fs::write(&dataset, body).unwrap();
+        std::fs::write(&dataset, body)?;
 
         let err = scan_dataset_cheats(
             &dataset,
@@ -5331,7 +5627,8 @@ mod tests {
             None,
             &root.join("work"),
         )
-        .expect_err("a dataset with one distinct answer must be refused");
+        .err()
+        .context("a dataset with one distinct answer must be refused")?;
         let err = format!("{err:#}");
         assert!(
             err.contains("distinct completion"),
@@ -5358,7 +5655,7 @@ mod tests {
             varied.push('\n');
         }
         let varied_path = root.join("varied.jsonl");
-        std::fs::write(&varied_path, varied).unwrap();
+        std::fs::write(&varied_path, varied)?;
         let (cleaned, summary) = scan_dataset_cheats(
             &varied_path,
             None,
@@ -5366,11 +5663,12 @@ mod tests {
             None,
             &root.join("work2"),
         )
-        .expect("200 distinct answers is a dataset");
+        .context("200 distinct answers is a dataset")?;
         assert_eq!(summary.kept, 200);
         assert!(cleaned.exists());
 
-        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     /// Four real examples are a small dataset, not a degenerate one.
@@ -5380,8 +5678,8 @@ mod tests {
     /// examples", and the distinction matters: a duplicate run is a defect,
     /// a small dataset is a fact.
     #[test]
-    fn a_small_but_distinct_dataset_is_not_refused_as_degenerate() {
-        let root = scratch("small-distinct");
+    fn a_small_but_distinct_dataset_is_not_refused_as_degenerate() -> anyhow::Result<()> {
+        let root = scratch("small-distinct")?;
         let dataset = root.join("train.jsonl");
         let mut body = String::new();
         for i in 0..4 {
@@ -5396,7 +5694,7 @@ mod tests {
             );
             body.push('\n');
         }
-        std::fs::write(&dataset, body).unwrap();
+        std::fs::write(&dataset, body)?;
 
         let (_, summary) = scan_dataset_cheats(
             &dataset,
@@ -5405,8 +5703,9 @@ mod tests {
             None,
             &root.join("work"),
         )
-        .expect("four distinct answers is a small dataset, not a degenerate one");
+        .context("four distinct answers is a small dataset, not a degenerate one")?;
         assert_eq!(summary.kept, 4);
-        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 }

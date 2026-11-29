@@ -321,25 +321,6 @@ fn mse<B: Backend>(a: &Tensor<B, 2>, b: &Tensor<B, 2>) -> Tensor<B, 1> {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
 
@@ -365,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    fn test_consistency_step_keeps_the_sparse_trunks_balance_term() {
+    fn test_consistency_step_keeps_the_sparse_trunks_balance_term() -> anyhow::Result<()> {
         // With every consistency term off, the step is `training_step`, and
         // for a MoE trunk that includes the load-balancing loss. Recomputing
         // the CE through `denoise` used to drop it: a dense and a sparse
@@ -394,8 +375,7 @@ mod tests {
             &ViTDiTConfig::tiny(10).with_moe(MoeTrunkConfig::default()),
             &dblock,
             &device,
-        )
-        .unwrap();
+        )?;
         let mut rng = StdRng::seed_from_u64(7);
         let (loss, m) = sparse.consistency_step(&pixels, labels(), &config, 0, &mut rng);
         assert!(m.loss.is_finite() && loss.into_scalar().is_finite());
@@ -409,10 +389,11 @@ mod tests {
         assert_eq!(m.boundary_loss, 0.0);
         assert_eq!(m.cross_fork_loss, 0.0);
 
-        let dense = DblockClassifier::<B>::new(&ViTDiTConfig::tiny(10), &dblock, &device).unwrap();
+        let dense = DblockClassifier::<B>::new(&ViTDiTConfig::tiny(10), &dblock, &device)?;
         let mut rng = StdRng::seed_from_u64(7);
         let (_, m) = dense.consistency_step(&pixels, labels(), &config, 0, &mut rng);
         assert_eq!(m.balance_loss, 0.0, "a dense trunk has no balance term");
+        Ok(())
     }
 
     #[test]

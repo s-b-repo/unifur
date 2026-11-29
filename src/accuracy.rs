@@ -473,25 +473,6 @@ impl ScalingCurve {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use burn::tensor::Distribution;
@@ -814,15 +795,16 @@ mod tests {
     }
 
     #[test]
-    fn test_parsers_round_trip_their_names() {
+    fn test_parsers_round_trip_their_names() -> anyhow::Result<()> {
         for name in ["none", "temperature", "l2", "standardize"] {
-            assert_eq!(LogitNorm::parse(name, 1.0).unwrap().name(), name);
+            assert_eq!(LogitNorm::parse(name, 1.0)?.name(), name);
         }
         assert!(LogitNorm::parse("nope", 1.0).is_err());
 
         for name in ["probability", "logit", "vote"] {
-            assert_eq!(Ensemble::parse(name).unwrap().name(), name);
+            assert_eq!(Ensemble::parse(name)?.name(), name);
         }
         assert!(Ensemble::parse("nope").is_err());
+        Ok(())
     }
 }

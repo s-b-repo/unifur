@@ -350,8 +350,8 @@ impl GradePlane {
     pub fn fill(&mut self, range: std::ops::Range<usize>, grade: Grade) {
         let start = range.start.min(self.values.len());
         let end = range.end.min(self.values.len());
-        for slot in &mut self.values[start..end] {
-            *slot = grade.quantized();
+        if let Some(slots) = self.values.get_mut(start..end) {
+            slots.fill(grade.quantized());
         }
     }
 
@@ -636,54 +636,36 @@ impl fmt::Display for Grade {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
 
-    fn scratch_dir() -> PathBuf {
+    fn scratch_dir() -> anyhow::Result<PathBuf> {
         let dir = std::env::temp_dir().join("dblocks-grade-tests");
-        std::fs::create_dir_all(&dir).expect("create scratch dir");
-        dir
+        std::fs::create_dir_all(&dir).context("create scratch dir")?;
+        Ok(dir)
     }
 
-    fn sidecar_path(name: &str) -> PathBuf {
+    fn sidecar_path(name: &str) -> anyhow::Result<PathBuf> {
         // The process id keeps two concurrent `cargo test` runs from writing
         // over each other's fixtures in the shared temp dir.
-        let path = scratch_dir().join(format!("{name}-{}.grades", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        path
+        let path = scratch_dir()?.join(format!("{name}-{}.grades", std::process::id()));
+        crate::ignore_missing_test_path(std::fs::remove_file(&path))?;
+        Ok(path)
     }
 
     /// Slice helper: read a window of a sidecar into a comparable plane.
-    fn read_at(path: &Path, start: usize, len: usize) -> GradePlane {
-        GradePlane::read_at(path, start, len).expect("windowed sidecar read")
+    fn read_at(path: &Path, start: usize, len: usize) -> anyhow::Result<GradePlane> {
+        GradePlane::read_at(path, start, len).context("windowed sidecar read")
     }
 
     #[test]
-    fn test_the_five_levels_round_trip_through_one_byte() {
+    fn test_the_five_levels_round_trip_through_one_byte() -> anyhow::Result<()> {
         // The sidecar is one byte per token. If any two levels shared a byte,
         // or a level had no byte, grading would silently lose information on
         // the way to disk — so every level must survive quantization exactly.
         for grade in Grade::ALL {
-            let decoded = Grade::from_quantized(grade.quantized()).expect("every level has a byte");
+            let decoded =
+                Grade::from_quantized(grade.quantized()).context("every level has a byte")?;
             assert_eq!(decoded, grade, "{} quantized wrong", grade.name());
             assert_eq!(decoded.points(), grade.points());
         }
@@ -693,6 +675,7 @@ mod tests {
         assert_eq!(bytes, vec![-2, -1, 0, 1, 2]);
         assert_eq!(Grade::from_quantized(3), None);
         assert_eq!(Grade::from_quantized(-3), None);
+        Ok(())
     }
 
     #[test]
@@ -749,22 +732,28 @@ mod tests {
     }
 
     #[test]
-    fn test_a_plane_rejects_a_byte_that_is_not_a_grade() {
+    fn test_a_plane_rejects_a_byte_that_is_not_a_grade() -> anyhow::Result<()> {
         assert!(GradePlane::new(vec![0, 1, 2, -1, -2]).is_ok());
-        let err = GradePlane::new(vec![0, 7]).unwrap_err().to_string();
+        let err = GradePlane::new(vec![0, 7])
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
         assert!(err.contains('7'), "error did not name the bad byte: {err}");
         // Bytes arrive from disk as unsigned, so the same refusal must apply.
         assert!(
             GradePlane::from_bytes(&[0u8, 250]).is_err(),
             "250 as i8 is -6"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_fills_clamp_and_missing_indices_read_as_ungraded() {
+    fn test_fills_clamp_and_missing_indices_read_as_ungraded() -> anyhow::Result<()> {
         let mut plane = GradePlane::ungraded(10);
         plane.fill(2..5, Grade::Correct);
         plane.fill(8..100, Grade::Wrong);
+        let (start, end) = (7, 3);
+        plane.fill(start..end, Grade::Wrong);
         assert_eq!(plane.get(1), Grade::Neutral);
         assert_eq!(plane.get(2), Grade::Correct);
         assert_eq!(plane.get(4), Grade::Correct);
@@ -773,29 +762,30 @@ mod tests {
         // position the plane never covered must get the honest answer.
         assert_eq!(plane.get_or_neutral(10), Grade::Neutral);
         assert!(plane.set(10, Grade::Correct).is_err());
-        plane.set(0, Grade::PartiallyWrong).expect("in range");
+        plane.set(0, Grade::PartiallyWrong).context("in range")?;
         assert_eq!(plane.get(0), Grade::PartiallyWrong);
+        Ok(())
     }
 
     #[test]
-    fn test_a_sidecar_round_trips_and_slices_like_the_original() {
+    fn test_a_sidecar_round_trips_and_slices_like_the_original() -> anyhow::Result<()> {
         // Training reads one window at a time from a sidecar that may be
         // gigabytes. If a windowed read disagreed with the whole-file read, the
         // run would be graded by a different corpus than the one reported.
         let grades: Vec<Grade> = (0..64).map(|i| Grade::ALL[i % 5]).collect();
         let plane = GradePlane::from_grades(&grades);
-        let path = sidecar_path("roundtrip");
-        plane.write(&path).expect("write sidecar");
+        let path = sidecar_path("roundtrip")?;
+        plane.write(&path).context("write sidecar")?;
 
-        let read = GradePlane::read(&path).expect("read sidecar");
+        let read = GradePlane::read(&path).context("read sidecar")?;
         assert_eq!(read, plane);
 
-        let window = read_at(&path, 17, 23);
+        let window = read_at(&path, 17, 23)?;
         let expected = GradePlane::from_grades(
             &plane.as_i8()[17..40]
                 .iter()
-                .map(|value| Grade::from_quantized(*value).expect("written by this test"))
-                .collect::<Vec<_>>(),
+                .map(|value| Grade::from_quantized(*value).context("written by this test"))
+                .collect::<anyhow::Result<Vec<_>>>()?,
         );
         assert_eq!(
             window, expected,
@@ -803,8 +793,8 @@ mod tests {
         );
 
         // A short file must be an error, not a silent zero-fill.
-        let short = sidecar_path("short");
-        std::fs::write(&short, [0u8; 4]).expect("write short sidecar");
+        let short = sidecar_path("short")?;
+        std::fs::write(&short, [0u8; 4]).context("write short sidecar")?;
         assert!(GradePlane::read_at(&short, 0, 8).is_err());
 
         // The sidecar path hangs off the corpus path the way labels and masks do.
@@ -816,6 +806,7 @@ mod tests {
             manifest_path(Path::new("a.bin")),
             PathBuf::from("a.bin.grades.json")
         );
+        Ok(())
     }
 
     #[test]
@@ -909,7 +900,7 @@ mod tests {
     }
 
     #[test]
-    fn test_the_manifest_records_who_graded_what() {
+    fn test_the_manifest_records_who_graded_what() -> anyhow::Result<()> {
         let plane = GradePlane::from_grades(&[
             Grade::Wrong,
             Grade::Neutral,
@@ -924,9 +915,9 @@ mod tests {
         );
         assert_eq!(manifest.corpus_tokens, 4);
 
-        let path = scratch_dir().join(format!("manifest-{}.grades.json", std::process::id()));
-        manifest.write(&path).expect("write manifest");
-        let read = GradeManifest::read(&path).expect("read manifest");
+        let path = scratch_dir()?.join(format!("manifest-{}.grades.json", std::process::id()));
+        manifest.write(&path).context("write manifest")?;
+        let read = GradeManifest::read(&path).context("read manifest")?;
         assert_eq!(read, manifest);
 
         let summary = read.summary();
@@ -941,11 +932,15 @@ mod tests {
 
         // A format this build cannot decode must be refused, not guessed at.
         let foreign = r#"{"format_version":99,"counts":[],"mean_points":0.0,"graded_by":"x","corpus_tokens":0}"#;
-        std::fs::write(&path, foreign).expect("write foreign manifest");
-        let err = GradeManifest::read(&path).unwrap_err().to_string();
+        std::fs::write(&path, foreign).context("write foreign manifest")?;
+        let err = GradeManifest::read(&path)
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
         assert!(
             err.contains("format 99"),
             "refusal did not name the version: {err}"
         );
+        Ok(())
     }
 }

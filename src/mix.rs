@@ -475,6 +475,7 @@ impl<'a> CorpusMix<'a> {
                 let mut paths = vec![c.path().to_path_buf()];
                 if c.has_labels() {
                     paths.push(crate::corpus::labels_path(c.path()));
+                    paths.push(crate::corpus::manifest_path(c.path()));
                 }
                 if c.has_mask() {
                     paths.push(crate::corpus::mask_path(c.path()));
@@ -482,7 +483,7 @@ impl<'a> CorpusMix<'a> {
                 if c.has_grades() {
                     paths.push(crate::grade::grades_path(c.path()));
                 }
-                crate::checkpoint::DatasetIdentity::of_paths(&paths, "corpus")
+                crate::checkpoint::DatasetIdentity::of_paths(&paths, c.sampling_identity())
             })
             .collect()
     }
@@ -739,33 +740,14 @@ pub fn mask_rows<B: Backend>(rows: &[Vec<f32>], device: &B::Device) -> Tensor<B,
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use rand::SeedableRng;
     use std::path::{Path, PathBuf};
 
     #[test]
-    fn test_weights_normalize_split_exactly_and_draw_by_weight() {
-        let w = MixWeights::new(&[3.0, 1.0]).unwrap();
+    fn test_weights_normalize_split_exactly_and_draw_by_weight() -> anyhow::Result<()> {
+        let w = MixWeights::new(&[3.0, 1.0])?;
         assert_eq!(w.as_slice(), &[0.75, 0.25]);
         assert_eq!(w.split(8), vec![6, 2]);
         assert_eq!(
@@ -775,7 +757,7 @@ mod tests {
         );
         assert_eq!(w.split(1), vec![1, 0]);
         assert_eq!(MixWeights::uniform(3).split(10).iter().sum::<usize>(), 10);
-        assert_eq!(MixWeights::parse("", 2).unwrap(), MixWeights::uniform(2));
+        assert_eq!(MixWeights::parse("", 2)?, MixWeights::uniform(2));
         assert!(
             MixWeights::parse("1,0", 2).is_err(),
             "zero weights are refused"
@@ -789,6 +771,7 @@ mod tests {
         }
         let share = counts[0] as f64 / 4000.0;
         assert!((share - 0.75).abs() < 0.03, "{share}");
+        Ok(())
     }
 
     #[test]
@@ -840,7 +823,7 @@ mod tests {
     }
 
     #[test]
-    fn test_source_stats_from_an_older_sidecar_still_record() {
+    fn test_source_stats_from_an_older_sidecar_still_record() -> anyhow::Result<()> {
         // A sidecar written before `share_sum` existed parses (serde default)
         // and keeps reporting the mixture-mode mean it always did.
         let old = serde_json::json!({
@@ -849,44 +832,50 @@ mod tests {
             "samples": [16, 0],
             "loss_sum": [6.0, 0.0],
         });
-        let mut stats: SourceStats = serde_json::from_value(old).unwrap();
+        let mut stats: SourceStats = serde_json::from_value(old)?;
         assert!((stats.mean_loss(0) - 3.0).abs() < 1e-6);
         stats.record(&BatchOrigin::single(0, 2, 8), 1.0);
         assert!((stats.mean_loss(0) - 7.0 / 3.0).abs() < 1e-6);
+        Ok(())
     }
 
     #[test]
-    fn test_masked_mix_returns_aligned_rows() {
+    fn test_masked_mix_returns_aligned_rows() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!("dblocks-mask-mix-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        crate::ignore_missing_test_path(std::fs::remove_dir_all(&dir))?;
+        std::fs::create_dir_all(&dir)?;
         let path = dir.join("tokens.bin");
         let tokens: Vec<u16> = (0..64u16).collect();
         let masks: Vec<u8> = (0..64).map(|i| u8::from(i % 2 == 0)).collect();
-        crate::corpus::TokenCorpus::write(&path, &tokens).unwrap();
-        crate::corpus::TokenCorpus::write_masks(&crate::corpus::mask_path(&path), &masks).unwrap();
-        let mut corpus = crate::corpus::TokenCorpus::in_memory(&path).unwrap();
-        corpus.open_mask().unwrap();
-        let mut mix = CorpusMix::single(&mut corpus).unwrap();
+        crate::corpus::TokenCorpus::write(&path, &tokens)?;
+        crate::corpus::TokenCorpus::write_masks(&crate::corpus::mask_path(&path), &masks)?;
+        let mut corpus = crate::corpus::TokenCorpus::in_memory(&path)?;
+        corpus.open_mask()?;
+        let mut mix = CorpusMix::single(&mut corpus)?;
         let mut rng = rand_chacha::ChaCha12Rng::seed_from_u64(4);
-        let (windows, _, rows, origin) = mix.sample_with_masks(4, 7, &mut rng).unwrap();
+        let (windows, _, rows, origin) = mix.sample_with_masks(4, 7, &mut rng)?;
         assert_eq!(origin.total(), 4);
         assert_eq!(windows.len(), 4);
-        let rows = rows.unwrap();
+        let rows = rows.context("expected rows")?;
         assert_eq!(rows.len(), 4);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     /// A corpus of distinct tokens with a hand-written label sidecar, so a test
     /// can state exactly what the label path ought to produce. Distinct tokens
     /// matter: a sampled window can then be located in the corpus by its first
     /// token, which is how the tests below check alignment.
-    fn hand_labeled(dir: &Path, name: &str, labels: &[u8], weights: &[f32]) -> PathBuf {
+    fn hand_labeled(
+        dir: &Path,
+        name: &str,
+        labels: &[u8],
+        weights: &[f32],
+    ) -> anyhow::Result<PathBuf> {
         let path = dir.join(name);
-        let tokens: Vec<u16> = (0..u16::try_from(labels.len()).unwrap()).collect();
-        crate::corpus::TokenCorpus::write(&path, &tokens).unwrap();
-        crate::corpus::TokenCorpus::write_labels(&crate::corpus::labels_path(&path), labels)
-            .unwrap();
+        let tokens: Vec<u16> = (0..u16::try_from(labels.len())?).collect();
+        crate::corpus::TokenCorpus::write(&path, &tokens)?;
+        crate::corpus::TokenCorpus::write_labels(&crate::corpus::labels_path(&path), labels)?;
         crate::antipattern::LabelManifest {
             format_version: crate::antipattern::MANIFEST_VERSION,
             tokens: labels.len(),
@@ -904,40 +893,38 @@ mod tests {
                 .collect(),
             rules: Vec::new(),
         }
-        .write(&crate::corpus::manifest_path(&path))
-        .unwrap();
-        path
+        .write(&crate::corpus::manifest_path(&path))?;
+        Ok(path)
     }
 
     #[test]
-    fn test_an_all_neutral_sidecar_leaves_the_objective_alone() {
+    fn test_an_all_neutral_sidecar_leaves_the_objective_alone() -> anyhow::Result<()> {
         // The identity claim the whole grade design rests on: an ungraded
         // corpus must train exactly as it did before grades existed. Anything
         // else means the sidecar silently re-weights tokens nobody graded.
         let dir =
             std::env::temp_dir().join(format!("dblocks-grade-neutral-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        crate::ignore_missing_test_path(std::fs::remove_dir_all(&dir))?;
+        std::fs::create_dir_all(&dir)?;
         let labels: Vec<u8> = (0..96u8).map(|i| u8::from(i % 7 == 0)).collect();
-        let path = hand_labeled(&dir, "neutral.bin", &labels, &[1.0]);
+        let path = hand_labeled(&dir, "neutral.bin", &labels, &[1.0])?;
 
         let baseline = {
-            let mut corpus = crate::corpus::TokenCorpus::in_memory(&path).unwrap();
-            corpus.open_labels().unwrap();
-            let mut mix = CorpusMix::single(&mut corpus).unwrap();
+            let mut corpus = crate::corpus::TokenCorpus::in_memory(&path)?;
+            corpus.open_labels()?;
+            let mut mix = CorpusMix::single(&mut corpus)?;
             let mut rng = rand_chacha::ChaCha12Rng::seed_from_u64(11);
-            mix.sample_with_masks(4, 15, &mut rng).unwrap()
+            mix.sample_with_masks(4, 15, &mut rng)?
         };
         crate::grade::GradePlane::ungraded(labels.len())
-            .write(&crate::grade::grades_path(&path))
-            .unwrap();
+            .write(&crate::grade::grades_path(&path))?;
         let graded = {
-            let mut corpus = crate::corpus::TokenCorpus::in_memory(&path).unwrap();
-            corpus.open_labels().unwrap();
-            corpus.open_grades().unwrap();
-            let mut mix = CorpusMix::single(&mut corpus).unwrap();
+            let mut corpus = crate::corpus::TokenCorpus::in_memory(&path)?;
+            corpus.open_labels()?;
+            corpus.open_grades()?;
+            let mut mix = CorpusMix::single(&mut corpus)?;
             let mut rng = rand_chacha::ChaCha12Rng::seed_from_u64(11);
-            mix.sample_with_masks(4, 15, &mut rng).unwrap()
+            mix.sample_with_masks(4, 15, &mut rng)?
         };
 
         assert_eq!(
@@ -951,18 +938,19 @@ mod tests {
         assert!(baseline.2.is_none(), "no mask sidecar means no mask rows");
         let rows = graded
             .2
-            .expect("grades force mask rows, so a +0.5 grade has a channel to ride on");
+            .context("grades force mask rows, so a +0.5 grade has a channel to ride on")?;
         assert!(
             rows.iter().all(|row| row.iter().all(|value| *value == 1.0)),
             "an ungraded token keeps full credit, got {rows:?}"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
     #[test]
-    fn test_grades_write_the_charge_and_the_scale_the_loss_reads() {
+    fn test_grades_write_the_charge_and_the_scale_the_loss_reads() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!("dblocks-grade-fold-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        crate::ignore_missing_test_path(std::fs::remove_dir_all(&dir))?;
+        std::fs::create_dir_all(&dir)?;
         let labels: Vec<u8> = (0..96u8)
             .map(|i| {
                 if i % 7 == 0 {
@@ -974,30 +962,27 @@ mod tests {
                 }
             })
             .collect();
-        let path = hand_labeled(&dir, "fold.bin", &labels, &[1.0, 0.25]);
-        let table = crate::antipattern::LabelManifest::read(&crate::corpus::manifest_path(&path))
-            .unwrap()
+        let path = hand_labeled(&dir, "fold.bin", &labels, &[1.0, 0.25])?;
+        let table = crate::antipattern::LabelManifest::read(&crate::corpus::manifest_path(&path))?
             .weight_table();
 
         let mut plane = crate::grade::GradePlane::ungraded(96);
         for index in (0..96).step_by(5) {
-            plane
-                .set(index, crate::grade::Grade::PartiallyCorrect)
-                .unwrap();
+            plane.set(index, crate::grade::Grade::PartiallyCorrect)?;
         }
         for index in (0..96).step_by(13) {
-            plane.set(index, crate::grade::Grade::Wrong).unwrap();
+            plane.set(index, crate::grade::Grade::Wrong)?;
         }
-        plane.write(&crate::grade::grades_path(&path)).unwrap();
+        plane.write(&crate::grade::grades_path(&path))?;
 
-        let mut corpus = crate::corpus::TokenCorpus::in_memory(&path).unwrap();
-        corpus.open_labels().unwrap();
-        corpus.open_grades().unwrap();
-        let mut mix = CorpusMix::single(&mut corpus).unwrap();
+        let mut corpus = crate::corpus::TokenCorpus::in_memory(&path)?;
+        corpus.open_labels()?;
+        corpus.open_grades()?;
+        let mut mix = CorpusMix::single(&mut corpus)?;
         let mut rng = rand_chacha::ChaCha12Rng::seed_from_u64(3);
-        let (windows, weights, masks, _) = mix.sample_with_masks(6, 15, &mut rng).unwrap();
-        let weights = weights.expect("a graded batch carries weights");
-        let masks = masks.expect("a graded batch carries scales");
+        let (windows, weights, masks, _) = mix.sample_with_masks(6, 15, &mut rng)?;
+        let weights = weights.context("a graded batch carries weights")?;
+        let masks = masks.context("a graded batch carries scales")?;
 
         let mut charged = 0usize;
         let mut halved = 0usize;
@@ -1035,29 +1020,30 @@ mod tests {
             halved > 0,
             "no window held a half-credit token; the test is vacuous"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn test_grades_charge_without_labels_and_the_plain_path_refuses_them() {
+    fn test_grades_charge_without_labels_and_the_plain_path_refuses_them() -> anyhow::Result<()> {
         let dir =
             std::env::temp_dir().join(format!("dblocks-grade-unlabeled-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        crate::ignore_missing_test_path(std::fs::remove_dir_all(&dir))?;
+        std::fs::create_dir_all(&dir)?;
         let path = dir.join("unlabeled.bin");
         let tokens: Vec<u16> = (0..64u16).collect();
-        crate::corpus::TokenCorpus::write(&path, &tokens).unwrap();
+        crate::corpus::TokenCorpus::write(&path, &tokens)?;
         let mut plane = crate::grade::GradePlane::ungraded(64);
-        plane.set(9, crate::grade::Grade::Wrong).unwrap();
-        plane.set(10, crate::grade::Grade::PartiallyWrong).unwrap();
-        plane.write(&crate::grade::grades_path(&path)).unwrap();
+        plane.set(9, crate::grade::Grade::Wrong)?;
+        plane.set(10, crate::grade::Grade::PartiallyWrong)?;
+        plane.write(&crate::grade::grades_path(&path))?;
 
-        let mut corpus = crate::corpus::TokenCorpus::in_memory(&path).unwrap();
-        corpus.open_grades().unwrap();
-        let mut mix = CorpusMix::single(&mut corpus).unwrap();
+        let mut corpus = crate::corpus::TokenCorpus::in_memory(&path)?;
+        corpus.open_grades()?;
+        let mut mix = CorpusMix::single(&mut corpus)?;
         let mut rng = rand_chacha::ChaCha12Rng::seed_from_u64(5);
-        let (windows, weights, _, _) = mix.sample_with_masks(4, 8, &mut rng).unwrap();
-        let weights = weights.expect("grades alone are enough to carry weights");
+        let (windows, weights, _, _) = mix.sample_with_masks(4, 8, &mut rng)?;
+        let weights = weights.context("grades alone are enough to carry weights")?;
         for (row, weight_row) in windows.iter().zip(&weights) {
             let start = usize::from(row[0]);
             for (offset, &charged) in weight_row.iter().enumerate() {
@@ -1070,8 +1056,13 @@ mod tests {
             }
         }
 
-        let error = mix.sample(2, 8, &mut rng).unwrap_err().to_string();
+        let error = mix
+            .sample(2, 8, &mut rng)
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
         assert!(error.contains("sample_with_masks"), "refusal said: {error}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }

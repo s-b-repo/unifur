@@ -753,51 +753,49 @@ impl<B: AutodiffBackend<FloatElem = f32>> QwenTrainer<B> {
     /// counters. Resume at an accumulation-cycle boundary (a run ending
     /// mid-cycle discards the pending micro-batches, same as train.rs).
     pub fn save_checkpoint(&self, dir: &Path, rng: &ChaCha12Rng) -> Result<PathBuf> {
-        let model_path = checkpoint::save_content_addressed(self.trunk.clone(), dir, "qwen")?;
-        let state_dir = TrainState::dir_for(&model_path);
-        if state_dir.exists() {
-            std::fs::remove_dir_all(&state_dir)
-                .with_context(|| format!("clear {}", state_dir.display()))?;
-        }
-        let optimizer = Some(checkpoint::save_record::<B, _>(
-            self.optim.to_record(),
-            &state_dir,
-            "optimizer",
-        )?);
-        let ema_file = self
-            .ema
-            .as_ref()
-            .map(|e| {
-                checkpoint::save_record::<B, _>(e.shadow().clone().into_record(), &state_dir, "ema")
+        checkpoint::save_training_checkpoint(&self.trunk, dir, "qwen", |model_file, state_dir| {
+            let optimizer = Some(checkpoint::save_record::<B, _>(
+                self.optim.to_record(),
+                state_dir,
+                "optimizer",
+            )?);
+            let ema_file = self
+                .ema
+                .as_ref()
+                .map(|e| {
+                    checkpoint::save_record::<B, _>(
+                        e.shadow().clone().into_record(),
+                        state_dir,
+                        "ema",
+                    )
+                })
+                .transpose()?;
+            let extras = QwenTrainExtras {
+                micro_counter: self.micro_counter,
+                tokens_seen: self.tokens_seen,
+                loss_sum: self.loss_sum,
+                ema_updates: self.ema.as_ref().map(Ema::updates),
+                trainable_values: self.pager.trainable_values(),
+                lora: self.config.lora,
+            };
+            Ok(TrainState {
+                format_version: checkpoint::STATE_FORMAT_VERSION,
+                kind: "qwen".into(),
+                step: self.step,
+                seed: self.config.seed,
+                host_rng: serde_json::to_value(rng).context("serialize host RNG")?,
+                config: serde_json::to_value(&self.config).context("serialize training config")?,
+                build: checkpoint::BuildInfo::current(),
+                datasets: Vec::new(),
+                model: model_file,
+                optimizer,
+                ema: ema_file,
+                head: None,
+                head_optimizer: None,
+                extras: serde_json::to_value(&extras).context("serialize training extras")?,
+                saved_unix_secs: checkpoint::unix_now(),
             })
-            .transpose()?;
-        let extras = QwenTrainExtras {
-            micro_counter: self.micro_counter,
-            tokens_seen: self.tokens_seen,
-            loss_sum: self.loss_sum,
-            ema_updates: self.ema.as_ref().map(Ema::updates),
-            trainable_values: self.pager.trainable_values(),
-            lora: self.config.lora,
-        };
-        let state = TrainState {
-            format_version: checkpoint::STATE_FORMAT_VERSION,
-            kind: "qwen".into(),
-            step: self.step,
-            seed: self.config.seed,
-            host_rng: serde_json::to_value(rng).context("serialize host RNG")?,
-            config: serde_json::to_value(&self.config).context("serialize training config")?,
-            build: checkpoint::BuildInfo::current(),
-            datasets: Vec::new(),
-            model: checkpoint::model_entry(&model_path)?,
-            optimizer,
-            ema: ema_file,
-            head: None,
-            head_optimizer: None,
-            extras: serde_json::to_value(&extras).context("serialize training extras")?,
-            saved_unix_secs: checkpoint::unix_now(),
-        };
-        state.write(&state_dir)?;
-        Ok(model_path)
+        })
     }
 
     /// Resume from a checkpoint: the caller supplies a FRESH trunk (in NF4
@@ -879,25 +877,6 @@ impl<B: AutodiffBackend<FloatElem = f32>> QwenTrainer<B> {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use crate::qwen::QwenArchDims;
@@ -953,15 +932,19 @@ mod tests {
     fn nf4_trunk_seeded(
         device: &<B as burn::tensor::backend::BackendTypes>::Device,
         seed: u64,
-    ) -> QwenTrunk<B> {
+    ) -> anyhow::Result<QwenTrunk<B>> {
         <B as burn::tensor::backend::Backend>::seed(device, seed);
         let mut trunk = QwenTrunk::<B>::new(tiny_config(), device);
-        trunk.to_nf4().unwrap_or_else(|e| panic!("to_nf4: {e:#}"));
-        force_initialization(&trunk);
         trunk
+            .to_nf4()
+            .map_err(|e| anyhow::anyhow!("to_nf4: {e:#}"))?;
+        force_initialization(&trunk);
+        Ok(trunk)
     }
 
-    fn nf4_trunk(device: &<B as burn::tensor::backend::BackendTypes>::Device) -> QwenTrunk<B> {
+    fn nf4_trunk(
+        device: &<B as burn::tensor::backend::BackendTypes>::Device,
+    ) -> anyhow::Result<QwenTrunk<B>> {
         nf4_trunk_seeded(device, 0x9E37_79B9_7F4A_7C15)
     }
 
@@ -983,14 +966,15 @@ mod tests {
         source: &QwenTrainer<B>,
         config: QwenTrainConfig,
         device: &<B as burn::tensor::backend::BackendTypes>::Device,
-    ) -> QwenTrainer<B> {
+    ) -> anyhow::Result<QwenTrainer<B>> {
         // Force before the clone: an unforced parameter is a deferred
         // initializer, and the clone would draw its own values (AGENTS.md).
         force_initialization(&source.trunk);
         let trunk = source.trunk.clone();
-        let bank = QwenAdapterBank::from_trunk(&trunk).unwrap_or_else(|e| panic!("bank: {e:#}"));
-        QwenTrainer {
-            pager: OptimPager::for_trunk(&trunk).unwrap_or_else(|e| panic!("pager: {e:#}")),
+        let bank =
+            QwenAdapterBank::from_trunk(&trunk).map_err(|e| anyhow::anyhow!("bank: {e:#}"))?;
+        Ok(QwenTrainer {
+            pager: OptimPager::for_trunk(&trunk).map_err(|e| anyhow::anyhow!("pager: {e:#}"))?,
             ema: config.ema_decay.map(|decay| Ema::new(&bank, decay)),
             accumulator: GradientAccumulator::new(config.accumulate),
             optim: AdamWConfig::new().init(),
@@ -1002,7 +986,7 @@ mod tests {
             micro_counter: 0,
             tokens_seen: 0,
             loss_sum: 0.0,
-        }
+        })
     }
 
     fn tiny_train_config(seed: u64) -> QwenTrainConfig {
@@ -1088,11 +1072,11 @@ mod tests {
     }
 
     #[test]
-    fn attaching_adapters_is_an_exact_noop() {
+    fn attaching_adapters_is_an_exact_noop() -> anyhow::Result<()> {
         // B = 0 at attach: the adapted trunk computes exactly what the
         // unadapted one computed (QLoRA's whole safety argument).
         let device = Default::default();
-        let mut trunk = nf4_trunk(&device);
+        let mut trunk = nf4_trunk(&device)?;
         force_initialization(&trunk);
         let tokens = sample_tokens(&mut ChaCha12Rng::seed_from_u64(7), 1, 6, 128);
         let before = trunk.forward(tokens.clone());
@@ -1104,21 +1088,22 @@ mod tests {
             },
             &device,
         )
-        .unwrap_or_else(|e| panic!("attach: {e:#}"));
+        .map_err(|e| anyhow::anyhow!("attach: {e:#}"))?;
         // 4 linear layers x (5 + 3) + 1 full layer x (4 + 3) = 39 adapters.
         assert_eq!(attached, 39);
         let after = trunk.forward(tokens);
         let gap = (before - after).abs().max().into_scalar();
         assert_eq!(gap, 0.0, "attaching adapters perturbed the trunk");
+        Ok(())
     }
 
     #[test]
-    fn only_adapter_params_are_trainable() {
+    fn only_adapter_params_are_trainable() -> anyhow::Result<()> {
         let device = Default::default();
         // Attach and freeze here rather than delegating to `QwenTrainer::new`:
         // this case is about the *pair* of operations, and inspecting the
         // intermediate trunk is the whole point.
-        let mut trunk = nf4_trunk(&device);
+        let mut trunk = nf4_trunk(&device)?;
         attach_lora(
             &mut trunk,
             &QwenLoraConfig {
@@ -1127,7 +1112,7 @@ mod tests {
             },
             &device,
         )
-        .unwrap_or_else(|e| panic!("attach: {e:#}"));
+        .map_err(|e| anyhow::anyhow!("attach: {e:#}"))?;
         // f32 embedding + final norm, then per linear layer 2 norms + conv,
         // dt_bias, A_log, gate norm, per full layer 2 norms + q/k norms; the
         // NF4 projections (lm_head included) are bias-free and hold no Param.
@@ -1147,7 +1132,8 @@ mod tests {
         // 39 adapters x 2 factors = 78 trainable tensors, exactly the
         // adapter params.
         assert_eq!(visitor.0.len(), 78);
-        let mut adapter_ids = adapter_param_ids(&trunk).unwrap_or_else(|e| panic!("ids: {e:#}"));
+        let mut adapter_ids =
+            adapter_param_ids(&trunk).map_err(|e| anyhow::anyhow!("ids: {e:#}"))?;
         adapter_ids.sort();
         visitor.0.sort();
         assert_eq!(
@@ -1164,7 +1150,7 @@ mod tests {
             4 * ((h + 2 * kd + vd) + (h + vd) + 2 * (h + nv) + (vd + h) + 3 * (h + inter));
         let per_full = 4 * ((h + 2 * qw) + 2 * (h + kvw) + (qw + h) + 3 * (h + inter));
         let want = 4 * per_linear + per_full;
-        let got = trainable_param_count(&trunk).unwrap_or_else(|e| panic!("count: {e:#}"));
+        let got = trainable_param_count(&trunk).map_err(|e| anyhow::anyhow!("count: {e:#}"))?;
         assert_eq!(got, want, "trainable value count drifted");
 
         // Frozen params (norms, conv, ...) must not require grad: snapshot
@@ -1172,22 +1158,22 @@ mod tests {
         let frozen_before = param_values::<_, B>(&trunk.final_norm);
         let mixer_before = match &trunk.layers[0].mixer {
             QwenMixer::Linear(head) => param_values::<_, B>(&head.norm),
-            QwenMixer::Full(_) => unreachable!("layer 0 is linear"),
+            QwenMixer::Full(_) => anyhow::bail!("layer 0 is linear"),
         };
         let config = tiny_train_config(3);
         // The trainer gets its own identically-seeded trunk: `trunk` is already
         // adapted and the trainer refuses a double attach by design, but the
         // seeds match so the frozen tensors below are the same tensors.
         let mut trainer = QwenTrainer::new(
-            nf4_trunk_seeded(&device, 0x51D1_C0DE_1234_5678),
+            nf4_trunk_seeded(&device, 0x51D1_C0DE_1234_5678)?,
             config,
             &device,
         )
-        .unwrap_or_else(|e| panic!("trainer: {e:#}"));
+        .map_err(|e| anyhow::anyhow!("trainer: {e:#}"))?;
         let tokens = sample_tokens(&mut ChaCha12Rng::seed_from_u64(11), 1, 6, 128);
         let report = trainer
             .train_step(tokens)
-            .unwrap_or_else(|e| panic!("step: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("step: {e:#}"))?;
         assert!(report.stepped && report.loss.is_finite());
         assert_eq!(
             param_values::<_, B>(&trainer.trunk.final_norm),
@@ -1196,17 +1182,18 @@ mod tests {
         );
         let mixer_after = match &trainer.trunk.layers[0].mixer {
             QwenMixer::Linear(head) => param_values::<_, B>(&head.norm),
-            QwenMixer::Full(_) => unreachable!("layer 0 is linear"),
+            QwenMixer::Full(_) => anyhow::bail!("layer 0 is linear"),
         };
         assert_eq!(mixer_after, mixer_before, "frozen gate norm moved");
+        Ok(())
     }
 
     #[test]
-    fn checkpointed_backward_matches_one_shot() {
+    fn checkpointed_backward_matches_one_shot() -> anyhow::Result<()> {
         // THE numerical identity of the engine: segment-checkpointed
         // backward == one-shot backward, gradient for gradient.
         let device = Default::default();
-        let mut trunk = nf4_trunk(&device);
+        let mut trunk = nf4_trunk(&device)?;
         // This case drives the backward directly rather than through a
         // trainer, so it owns the attach/freeze pair itself.
         attach_lora(
@@ -1217,14 +1204,14 @@ mod tests {
             },
             &device,
         )
-        .unwrap_or_else(|e| panic!("attach: {e:#}"));
+        .map_err(|e| anyhow::anyhow!("attach: {e:#}"))?;
         freeze_non_adapter_params(&mut trunk);
         let tokens = sample_tokens(&mut ChaCha12Rng::seed_from_u64(17), 1, 6, 128);
 
         let loss = next_token_loss(&trunk, tokens.clone());
         let one_shot = GradientsParams::from_grads(loss.backward(), &trunk);
         let (seg_loss, segmented) = segmented_next_token_backward(&trunk, tokens, 1.0)
-            .unwrap_or_else(|e| panic!("segmented: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("segmented: {e:#}"))?;
         assert!(seg_loss.is_finite());
 
         let a = grad_values(&one_shot, &trunk);
@@ -1235,7 +1222,7 @@ mod tests {
         for (id, ga) in &a {
             let gb = b
                 .get(id)
-                .unwrap_or_else(|| panic!("missing grad for {id:?}"));
+                .ok_or_else(|| anyhow::anyhow!("missing grad for {id:?}"))?;
             assert_eq!(ga.len(), gb.len());
             for (x, y) in ga.iter().zip(gb) {
                 worst = worst.max((x - y).abs());
@@ -1245,10 +1232,11 @@ mod tests {
             worst <= 0.0,
             "checkpointed backward diverged from one-shot: {worst}"
         );
+        Ok(())
     }
 
     #[test]
-    fn accumulation_matches_large_batch() {
+    fn accumulation_matches_large_batch() -> anyhow::Result<()> {
         // Two micro-batches with loss scaled 1/2 must move the adapters
         // like one batch twice the size -- train.rs's `--accumulate`
         // semantics. The loss values differ from the big-batch mean by at
@@ -1271,32 +1259,32 @@ mod tests {
             ..tiny_train_config(29)
         };
         let mut acc_trainer = QwenTrainer::new(
-            nf4_trunk_seeded(&device, 0x51D1_C0DE_1234_5678),
+            nf4_trunk_seeded(&device, 0x51D1_C0DE_1234_5678)?,
             config,
             &device,
         )
-        .unwrap_or_else(|e| panic!("trainer: {e:#}"));
+        .map_err(|e| anyhow::anyhow!("trainer: {e:#}"))?;
         let big_config = QwenTrainConfig {
             accumulate: 1,
             ..tiny_train_config(29)
         };
         // Both twins are taken from the STARTING state, before any step.
-        let mut big_trainer = twin_trainer(&acc_trainer, big_config.clone(), &device);
-        let mut big_trainer_again = twin_trainer(&acc_trainer, big_config, &device);
+        let mut big_trainer = twin_trainer(&acc_trainer, big_config.clone(), &device)?;
+        let mut big_trainer_again = twin_trainer(&acc_trainer, big_config, &device)?;
         assert!(
             !acc_trainer
                 .train_step(micro1)
-                .unwrap_or_else(|e| panic!("micro1: {e:#}"))
+                .map_err(|e| anyhow::anyhow!("micro1: {e:#}"))?
                 .stepped
         );
         let report = acc_trainer
             .train_step(micro2)
-            .unwrap_or_else(|e| panic!("micro2: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("micro2: {e:#}"))?;
         assert!(report.stepped, "second micro-batch completes the cycle");
 
         big_trainer
             .train_step(big.clone())
-            .unwrap_or_else(|e| panic!("big: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("big: {e:#}"))?;
 
         // Compute noise, measured rather than assumed: the second big-batch
         // trainer started from the same shared state and steps the same
@@ -1306,7 +1294,7 @@ mod tests {
         // AND whatever noise the gate's load is producing right now.
         big_trainer_again
             .train_step(big)
-            .unwrap_or_else(|e| panic!("big again: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("big again: {e:#}"))?;
         let b2 = param_values::<_, B>(&big_trainer_again.bank);
 
         // Value comparison, in module traversal order: element i is the same
@@ -1363,10 +1351,11 @@ mod tests {
              bound {bound} (systematic {}, measured same-path noise {noise:e})",
             1e-4 * scale
         );
+        Ok(())
     }
 
     #[test]
-    fn ema_is_bias_corrected() {
+    fn ema_is_bias_corrected() -> anyhow::Result<()> {
         // With updates = 0 the effective decay is min(0.99, 1/10) = 0.1, and
         // `shadow <- decay * shadow + (1 - decay) * live`, so after one
         // update the shadow sits 90% of the way from the initial adapters to
@@ -1375,15 +1364,15 @@ mod tests {
         // the inverted blend, 10% of the way, which made a 0.99 EMA track the
         // live weights with a 1% lag instead of averaging them.)
         let device = Default::default();
-        let trunk = nf4_trunk(&device);
+        let trunk = nf4_trunk(&device)?;
         let config = tiny_train_config(31);
-        let mut trainer =
-            QwenTrainer::new(trunk, config, &device).unwrap_or_else(|e| panic!("trainer: {e:#}"));
+        let mut trainer = QwenTrainer::new(trunk, config, &device)
+            .map_err(|e| anyhow::anyhow!("trainer: {e:#}"))?;
         // The shadow's starting point: the adapters as attached, before any
         // step. With `b` zero at attach this is what the bias correction
         // divides out, so the assertion below is about the decay alone.
-        let init_bank =
-            QwenAdapterBank::from_trunk(&trainer.trunk).unwrap_or_else(|e| panic!("bank: {e:#}"));
+        let init_bank = QwenAdapterBank::from_trunk(&trainer.trunk)
+            .map_err(|e| anyhow::anyhow!("bank: {e:#}"))?;
         trainer
             .train_step(sample_tokens(
                 &mut ChaCha12Rng::seed_from_u64(37),
@@ -1391,11 +1380,11 @@ mod tests {
                 6,
                 128,
             ))
-            .unwrap_or_else(|e| panic!("step: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("step: {e:#}"))?;
         let ema = trainer
             .ema
             .as_ref()
-            .unwrap_or_else(|| panic!("ema enabled"));
+            .ok_or_else(|| anyhow::anyhow!("ema enabled"))?;
         assert_eq!(ema.updates(), 1);
         let init = param_values::<_, B>(&init_bank);
         let live = param_values::<_, B>(&trainer.bank);
@@ -1415,10 +1404,11 @@ mod tests {
             worst <= 1e-5,
             "shadow is not the bias-corrected average: {worst}"
         );
+        Ok(())
     }
 
     #[test]
-    fn resume_is_bit_identical() {
+    fn resume_is_bit_identical() -> anyhow::Result<()> {
         // k steps, checkpoint, k more -- versus 2k uninterrupted. Losses,
         // adapter params and the next sampled batch must be bit-identical.
         let device = Default::default();
@@ -1443,20 +1433,20 @@ mod tests {
         // must be this clone rather than a second seeded build: production
         // resume re-quantizes from the same shards; the test's equivalent
         // is the same bytes, held, not redrawn.
-        let bare = nf4_trunk_seeded(&device, 0x51D1_C0DE_1234_5678);
+        let bare = nf4_trunk_seeded(&device, 0x51D1_C0DE_1234_5678)?;
         let resume_donor = bare.clone();
         // Uninterrupted run A: 4 steps.
         let mut trainer_a = QwenTrainer::new(bare, tiny_train_config(seed), &device)
-            .unwrap_or_else(|e| panic!("trainer: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("trainer: {e:#}"))?;
         // Run B: twin start, 2 steps, save, resume, 2 more.
         let dir = tmp_dir("resume");
-        let mut trainer_b = twin_trainer(&trainer_a, tiny_train_config(seed), &device);
+        let mut trainer_b = twin_trainer(&trainer_a, tiny_train_config(seed), &device)?;
         let mut losses_a = Vec::new();
         for tokens in &batches {
             losses_a.push(
                 trainer_a
                     .train_step(tokens.clone())
-                    .unwrap_or_else(|e| panic!("step: {e:#}"))
+                    .map_err(|e| anyhow::anyhow!("step: {e:#}"))?
                     .loss,
             );
         }
@@ -1466,7 +1456,7 @@ mod tests {
             losses_b.push(
                 trainer_b
                     .train_step(tokens.clone())
-                    .unwrap_or_else(|e| panic!("step: {e:#}"))
+                    .map_err(|e| anyhow::anyhow!("step: {e:#}"))?
                     .loss,
             );
         }
@@ -1475,7 +1465,7 @@ mod tests {
         // a reason that has nothing to do with the trainer.
         let model_path = trainer_b
             .save_checkpoint(&dir, &rng_a)
-            .unwrap_or_else(|e| panic!("save: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("save: {e:#}"))?;
         // The resume donor is the bare-trunk clone kept from the start: the
         // checkpoint record carries the adapters and smalls, but the packed
         // NF4 base is `#[module(skip)]` and comes from the donor -- so the
@@ -1495,13 +1485,13 @@ mod tests {
         );
         let (mut trainer_b2, rng_b2) =
             QwenTrainer::resume(&model_path, resume_donor, tiny_train_config(seed), &device)
-                .unwrap_or_else(|e| panic!("resume: {e:#}"));
+                .map_err(|e| anyhow::anyhow!("resume: {e:#}"))?;
         assert_eq!(trainer_b2.step, 2, "resume continues at the saved step");
         for tokens in &batches[2..] {
             losses_b.push(
                 trainer_b2
                     .train_step(tokens.clone())
-                    .unwrap_or_else(|e| panic!("step: {e:#}"))
+                    .map_err(|e| anyhow::anyhow!("step: {e:#}"))?
                     .loss,
             );
         }
@@ -1517,11 +1507,13 @@ mod tests {
         let va: Vec<i64> = next_a.to_data().iter::<i64>().collect();
         let vb: Vec<i64> = next_b.to_data().iter::<i64>().collect();
         assert_eq!(va, vb, "host RNG not restored");
-        std::fs::remove_dir_all(&dir).unwrap_or_else(|e| panic!("clean {}: {e}", dir.display()));
+        std::fs::remove_dir_all(&dir)
+            .map_err(|e| anyhow::anyhow!("clean {}: {e}", dir.display()))?;
+        Ok(())
     }
 
     #[test]
-    fn max_logit_probe_reports_only_full_attention_layers() {
+    fn max_logit_probe_reports_only_full_attention_layers() -> anyhow::Result<()> {
         let device = Default::default();
         let trunk = QwenTrunk::<B>::new(tiny_config(), &device);
         force_initialization(&trunk);
@@ -1532,7 +1524,7 @@ mod tests {
             if idx == 3 {
                 let value = probe
                     .as_ref()
-                    .unwrap_or_else(|| panic!("layer 3 is full attention"))
+                    .ok_or_else(|| anyhow::anyhow!("layer 3 is full attention"))?
                     .clone()
                     .into_scalar();
                 assert!(value.is_finite(), "max logit not finite: {value}");
@@ -1540,10 +1532,11 @@ mod tests {
                 assert!(probe.is_none(), "delta layer {idx} reported a max logit");
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn optimizer_pages_round_trip() {
+    fn optimizer_pages_round_trip() -> anyhow::Result<()> {
         // Evict + restore the optimizer state per page; the next step must
         // be exactly the uninterrupted one (m/v restore bit-exact).
         let device = Default::default();
@@ -1560,40 +1553,42 @@ mod tests {
         let dir = tmp_dir("pager");
 
         let mut paged = QwenTrainer::new(
-            nf4_trunk_seeded(&device, 0x51D1_C0DE_1234_5678),
+            nf4_trunk_seeded(&device, 0x51D1_C0DE_1234_5678)?,
             tiny_train_config(59),
             &device,
         )
-        .unwrap_or_else(|e| panic!("trainer: {e:#}"));
-        let mut plain = twin_trainer(&paged, tiny_train_config(59), &device);
+        .map_err(|e| anyhow::anyhow!("trainer: {e:#}"))?;
+        let mut plain = twin_trainer(&paged, tiny_train_config(59), &device)?;
         paged
             .train_step(batches[0].clone())
-            .unwrap_or_else(|e| panic!("step: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("step: {e:#}"))?;
         plain
             .train_step(batches[0].clone())
-            .unwrap_or_else(|e| panic!("step: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("step: {e:#}"))?;
 
         let files = paged
             .evict_optimizer_pages(&dir)
-            .unwrap_or_else(|e| panic!("evict: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("evict: {e:#}"))?;
         assert!(!files.is_empty(), "no optimizer pages written");
         assert!(paged.pager.resident_bytes() > 0);
         paged
             .restore_optimizer_pages(&dir, &files)
-            .unwrap_or_else(|e| panic!("restore: {e:#}"));
+            .map_err(|e| anyhow::anyhow!("restore: {e:#}"))?;
 
         let la = paged
             .train_step(batches[1].clone())
-            .unwrap_or_else(|e| panic!("step: {e:#}"))
+            .map_err(|e| anyhow::anyhow!("step: {e:#}"))?
             .loss;
         let lb = plain
             .train_step(batches[1].clone())
-            .unwrap_or_else(|e| panic!("step: {e:#}"))
+            .map_err(|e| anyhow::anyhow!("step: {e:#}"))?
             .loss;
         assert_eq!(la, lb, "paged optimizer diverged after round trip");
         let pa = param_values::<_, B>(&paged.bank);
         let pb = param_values::<_, B>(&plain.bank);
         assert_eq!(pa, pb, "adapter params diverged after the page round trip");
-        std::fs::remove_dir_all(&dir).unwrap_or_else(|e| panic!("clean {}: {e}", dir.display()));
+        std::fs::remove_dir_all(&dir)
+            .map_err(|e| anyhow::anyhow!("clean {}: {e}", dir.display()))?;
+        Ok(())
     }
 }

@@ -1528,73 +1528,61 @@ fn builtin_rules() -> RuleSet {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
 
-    fn matches(pattern: &str, text: &str) -> Option<(usize, usize)> {
-        let p = Pattern::parse(pattern).unwrap();
+    fn matches(pattern: &str, text: &str) -> anyhow::Result<Option<(usize, usize)>> {
+        let p = Pattern::parse(pattern)?;
         let tokens = text_tokens(text);
-        (0..=tokens.len()).find_map(|at| p.match_at(&tokens, at).map(|(end, _)| (at, end)))
+        Ok((0..=tokens.len()).find_map(|at| p.match_at(&tokens, at).map(|(end, _)| (at, end))))
     }
 
     #[test]
-    fn test_literals_classes_and_quantifiers() {
-        assert_eq!(matches("abc", "xxabcxx"), Some((2, 5)));
-        assert_eq!(matches("a.c", "abc a\nc"), Some((0, 3)));
-        assert_eq!(matches("a.c", "a\nc"), None, "'.' must not cross a newline");
-        assert_eq!(matches(r"\d+", "ab123c"), Some((2, 5)));
-        assert_eq!(matches(r"[a-c]+", "xxcabz"), Some((2, 5)));
-        assert_eq!(matches(r"[^)]*\)", "f(a, b) + 1"), Some((0, 7)));
-        assert_eq!(matches(r"ab?c", "ac"), Some((0, 2)));
-        assert_eq!(matches(r"ab?c", "abc"), Some((0, 3)));
-        assert_eq!(matches(r"a{3}", "aaaa"), Some((0, 3)));
-        assert_eq!(matches(r"a{2,3}b", "aaaab"), Some((1, 5)));
-        assert_eq!(matches(r"a{2,}b", "ab"), None);
-        assert_eq!(matches(r"[\w.]+\(", "x = foo.bar("), Some((4, 12)));
+    fn test_literals_classes_and_quantifiers() -> anyhow::Result<()> {
+        assert_eq!(matches("abc", "xxabcxx")?, Some((2, 5)));
+        assert_eq!(matches("a.c", "abc a\nc")?, Some((0, 3)));
+        assert_eq!(
+            matches("a.c", "a\nc")?,
+            None,
+            "'.' must not cross a newline"
+        );
+        assert_eq!(matches(r"\d+", "ab123c")?, Some((2, 5)));
+        assert_eq!(matches(r"[a-c]+", "xxcabz")?, Some((2, 5)));
+        assert_eq!(matches(r"[^)]*\)", "f(a, b) + 1")?, Some((0, 7)));
+        assert_eq!(matches(r"ab?c", "ac")?, Some((0, 2)));
+        assert_eq!(matches(r"ab?c", "abc")?, Some((0, 3)));
+        assert_eq!(matches(r"a{3}", "aaaa")?, Some((0, 3)));
+        assert_eq!(matches(r"a{2,3}b", "aaaab")?, Some((1, 5)));
+        assert_eq!(matches(r"a{2,}b", "ab")?, None);
+        assert_eq!(matches(r"[\w.]+\(", "x = foo.bar(")?, Some((4, 12)));
+        Ok(())
     }
 
     #[test]
-    fn test_greedy_quantifiers_backtrack() {
+    fn test_greedy_quantifiers_backtrack() -> anyhow::Result<()> {
         // `\s*` must give back the whitespace it ate when the rest of the
         // pattern needs it -- and `[^:\n]*` must stop before the colon.
         assert_eq!(
-            matches(r"except\b[^:\n]*:\s*pass", "except ValueError:\n    pass"),
+            matches(r"except\b[^:\n]*:\s*pass", "except ValueError:\n    pass")?,
             Some((0, 27))
         );
-        assert_eq!(matches(r"\s*$", "abc  \ndef"), Some((3, 5)));
-        assert_eq!(matches(r"x[ \t]*$", "x   \n"), Some((0, 4)));
+        assert_eq!(matches(r"\s*$", "abc  \ndef")?, Some((3, 5)));
+        assert_eq!(matches(r"x[ \t]*$", "x   \n")?, Some((0, 4)));
+        Ok(())
     }
 
     #[test]
-    fn test_word_boundary_and_line_end() {
-        assert_eq!(matches(r"\bpass\b", "passthrough pass"), Some((12, 16)));
-        assert_eq!(matches(r"\bpass\b", "passthrough"), None);
-        assert_eq!(matches(r"ignore$", "# type: ignore\nx"), Some((8, 14)));
-        assert_eq!(matches(r"ignore$", "# type: ignore[x]\n"), None);
+    fn test_word_boundary_and_line_end() -> anyhow::Result<()> {
+        assert_eq!(matches(r"\bpass\b", "passthrough pass")?, Some((12, 16)));
+        assert_eq!(matches(r"\bpass\b", "passthrough")?, None);
+        assert_eq!(matches(r"ignore$", "# type: ignore\nx")?, Some((8, 14)));
+        assert_eq!(matches(r"ignore$", "# type: ignore[x]\n")?, None);
         assert_eq!(
-            matches(r"end$", "the end"),
+            matches(r"end$", "the end")?,
             Some((4, 7)),
             "$ matches at the end of the text"
         );
+        Ok(())
     }
 
     #[test]
@@ -1616,34 +1604,36 @@ mod tests {
     }
 
     #[test]
-    fn test_specials_stop_every_match() {
+    fn test_specials_stop_every_match() -> anyhow::Result<()> {
         // A special token is not a byte: no atom may match it, including a
         // negated class and `.`, so a rule cannot reach across documents.
-        let p = Pattern::parse(r"a[^z]b").unwrap();
+        let p = Pattern::parse(r"a[^z]b")?;
         assert!(p.match_at(&[97, 120, 98], 0).is_some());
         assert!(p.match_at(&[97, 256, 98], 0).is_none());
-        let any = Pattern::parse(r"a.b").unwrap();
+        let any = Pattern::parse(r"a.b")?;
         assert!(any.match_at(&[97, 258, 98], 0).is_none());
         // ...and a special is not a word character either.
-        let boundary = Pattern::parse(r"\bab").unwrap();
+        let boundary = Pattern::parse(r"\bab")?;
         assert!(boundary.match_at(&[256, 97, 98], 1).is_some());
+        Ok(())
     }
 
     #[test]
-    fn test_a_caret_outside_a_class_is_refused_not_a_literal() {
+    fn test_a_caret_outside_a_class_is_refused_not_a_literal() -> anyhow::Result<()> {
         // There is no start anchor: `^pass` must not quietly become a rule
         // for the text "^pass".
         assert!(Pattern::parse("^pass").is_err());
-        assert_eq!(matches(r"\^x", "a^x"), Some((1, 3)));
+        assert_eq!(matches(r"\^x", "a^x")?, Some((1, 3)));
         assert!(Pattern::parse("[^x]").is_ok());
+        Ok(())
     }
 
     #[test]
-    fn test_line_end_matches_before_a_document_boundary() {
+    fn test_line_end_matches_before_a_document_boundary() -> anyhow::Result<()> {
         // In a token corpus documents are separated by special tokens, so the
         // last line of a document ends at a special, not at a newline. `$`
         // must see that as the end of the text, as `label_text` would.
-        let p = Pattern::parse(r"noqa[ \t]*$").unwrap();
+        let p = Pattern::parse(r"noqa[ \t]*$")?;
         let mut tokens = text_tokens("import os  # noqa");
         tokens.push(257);
         tokens.extend(text_tokens("x = 1"));
@@ -1654,7 +1644,7 @@ mod tests {
             p.match_at(&tokens, start).map(|(end, _)| end),
             Some(special)
         );
-        let labeler = Labeler::builtin().expect("built-in rules");
+        let labeler = Labeler::builtin().context("built-in rules")?;
         let labels = labeler.label(&tokens);
         assert!(
             labels[start..special].iter().all(|l| *l != CLEAN),
@@ -1664,15 +1654,16 @@ mod tests {
             labels[special], CLEAN,
             "the special itself is never labeled"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_adjacent_quantifiers_do_not_backtrack_exponentially() {
+    fn test_adjacent_quantifiers_do_not_backtrack_exponentially() -> anyhow::Result<()> {
         // Eight overlapping `\s*` over a long run of spaces with no `x` after
         // it: unmemoized, the matcher tries every way to split the run among
         // eight quantifiers (~n^7/7! ≈ 3e11 paths at n = 150) at every start
         // position; memoized it is ~8·n²/2 states per start.
-        let p = Pattern::parse(r"\s*\s*\s*\s*\s*\s*\s*\s*x").unwrap();
+        let p = Pattern::parse(r"\s*\s*\s*\s*\s*\s*\s*\s*x")?;
         let text = " ".repeat(150);
         let started = std::time::Instant::now();
         assert_eq!(p.find(&text_tokens(&text)), None);
@@ -1684,32 +1675,36 @@ mod tests {
         // The memo only prunes failures: a match that exists is still found.
         let hit = format!("{text}x");
         assert_eq!(p.find(&text_tokens(&hit)), Some((0, 151)));
+        Ok(())
     }
 
     #[test]
-    fn test_a_manifest_with_a_negative_weight_is_refused() {
-        let labeler = Labeler::builtin().expect("built-in rules");
+    fn test_a_manifest_with_a_negative_weight_is_refused() -> anyhow::Result<()> {
+        let labeler = Labeler::builtin().context("built-in rules")?;
         let tokens = text_tokens("except:\n    pass\n");
         let (labels, spans) = labeler.label_with_spans(&tokens);
         let dir = std::env::temp_dir().join("dblocks-antipattern-tests");
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("bad-weight-{}.json", std::process::id()));
         // A negative weight is valid JSON (NaN and infinity are not), and
         // would turn the unlikelihood charge into a reward.
         let mut manifest = labeler.manifest(&labels, &spans);
         manifest.categories[0].weight = -1.0;
-        manifest.write(&path).unwrap();
-        let err = LabelManifest::read(&path).expect_err("a negative weight must be refused");
+        manifest.write(&path)?;
+        let err = LabelManifest::read(&path)
+            .err()
+            .context("a negative weight must be refused")?;
         assert!(err.to_string().contains("weight"), "got: {err}");
         let good = labeler.manifest(&labels, &spans);
-        good.write(&path).unwrap();
-        assert_eq!(LabelManifest::read(&path).unwrap(), good);
+        good.write(&path)?;
+        assert_eq!(LabelManifest::read(&path)?, good);
         drop(std::fs::remove_file(&path));
+        Ok(())
     }
 
     #[test]
-    fn test_body_alone_is_labeled_and_first_span_wins() {
-        let labeler = Labeler::builtin().expect("built-in rules");
+    fn test_body_alone_is_labeled_and_first_span_wins() -> anyhow::Result<()> {
+        let labeler = Labeler::builtin().context("built-in rules")?;
         let text = "try:\n    f()\nexcept:\n    pass\n";
         let (labels, spans) = labeler.label_with_spans(&text_tokens(text));
         let bytes = text.as_bytes();
@@ -1725,30 +1720,38 @@ mod tests {
         assert_eq!(labeled, ":pass");
         assert_eq!(spans.len(), 2);
 
-        let pass_at = text.find("pass").unwrap();
+        let pass_at = text.find("pass").context("expected a matching item")?;
         let swallow = labeler
             .rule_set()
             .category_index("error-swallowing")
-            .unwrap() as u8
+            .context("expected category index")? as u8
             + 1;
-        let broad = labeler.rule_set().category_index("broad-catch").unwrap() as u8 + 1;
+        let broad = labeler
+            .rule_set()
+            .category_index("broad-catch")
+            .context("expected category index")? as u8
+            + 1;
         assert!(labels[pass_at..pass_at + 4].iter().all(|l| *l == swallow));
         assert_eq!(
-            labels[text.find(':').unwrap()],
+            labels[text.find(':').context("expected a matching item")?],
             CLEAN,
             "the first colon belongs to `try:`"
         );
-        assert_eq!(labels[text.rfind(':').unwrap()], broad);
+        assert_eq!(labels[text.rfind(':').context("expected rfind")?], broad);
         assert_eq!(
-            labeler.category_of(swallow).unwrap().name,
+            labeler
+                .category_of(swallow)
+                .context("expected category of")?
+                .name,
             "error-swallowing"
         );
         assert_eq!(labeler.category_of(CLEAN), None);
+        Ok(())
     }
 
     #[test]
-    fn test_overlapping_rules_are_both_reported_but_one_label_survives() {
-        let labeler = Labeler::builtin().expect("built-in rules");
+    fn test_overlapping_rules_are_both_reported_but_one_label_survives() -> anyhow::Result<()> {
+        let labeler = Labeler::builtin().context("built-in rules")?;
         // Empty *and* catches Throwable: two findings, and the first span in
         // scan order owns the shared tokens.
         let text = "catch (Throwable t) {}";
@@ -1760,24 +1763,26 @@ mod tests {
             labels.iter().filter(|l| **l != CLEAN).count(),
             "}".len() + "Throwable".len()
         );
+        Ok(())
     }
 
     #[test]
-    fn test_optional_context_reports_each_body_once() {
-        let labeler = Labeler::builtin().expect("built-in rules");
+    fn test_optional_context_reports_each_body_once() -> anyhow::Result<()> {
+        let labeler = Labeler::builtin().context("built-in rules")?;
         // `go-error-blank-identifier` has a context that starts with `,\s*`,
         // so it can anchor at several positions onto one body. One finding.
         let spans = labeler.scan(&text_tokens("n,    _ := strconv.Atoi(s)"));
         assert_eq!(spans.len(), 1);
+        Ok(())
     }
 
     #[test]
-    fn test_builtin_rules_pass_their_own_examples() {
+    fn test_builtin_rules_pass_their_own_examples() -> anyhow::Result<()> {
         // The examples on every rule are the rule's specification; the
         // certificate suite checks the same thing so a regression in the
         // matcher is a named failure.
-        RuleSet::builtin().validate().unwrap();
-        let labeler = Labeler::builtin().expect("built-in rules");
+        RuleSet::builtin().validate()?;
+        let labeler = Labeler::builtin().context("built-in rules")?;
         for rule in &labeler.rule_set().rules {
             assert!(
                 !rule.examples.is_empty(),
@@ -1790,19 +1795,21 @@ mod tests {
                 rule.name
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_rule_set_round_trips_through_json_and_rejects_bad_sets() {
+    fn test_rule_set_round_trips_through_json_and_rejects_bad_sets() -> anyhow::Result<()> {
         let set = RuleSet::builtin();
-        let json = set.to_json().unwrap();
-        assert_eq!(RuleSet::from_json(&json).unwrap(), set);
+        let json = set.to_json()?;
+        assert_eq!(RuleSet::from_json(&json)?, set);
 
         let mut unknown = set.clone();
         unknown.rules[0].category = "no-such-category".into();
         assert!(unknown
             .validate()
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string()
             .contains("unknown category"));
 
@@ -1810,7 +1817,8 @@ mod tests {
         empty_body.rules[0].body = r"\s*".into();
         assert!(empty_body
             .validate()
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string()
             .contains("empty string"));
 
@@ -1820,7 +1828,8 @@ mod tests {
             .push("nothing to see here".into());
         assert!(failing_example
             .validate()
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string()
             .contains("own example"));
 
@@ -1830,7 +1839,8 @@ mod tests {
             .push("except:\n    pass".into());
         assert!(failing_counter
             .validate()
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string()
             .contains("counterexample"));
 
@@ -1842,14 +1852,16 @@ mod tests {
         duplicate.categories.push(duplicate.categories[0].clone());
         assert!(duplicate
             .validate()
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string()
             .contains("twice"));
+        Ok(())
     }
 
     #[test]
-    fn test_manifest_counts_and_weight_table() {
-        let labeler = Labeler::builtin().expect("built-in rules");
+    fn test_manifest_counts_and_weight_table() -> anyhow::Result<()> {
+        let labeler = Labeler::builtin().context("built-in rules")?;
         let text = "except:\n    pass\ncatch (e) {}\n";
         let tokens = text_tokens(text);
         let (labels, spans) = labeler.label_with_spans(&tokens);
@@ -1863,7 +1875,7 @@ mod tests {
             .categories
             .iter()
             .find(|c| c.name == "error-swallowing")
-            .unwrap();
+            .context("expected a matching item")?;
         assert_eq!(swallow.spans, 2, "except-pass and empty-catch-block");
         assert_eq!(swallow.tokens, "pass".len() + "}".len());
         let table = manifest.weight_table();
@@ -1872,16 +1884,17 @@ mod tests {
         assert_eq!(labeler.weight_table(), table);
 
         let dir = std::env::temp_dir().join("dblocks-antipattern-tests");
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("manifest-{}.json", std::process::id()));
-        manifest.write(&path).unwrap();
-        assert_eq!(LabelManifest::read(&path).unwrap(), manifest);
+        manifest.write(&path)?;
+        assert_eq!(LabelManifest::read(&path)?, manifest);
         assert!(manifest.render().contains("error-swallowing"));
+        Ok(())
     }
 
     #[test]
-    fn test_report_names_the_line_and_the_category() {
-        let labeler = Labeler::builtin().expect("built-in rules");
+    fn test_report_names_the_line_and_the_category() -> anyhow::Result<()> {
+        let labeler = Labeler::builtin().context("built-in rules")?;
         let report = labeler.report("x = 1\ntry:\n    f()\nexcept:\n    pass\n");
         assert!(
             report.contains("line 5: [error-swallowing] except-pass -> \"pass\""),
@@ -1891,10 +1904,11 @@ mod tests {
             report.contains("line 4: [broad-catch] bare-except"),
             "{report}"
         );
+        Ok(())
     }
 
     #[test]
-    fn detector_labels_cover_exactly_the_offending_lines() {
+    fn detector_labels_cover_exactly_the_offending_lines() -> anyhow::Result<()> {
         let text = "def add(a, b):\n    x = f()  # noqa\n    return a + b\n";
         let categories = detector_categories();
         let findings = vec![LineFinding {
@@ -1902,10 +1916,10 @@ mod tests {
             category: "detector-cheat".to_string(),
             rule: "cheat:data-suppression".to_string(),
         }];
-        let (labels, manifest) = label_detector_lines(text, &findings, &categories).unwrap();
+        let (labels, manifest) = label_detector_lines(text, &findings, &categories)?;
         assert_eq!(labels.len(), text.len());
-        let line2_start = text.find("x = f()").unwrap();
-        let line2_end = text.find("# noqa").unwrap() + "# noqa".len();
+        let line2_start = text.find("x = f()").context("expected a matching item")?;
+        let line2_end = text.find("# noqa").context("expected a matching item")? + "# noqa".len();
         for (i, label) in labels.iter().enumerate() {
             let inside = i >= line2_start && i < line2_end;
             let expected = if inside { 2 } else { CLEAN };
@@ -1923,18 +1937,21 @@ mod tests {
         // The table the loss reads charges label 2 at the category's weight.
         assert_eq!(manifest.weight_table()[2], 1.0);
         assert_eq!(manifest.weight_table()[0], 0.0);
+        Ok(())
     }
 
     #[test]
-    fn a_document_without_findings_gets_no_labels() {
+    fn a_document_without_findings_gets_no_labels() -> anyhow::Result<()> {
         let text = "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n";
-        let (labels, manifest) = label_detector_lines(text, &[], &detector_categories()).unwrap();
+        let (labels, manifest) = label_detector_lines(text, &[], &detector_categories())?;
         assert!(labels.iter().all(|l| *l == CLEAN));
         assert_eq!(manifest.labeled_tokens, 0);
+        Ok(())
     }
 
     #[test]
-    fn detector_labels_refuse_an_unknown_category_and_skip_a_line_past_the_end() {
+    fn detector_labels_refuse_an_unknown_category_and_skip_a_line_past_the_end(
+    ) -> anyhow::Result<()> {
         let text = "one line\n";
         let unknown = vec![LineFinding {
             line: 1,
@@ -1947,7 +1964,8 @@ mod tests {
             category: "detector-smuggle".to_string(),
             rule: "x".to_string(),
         }];
-        let (labels, _) = label_detector_lines(text, &past, &detector_categories()).unwrap();
+        let (labels, _) = label_detector_lines(text, &past, &detector_categories())?;
         assert!(labels.iter().all(|l| *l == CLEAN));
+        Ok(())
     }
 }

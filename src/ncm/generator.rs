@@ -23,7 +23,11 @@
 //! `[⌊iL/ℓ⌋, ⌊(i+1)L/ℓ⌋)` and each window's vectors are averaged.
 //!
 //! The level's attractors are its frozen codebook mapped into the field:
-//! `a_j = W_a e_{k,j}` (`W_a` linear, no bias). Distances use one learned
+//! `a_j = W_a e_{k,j}` (`W_a` linear, no bias), by default rescaled as a set
+//! to a learned per-coordinate RMS ([`AttractorScale::Normalized`], which the
+//! smoke runs showed is what keeps relaxed states near the codebook; a
+//! multiple of a linear map, so a soft mixture of code vectors still maps
+//! to the same mixture of attractors). Distances use one learned
 //! metric `G = L Lᵀ + εI` (the parametrisation of [`crate::geometry::MetricField`]:
 //! `L` lower-triangular with a positive diagonal, so `G` is positive definite
 //! for every parameter value), normalised per dimension:
@@ -123,6 +127,7 @@
 //! different data; nothing here claims it for this generator.
 
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 
@@ -139,12 +144,22 @@ use burn_optim::{AdamW, AdamWConfig, GradientsParams, Optimizer};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha12Rng;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::{ConceptCodec, LevelCodes, LevelModel, LevelSchedule, SoftConceptCodec};
 use crate::checkpoint::{self, DatasetIdentity, TrainState};
 use crate::corpus::TokenCorpus;
 use crate::geometry::MetricField;
 use crate::verify::Certificate;
+
+mod efficiency;
+pub mod policy_training;
+pub(in crate::ncm) mod verified;
+use efficiency::{
+    CodeAdapter, FeatureKey, FieldRound, FineLocal, ForwardWork, FrozenFeatureCache,
+    LevelImportance, WideRound,
+};
+pub use verified::VerifiedUpdates;
 
 /// The `kind` a generator checkpoint's training state carries.
 pub const STATE_KIND: &str = "ncm-generator";
@@ -309,7 +324,8 @@ impl AdaptiveThinking {
 #[serde(default)]
 pub struct NcmGeneratorConfig {
     /// Layers in the interaction field `Block_θ` (one shared operator,
-    /// applied once per relaxation step).
+    /// applied once per relaxation step). Zero runs the attractor field
+    /// without a learned interaction between prompt and target positions.
     pub blocks: usize,
     /// Field width `h`.
     pub hidden: usize,
@@ -327,6 +343,24 @@ pub struct NcmGeneratorConfig {
     pub pad_id: usize,
     /// Relaxation steps `T` per level call (at least 1).
     pub thinking_steps: usize,
+    /// Layer budget after the first relaxation pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refinement_blocks: Option<usize>,
+    /// Layer budget for the finer levels, including their first pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fine_level_depth: Option<FineLevelDepth>,
+    /// Narrow patchwise interaction block used at the fine levels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fine_local: Option<FineLocalConfig>,
+    /// Evaluate the prompt-only path once per level call.
+    #[serde(default, skip_serializing_if = "disabled")]
+    pub reuse_prompt_projections: bool,
+    /// Gather active queries in the final layer of adaptive rounds.
+    #[serde(default, skip_serializing_if = "disabled")]
+    pub compact_queries: bool,
+    /// Rank of a residual final-code classifier on the field state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_rank: Option<usize>,
     /// `η`, in `(0, 2]` (the certified bound; see the module docs).
     pub step_size: f64,
     /// Whether the attractor (Soft Thinking) term is in the update.
@@ -342,6 +376,88 @@ pub struct NcmGeneratorConfig {
     /// Crystal growth; `None` runs every position for exactly `T` steps.
     pub adaptive: Option<AdaptiveThinking>,
     pub layer_norm_eps: f64,
+    /// Zero-initialise each field layer's output projections (attention
+    /// `out` and MLP `down`, weights and biases): a fresh operator then has
+    /// `Block_θ(U) = U`, so `F_θ = 0` and the relaxation starts as pure
+    /// attractor descent. Only the initialisation changes; the architecture
+    /// and the parameter count do not.
+    pub zero_init_block_out: bool,
+    /// How a level's attractors are scaled. A checkpoint written before this
+    /// field existed used [`AttractorScale::Raw`].
+    #[serde(default = "AttractorScale::legacy")]
+    pub attractor_scale: AttractorScale,
+    /// Weight of the anchoring penalty (EBRM-style): the mean, over
+    /// positions, of the squared metric distance from the final state to its
+    /// nearest attractor. Off (0) by default.
+    pub anchor_weight: f64,
+    /// Weight `μ` of the replaced-conditioning detection loss (alien idea
+    /// 14). A positive value adds a [`DetectHead`] that reads the relaxed
+    /// state and predicts, per position and coarser level, whether an
+    /// overlapping conditioning code was replaced by the corruption step.
+    /// Off (0) by default: no head exists and nothing changes.
+    pub detect_weight: f64,
+    /// Probability that a training row of a level `k ≥ 2` jumps one level
+    /// (alien idea 05): it is conditioned on levels `0..k−2` only, and a
+    /// learned jump embedding is added to `U_0`. A positive value adds the
+    /// embedding. Off (0) by default: no embedding exists and nothing
+    /// changes.
+    pub jump_prob: f64,
+}
+
+/// Use the first `blocks` shared layers starting at zero-based level `start`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FineLevelDepth {
+    pub start: usize,
+    pub blocks: usize,
+}
+
+/// Configure a narrow field interaction for levels from `start` onward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FineLocalConfig {
+    pub start: usize,
+    pub width: usize,
+    pub window: usize,
+}
+
+fn disabled(value: &bool) -> bool {
+    !value
+}
+
+/// How a level's attractors are scaled before the field uses them.
+///
+/// The presets use [`AttractorScale::Normalized`]. Measured on the CPU smoke
+/// setup (tiny preset, real tiny tokenizer, `coding` corpus, 1 500 steps, one
+/// seed): validation CE per code 3.76 against 4.27 for `Raw`, and the median
+/// distance from a relaxed state to its nearest attractor 4.1 attractor
+/// spacings against 18.2. With `Raw` the fresh attractor cloud `W_a E` is far
+/// tighter than the states, so every distance looks alike and the states
+/// never settle near the codebook (the EBRM drift failure). Zero-initialising
+/// the output projections or an anchoring penalty each reduced the drift but
+/// raised the CE in the same comparison, so neither is on by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AttractorScale {
+    /// `a_j = W_a e_j`.
+    Raw,
+    /// `a_j = g · W_a e_j / rms(W_a E)`: the level's whole attractor set is
+    /// rescaled to a per-coordinate RMS of `g`, a learned scalar initialised
+    /// to 1. One factor for the whole set, so the codebook's geometry is kept
+    /// up to scale (per-row normalisation would discard the code norms).
+    Normalized,
+}
+
+impl AttractorScale {
+    /// The behaviour of checkpoints written before the option existed.
+    pub fn legacy() -> Self {
+        Self::Raw
+    }
+
+    pub fn parse(name: &str) -> Result<Self> {
+        match name {
+            "raw" => Ok(Self::Raw),
+            "normalized" | "normalised" => Ok(Self::Normalized),
+            other => bail!("unknown attractor scale {other:?} (raw, normalized)"),
+        }
+    }
 }
 
 impl Default for NcmGeneratorConfig {
@@ -364,6 +480,12 @@ impl NcmGeneratorConfig {
             prompt_len: 32,
             pad_id: default_pad_id(),
             thinking_steps: 2,
+            refinement_blocks: None,
+            fine_level_depth: None,
+            fine_local: None,
+            reuse_prompt_projections: false,
+            compact_queries: false,
+            adapter_rank: None,
             step_size: 1.0,
             attractor: true,
             attractor_temperature: 1.0,
@@ -372,6 +494,11 @@ impl NcmGeneratorConfig {
             corruption: CorruptionSchedule::default(),
             adaptive: None,
             layer_norm_eps: 1e-5,
+            zero_init_block_out: false,
+            attractor_scale: AttractorScale::Normalized,
+            anchor_weight: 0.0,
+            detect_weight: 0.0,
+            jump_prob: 0.0,
         }
     }
 
@@ -414,7 +541,10 @@ impl NcmGeneratorConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.blocks >= 1, "blocks must be at least 1");
+        ensure!(
+            self.blocks > 0 || self.fine_local.is_none(),
+            "blocks 0 requires fine_local to be disabled"
+        );
         ensure!(self.hidden >= 2, "hidden must be at least 2");
         ensure!(
             self.heads >= 1 && self.hidden.is_multiple_of(self.heads),
@@ -447,6 +577,39 @@ impl NcmGeneratorConfig {
             self.thinking_steps >= 1,
             "thinking_steps must be at least 1"
         );
+        self.relax().validate_depth(self.blocks)?;
+        if let Some(fine) = self.fine_local {
+            ensure!(
+                fine.start > 0 && fine.width > 0 && fine.width < self.hidden
+                    && fine.width % self.heads == 0 && fine.window > 0,
+                "fine_local needs a positive start and window, and a width below hidden that is divisible by heads"
+            );
+            ensure!(
+                self.fine_level_depth.is_none(),
+                "choose fine_local or fine_level_depth"
+            );
+        }
+        ensure!(
+            self.dropout == 0.0
+                || !(self.reuse_prompt_projections
+                    || self.compact_queries
+                    || self.fine_local.is_some()),
+            "prompt projection reuse, compact queries and the local block require dropout 0"
+        );
+        ensure!(
+            !self.compact_queries || self.adaptive.is_some(),
+            "compact_queries requires adaptive relaxation"
+        );
+        if let Some(rank) = self.adapter_rank {
+            ensure!(
+                (1..=self.hidden).contains(&rank),
+                "adapter_rank must be in 1..=hidden"
+            );
+            ensure!(
+                self.anchor_weight == 0.0,
+                "the adapter readout changes the anchoring penalty's metric logits"
+            );
+        }
         ensure!(
             self.step_size.is_finite() && self.step_size > 0.0 && self.step_size <= 2.0,
             "step_size must be in (0, 2] (the certified descent bound), got {}",
@@ -468,6 +631,21 @@ impl NcmGeneratorConfig {
             self.deep_supervision
         );
         ensure!(
+            self.anchor_weight.is_finite() && self.anchor_weight >= 0.0,
+            "anchor_weight must be non-negative, got {}",
+            self.anchor_weight
+        );
+        ensure!(
+            self.detect_weight.is_finite() && self.detect_weight >= 0.0,
+            "detect_weight must be non-negative, got {}",
+            self.detect_weight
+        );
+        ensure!(
+            self.jump_prob.is_finite() && (0.0..=1.0).contains(&self.jump_prob),
+            "jump_prob must be in [0, 1], got {}",
+            self.jump_prob
+        );
+        ensure!(
             self.layer_norm_eps.is_finite() && self.layer_norm_eps > 0.0,
             "layer_norm_eps must be positive"
         );
@@ -482,9 +660,14 @@ impl NcmGeneratorConfig {
     pub fn relax(&self) -> RelaxOptions {
         RelaxOptions {
             steps: self.thinking_steps,
+            refinement_blocks: self.refinement_blocks,
+            fine_level_depth: self.fine_level_depth,
+            reuse_prompt_projections: self.reuse_prompt_projections,
+            compact_queries: self.compact_queries,
             step_size: self.step_size,
             attractor: self.attractor,
             adaptive: self.adaptive,
+            cache_attractor_norms: false,
             record_states: false,
             record_prompt: false,
             record_step_logits: false,
@@ -559,9 +742,20 @@ pub struct GeneratorSpec {
 pub struct RelaxOptions {
     /// `T`, the fixed depth (and the depth the adaptive budget is scaled by).
     pub steps: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refinement_blocks: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fine_level_depth: Option<FineLevelDepth>,
+    #[serde(default, skip_serializing_if = "disabled")]
+    pub reuse_prompt_projections: bool,
+    #[serde(default, skip_serializing_if = "disabled")]
+    pub compact_queries: bool,
     pub step_size: f64,
     pub attractor: bool,
     pub adaptive: Option<AdaptiveThinking>,
+    /// Reuse the metric norms of this level's attractors across passes.
+    #[serde(default)]
+    pub cache_attractor_norms: bool,
     /// Keep `U_0..U_rounds`.
     pub record_states: bool,
     /// Keep the prompt rows of the field's output at every trunk evaluation.
@@ -571,6 +765,36 @@ pub struct RelaxOptions {
 }
 
 impl RelaxOptions {
+    fn validate_depth(&self, blocks: usize) -> Result<()> {
+        if let Some(refinement) = self.refinement_blocks {
+            ensure!(
+                (1..=blocks).contains(&refinement),
+                "refinement_blocks must be in 1..={blocks}, got {refinement}"
+            );
+        }
+        if let Some(fine) = self.fine_level_depth {
+            ensure!(
+                (1..=blocks).contains(&fine.blocks),
+                "fine-level depth must be in 1..={blocks}, got {}",
+                fine.blocks
+            );
+        }
+        Ok(())
+    }
+
+    fn layer_count(&self, blocks: usize, level: usize, round: usize) -> usize {
+        let depth = self
+            .fine_level_depth
+            .filter(|fine| level >= fine.start)
+            .map_or(blocks, |fine| fine.blocks);
+        if round == 0 {
+            depth
+        } else {
+            self.refinement_blocks
+                .map_or(depth, |limit| depth.min(limit))
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.steps > 0 || self.adaptive.is_none(),
@@ -864,6 +1088,19 @@ struct Frame<B: Backend> {
 }
 
 impl<B: Backend> FieldLayer<B> {
+    /// Zero the two projections that write into the residual stream, so the
+    /// layer is the identity until training moves them.
+    fn zero_outputs(&mut self) {
+        for linear in [&mut self.out, &mut self.down] {
+            linear.weight = Param::from_tensor(linear.weight.val().zeros_like());
+            let bias = linear
+                .bias
+                .as_ref()
+                .map(|b| Param::from_tensor(b.val().zeros_like()));
+            linear.bias = bias;
+        }
+    }
+
     fn new(config: &NcmGeneratorConfig, device: &B::Device) -> Self {
         let h = config.hidden;
         let norm = |d: usize| {
@@ -944,8 +1181,12 @@ pub struct NcmGenerator<B: Backend> {
     prompt_embed: Embedding<B>,
     prompt_segment: Param<Tensor<B, 2>>,
     attractor_in: Linear<B>,
+    /// The learned RMS `g` of [`AttractorScale::Normalized`] (unused, and
+    /// receives no gradient, under [`AttractorScale::Raw`]).
+    attractor_gain: Param<Tensor<B, 1>>,
     layers: Vec<FieldLayer<B>>,
     metric: MetricField<B>,
+    normalize_attractors: bool,
     heads: usize,
     hidden: usize,
     levels: usize,
@@ -957,13 +1198,43 @@ pub struct NcmGenerator<B: Backend> {
     rope_base: f64,
     temperature: f64,
     epsilon: f64,
+    /// The replaced-conditioning detection head (alien idea 14), present iff
+    /// `detect_weight > 0`. A checkpoint written before the field existed
+    /// loads it as `None`.
+    detect: Option<DetectHead<B>>,
+    /// The level-jump embedding `[1, h]` added to `U_0` of a call that
+    /// skips one level (alien idea 05), present iff `jump_prob > 0`.
+    jump_embed: Option<Param<Tensor<B, 2>>>,
+    fine_local: Option<FineLocal<B>>,
+    adapter: Option<CodeAdapter<B>>,
+}
+
+/// A linear read-out of the relaxed state (alien idea 14): per position, one
+/// logit per level `j` for "a level-`j` conditioning code whose window
+/// overlaps this position was replaced". Only the logits of levels coarser
+/// than the called one carry a label.
+#[derive(Module, Debug)]
+pub struct DetectHead<B: Backend> {
+    norm: LayerNorm<B>,
+    linear: Linear<B>,
+}
+
+/// What a level call starts from: `U_0`, the prompt context, the per-call
+/// constants, the attractors and the metric.
+struct LevelInputs<B: Backend> {
+    u0: Tensor<B, 3>,
+    context: Option<PromptContext<B>>,
+    frame: Option<Frame<B>>,
+    attractors: Tensor<B, 2>,
+    metric: Tensor<B, 2>,
+    work: ForwardWork,
 }
 
 /// What one level call computed.
 #[derive(Debug, Clone)]
-pub struct LevelForward<B: Backend> {
+pub struct LevelForward<B: Backend, Readout = Tensor<B, 3>> {
     /// Code logits of the final state, `[b, ℓ, V]`.
-    pub logits: Tensor<B, 3>,
+    pub logits: Readout,
     /// Logits of the pre-update states `U_0..U_{rounds-1}` (when recorded).
     pub step_logits: Vec<Tensor<B, 3>>,
     /// `U_0..U_rounds` (when recorded).
@@ -975,6 +1246,9 @@ pub struct LevelForward<B: Backend> {
     /// recorded).
     pub prompt_states: Vec<Tensor<B, 3>>,
     pub usage: ThinkingUsage,
+    final_state: Tensor<B, 3>,
+    work: ForwardWork,
+    grad_work: ForwardWork,
 }
 
 /// Realised relaxation cost of one level call.
@@ -991,6 +1265,7 @@ pub struct ThinkingUsage {
 }
 
 /// The prompt as the field sees it.
+#[derive(Clone)]
 struct PromptContext<B: Backend> {
     embedded: Tensor<B, 3>,
     /// `[b·P]`, true for a real (non-padding) token.
@@ -1011,6 +1286,24 @@ impl<B: Backend<FloatElem = f32>> NcmGenerator<B> {
     ) -> Result<Self> {
         config.validate()?;
         ensure!(shape.levels() >= 1, "the codec has no levels");
+        if let Some(fine) = config.fine_level_depth {
+            ensure!(
+                fine.start < shape.levels(),
+                "fine-level start {} is outside the {} levels",
+                fine.start,
+                shape.levels()
+            );
+        }
+        if let Some(fine) = config.fine_local {
+            ensure!(
+                fine.start < shape.levels(),
+                "fine_local.start is outside the codec levels"
+            );
+            ensure!(
+                fine.window <= shape.seq_len(),
+                "fine_local.window exceeds the codec sequence length"
+            );
+        }
         ensure!(
             shape.codebook_size >= 2,
             "a codebook needs at least two codes"
@@ -1027,7 +1320,7 @@ impl<B: Backend<FloatElem = f32>> NcmGenerator<B> {
         );
         let h = config.hidden;
         let small = Distribution::Normal(0.0, 0.02);
-        let model = Self {
+        let mut model = Self {
             cond_in: LinearConfig::new(shape.latent_dim, h).init(device),
             level_embed: Param::from_tensor(Tensor::random([shape.levels(), h], small, device)),
             prompt_embed: EmbeddingConfig::new(shape.vocab_size, h)
@@ -1040,10 +1333,12 @@ impl<B: Backend<FloatElem = f32>> NcmGenerator<B> {
             attractor_in: LinearConfig::new(shape.code_dim, h)
                 .with_bias(false)
                 .init(device),
+            attractor_gain: Param::from_tensor(Tensor::ones([1], device)),
             layers: (0..config.blocks)
                 .map(|_| FieldLayer::new(config, device))
                 .collect(),
             metric: MetricField::new(h, device),
+            normalize_attractors: config.attractor_scale == AttractorScale::Normalized,
             heads: config.heads,
             hidden: h,
             levels: shape.levels(),
@@ -1055,12 +1350,62 @@ impl<B: Backend<FloatElem = f32>> NcmGenerator<B> {
             rope_base: config.rope_base,
             temperature: config.attractor_temperature,
             epsilon: config.metric_epsilon,
+            detect: None,
+            jump_embed: None,
+            fine_local: None,
+            adapter: None,
         };
         // Burn initialises lazily, and cloning an unforced parameter draws a
         // different value under the same id: `valid()` and checkpoint clones
         // would then disagree with the live model.
         crate::tensor_ext::force_initialization(&model);
+        // Zeroed after every parameter has been drawn, so the rest of the
+        // model is the same draw as without the option.
+        if config.zero_init_block_out {
+            for layer in &mut model.layers {
+                layer.zero_outputs();
+            }
+        }
+        // The trial-only parts are drawn last, so every other parameter is
+        // the same draw as in a model without them.
+        if config.detect_weight > 0.0 {
+            let head = DetectHead {
+                norm: LayerNormConfig::new(h)
+                    .with_epsilon(config.layer_norm_eps)
+                    .init(device),
+                linear: LinearConfig::new(h, shape.levels()).init(device),
+            };
+            crate::tensor_ext::force_initialization(&head);
+            model.detect = Some(head);
+        }
+        if config.jump_prob > 0.0 {
+            model.jump_embed = Some(Param::from_tensor(Tensor::random([1, h], small, device)));
+        }
+        if let Some(fine) = config.fine_local {
+            let local = FineLocal::new(config, fine, device)?;
+            crate::tensor_ext::force_initialization(&local);
+            model.fine_local = Some(local);
+        }
+        if let Some(rank) = config.adapter_rank {
+            model.adapter = Some(CodeAdapter::new(h, rank, shape.codebook_size, device));
+        }
         Ok(model)
+    }
+
+    /// Whether the model carries the detection head (alien idea 14).
+    pub fn has_detector(&self) -> bool {
+        self.detect.is_some()
+    }
+
+    /// Detection logits `[b, ℓ, K]` of relaxed states `[b, ℓ, h]`: logit
+    /// `(p, j)` scores "a level-`j` conditioning code overlapping position `p`
+    /// was replaced".
+    pub fn detect_logits(&self, state: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
+        let head = self
+            .detect
+            .as_ref()
+            .ok_or_else(|| anyhow!("this generator has no detection head (detect_weight 0)"))?;
+        Ok(head.linear.forward(head.norm.forward(state)))
     }
 
     pub fn hidden(&self) -> usize {
@@ -1130,7 +1475,40 @@ impl<B: Backend<FloatElem = f32>> NcmGenerator<B> {
             self.codebook_size,
             self.code_dim
         );
-        Ok(self.attractor_in.forward(codebook.detach()))
+        let raw = self.attractor_in.forward(codebook.detach());
+        Ok(match self.attractor_factor(&raw) {
+            Some(factor) => raw.mul(factor),
+            None => raw,
+        })
+    }
+
+    /// The scalar `g / rms(W_a E)` of [`AttractorScale::Normalized`] as a
+    /// `[1, 1]` tensor, from the level's raw attractors; `None` under
+    /// [`AttractorScale::Raw`].
+    fn attractor_factor(&self, raw: &Tensor<B, 2>) -> Option<Tensor<B, 2>> {
+        self.normalize_attractors.then(|| {
+            let rms = raw.clone().powf_scalar(2.0).mean().add_scalar(1e-12).sqrt();
+            self.attractor_gain.val().div(rms).reshape([1, 1])
+        })
+    }
+
+    /// Code-space vectors `[b, n, code_dim]` mapped into the field exactly as
+    /// level `level`'s codebook rows are (the linear map and, when enabled,
+    /// the level's normalisation factor): `lift(P·E) = P·A`.
+    pub fn lift_code_vectors<C: SoftConceptCodec<B>>(
+        &self,
+        codec: &C,
+        level: usize,
+        vectors: Tensor<B, 3>,
+    ) -> Result<Tensor<B, 3>> {
+        let raw = self
+            .attractor_in
+            .forward(codec.level_codebook(level)?.detach());
+        let lifted = self.attractor_in.forward(vectors);
+        Ok(match self.attractor_factor(&raw) {
+            Some(factor) => lifted.mul(factor.unsqueeze_dim::<3>(0)),
+            None => lifted,
+        })
     }
 
     /// `U_0 = W_in · resize_ℓ(ẑ) + level_embedding[level]`.
@@ -1246,9 +1624,13 @@ impl<B: Backend<FloatElem = f32>> NcmGenerator<B> {
         prompt: Option<&Tensor<B, 2, Int>>,
         relax: &RelaxOptions,
     ) -> Result<LevelForward<B>> {
-        self.forward_level_prepared(codec, level, zhat_coarser, prompt, None, relax)
+        self.forward_level_jump(codec, level, zhat_coarser, prompt, relax, 1)
     }
 
+    /// [`Self::forward_level`] with the prompt context prepared once for a
+    /// whole request (every level and latent step sees the same prompt). The
+    /// logits are bit-identical to recomputing it (certificate
+    /// `prepare_prompt_and_attractor_norms_preserves_logits`).
     fn forward_level_prepared<C: SoftConceptCodec<B>>(
         &self,
         codec: &C,
@@ -1259,6 +1641,61 @@ impl<B: Backend<FloatElem = f32>> NcmGenerator<B> {
         relax: &RelaxOptions,
     ) -> Result<LevelForward<B>> {
         relax.validate()?;
+        let inputs = self.level_inputs_with(codec, level, zhat_coarser, prompt, prepared, 1)?;
+        let mut forward = self.relax(inputs, level, 0, relax)?;
+        self.apply_adapter(&mut forward);
+        Ok(forward)
+    }
+
+    /// [`Self::forward_level`] for a call that jumps `jump ∈ {1, 2}` levels
+    /// (alien idea 05). `jump = 2` adds the jump embedding to `U_0`; the
+    /// caller passes the reconstruction of levels `0..level−1` (it skips
+    /// level `level − 1`). `jump = 1` is the ordinary call.
+    pub fn forward_level_jump<C: SoftConceptCodec<B>>(
+        &self,
+        codec: &C,
+        level: usize,
+        zhat_coarser: Tensor<B, 3>,
+        prompt: Option<&Tensor<B, 2, Int>>,
+        relax: &RelaxOptions,
+        jump: usize,
+    ) -> Result<LevelForward<B>> {
+        relax.validate()?;
+        let inputs = self.level_inputs(codec, level, zhat_coarser, prompt, jump)?;
+        let mut forward = self.relax(inputs, level, 0, relax)?;
+        self.apply_adapter(&mut forward);
+        Ok(forward)
+    }
+
+    fn apply_adapter(&self, forward: &mut LevelForward<B>) {
+        if let Some(adapter) = &self.adapter {
+            adapter.apply(forward);
+        }
+    }
+
+    /// Everything a level call needs before the relaxation loop.
+    fn level_inputs<C: SoftConceptCodec<B>>(
+        &self,
+        codec: &C,
+        level: usize,
+        zhat_coarser: Tensor<B, 3>,
+        prompt: Option<&Tensor<B, 2, Int>>,
+        jump: usize,
+    ) -> Result<LevelInputs<B>> {
+        self.level_inputs_with(codec, level, zhat_coarser, prompt, None, jump)
+    }
+
+    /// [`Self::level_inputs`], reusing a prepared prompt context when one is
+    /// given instead of embedding `prompt` again.
+    fn level_inputs_with<C: SoftConceptCodec<B>>(
+        &self,
+        codec: &C,
+        level: usize,
+        zhat_coarser: Tensor<B, 3>,
+        prompt: Option<&Tensor<B, 2, Int>>,
+        prepared: Option<&PreparedGeneration<B>>,
+        jump: usize,
+    ) -> Result<LevelInputs<B>> {
         self.check_codec(codec)?;
         let schedule = codec.schedule();
         let len = schedule
@@ -1274,48 +1711,155 @@ impl<B: Backend<FloatElem = f32>> NcmGenerator<B> {
         let device = zhat_coarser.device();
         let attractors = self.attractors(codec, level)?;
         let metric = prepared.map_or_else(|| self.full_metric(), |input| input.metric.clone());
-        let u0 = self.initial_state(level, len, zhat_coarser)?;
-        let fresh;
-        let context = if let Some(prepared) = prepared {
-            Some(&prepared.prompt)
-        } else {
-            fresh = prompt.map(|p| self.prompt_context(p, batch)).transpose()?;
-            fresh.as_ref()
-        };
-        let prompt_valid = context
-            .map(|context| {
-                let [rows, width, _] = context.embedded.dims();
+        let mut u0 = self.initial_state(level, len, zhat_coarser)?;
+        match jump {
+            1 => {}
+            2 => {
+                let embed = self.jump_embed.as_ref().ok_or_else(|| {
+                    anyhow!("a jump-2 level call needs the jump embedding (jump_prob 0)")
+                })?;
+                u0 = u0.add(embed.val().reshape([1, 1, self.hidden]));
+            }
+            other => bail!("a level call jumps 1 or 2 levels, got {other}"),
+        }
+        let context = match prepared {
+            Some(prepared) => {
+                let rows = prepared.prompt.embedded.dims()[0];
                 ensure!(
                     rows == batch,
                     "prompt has {rows} rows, the level input has {batch}"
                 );
-                Ok((context.valid.as_slice(), width))
-            })
-            .transpose()?;
-        let frame = self.frame(batch, len, seq_len, prompt_valid, &metric, &device);
-        self.relax(
+                Some(prepared.prompt.clone())
+            }
+            None => prompt.map(|p| self.prompt_context(p, batch)).transpose()?,
+        };
+        let frame = self.local_at(level).is_none().then(|| {
+            self.frame(
+                batch,
+                len,
+                seq_len,
+                context
+                    .as_ref()
+                    .map(|c| (c.valid.as_slice(), c.embedded.dims()[1])),
+                &metric,
+                &device,
+            )
+        });
+        let h = self.hidden as f64;
+        let pooled = if seq_len == len {
+            0.0
+        } else {
+            (batch * len) as f64 * seq_len as f64 * self.latent_dim as f64
+        };
+        let work = ForwardWork {
+            field_flops: 2.0
+                * (pooled
+                    + h * (h * h
+                        + self.codebook_size as f64 * self.code_dim as f64
+                        + (batch * len) as f64 * self.latent_dim as f64)),
+            ..ForwardWork::default()
+        };
+        Ok(LevelInputs {
             u0,
-            context.map(|c| c.embedded.clone()),
-            &frame,
-            &attractors,
-            &metric,
-            relax,
-        )
+            context,
+            frame,
+            attractors,
+            metric,
+            work,
+        })
+    }
+
+    fn local_at(&self, level: usize) -> Option<&FineLocal<B>> {
+        self.fine_local.as_ref().filter(|fine| level >= fine.start)
     }
 
     /// The relaxation loop (see the module docs for the update).
     fn relax(
         &self,
-        u0: Tensor<B, 3>,
-        context: Option<Tensor<B, 3>>,
-        frame: &Frame<B>,
-        attractors: &Tensor<B, 2>,
-        metric: &Tensor<B, 2>,
+        inputs: LevelInputs<B>,
+        level: usize,
+        start_round: usize,
         relax: &RelaxOptions,
     ) -> Result<LevelForward<B>> {
+        self.relax_readout(
+            inputs,
+            level,
+            start_round,
+            relax,
+            |state, book, metric, norms| {
+                Ok(metric_sq_dist_with_norms(state, book, metric, norms)
+                    .div_scalar(-2.0 * self.temperature))
+            },
+        )
+    }
+
+    fn relax_readout<L>(
+        &self,
+        inputs: LevelInputs<B>,
+        level: usize,
+        start_round: usize,
+        relax: &RelaxOptions,
+        project: impl FnOnce(
+            &Tensor<B, 3>,
+            &Tensor<B, 2>,
+            &Tensor<B, 2>,
+            Option<&Tensor<B, 2>>,
+        ) -> Result<L>,
+    ) -> Result<LevelForward<B, L>> {
+        relax.validate_depth(self.layers.len())?;
+        let LevelInputs {
+            u0,
+            context,
+            frame,
+            attractors,
+            metric,
+            mut work,
+        } = inputs;
         let [batch, len, hidden] = u0.dims();
+        let local = self.local_at(level);
+        let has_dropout = self.layers.iter().any(|layer| layer.dropout.prob > 0.0);
+        ensure!(
+            !has_dropout || !(relax.reuse_prompt_projections || relax.compact_queries),
+            "prompt reuse and compact queries require dropout 0"
+        );
+        let prompt = context.as_ref().filter(|c| c.embedded.dims()[1] > 0);
+        let summary = local.zip(prompt).map(|(fine, prompt)| {
+            work.trunk_flops += fine.summary_flops(batch);
+            fine.prompt_summary(prompt)
+        });
+        let cached = if relax.reuse_prompt_projections && !self.layers.is_empty() {
+            frame.as_ref().zip(prompt).map(|(frame, prompt)| {
+                let depth = relax.layer_count(self.layers.len(), level, start_round);
+                let (projected, counted) = self.project_prompt(prompt, frame, len, depth);
+                work += counted;
+                projected
+            })
+        } else {
+            None
+        };
         let device = u0.device();
-        let prompt_len = frame.prompt_len;
+        let need_logits = relax.attractor || relax.adaptive.is_some() || relax.record_step_logits;
+        // The attractors and metric are fixed for this level. Their norms are
+        // reused when training asks for it, and on every non-autodiff call
+        // (inference), which keeps the autodiff graph and its gradient
+        // reduction order untouched; the reuse is bit-identical on CPU
+        // (certificate `prepare_prompt_and_attractor_norms_preserves_logits`).
+        let norms = (relax.cache_attractor_norms
+            || (!B::ad_enabled(&device) && need_logits && relax.max_rounds() > 0))
+            .then(|| attractor_metric_norms(&attractors, &metric));
+        let h = hidden as f64;
+        let codes = self.codebook_size as f64;
+        let rows = (batch * len) as f64;
+        let norm_flops = 2.0 * codes * h * h;
+        let logit_flops =
+            2.0 * rows * h * (h + codes) + if norms.is_some() { 0.0 } else { norm_flops };
+        if norms.is_some() {
+            work.field_flops += norm_flops;
+        }
+        let logits_for = |state: &Tensor<B, 3>| {
+            metric_sq_dist_with_norms(state, &attractors, &metric, norms.as_ref())
+                .div_scalar(-2.0 * self.temperature)
+        };
         let (budget_per_row, cap) = match &relax.adaptive {
             Some(adaptive) => (
                 adaptive.budget(len, relax.steps),
@@ -1337,20 +1881,14 @@ impl<B: Backend<FloatElem = f32>> NcmGenerator<B> {
         let mut frozen = vec![false; adaptive_positions];
         let mut steps_taken = vec![0usize; adaptive_positions];
         let mut state = u0;
-        let need_logits = relax.attractor || relax.adaptive.is_some() || relax.record_step_logits;
-        // The attractors and metric are fixed for this level. Keep the
-        // original autodiff graph, including its gradient reduction order.
-        let norms = (!B::ad_enabled(&device) && need_logits && relax.max_rounds() > 0)
-            .then(|| attractor_metric_norms(attractors, metric));
-        let logits_at = |state: &Tensor<B, 3>| {
-            metric_sq_dist_with_norms(state, attractors, metric, norms.as_ref())
-                .div_scalar(-2.0 * self.temperature)
-        };
         if relax.record_states {
             states.push(state.clone());
         }
-        for _ in 0..relax.max_rounds() {
-            let logits = need_logits.then(|| logits_at(&state));
+        for round in 0..relax.max_rounds() {
+            let logits = need_logits.then(|| logits_for(&state));
+            if need_logits {
+                work.field_flops += logit_flops;
+            }
             let active_mask = match (&relax.adaptive, &logits) {
                 (Some(adaptive), Some(logits)) => {
                     let confidence = max_probability(logits)?;
@@ -1394,29 +1932,50 @@ impl<B: Backend<FloatElem = f32>> NcmGenerator<B> {
                     step_logits.push(logits.clone());
                 }
             }
-            let sequence = match &context {
-                Some(c) => Tensor::cat(vec![c.clone(), state.clone()], 1),
-                None => state.clone(),
+            let FieldRound {
+                target,
+                prompt: prompt_output,
+                work: counted,
+            } = match local {
+                Some(fine) => {
+                    let (target, work) = fine.forward(&state, summary.as_ref());
+                    FieldRound {
+                        target,
+                        prompt: prompt
+                            .filter(|_| relax.record_prompt)
+                            .map(|p| p.embedded.clone()),
+                        work,
+                    }
+                }
+                None => {
+                    let frame = frame.as_ref().context("missing wide field frame")?;
+                    self.wide_round(
+                        &state,
+                        WideRound {
+                            frame,
+                            prompt,
+                            cached: cached.as_ref(),
+                            active_queries: active_mask
+                                .as_deref()
+                                .filter(|_| relax.compact_queries),
+                            depth: relax.layer_count(self.layers.len(), level, start_round + round),
+                            record_prompt: relax.record_prompt,
+                        },
+                    )
+                }
             };
-            let mut x = sequence;
-            for layer in &self.layers {
-                x = layer.forward(x, frame);
+            work += counted;
+            if let Some(output) = prompt_output {
+                prompt_states.push(output);
             }
-            if relax.record_prompt && prompt_len > 0 {
-                prompt_states.push(x.clone().narrow(1, 0, prompt_len));
-            }
-            let block = if prompt_len > 0 {
-                x.narrow(1, prompt_len, len)
-            } else {
-                x
-            };
-            let delta = block.sub(state.clone());
+            let delta = target.sub(state.clone());
             // `update = (U − P·A) + F_θ` with `F_θ = U − Block = −Δ`.
             let mut update = delta.neg();
             if relax.attractor {
                 let logits =
                     logits.ok_or_else(|| anyhow!("attractor term needs the state logits"))?;
-                let soft = soft_concept(softmax(logits, 2), attractors);
+                let soft = soft_concept(softmax(logits, 2), &attractors);
+                work.field_flops += 2.0 * rows * codes * h;
                 update = update.add(state.clone().sub(soft));
             }
             let candidate = state.clone().sub(update.mul_scalar(relax.step_size));
@@ -1449,7 +2008,8 @@ impl<B: Backend<FloatElem = f32>> NcmGenerator<B> {
                 active_record.push(active_mask.unwrap_or_else(|| vec![true; batch * len]));
             }
         }
-        let logits = logits_at(&state);
+        let logits = project(&state, &attractors, &metric, norms.as_ref())?;
+        work.field_flops += logit_flops;
         Ok(LevelForward {
             logits,
             step_logits,
@@ -1457,8 +2017,59 @@ impl<B: Backend<FloatElem = f32>> NcmGenerator<B> {
             active: active_record,
             prompt_states,
             usage,
+            final_state: state,
+            work,
+            grad_work: work,
         })
     }
+}
+
+fn chunked_metric_ce<B: Backend>(
+    state: &Tensor<B, 3>,
+    book: &Tensor<B, 2>,
+    metric: &Tensor<B, 2>,
+    norms: Option<&Tensor<B, 2>>,
+    temperature: f64,
+    residual: Option<(Tensor<B, 3>, Tensor<B, 2>)>,
+    targets: (Tensor<B, 2, Int>, Option<&Tensor<B, 2>>, usize),
+) -> Result<Tensor<B, 1>> {
+    let [batch, length, hidden] = state.dims();
+    // The state squared norm is common to every vocabulary entry in one
+    // row. Its derivative also cancels under log-softmax.
+    let features = state
+        .clone()
+        .reshape([batch * length, hidden])
+        .matmul(metric.clone())
+        .reshape([batch, length, hidden]);
+    let kernel = book
+        .clone()
+        .transpose()
+        .div_scalar(hidden as f64 * temperature);
+    // Concatenation computes the sum of the metric and adapter logits in a
+    // single affine map. No row needs a second dense vocabulary tensor.
+    let (features, kernel) = match residual {
+        Some((extra_features, extra_kernel)) => (
+            Tensor::cat(vec![features, extra_features], 2),
+            Tensor::cat(vec![kernel, extra_kernel], 0),
+        ),
+        None => (features, kernel),
+    };
+    let norms = norms
+        .cloned()
+        .unwrap_or_else(|| attractor_metric_norms(book, metric));
+    let bias = norms
+        .reshape([book.dims()[0]])
+        .div_scalar(-2.0 * hidden as f64 * temperature);
+    let (labels, weights, chunk_rows) = targets;
+    Ok(super::projection::affine_cross_entropy(
+        features,
+        (kernel, Some(bias)),
+        labels,
+        weights,
+        chunk_rows,
+        true,
+    )?
+    .loss)
 }
 
 // -------------------------------------------------------- the codecs --
@@ -1569,6 +2180,99 @@ impl<B: Backend> ReferenceCodec<B> {
             .select(0, codes.reshape([batch * len]))
             .reshape([batch, len, self.latent]))
     }
+
+    /// Residual quantization: the codes of every level and, per level, the
+    /// distance `[b, ℓ_k, V]` of each pooled residual to every code (the
+    /// codes are its argmin).
+    fn quantize_levels(&self, tokens: Tensor<B, 2, Int>) -> Result<LevelQuantization<B>> {
+        let [batch, seq] = tokens.dims();
+        ensure!(
+            seq == self.schedule.seq_len(),
+            "encode expects length {}, got {seq}",
+            self.schedule.seq_len()
+        );
+        let ids = host_i64(tokens.clone())?;
+        ensure!(
+            ids.iter().all(|&t| t >= 0 && (t as usize) < self.vocab),
+            "token outside the vocabulary of {}",
+            self.vocab
+        );
+        let mut residual = self
+            .token_table
+            .clone()
+            .select(0, tokens.reshape([batch * seq]))
+            .reshape([batch, seq, self.latent]);
+        let mut codes = Vec::with_capacity(self.schedule.levels());
+        let mut distances = Vec::with_capacity(self.schedule.levels());
+        for (level, &len) in self.schedule.lengths().iter().enumerate() {
+            let pooled = resize_positions(residual.clone(), len)?;
+            let book = self
+                .codebooks
+                .get(level)
+                .ok_or_else(|| anyhow!("no level {level}"))?;
+            let ident = Tensor::<B, 2>::eye(self.latent, &pooled.device());
+            let dist = metric_sq_dist(&pooled, book, &ident);
+            let chosen = dist.clone().argmin(2).reshape([batch, len]);
+            let contribution = self.upsample(self.lookup(level, chosen.clone())?, level)?;
+            residual = residual.sub(contribution);
+            codes.push(chosen);
+            distances.push(dist);
+        }
+        Ok((codes, distances))
+    }
+}
+
+/// The codes of every level and each level's `[b, ℓ_k, V]` code distances.
+type LevelQuantization<B> = (Vec<Tensor<B, 2, Int>>, Vec<Tensor<B, 3>>);
+
+/// A codec whose quantiser reports how far every pooled residual is from
+/// every code of its level: the teacher of the soft code targets (alien
+/// idea 08). The distances may omit a per-row constant (a softmax over
+/// codes cannot see it), and their argmin over codes is the hard code
+/// `encode` returns, computed by the same expression.
+pub trait QuantizerTeacher<B: Backend> {
+    /// One detached `[b, ℓ_k, V]` tensor per level for tokens `[b, L]`.
+    fn level_distances(&self, tokens: Tensor<B, 2, Int>) -> Result<Vec<Tensor<B, 3>>>;
+}
+
+impl<B: Backend> QuantizerTeacher<B> for ReferenceCodec<B> {
+    fn level_distances(&self, tokens: Tensor<B, 2, Int>) -> Result<Vec<Tensor<B, 3>>> {
+        Ok(self
+            .quantize_levels(tokens)?
+            .1
+            .into_iter()
+            .map(|d| d.detach())
+            .collect())
+    }
+}
+
+impl<B: Backend> QuantizerTeacher<B> for crate::ncm::tokenizer::NcmTokenizer<B> {
+    /// `‖e_j‖² − 2 u·e_j` for the pooled residual `u` of every level: the
+    /// expression `nearest_codes` takes its argmin of, so the argmin is the
+    /// encoded code bit for bit (`‖u‖²` is the dropped per-row constant).
+    fn level_distances(&self, tokens: Tensor<B, 2, Int>) -> Result<Vec<Tensor<B, 3>>> {
+        let latents = self.latents(tokens)?;
+        let quantized = self.quantize(latents, None, false)?;
+        quantized
+            .pooled
+            .into_iter()
+            .enumerate()
+            .map(|(level, pooled)| {
+                let [batch, len, width] = pooled.dims();
+                let codebook = self.codebook(level)?;
+                let [codes, _] = codebook.dims();
+                let norms = (codebook.clone() * codebook.clone())
+                    .sum_dim(1)
+                    .reshape([1, codes]);
+                let cross = pooled
+                    .reshape([batch * len, width])
+                    .matmul(codebook.transpose());
+                Ok((norms - cross.mul_scalar(2.0))
+                    .reshape([batch, len, codes])
+                    .detach())
+            })
+            .collect()
+    }
 }
 
 impl<B: Backend> ConceptCodec<B> for ReferenceCodec<B> {
@@ -1589,38 +2293,9 @@ impl<B: Backend> ConceptCodec<B> for ReferenceCodec<B> {
     }
 
     fn encode(&self, tokens: Tensor<B, 2, Int>) -> Result<LevelCodes<B>> {
-        let [batch, seq] = tokens.dims();
-        ensure!(
-            seq == self.schedule.seq_len(),
-            "encode expects length {}, got {seq}",
-            self.schedule.seq_len()
-        );
-        let ids = host_i64(tokens.clone())?;
-        ensure!(
-            ids.iter().all(|&t| t >= 0 && (t as usize) < self.vocab),
-            "token outside the vocabulary of {}",
-            self.vocab
-        );
-        let mut residual = self
-            .token_table
-            .clone()
-            .select(0, tokens.reshape([batch * seq]))
-            .reshape([batch, seq, self.latent]);
-        let mut codes = Vec::with_capacity(self.schedule.levels());
-        for (level, &len) in self.schedule.lengths().iter().enumerate() {
-            let pooled = resize_positions(residual.clone(), len)?;
-            let book = self
-                .codebooks
-                .get(level)
-                .ok_or_else(|| anyhow!("no level {level}"))?;
-            let ident = Tensor::<B, 2>::eye(self.latent, &pooled.device());
-            let dist = metric_sq_dist(&pooled, book, &ident);
-            let chosen = dist.argmin(2).reshape([batch, len]);
-            let contribution = self.upsample(self.lookup(level, chosen.clone())?, level)?;
-            residual = residual.sub(contribution);
-            codes.push(chosen);
-        }
-        Ok(LevelCodes { codes })
+        Ok(LevelCodes {
+            codes: self.quantize_levels(tokens)?.0,
+        })
     }
 
     fn reconstruct(&self, codes: &[Tensor<B, 2, Int>], batch: usize) -> Result<Tensor<B, 3>> {
@@ -1665,6 +2340,10 @@ impl<B: Backend> SoftConceptCodec<B> for ReferenceCodec<B> {
             .cloned()
             .ok_or_else(|| anyhow!("no level {level} in a {}-level codec", self.codebooks.len()))
     }
+
+    fn lift_level_vectors(&self, level: usize, vectors: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
+        self.upsample(vectors, level)
+    }
 }
 
 /// A codec on an autodiff backend seen from its inner backend: every tensor
@@ -1701,6 +2380,14 @@ impl<B: AutodiffBackend, C: SoftConceptCodec<B>> ConceptCodec<B::InnerBackend>
 
     fn vocab_size(&self) -> usize {
         self.codec.vocab_size()
+    }
+
+    fn lexical_tokens(&self) -> Option<super::instruction::SpecialTokens> {
+        self.codec.lexical_tokens()
+    }
+
+    fn reconstruction_matmul_flops(&self, levels: usize) -> Option<f64> {
+        self.codec.reconstruction_matmul_flops(levels)
     }
 
     fn encode(
@@ -1778,6 +2465,10 @@ impl<B: Backend, C: ConceptCodec<B>> ConceptCodec<B> for CountingCodec<'_, C> {
 
     fn vocab_size(&self) -> usize {
         self.inner.vocab_size()
+    }
+
+    fn lexical_tokens(&self) -> Option<super::instruction::SpecialTokens> {
+        self.inner.lexical_tokens()
     }
 
     fn encode(&self, tokens: Tensor<B, 2, Int>) -> Result<LevelCodes<B>> {
@@ -1942,6 +2633,129 @@ pub fn level_cross_entropy<B: Backend>(
     picked.mean().neg()
 }
 
+/// Weight a concept position according to the corresponding reference-token
+/// window. Content and EOS give the window full weight.
+fn target_position_weights(
+    targets: &[i64],
+    seq_len: usize,
+    rows: &[usize],
+    windows: &[(usize, usize)],
+    pad_id: i64,
+    pad_weight: f32,
+) -> Vec<f32> {
+    rows.iter()
+        .flat_map(|&row| {
+            let offset = row * seq_len;
+            windows.iter().map(move |&(start, end)| {
+                if targets[offset + start..offset + end]
+                    .iter()
+                    .any(|&token| token != pad_id)
+                {
+                    1.0
+                } else {
+                    pad_weight
+                }
+            })
+        })
+        .collect()
+}
+
+fn mean_position_loss<B: Backend>(
+    loss: Tensor<B, 2>,
+    weights: Option<&Tensor<B, 2>>,
+) -> Tensor<B, 1> {
+    match weights {
+        Some(weights) => {
+            // Give each example the same share regardless of which prompt-length
+            // bucket it lands in. A fully masked row contributes zero.
+            let normalizer = weights.clone().sum_dim(1).clamp_min(f32::MIN_POSITIVE);
+            ((loss * weights.clone()).sum_dim(1) / normalizer).mean()
+        }
+        None => loss.mean(),
+    }
+}
+
+fn supervised_level_loss<B: Backend>(
+    logits: Tensor<B, 3>,
+    labels: Tensor<B, 2, Int>,
+    weights: Option<&Tensor<B, 2>>,
+) -> Tensor<B, 1> {
+    match weights {
+        Some(_) => {
+            let shape = labels.dims();
+            let nll = log_softmax(logits, 2)
+                .gather(2, labels.unsqueeze_dim::<3>(2))
+                .reshape(shape)
+                .neg();
+            mean_position_loss(nll, weights)
+        }
+        None => level_cross_entropy(logits, labels),
+    }
+}
+
+/// Decode the selected hard code in the forward pass and use the expected
+/// code vector's derivative to send token error back to the generator.
+fn decoded_level_logits<B: Backend<FloatElem = f32>, C: SoftConceptCodec<B>>(
+    codec: &C,
+    level: usize,
+    coarser: Tensor<B, 3>,
+    code_logits: Tensor<B, 3>,
+) -> Result<Tensor<B, 3>> {
+    let [rows, len, classes] = code_logits.dims();
+    let width = codec.latent_dim();
+    let book = codec.level_codebook(level)?.detach();
+    let device = book.device();
+    let greedy = argmax_rows(&host_f32(code_logits.clone().detach())?, classes);
+    let ids = Tensor::<B, 1, Int>::from_ints(greedy.as_slice(), &device);
+    let hard = book.clone().select(0, ids).reshape([rows, len, width]);
+    let soft = softmax(code_logits, 2)
+        .reshape([rows * len, classes])
+        .matmul(book)
+        .reshape([rows, len, width]);
+    let selected = hard + (soft.clone() - soft.detach());
+    let selected = codec.lift_level_vectors(level, selected)?;
+    codec.decode_logits(coarser + selected)
+}
+
+fn cert_target_padding_loss() -> Result<f64> {
+    type B = burn_autodiff::Autodiff<burn_ndarray::NdArray<f32>>;
+    let device = Default::default();
+    let windows = super::tokenizer::level_windows(5, 3)?;
+    let targets = [3, 2, 1, 2, 2, 1, 2, 2, 2, 2];
+    let actual = target_position_weights(&targets, 5, &[0, 1], &windows, 2, 0.125);
+    let expected = [1.0, 1.0, 0.125, 1.0, 0.125, 0.125];
+    let weight_error = actual
+        .iter()
+        .zip(expected)
+        .map(|(a, b)| f64::from((a - b).abs()))
+        .fold(0.0, f64::max);
+    let weights = float_tensor::<B, 2>(&actual, [2, 3], &device);
+    let loss =
+        Tensor::<B, 2>::from_floats([[2.0, 4.0, 10.0], [3.0, 7.0, 11.0]], &device).require_grad();
+    let reduced = mean_position_loss(loss.clone(), Some(&weights));
+    let value_error =
+        (f64::from(host_f32(reduced.clone())?[0]) - (7.25 / 2.125 + 5.25 / 1.25) / 2.0).abs();
+    let grads = reduced.backward();
+    let grad = loss
+        .grad(&grads)
+        .context("no gradient reached the weighted generator loss")?;
+    let gradient_error = host_f32(grad)?
+        .iter()
+        .zip(expected)
+        .enumerate()
+        .map(|(i, (&a, w))| {
+            let normalizer = if i < 3 { 4.25 } else { 2.5 };
+            (f64::from(a) - f64::from(w) / normalizer).abs()
+        })
+        .fold(0.0, f64::max);
+    let zeros = Tensor::<B, 2>::zeros([2, 3], &device);
+    let empty_error = f64::from(host_f32(mean_position_loss(loss, Some(&zeros)))?[0]).abs();
+    Ok(weight_error
+        .max(value_error)
+        .max(gradient_error)
+        .max(empty_error))
+}
+
 /// `L_NCM = −Σ_k w_k Σ_i log p(r_k^i | z̃^(k-1))`, averaged over the batch,
 /// from one logits tensor per level.
 pub fn weighted_ncm_loss<B: Backend>(
@@ -1978,6 +2792,29 @@ pub fn level_sampling_distribution(schedule: &LevelSchedule, alpha: f64) -> Resu
         .zip(schedule.lengths())
         .map(|(w, &l)| w * l as f64)
         .collect())
+}
+
+fn supervised_level_distribution(
+    schedule: &LevelSchedule,
+    alpha: f64,
+    finest: Option<f64>,
+) -> Result<Vec<f64>> {
+    let mut weights = level_sampling_distribution(schedule, alpha)?;
+    if let Some(share) = finest {
+        ensure!(
+            weights.len() > 1,
+            "finest loss share needs at least two concept levels"
+        );
+        let (last, coarse) = weights
+            .split_last_mut()
+            .context("missing fine loss weight")?;
+        let scale = (1.0 - share) / coarse.iter().sum::<f64>();
+        for value in coarse {
+            *value *= scale;
+        }
+        *last = share;
+    }
+    Ok(weights)
 }
 
 /// How training estimates `L_NCM` per step.
@@ -2182,14 +3019,37 @@ pub fn generate_levels<B: Backend, M: LevelModel<B>, C: ConceptCodec<B>>(
     record: bool,
     rng: &mut ChaCha12Rng,
 ) -> Result<LevelRun<B>> {
+    complete_levels(
+        model,
+        codec,
+        prompt,
+        Vec::new(),
+        (batch, sampling, record),
+        rng,
+    )
+}
+
+fn complete_levels<B: Backend, M: LevelModel<B>, C: ConceptCodec<B>>(
+    model: &M,
+    codec: &C,
+    prompt: Option<Tensor<B, 2, Int>>,
+    prefix: Vec<Tensor<B, 2, Int>>,
+    options: (usize, &CodeSampling, bool),
+    rng: &mut ChaCha12Rng,
+) -> Result<LevelRun<B>> {
+    let (batch, sampling, record) = options;
     let schedule = codec.schedule().clone();
     let classes = codec.codebook_size();
+    ensure!(
+        prefix.len() < schedule.levels(),
+        "a reference prefix must leave a level to predict"
+    );
     let mut run = LevelRun {
-        codes: Vec::with_capacity(schedule.levels()),
+        codes: prefix,
         inputs: Vec::new(),
         logits: Vec::new(),
     };
-    for (level, &len) in schedule.lengths().iter().enumerate() {
+    for (level, &len) in schedule.lengths().iter().enumerate().skip(run.codes.len()) {
         let zhat = codec.reconstruct(&run.codes, batch)?;
         let logits = model.level_logits(level, zhat.clone(), prompt.clone())?;
         let dims = logits.dims();
@@ -2198,7 +3058,21 @@ pub fn generate_levels<B: Backend, M: LevelModel<B>, C: ConceptCodec<B>>(
             "level {level} logits are {dims:?}, expected [{batch}, {len}, {classes}]"
         );
         let device = logits.device();
-        let drawn = sample_rows(&host_f32(logits.clone())?, classes, sampling, rng)?;
+        let host = host_f32(logits.clone())?;
+        let special = codec
+            .lexical_tokens()
+            .filter(|_| level + 1 == schedule.levels() && sampling.temperature == 0.0);
+        let drawn = match special {
+            Some(special) => host
+                .chunks_exact(len * classes)
+                .map(|row| super::instruction::lexical_row(row, classes, special))
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .map(i64::from)
+                .collect(),
+            None => sample_rows(&host, classes, sampling, rng)?,
+        };
         run.codes.push(int_tensor::<B>(&drawn, batch, len, &device));
         if record {
             run.inputs.push(zhat);
@@ -2217,6 +3091,18 @@ pub fn decode_tokens<B: Backend, C: ConceptCodec<B>, R: Rng>(
     temperature: f64,
     rng: &mut R,
 ) -> Result<Vec<Vec<u32>>> {
+    if codec.lexical_tokens().is_some()
+        && codes.len() == codec.schedule().levels()
+        && temperature == 0.0
+    {
+        let finest = codes.last().context("lexical codec has no finest codes")?;
+        let width = codec.schedule().seq_len();
+        ensure!(finest.dims() == [batch, width], "wrong lexical code shape");
+        return host_i64(finest.clone())?
+            .chunks_exact(width)
+            .map(|row| row.iter().map(|&id| Ok(u32::try_from(id)?)).collect())
+            .collect();
+    }
     let zhat = codec.reconstruct(codes, batch)?;
     let logits = codec.decode_logits(zhat)?;
     let [_, seq, vocab] = logits.dims();
@@ -2233,6 +3119,57 @@ pub fn decode_tokens<B: Backend, C: ConceptCodec<B>, R: Rng>(
         .chunks(seq.max(1))
         .map(|row| row.iter().map(|&t| t as u32).collect())
         .collect())
+}
+
+pub(super) fn generate_with_reference_prefix<
+    B: Backend<FloatElem = f32>,
+    C: SoftConceptCodec<B>,
+>(
+    model: &NcmGenerator<B>,
+    codec: &C,
+    prompt: Tensor<B, 2, Int>,
+    mut reference: LevelCodes<B>,
+    relax: RelaxOptions,
+) -> Result<Vec<Vec<u32>>> {
+    reference
+        .codes
+        .pop()
+        .context("codec returned no reference levels")?;
+    let batch = prompt.dims()[0];
+    let field = ConceptFieldLm::new(model, codec, relax)?;
+    let mut rng = ChaCha12Rng::seed_from_u64(0);
+    let run = complete_levels(
+        &field,
+        codec,
+        Some(prompt),
+        reference.codes,
+        (batch, &CodeSampling::greedy(), false),
+        &mut rng,
+    )?;
+    decode_tokens(codec, &run.codes, batch, 0.0, &mut rng)
+}
+
+pub(super) fn predict_coarse_with_reference<B: Backend<FloatElem = f32>, C: SoftConceptCodec<B>>(
+    model: &NcmGenerator<B>,
+    codec: &C,
+    prompt: Tensor<B, 2, Int>,
+    reference: &LevelCodes<B>,
+    relax: RelaxOptions,
+) -> Result<Vec<Vec<i64>>> {
+    let field = ConceptFieldLm::new(model, codec, relax)?;
+    let batch = prompt.dims()[0];
+    let coarse_levels = codec.schedule().levels() - 1;
+    ensure!(
+        reference.codes.len() == coarse_levels + 1,
+        "wrong reference code schedule"
+    );
+    (0..coarse_levels)
+        .map(|level| {
+            let prefix = codec.reconstruct(&reference.codes[..level], batch)?;
+            let logits = field.level_logits(level, prefix, Some(prompt.clone()))?;
+            Ok(argmax_rows(&host_f32(logits)?, codec.codebook_size()))
+        })
+        .collect()
 }
 
 /// Read an intermediate thought: the coarser committed codes plus the
@@ -2448,6 +3385,72 @@ pub fn generate<B: Backend<FloatElem = f32>, C: SoftConceptCodec<B>>(
     })
 }
 
+/// Evaluate independent answer trajectories in a single tensor batch and
+/// choose the minimum-Bayes-risk answer for each input row.
+///
+/// This uses one host random stream for the whole batch. It is deterministic
+/// for a fixed seed, shape, and backend. Serial MBR uses separate streams.
+pub fn generate_parallel<B: Backend<FloatElem = f32>, C: SoftConceptCodec<B>>(
+    model: &NcmGenerator<B>,
+    codec: &C,
+    prompt: Option<Tensor<B, 2, Int>>,
+    batch: usize,
+    options: &GenerateOptions,
+) -> Result<Generation> {
+    let samples = options.mbr_samples;
+    ensure!(
+        batch > 0 && (2..=32).contains(&samples),
+        "parallel thinking needs 2 to 32 trajectories and at least one input"
+    );
+    ensure!(
+        !options.record_thoughts,
+        "parallel thinking does not record individual steps"
+    );
+    let rows = batch
+        .checked_mul(samples)
+        .context("parallel thinking row count exceeds usize")?;
+    if let Some(input) = &prompt {
+        ensure!(
+            input.dims()[0] == batch,
+            "parallel thinking prompt batch does not match input rows"
+        );
+    }
+    let prompt = prompt.map(|input| input.repeat_dim(0, samples));
+    let mut batched = generate(
+        model,
+        codec,
+        prompt,
+        rows,
+        &GenerateOptions {
+            mbr_samples: 1,
+            ..*options
+        },
+    )?;
+    let proposals: Vec<_> = batched
+        .tokens
+        .chunks_exact(batch)
+        .map(<[_]>::to_vec)
+        .collect();
+    let choice = mbr_select(&proposals, batch)?;
+    batched.tokens = choice
+        .chosen
+        .iter()
+        .enumerate()
+        .map(|(row, &sample)| proposals[sample][row].clone())
+        .collect();
+    for (codes, &length) in batched.codes.iter_mut().zip(codec.schedule().lengths()) {
+        let mut chosen_codes = Vec::with_capacity(batch * length);
+        for (row, &sample) in choice.chosen.iter().enumerate() {
+            let offset = (sample * batch + row) * length;
+            chosen_codes.extend_from_slice(&codes[offset..offset + length]);
+        }
+        *codes = chosen_codes;
+    }
+    batched.samples = samples;
+    batched.mbr = Some(choice);
+    Ok(batched)
+}
+
 /// Normalised Hamming distance between two token sequences (length
 /// difference counts as mismatches).
 fn hamming(a: &[u32], b: &[u32]) -> f64 {
@@ -2492,6 +3495,119 @@ fn mbr_select(samples: &[Vec<Vec<u32>>], batch: usize) -> Result<MbrChoice> {
     })
 }
 
+/// The prompt and stopping rule of [`generate_windows`].
+#[derive(Debug, Clone, Copy)]
+pub struct WindowPlan<'a> {
+    /// The prompt tokens (any length; each window sees the last
+    /// `prompt_len` tokens of prompt plus answer so far).
+    pub prompt: &'a [u16],
+    /// The generator's prompt width `P`.
+    pub prompt_len: usize,
+    /// The padding id (left padding of a short prompt; a PAD inside a
+    /// window ends the answer).
+    pub pad: usize,
+    /// The end-of-sequence id that ends the answer.
+    pub eos: u32,
+    /// The most windows to generate.
+    pub max_windows: usize,
+}
+
+/// What [`generate_windows`] produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowedGeneration {
+    /// The answer: every window's tokens before the first EOS or PAD.
+    pub tokens: Vec<u32>,
+    /// Windows generated.
+    pub windows: usize,
+    /// `true` when an EOS ended the answer; `false` when a PAD did or
+    /// `max_windows` ran out first.
+    pub terminated: bool,
+    /// Level calls over every window.
+    pub nfe_total: usize,
+}
+
+/// The answer part of one generated window: its tokens before the first
+/// `eos` or `pad`, and whether `eos` was that token.
+pub fn window_answer(row: &[u32], eos: u32, pad: usize) -> (&[u32], Option<bool>) {
+    match row
+        .iter()
+        .position(|&t| t == eos || usize::try_from(t).is_ok_and(|t| t == pad))
+    {
+        Some(end) => (&row[..end], Some(row[end] == eos)),
+        None => (row, None),
+    }
+}
+
+/// Multi-window generation (quality inventory Q15, first step): window `k`
+/// is one [`generate`] call whose prompt is the last `P` tokens of the
+/// prompt followed by windows `1..k`, so an answer longer than one codec
+/// window `L` can be generated. Window 1 is exactly the single-window
+/// [`generate`] (same prompt, same `options.seed`); window `k > 1` draws
+/// with `step_seed(options.seed, k - 1)`. Generation stops at the first
+/// EOS or PAD, or after `max_windows`.
+///
+/// Qualification is open: the generators trained so far never saw an
+/// earlier answer window as their prompt (training prompts are questions),
+/// so continuation windows are out of their training distribution until a
+/// generator is trained on such pairs. Nothing calls this by default.
+pub fn generate_windows<B: Backend<FloatElem = f32>, C: SoftConceptCodec<B>>(
+    model: &NcmGenerator<B>,
+    codec: &C,
+    plan: &WindowPlan<'_>,
+    options: &GenerateOptions,
+    device: &B::Device,
+) -> Result<WindowedGeneration> {
+    ensure!(plan.max_windows >= 1, "generate at least one window");
+    ensure!(
+        plan.prompt_len > 0,
+        "multi-window generation continues from the previous window as prompt; an \
+         unconditional generator (prompt_len 0) cannot"
+    );
+    let mut context = plan.prompt.to_vec();
+    let mut tokens = Vec::new();
+    let mut nfe_total = 0;
+    for window in 0..plan.max_windows {
+        let window_options = GenerateOptions {
+            seed: if window == 0 {
+                options.seed
+            } else {
+                crate::train::step_seed(options.seed, window)
+            },
+            ..*options
+        };
+        let prompt = prompt_tensor::<B>(&context, plan.prompt_len, plan.pad, 1, device);
+        let generation = generate(model, codec, Some(prompt), 1, &window_options)?;
+        nfe_total += generation.nfe_total;
+        let row = generation
+            .tokens
+            .first()
+            .context("generation returned no sequence")?;
+        let (answer, ended) = window_answer(row, plan.eos, plan.pad);
+        for &token in answer {
+            context.push(
+                u16::try_from(token).with_context(|| {
+                    format!("generated token {token} does not fit a u16 prompt")
+                })?,
+            );
+        }
+        tokens.extend_from_slice(answer);
+        if let Some(terminated) = ended {
+            return Ok(WindowedGeneration {
+                tokens,
+                windows: window + 1,
+                terminated,
+                nfe_total,
+            });
+        }
+    }
+    Ok(WindowedGeneration {
+        tokens,
+        windows: plan.max_windows,
+        terminated: false,
+        nfe_total,
+    })
+}
+
 /// A prompt `[rows, P]`: the last `P` tokens of `tokens`, left-padded with
 /// `pad`, repeated for every row.
 pub fn prompt_tensor<B: Backend>(
@@ -2510,22 +3626,6 @@ pub fn prompt_tensor<B: Backend>(
 
 // ----------------------------------------------------------- training --
 
-/// Learning-rate schedules for the concept-field generator.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LrShape {
-    /// Linear warmup, then cosine from the peak to the minimum.
-    #[default]
-    WarmupCosine,
-    /// Linear warmup, a plateau at the peak, then linear decay.
-    WarmupStableDecay { decay_start: usize },
-}
-
-impl LrShape {
-    fn is_cosine(&self) -> bool {
-        *self == Self::WarmupCosine
-    }
-}
-
 /// The training run's configuration (the model's is inside it).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -2536,10 +3636,18 @@ pub struct NcmTrainConfig {
     #[serde(skip)]
     pub stop_at: Option<usize>,
     pub batch_size: usize,
+    /// Independent batches prepared in parallel and reduced in one update.
+    #[serde(default = "one_batch", skip_serializing_if = "single_batch")]
+    pub step_batches: usize,
+    /// Verify each candidate update before committing it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_updates: Option<VerifiedUpdates>,
     pub peak_lr: f64,
     pub min_lr: f64,
     pub warmup_steps: usize,
-    /// Cosine is omitted from checkpoint state for compatibility with older runs.
+    /// The learning-rate shape. The default is warmup + cosine, which is
+    /// omitted from checkpoint state so the record of a cosine run is the
+    /// same as before the shape existed.
     #[serde(skip_serializing_if = "LrShape::is_cosine")]
     pub lr_shape: LrShape,
     pub weight_decay: f64,
@@ -2558,6 +3666,243 @@ pub struct NcmTrainConfig {
     pub val_windows: usize,
     pub checkpoint_every: usize,
     pub out_dir: Option<PathBuf>,
+    /// How the loss is differentiated through the relaxation (alien idea
+    /// 02). The default backpropagates through all `T` steps.
+    pub relax_grad: RelaxGrad,
+    /// With [`RelaxGrad::OneStep`]: the final fraction of the steps that
+    /// use the full gradient instead (alien idea 11's exactness annealing);
+    /// the switch is at step `round((1 − f) · steps)`. 0 keeps one-step
+    /// throughout.
+    pub exact_fraction: f64,
+    /// Soft code targets (alien idea 08); `None` trains on one-hot targets.
+    pub soft_targets: Option<SoftTargets>,
+    /// Relative weight of concept windows covering only target padding.
+    /// `None` retains uniform weighting. Padding uses the model's PAD ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_pad_weight: Option<f64>,
+    /// Maximum padding mass relative to non-padding mass per answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_pad_budget: Option<f64>,
+    /// Optional fraction of the supervised loss reserved for the finest level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finest_loss_share: Option<f64>,
+    /// Bound the number of rows of final metric logits retained by hard CE.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss_chunk_rows: Option<usize>,
+    /// Chance of using the generator's actual greedy coarser levels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout_probability: Option<f64>,
+    /// Auxiliary token cross-entropy through the frozen codec at the last level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoded_token_weight: Option<f64>,
+    /// Level-DoReMi level sampling (alien idea 16); `None` samples levels
+    /// from the static `q_k = w_k ℓ_k`.
+    pub level_dro: Option<LevelDro>,
+    /// Optional training-only depth, self-conditioning and level sampling schedules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_schedule: Option<NcmComputeSchedule>,
+    /// After training, run the held-out replaced-conditioning detection test
+    /// (alien idea 14) on the validation windows.
+    pub detection_eval: bool,
+    /// The quality profile the run's CLI defaults came from
+    /// ([`crate::defaults`]); omitted when legacy, so a legacy record is a
+    /// pre-profile record and an old record reads as legacy. Training never
+    /// reads it: the defaults it chose are explicit in the fields above.
+    #[serde(skip_serializing_if = "crate::defaults::QualityProfile::is_legacy")]
+    pub quality_profile: crate::defaults::QualityProfile,
+    /// Trained on a corpus without an admission record although the profile
+    /// requires one (`--unadmitted-corpus`, AntiCheat AC-04).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unadmitted_corpus: bool,
+    /// Trained on a codec without a held-out qualification although the
+    /// profile requires one (`--unqualified-codec`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unqualified_codec: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NcmComputeSchedule {
+    /// Fraction of optimizer batches that use one relaxation pass.
+    pub single_pass_probability: f64,
+    /// Fraction of eligible batches that evaluate the model for self-conditioning.
+    pub self_condition_step_probability: f64,
+    /// Bias level sampling towards cheaper levels, with loss importance weighting.
+    pub level_cost_exponent: f64,
+    /// Remove the leading padding shared by every prompt in a training group.
+    pub trim_prompt_padding: bool,
+    /// Reuse the attractor metric norms inside each training level call.
+    pub cache_attractor_norms: bool,
+    /// Number of frozen target windows retained for this training run.
+    pub cache_codec_windows: usize,
+    /// Draw windows, prompt lengths, and training levels from a step-local stream.
+    pub paired_batch_sampling: bool,
+    /// Sample complete fixed-width records holding a pre-padded prompt and target.
+    #[serde(default, skip_serializing_if = "disabled")]
+    pub aligned_records: bool,
+    /// Group rows with similar prompt lengths before padding them.
+    #[serde(default, skip_serializing_if = "disabled")]
+    pub bucket_prompt_padding: bool,
+    /// Estimate the level cost and squared logit gradient during training.
+    #[serde(default, skip_serializing_if = "disabled")]
+    pub variance_aware_levels: bool,
+    /// Keep the base fixed and update the residual code classifier only.
+    #[serde(default, skip_serializing_if = "disabled")]
+    pub adapter_only: bool,
+    /// Cache frozen base states and logits for fixed records.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_feature_windows: usize,
+}
+
+impl Default for NcmComputeSchedule {
+    fn default() -> Self {
+        Self {
+            single_pass_probability: 0.0,
+            self_condition_step_probability: 1.0,
+            level_cost_exponent: 0.0,
+            trim_prompt_padding: false,
+            cache_attractor_norms: false,
+            cache_codec_windows: 0,
+            paired_batch_sampling: false,
+            aligned_records: false,
+            bucket_prompt_padding: false,
+            variance_aware_levels: false,
+            adapter_only: false,
+            cache_feature_windows: 0,
+        }
+    }
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+fn one_batch() -> usize {
+    1
+}
+
+fn single_batch(value: &usize) -> bool {
+    *value == 1
+}
+
+impl NcmComputeSchedule {
+    fn validate(&self) -> Result<()> {
+        for (name, probability) in [
+            ("single_pass_probability", self.single_pass_probability),
+            (
+                "self_condition_step_probability",
+                self.self_condition_step_probability,
+            ),
+            ("level_cost_exponent", self.level_cost_exponent),
+        ] {
+            ensure!(
+                (0.0..=1.0).contains(&probability),
+                "{name} must be in [0, 1], got {probability}"
+            );
+        }
+        Ok(())
+    }
+
+    fn level_probabilities(&self, q: &[f64], lengths: &[usize], prompt_len: usize) -> Vec<f64> {
+        if self.level_cost_exponent == 0.0 {
+            return q.to_vec();
+        }
+        let mut probabilities: Vec<f64> = q
+            .iter()
+            .zip(lengths)
+            .map(|(&weight, &length)| {
+                let cost = prompt_len as f64 + length as f64;
+                weight / cost.powf(self.level_cost_exponent)
+            })
+            .collect();
+        let sum: f64 = probabilities.iter().sum();
+        for probability in &mut probabilities {
+            *probability /= sum;
+        }
+        probabilities
+    }
+}
+
+fn scheduled_batch(probability: f64, rng: &mut impl Rng) -> bool {
+    probability == 1.0 || (probability > 0.0 && rng.random::<f64>() < probability)
+}
+
+/// How training differentiates the loss through the relaxation (alien idea
+/// 02, the one-step or Jacobian-free gradient of the DEQ lineage).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RelaxGrad {
+    /// Backpropagate through all `T` relaxation steps.
+    #[default]
+    Full,
+    /// Run `U_1..U_{T−1}` on the inner (non-autodiff) backend, so they build
+    /// no graph at all, then take one differentiable step from
+    /// `Ũ = sg[U_{T−1}] + (U_0 − sg[U_0])`: the value of the relaxed state,
+    /// the gradient of `U_0` (`∂U_{T−1}/∂U_0` is taken to be the identity).
+    /// The forward value is unchanged bit for bit
+    /// (`ncm/one_step_relaxation_keeps_the_forward_value`); at `T = 1` so is
+    /// the gradient, up to f32 summation order
+    /// (`ncm/one_step_gradient_equals_full_backprop_at_one_step`).
+    OneStep,
+}
+
+impl RelaxGrad {
+    pub fn parse(name: &str) -> Result<Self> {
+        match name {
+            "full" => Ok(Self::Full),
+            "one-step" | "one_step" | "jfb" => Ok(Self::OneStep),
+            other => bail!("unknown relaxation gradient {other:?} (full, one-step)"),
+        }
+    }
+}
+
+/// The learning-rate shape of a generator run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LrShape {
+    /// Linear warmup, then cosine from `peak_lr` to `min_lr`.
+    #[default]
+    WarmupCosine,
+    /// Warmup–stable–decay: linear warmup, `peak_lr` until `decay_start`,
+    /// then linear to `min_lr` at the last step.
+    WarmupStableDecay { decay_start: usize },
+}
+
+impl LrShape {
+    fn is_cosine(&self) -> bool {
+        *self == Self::WarmupCosine
+    }
+}
+
+/// Which soft target replaces part of the one-hot code target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SoftTargetKind {
+    /// The frozen quantiser's soft assignment `q_k(j) ∝ exp(−D_k(j)/2σ_k²)`.
+    Quantizer,
+    /// The control: uniform label smoothing whose weight per level matches
+    /// the mean entropy of the quantiser target.
+    Uniform,
+}
+
+/// Soft code targets (alien idea 08): the level-`k` target is
+/// `(1 − λ)·onehot(r_k) + λ·q_k`, with `σ_k` calibrated before step 0 so the
+/// hard code gets mean mass `p*` under `q_k`. Validation keeps hard labels.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SoftTargets {
+    pub lambda: f64,
+    pub pstar: f64,
+    pub kind: SoftTargetKind,
+}
+
+/// Level-DoReMi (alien idea 16): levels are sampled from
+/// `π = (1 − c)·λ + c·q`, where `λ_k ← λ_k · exp(η e_k)` (renormalised) and
+/// `e_k` is an EMA of the excess `max(CE_k − ref_k, 0)` of level `k`'s
+/// training CE over a reference generator's validation CE.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LevelDro {
+    pub eta: f64,
+    /// `c`, the mass kept on the static `q`.
+    pub smoothing: f64,
+    /// `ref_k`, one per level.
+    pub reference: Vec<f64>,
 }
 
 impl Default for NcmTrainConfig {
@@ -2567,6 +3912,8 @@ impl Default for NcmTrainConfig {
             steps: 200,
             stop_at: None,
             batch_size: 8,
+            step_batches: 1,
+            verified_updates: None,
             peak_lr: 3e-4,
             min_lr: 3e-5,
             warmup_steps: 20,
@@ -2581,6 +3928,21 @@ impl Default for NcmTrainConfig {
             val_windows: 16,
             checkpoint_every: 0,
             out_dir: None,
+            relax_grad: RelaxGrad::Full,
+            exact_fraction: 0.0,
+            soft_targets: None,
+            target_pad_weight: None,
+            target_pad_budget: None,
+            finest_loss_share: None,
+            loss_chunk_rows: None,
+            rollout_probability: None,
+            decoded_token_weight: None,
+            level_dro: None,
+            compute_schedule: None,
+            detection_eval: false,
+            quality_profile: crate::defaults::QualityProfile::Legacy,
+            unadmitted_corpus: false,
+            unqualified_codec: false,
         }
     }
 }
@@ -2593,10 +3955,18 @@ impl NcmTrainConfig {
             "steps and batch_size must be positive"
         );
         super::check_stop_step(self.steps, self.stop_at, self.out_dir.is_some())?;
+        let aligned_records = self.compute_schedule.is_some_and(|c| c.aligned_records);
         ensure!(
-            !self.ordered_records || self.aligned_windows,
-            "ordered records require aligned windows"
+            !self.ordered_records || self.aligned_windows || aligned_records,
+            "ordered records require aligned windows (--aligned-windows or --aligned-records)"
         );
+        ensure!(
+            (1..=32).contains(&self.step_batches),
+            "step_batches must be between 1 and 32"
+        );
+        if let Some(verification) = self.verified_updates {
+            verification.validate()?;
+        }
         ensure!(
             self.peak_lr.is_finite()
                 && self.peak_lr > 0.0
@@ -2610,18 +3980,166 @@ impl NcmTrainConfig {
             self.weight_decay.is_finite() && self.weight_decay >= 0.0,
             "weight_decay must be non-negative"
         );
-        if let LrShape::WarmupStableDecay { decay_start } = self.lr_shape {
-            ensure!(
-                self.warmup_steps <= decay_start && decay_start < self.steps,
-                "WSD requires warmup <= decay start < steps, got {} <= {decay_start} < {}",
-                self.warmup_steps,
-                self.steps
-            );
-        }
         ensure!(
             self.grad_clip.is_finite() && self.grad_clip >= 0.0,
             "grad_clip must be non-negative"
         );
+        ensure!(
+            self.exact_fraction.is_finite() && (0.0..=1.0).contains(&self.exact_fraction),
+            "exact_fraction must be in [0, 1], got {}",
+            self.exact_fraction
+        );
+        ensure!(
+            self.exact_fraction == 0.0 || self.relax_grad == RelaxGrad::OneStep,
+            "exact_fraction {} only schedules the one-step gradient (relax_grad is full)",
+            self.exact_fraction
+        );
+        if self.relax_grad == RelaxGrad::OneStep {
+            ensure!(
+                self.model.deep_supervision == 0.0,
+                "the one-step gradient keeps no graph for intermediate states, so deep_supervision must be 0 (got {})",
+                self.model.deep_supervision
+            );
+            ensure!(
+                self.model.adaptive.is_none(),
+                "the one-step gradient needs fixed-depth relaxation (crystal growth off)"
+            );
+        }
+        if let LrShape::WarmupStableDecay { decay_start } = self.lr_shape {
+            ensure!(
+                decay_start >= self.warmup_steps && decay_start <= self.steps,
+                "the WSD decay must start between the warmup ({}) and the last step ({}), got {decay_start}",
+                self.warmup_steps,
+                self.steps
+            );
+        }
+        if let Some(soft) = &self.soft_targets {
+            ensure!(
+                soft.lambda.is_finite() && soft.lambda > 0.0 && soft.lambda <= 1.0,
+                "soft-target lambda must be in (0, 1], got {}",
+                soft.lambda
+            );
+            ensure!(
+                soft.pstar.is_finite() && soft.pstar > 0.0 && soft.pstar < 1.0,
+                "soft-target p* must be in (0, 1), got {}",
+                soft.pstar
+            );
+        }
+        if let Some(weight) = self.target_pad_weight {
+            ensure!(
+                weight.is_finite() && (0.0..=1.0).contains(&weight),
+                "target-pad-weight must be in [0, 1], got {weight}"
+            );
+            ensure!(
+                weight == 1.0 || self.compute_schedule.unwrap_or_default().aligned_records,
+                "target padding weights require aligned records"
+            );
+        }
+        if let Some(budget) = self.target_pad_budget {
+            ensure!(
+                self.target_pad_weight.is_none() && (0.0..=1.0).contains(&budget),
+                "target-pad-budget must be in [0, 1] and excludes target-pad-weight"
+            );
+            ensure!(
+                self.compute_schedule.unwrap_or_default().aligned_records,
+                "target-pad-budget needs aligned response records"
+            );
+        }
+        if let Some(share) = self.finest_loss_share {
+            ensure!(
+                share > 0.0 && share < 1.0,
+                "finest-loss-share must be in (0, 1)"
+            );
+        }
+        let schedule = self.compute_schedule.unwrap_or_default();
+        if let Some(chunk) = self.loss_chunk_rows {
+            ensure!(chunk > 0, "loss-chunk-rows must be positive");
+            ensure!(self.relax_grad == RelaxGrad::Full && schedule.cache_feature_windows == 0
+                && self.model.anchor_weight == 0.0 && self.model.deep_supervision == 0.0
+                && self.model.detect_weight == 0.0 && self.decoded_token_weight.unwrap_or(0.0) == 0.0
+                && self.soft_targets.is_none() && self.level_dro.is_none() && !schedule.variance_aware_levels,
+                "loss-chunk-rows requires full-gradient hard-target training without auxiliary logit objectives or a dense feature cache");
+        }
+        if let Some(probability) = self.rollout_probability {
+            ensure!(
+                (0.0..=1.0).contains(&probability),
+                "rollout probability must be in [0, 1], got {probability}"
+            );
+            ensure!(
+                probability == 0.0
+                    || (self.model.jump_prob == 0.0 && schedule.cache_feature_windows == 0),
+                "greedy rollout training needs adjacent levels and current generator features"
+            );
+        }
+        if let Some(weight) = self.decoded_token_weight {
+            ensure!(
+                weight.is_finite() && weight >= 0.0,
+                "decoded token weight must be non-negative and finite, got {weight}"
+            );
+            ensure!(
+                weight == 0.0 || (schedule.aligned_records && schedule.cache_feature_windows == 0),
+                "decoded token loss needs aligned records and current generator features"
+            );
+        }
+        if let Some(dro) = &self.level_dro {
+            ensure!(
+                self.estimator == LossEstimator::SampledLevel,
+                "Level-DoReMi reweights the sampled-level estimator"
+            );
+            ensure!(
+                dro.eta.is_finite() && dro.eta >= 0.0,
+                "Level-DoReMi eta must be non-negative, got {}",
+                dro.eta
+            );
+            ensure!(
+                dro.smoothing.is_finite() && (0.0..=1.0).contains(&dro.smoothing),
+                "Level-DoReMi smoothing must be in [0, 1], got {}",
+                dro.smoothing
+            );
+            ensure!(
+                dro.reference.iter().all(|r| r.is_finite()),
+                "Level-DoReMi reference CEs must be finite, got {:?}",
+                dro.reference
+            );
+        }
+        if let Some(schedule) = self.compute_schedule {
+            schedule.validate()?;
+            ensure!(
+                self.model.adaptive.is_none() || schedule.single_pass_probability == 0.0,
+                "single-pass sampling requires fixed-depth relaxation"
+            );
+            ensure!(
+                (schedule.level_cost_exponent == 0.0 && !schedule.variance_aware_levels)
+                    || (self.estimator == LossEstimator::SampledLevel && self.level_dro.is_none()),
+                "cost-aware level sampling needs the sampled estimator without Level-DoReMi"
+            );
+            ensure!(
+                schedule.level_cost_exponent == 0.0 || !schedule.variance_aware_levels,
+                "choose static level_cost_exponent or variance_aware_levels"
+            );
+            if schedule.adapter_only {
+                ensure!(
+                    self.model.adapter_rank.is_some(),
+                    "adapter-only needs an adapter rank"
+                );
+                ensure!(self.model.dropout == 0.0 && self.model.detect_weight == 0.0
+                    && self.model.deep_supervision == 0.0 && self.relax_grad == RelaxGrad::Full,
+                    "adapter-only needs dropout, detection and deep supervision off, with the normal forward path");
+            }
+            if schedule.cache_feature_windows > 0 {
+                ensure!(
+                    schedule.adapter_only && schedule.aligned_records,
+                    "the feature cache needs adapter-only training on aligned records"
+                );
+                ensure!(
+                    self.model.corruption.coarse_mean == 0.0
+                        && self.model.corruption.self_prob == 0.0
+                        && self.model.jump_prob == 0.0
+                        && schedule.single_pass_probability == 0.0,
+                    "the feature cache needs clean conditioning, a fixed depth and adjacent levels"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -2634,23 +4152,36 @@ impl NcmTrainConfig {
         }
     }
 
-    /// Learning rate at an absolute optimizer step, including after a restart.
+    /// The learning rate of `step` under [`Self::lr_shape`].
     pub fn learning_rate(&self, step: usize) -> f64 {
         match self.lr_shape {
             LrShape::WarmupCosine => self.lr_schedule().at(step),
             LrShape::WarmupStableDecay { decay_start } => {
                 if step < self.warmup_steps {
-                    return self.lr_schedule().at(step);
+                    // The warmup of `crate::schedule`: non-zero at step 0.
+                    return self.peak_lr * ((step + 1) as f64 / self.warmup_steps as f64).min(1.0);
                 }
-                if step <= decay_start {
+                if step < decay_start {
                     return self.peak_lr;
                 }
-                if step >= self.steps {
-                    return self.min_lr;
-                }
-                let progress = (step - decay_start) as f64 / (self.steps - decay_start) as f64;
+                let span = self.steps.saturating_sub(decay_start).max(1);
+                let progress = ((step - decay_start) as f64 / span as f64).min(1.0);
                 self.peak_lr + (self.min_lr - self.peak_lr) * progress
             }
+        }
+    }
+
+    /// The first step that uses the full gradient under exactness annealing:
+    /// `round((1 − exact_fraction) · steps)` (so `steps` when it is 0).
+    pub fn exact_switch(&self) -> usize {
+        ((1.0 - self.exact_fraction) * self.steps as f64).round() as usize
+    }
+
+    /// The relaxation gradient used at `step`.
+    pub fn relax_grad_at(&self, step: usize) -> RelaxGrad {
+        match self.relax_grad {
+            RelaxGrad::OneStep if step < self.exact_switch() => RelaxGrad::OneStep,
+            _ => RelaxGrad::Full,
         }
     }
 }
@@ -2771,6 +4302,40 @@ fn split_windows(
     Ok((prompts, targets))
 }
 
+fn prepare_step_batches(
+    windows: &[Vec<u16>],
+    prompt_lens: &[usize],
+    groups: usize,
+    prompt_len: usize,
+    pad: usize,
+    vocab: usize,
+) -> Result<(Vec<i64>, Vec<i64>)> {
+    let groups = groups.min(windows.len());
+    if groups <= 1 {
+        return split_windows(windows, prompt_len, prompt_lens, pad, vocab);
+    }
+    std::thread::scope(|scope| {
+        let mut jobs = Vec::new();
+        let (base, remainder) = (windows.len() / groups, windows.len() % groups);
+        for group in 0..groups {
+            let start = group * base + group.min(remainder);
+            let end = start + base + usize::from(group < remainder);
+            let (rows, lengths) = (&windows[start..end], &prompt_lens[start..end]);
+            jobs.push(scope.spawn(move || split_windows(rows, prompt_len, lengths, pad, vocab)));
+        }
+        let mut prompts = Vec::with_capacity(windows.len() * prompt_len);
+        let mut targets = Vec::new();
+        for job in jobs {
+            let (prompt, target) = job
+                .join()
+                .map_err(|_| anyhow!("training batch preparation worker failed"))??;
+            prompts.extend(prompt);
+            targets.extend(target);
+        }
+        Ok((prompts, targets))
+    })
+}
+
 fn encode_host<B: Backend, C: ConceptCodec<B>>(
     codec: &C,
     targets: &[i64],
@@ -2787,9 +4352,113 @@ fn encode_host<B: Backend, C: ConceptCodec<B>>(
         .collect()
 }
 
+/// The corpus, target window width, and frozen codec are fixed for one run.
+/// The start offset identifies a window. A cached row must encode independently
+/// of the other rows in the codec batch.
+struct FrozenCodeCache {
+    capacity: usize,
+    entries: HashMap<usize, Vec<Vec<i64>>>,
+    insertion_order: VecDeque<usize>,
+}
+
+impl FrozenCodeCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: HashMap::new(),
+            insertion_order: VecDeque::new(),
+        }
+    }
+
+    fn insert(&mut self, start: usize, codes: Vec<Vec<i64>>) {
+        if self.entries.contains_key(&start) {
+            return;
+        }
+        if self.entries.len() == self.capacity {
+            if let Some(oldest) = self.insertion_order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.insertion_order.push_back(start);
+        self.entries.insert(start, codes);
+    }
+
+    fn encode<B: Backend, C: ConceptCodec<B>>(
+        &mut self,
+        codec: &C,
+        starts: &[usize],
+        targets: &[i64],
+        device: &B::Device,
+    ) -> Result<(Vec<Vec<i64>>, usize)> {
+        if self.capacity == 0 {
+            return Ok((
+                encode_host(codec, targets, starts.len(), device)?,
+                starts.len(),
+            ));
+        }
+        let lengths = codec.schedule().lengths();
+        let width = codec.schedule().seq_len();
+        let mut codes: Vec<Vec<i64>> = lengths
+            .iter()
+            .map(|&len| vec![0; starts.len() * len])
+            .collect();
+        let mut missing_rows = Vec::new();
+        let mut missing_targets = Vec::new();
+        for (row, start) in starts.iter().enumerate() {
+            if let Some(cached) = self.entries.get(start) {
+                for ((out, cached), &len) in codes.iter_mut().zip(cached).zip(lengths) {
+                    out[row * len..(row + 1) * len].copy_from_slice(cached);
+                }
+            } else {
+                missing_rows.push(row);
+                missing_targets.extend_from_slice(&targets[row * width..(row + 1) * width]);
+            }
+        }
+        if !missing_rows.is_empty() {
+            let encoded = encode_host(codec, &missing_targets, missing_rows.len(), device)?;
+            for (index, &row) in missing_rows.iter().enumerate() {
+                let mut cached = Vec::with_capacity(lengths.len());
+                for ((out, encoded), &len) in codes.iter_mut().zip(&encoded).zip(lengths) {
+                    let source = &encoded[index * len..(index + 1) * len];
+                    out[row * len..(row + 1) * len].copy_from_slice(source);
+                    cached.push(source.to_vec());
+                }
+                self.insert(starts[row], cached);
+            }
+        }
+        Ok((codes, missing_rows.len()))
+    }
+}
+
 fn rows_of(level_codes: &[i64], len: usize, rows: &[usize]) -> Vec<i64> {
     rows.iter()
         .flat_map(|&r| level_codes[r * len..(r + 1) * len].iter().copied())
+        .collect()
+}
+
+fn record_count(corpus: &TokenCorpus, span: usize) -> Result<usize> {
+    ensure!(
+        corpus.len() >= span && corpus.len().is_multiple_of(span),
+        "{} has {} tokens, expected a positive multiple of the record width {span}",
+        corpus.path().display(),
+        corpus.len()
+    );
+    Ok(corpus.len() / span)
+}
+
+fn evaluation_windows(
+    corpus: &mut TokenCorpus,
+    count: usize,
+    span: usize,
+    aligned: bool,
+) -> Result<Vec<Vec<u16>>> {
+    if !aligned {
+        return fixed_windows(corpus, count, span);
+    }
+    let records = record_count(corpus, span)?;
+    let count = count.min(records);
+    (0..count)
+        .map(|i| corpus.window(i * (records - 1) / (count - 1).max(1) * span, span))
         .collect()
 }
 
@@ -2803,6 +4472,44 @@ pub fn evaluate_levels<B: Backend<FloatElem = f32>, C: SoftConceptCodec<B>>(
     relax: &RelaxOptions,
     device: &B::Device,
 ) -> Result<LevelEval> {
+    let data = EvalWindows {
+        windows,
+        prompt_len,
+        pad,
+    };
+    evaluate_levels_jump(model, codec, data, relax, device, 1)
+}
+
+/// Fixed validation windows of `prompt_len + L` tokens and how each splits
+/// into a left-padded prompt and the target.
+#[derive(Debug, Clone, Copy)]
+pub struct EvalWindows<'a> {
+    pub windows: &'a [Vec<u16>],
+    pub prompt_len: usize,
+    pub pad: usize,
+}
+
+/// [`evaluate_levels`] with every level `k ≥ 2` called as a jump of
+/// `jump` levels (alien idea 05): clean `ẑ` of levels `0..k−jump` plus the
+/// jump embedding. Levels below 2 are always called normally. `jump = 1` is
+/// [`evaluate_levels`].
+pub fn evaluate_levels_jump<B: Backend<FloatElem = f32>, C: SoftConceptCodec<B>>(
+    model: &NcmGenerator<B>,
+    codec: &C,
+    data: EvalWindows<'_>,
+    relax: &RelaxOptions,
+    device: &B::Device,
+    jump: usize,
+) -> Result<LevelEval> {
+    let EvalWindows {
+        windows,
+        prompt_len,
+        pad,
+    } = data;
+    ensure!(
+        jump == 1 || jump == 2,
+        "validation jumps 1 or 2 levels, got {jump}"
+    );
     let schedule = codec.schedule().clone();
     let classes = codec.codebook_size();
     let levels = schedule.levels();
@@ -2818,9 +4525,10 @@ pub fn evaluate_levels<B: Backend<FloatElem = f32>, C: SoftConceptCodec<B>>(
         let prompt = (prompt_len > 0).then(|| int_tensor::<B>(&prompts, rows, prompt_len, device));
         let mut tensors = Vec::with_capacity(levels);
         for (k, &len) in schedule.lengths().iter().enumerate() {
-            let zhat = codec.reconstruct(&tensors, rows)?;
+            let call_jump = if k >= 2 { jump } else { 1 };
+            let zhat = codec.reconstruct(&tensors[..k + 1 - call_jump], rows)?;
             let logits = model
-                .forward_level(codec, k, zhat, prompt.as_ref(), relax)?
+                .forward_level_jump(codec, k, zhat, prompt.as_ref(), relax, call_jump)?
                 .logits;
             let labels = int_tensor::<B>(&codes[k], rows, len, device);
             let picked =
@@ -2977,9 +4685,53 @@ pub struct NcmStepLog {
     pub lr: f64,
     pub grad_norm: f64,
     pub clipped: bool,
+    /// Attempts rejected before this update was accepted.
+    #[serde(default)]
+    pub rejected_attempts: usize,
     /// Levels trained this step and the rows each got.
     pub level_rows: Vec<(usize, usize)>,
     pub val: Option<LevelEval>,
+    /// Wall-clock seconds since the run started, after this step (and its
+    /// validation, if any).
+    pub elapsed_secs: f64,
+    /// Level-DoReMi's sampling distribution `π` after this step's update
+    /// (alien idea 16), when it is on.
+    pub level_mix: Option<Vec<f64>>,
+}
+
+/// One validation point of a run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ValPoint {
+    /// Optimizer steps completed.
+    pub step: usize,
+    /// Wall-clock seconds since the run started.
+    pub elapsed_secs: f64,
+    /// The same clock minus the time spent validating.
+    pub train_secs: f64,
+    /// `α = 0` weighted CE.
+    pub weighted: f64,
+    pub cross_entropy: Vec<f64>,
+    /// Estimated training trunk matmul FLOPs to this point in the run.
+    #[serde(default)]
+    pub trunk_matmul_flops: f64,
+    /// Generator training matrix work through this step, including the frozen codec.
+    #[serde(default)]
+    pub training_matmul_flops: Option<f64>,
+}
+
+/// The soft-target calibration of a run (alien idea 08), per level.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SoftTargetCalibration {
+    /// `σ_k²`.
+    pub sigma2: Vec<f64>,
+    /// Mean mass `q_k(r_k)` of the hard code at `σ_k²` (the target is `p*`).
+    pub hard_mass: Vec<f64>,
+    /// Mean entropy (nats) of the quantiser target `(1 − λ)·onehot + λ·q_k`.
+    pub target_entropy: Vec<f64>,
+    /// The uniform weight `ε_k` at which label smoothing has that entropy.
+    pub uniform_weight: Vec<f64>,
+    /// Calibration positions per level.
+    pub positions: Vec<usize>,
 }
 
 /// What a training run did.
@@ -2989,11 +4741,18 @@ pub struct NcmTrainReport {
     pub steps_taken: usize,
     pub steps_skipped: usize,
     pub steps_clipped: usize,
+    #[serde(default)]
+    pub verified_steps: usize,
+    #[serde(default)]
+    pub rejected_attempts: usize,
     pub first_loss: f64,
     pub last_loss: f64,
     pub mean_loss: f64,
     pub val_start: Option<LevelEval>,
     pub val_end: Option<LevelEval>,
+    /// Digest of the ordered evaluation windows, prompt layout and codec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_id: Option<String>,
     pub hull_end: Option<HullReport>,
     /// Examples trained per level.
     pub level_visits: Vec<usize>,
@@ -3001,8 +4760,97 @@ pub struct NcmTrainReport {
     pub replaced_self: usize,
     pub trunk_evals: usize,
     pub params: usize,
+    #[serde(default)]
+    pub trainable_params: usize,
     pub elapsed_secs: f64,
     pub checkpoint: Option<PathBuf>,
+    /// `elapsed_secs` minus the time spent in intermediate validations.
+    #[serde(default)]
+    pub train_secs: f64,
+    /// Steps that used the full relaxation gradient (all of them unless
+    /// [`RelaxGrad::OneStep`] is on).
+    #[serde(default)]
+    pub full_gradient_steps: usize,
+    /// Every validation, from step 0 to the end.
+    #[serde(default)]
+    pub val_curve: Vec<ValPoint>,
+    /// The final validation with every level `k ≥ 2` called as a jump of 2
+    /// (alien idea 05), when the model has the jump embedding.
+    #[serde(default)]
+    pub val_jump_end: Option<LevelEval>,
+    #[serde(default)]
+    pub soft_targets: Option<SoftTargetCalibration>,
+    /// Level-DoReMi's final `π`.
+    #[serde(default)]
+    pub level_mix_end: Option<Vec<f64>>,
+    /// The optional importance-sampling distribution at the end of the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub importance_mix_end: Option<Vec<f64>>,
+    /// The held-out replaced-conditioning detection test (alien idea 14).
+    #[serde(default)]
+    pub detection: Option<DetectionReport>,
+    /// Work counted on training batches, including work on skipped updates.
+    #[serde(default)]
+    pub compute: NcmTrainCompute,
+}
+
+/// Training work in tensor positions plus wall time spent in the codec and the
+/// model's self-conditioning forwards.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NcmTrainCompute {
+    /// Target positions read from the input corpus.
+    pub target_tokens: usize,
+    /// Target code positions scored by the training loss.
+    pub supervised_codes: usize,
+    /// Rows evaluated by each layer for the training loss, including padded prompt rows.
+    pub layer_positions: usize,
+    /// Layer positions in the forward-only passes used to generate corruptions.
+    pub self_condition_layer_positions: usize,
+    /// Batches sampled for a single relaxation pass.
+    pub single_pass_batches: usize,
+    pub codec_encode_secs: f64,
+    pub codec_encoded_windows: usize,
+    pub codec_cache_hits: usize,
+    pub self_condition_secs: f64,
+    /// Training rows whose conditioning was produced by greedy rollout.
+    pub rollout_rows: usize,
+    /// Finest-level rows scored by the decoded token loss.
+    pub decoded_token_rows: usize,
+    pub decoded_token_forward_secs: f64,
+    pub training_forward_secs: f64,
+    pub backward_secs: f64,
+    pub optimizer_secs: f64,
+    pub field_matmul_flops: f64,
+    /// Frozen codec work, available for codecs that expose their matrix operations.
+    pub frozen_codec_matmul_flops: Option<f64>,
+    /// Query rows eliminated by adaptive compaction.
+    pub compacted_queries: usize,
+    pub feature_cache_hits: usize,
+    /// Trunk matrix operations only, including self-conditioning forwards.
+    /// Counts multiply-add as two FLOPs and estimates backward at twice forward.
+    pub trunk_matmul_flops: f64,
+}
+
+impl NcmTrainCompute {
+    fn add_forward(&mut self, work: ForwardWork, self_conditioning: bool) {
+        self.trunk_matmul_flops += work.trunk_flops;
+        self.field_matmul_flops += work.field_flops;
+        if let Some(cost) = self.frozen_codec_matmul_flops.as_mut() {
+            *cost += work.codec_flops;
+        }
+        self.compacted_queries += work.elided_queries;
+        if self_conditioning {
+            self.self_condition_layer_positions += work.query_positions;
+        } else {
+            self.layer_positions += work.query_positions;
+        }
+    }
+
+    fn matrix_total(&self) -> Option<f64> {
+        self.frozen_codec_matmul_flops
+            .map(|codec| codec + self.trunk_matmul_flops + self.field_matmul_flops)
+    }
 }
 
 /// The corpora a run reads.
@@ -3025,13 +4873,35 @@ pub struct ResumePoint<B: AutodiffBackend> {
     pub step: usize,
     pub rng: ChaCha12Rng,
     pub optimizer: Option<GeneratorOptimRecord<B>>,
+    level_importance: Option<LevelImportance>,
+    level_mix: Option<LevelMix>,
+    datasets: Vec<DatasetIdentity>,
 }
 
 /// The training sidecar's generator-specific part.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct GeneratorExtras {
-    tokenizer_sha256: String,
-    spec: GeneratorSpec,
+pub(super) struct GeneratorExtras {
+    pub(super) tokenizer_sha256: String,
+    pub(super) spec: GeneratorSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    level_importance: Option<LevelImportance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    level_mix: Option<LevelMix>,
+}
+
+fn validation_id(windows: &[Vec<u16>], codec_id: &str, prompt_len: usize, pad: usize) -> String {
+    let mut digest = Sha256::new();
+    digest.update((codec_id.len() as u64).to_le_bytes());
+    digest.update(codec_id.as_bytes());
+    digest.update((prompt_len as u64).to_le_bytes());
+    digest.update((pad as u64).to_le_bytes());
+    for window in windows {
+        digest.update((window.len() as u64).to_le_bytes());
+        for token in window {
+            digest.update(token.to_le_bytes());
+        }
+    }
+    format!("{:x}", digest.finalize())
 }
 
 /// Train the generator against a frozen codec.
@@ -3055,7 +4925,7 @@ pub fn train_generator<B, C>(
 where
     B: AutodiffBackend<FloatElem = f32>,
     B::InnerBackend: Backend<FloatElem = f32>,
-    C: SoftConceptCodec<B>,
+    C: SoftConceptCodec<B> + QuantizerTeacher<B>,
 {
     let NcmTrainData { train, validation } = data;
     let TrainSession {
@@ -3064,35 +4934,139 @@ where
     } = session;
     config.validate()?;
     model.check_codec(codec)?;
+    let detect = config.model.detect_weight > 0.0;
+    let jump_prob = config.model.jump_prob;
+    ensure!(
+        model.has_detector() == detect && model.jump_embed.is_some() == (jump_prob > 0.0),
+        "the model was built for another detect_weight / jump_prob than the training config's ({} / {})",
+        config.model.detect_weight,
+        jump_prob
+    );
     let spec = GeneratorSpec {
         config: config.model.clone(),
         codec: CodecShape::of(codec)?,
     };
+    let datasets = vec![DatasetIdentity::of_path(
+        train.path(),
+        "ncm generator training corpus",
+    )?];
+    if let Some(point) = &resume {
+        ensure!(checkpoint::same_datasets(&point.datasets, &datasets),
+            "training corpus differs from the checkpoint; warm-start uses compatible weights on a new corpus");
+    }
     let schedule = codec.schedule().clone();
     let levels = schedule.levels();
     let seq_len = schedule.seq_len();
     let prompt_len = config.model.prompt_len;
     let span = prompt_len + seq_len;
-    ensure!(
-        train.len() > span,
-        "the training corpus ({} tokens) is shorter than one window of {span}",
-        train.len()
-    );
-    if config.aligned_windows {
-        ensure!(
-            train.len().is_multiple_of(span)
-                && validation
+    let compute_schedule = config.compute_schedule.unwrap_or_default();
+    if compute_schedule.adapter_only {
+        let adapter = model
+            .adapter
+            .take()
+            .context("missing adapter in adapter-only model")?;
+        model = model.no_grad();
+        model.adapter = Some(adapter);
+    }
+    // `--aligned-records` (compute schedule) and `--aligned-windows` sample
+    // whole fixed-width records the same way: one uniform record draw per
+    // row from the same stream, with the record's own (left-padded) prompt.
+    let record_total = if compute_schedule.aligned_records || config.aligned_windows {
+        if config.aligned_windows {
+            ensure!(
+                validation
                     .as_ref()
                     .is_none_or(|corpus| corpus.len().is_multiple_of(span)),
-            "aligned train and validation corpora must contain whole records of {span} tokens"
+                "aligned train and validation corpora must contain whole records of {span} tokens"
+            );
+        }
+        Some(record_count(train, span)?)
+    } else {
+        ensure!(
+            train.len() > span,
+            "the training corpus ({} tokens) is shorter than one window of {span}",
+            train.len()
         );
-    }
+        None
+    };
     let classes = codec.codebook_size();
     let pad = config.model.pad_id;
+    let target_weights = config
+        .target_pad_budget
+        .map(|budget| (budget, true))
+        .or_else(|| {
+            config
+                .target_pad_weight
+                .filter(|&weight| weight < 1.0)
+                .map(|weight| (weight, false))
+        })
+        .map(|(weight, balanced)| {
+            let windows = schedule
+                .lengths()
+                .iter()
+                .map(|&len| super::tokenizer::level_windows(seq_len, len))
+                .collect::<Result<Vec<_>>>()?;
+            Ok::<_, anyhow::Error>((weight as f32, balanced, windows))
+        })
+        .transpose()?;
+    let decoded_weight = config.decoded_token_weight.filter(|&weight| weight > 0.0);
     let relax = config.model.relax();
-    let mut relax_train = relax;
+    let self_relax = RelaxOptions {
+        cache_attractor_norms: compute_schedule.cache_attractor_norms,
+        ..relax
+    };
+    let mut relax_train = self_relax;
     relax_train.record_step_logits = config.model.deep_supervision > 0.0;
-    let q = level_sampling_distribution(&schedule, config.model.alpha)?;
+    // The detection head reads the final state.
+    relax_train.record_states = detect;
+    let q = supervised_level_distribution(&schedule, config.model.alpha, config.finest_loss_share)?;
+    let cost_probabilities =
+        compute_schedule.level_probabilities(&q, schedule.lengths(), prompt_len);
+    let mut mix = match (&config.level_dro, &resume) {
+        (Some(dro), Some(point)) if point.step > 0 => {
+            let saved = point
+                .level_mix
+                .clone()
+                .context("cannot resume Level-DoReMi: the checkpoint has no saved mixture state")?;
+            saved.validate_resume(&q, dro)?;
+            Some(saved)
+        }
+        (Some(dro), _) => Some(LevelMix::new(q.clone(), dro.clone())?),
+        (None, _) => None,
+    };
+    let soft = match &config.soft_targets {
+        Some(targets) => {
+            // Before step 0, on fixed windows: no draw from the run's RNG.
+            let windows = evaluation_windows(
+                train,
+                SOFT_TARGET_CALIBRATION_WINDOWS,
+                span,
+                compute_schedule.aligned_records,
+            )?;
+            let lens = vec![prompt_len; windows.len()];
+            let (_, targets_flat) = split_windows(
+                &windows,
+                prompt_len,
+                &lens,
+                config.model.pad_id,
+                codec.vocab_size(),
+            )?;
+            let tokens = int_tensor::<B>(&targets_flat, windows.len(), seq_len, device);
+            let distances = codec
+                .level_distances(tokens)?
+                .into_iter()
+                .map(host_f32)
+                .collect::<Result<Vec<_>>>()?;
+            let calibration = calibrate_soft_targets(
+                &distances,
+                codec.codebook_size(),
+                targets.lambda,
+                targets.pstar,
+            )?;
+            Some((*targets, calibration))
+        }
+        None => None,
+    };
     let inner_codec = InnerCodec::<B, C>::new(codec);
     let inner_device = device.clone();
     let corruption = CorruptionContext {
@@ -3101,35 +5075,55 @@ where
         codebook_size: classes,
     };
 
-    let (start_step, mut rng, mut optim) = match resume {
+    let (start_step, mut rng, mut optim, mut level_importance) = match resume {
         Some(point) => {
             let mut optim = new_optimizer::<B>(config);
             if let Some(record) = point.optimizer {
                 optim = optim.load_record(record);
             }
-            (point.step, point.rng, optim)
+            (point.step, point.rng, optim, point.level_importance)
         }
         None => (
             0,
             ChaCha12Rng::seed_from_u64(config.seed),
             new_optimizer::<B>(config),
+            compute_schedule.variance_aware_levels.then(|| {
+                let width_cost =
+                    (config.model.hidden as f64).powi(2) * config.model.blocks as f64 * 32.0;
+                LevelImportance::new(
+                    schedule
+                        .lengths()
+                        .iter()
+                        .map(|&len| width_cost * (len + prompt_len) as f64)
+                        .collect(),
+                )
+            }),
         ),
     };
+    if let Some(importance) = &level_importance {
+        importance.validate(levels)?;
+    }
+    ensure!(
+        compute_schedule.variance_aware_levels == level_importance.is_some(),
+        "no compatible saved state for the variance-aware sampler"
+    );
     let end_step = config.stop_at.unwrap_or(config.steps);
     ensure!(
         start_step <= end_step,
         "checkpoint step {start_step} exceeds this invocation's final step {end_step}"
     );
     let val_windows = match validation {
-        Some(corpus) => {
-            let stride = if config.aligned_windows { span } else { 1 };
-            Some(spaced_windows(
-                corpus,
-                config.val_windows.max(1),
-                span,
-                stride,
-            )?)
-        }
+        // `--aligned-windows` keeps its recorded window set: evenly spaced
+        // whole records, never split across a record boundary.
+        Some(corpus) if config.aligned_windows && !compute_schedule.aligned_records => Some(
+            spaced_windows(corpus, config.val_windows.max(1), span, span)?,
+        ),
+        Some(corpus) => Some(evaluation_windows(
+            corpus,
+            config.val_windows.max(1),
+            span,
+            compute_schedule.aligned_records,
+        )?),
         None => None,
     };
     let evaluate = |model: &NcmGenerator<B>| -> Result<Option<LevelEval>> {
@@ -3155,24 +5149,59 @@ where
         steps_taken: 0,
         steps_skipped: 0,
         steps_clipped: 0,
+        verified_steps: 0,
+        rejected_attempts: 0,
         first_loss: f64::NAN,
         last_loss: f64::NAN,
         mean_loss: f64::NAN,
         val_start: evaluate(&model)?,
         val_end: None,
+        validation_id: val_windows
+            .as_deref()
+            .map(|windows| validation_id(windows, &tokenizer_sha256, prompt_len, pad)),
         hull_end: None,
         level_visits: vec![0; levels],
         replaced_uniform: 0,
         replaced_self: 0,
         trunk_evals: 0,
         params: model.num_params(),
+        trainable_params: if compute_schedule.adapter_only {
+            model.adapter.as_ref().map_or(0, Module::num_params)
+        } else {
+            model.num_params()
+        },
         elapsed_secs: 0.0,
         checkpoint: None,
+        train_secs: 0.0,
+        full_gradient_steps: 0,
+        val_curve: Vec::new(),
+        val_jump_end: None,
+        soft_targets: soft.as_ref().map(|(_, calibration)| calibration.clone()),
+        level_mix_end: None,
+        importance_mix_end: None,
+        detection: None,
+        compute: NcmTrainCompute {
+            // The auxiliary path includes a backwards pass through the decoder.
+            frozen_codec_matmul_flops: if decoded_weight.is_none() {
+                codec.encoding_matmul_flops().map(|_| 0.0)
+            } else {
+                None
+            },
+            ..NcmTrainCompute::default()
+        },
     };
-    let datasets = vec![DatasetIdentity::of_path(
-        train.path(),
-        "ncm generator training corpus",
-    )?];
+    if let Some(val) = &report.val_start {
+        report.val_curve.push(ValPoint {
+            step: start_step,
+            elapsed_secs: 0.0,
+            train_secs: 0.0,
+            weighted: val.weighted,
+            cross_entropy: val.cross_entropy.clone(),
+            trunk_matmul_flops: 0.0,
+            training_matmul_flops: report.compute.matrix_total(),
+        });
+    }
+    let mut val_secs = 0.0;
     let meta = CheckpointMeta {
         config,
         spec: &spec,
@@ -3181,44 +5210,109 @@ where
     };
     let started = std::time::Instant::now();
     let mut loss_sum = 0.0;
-    for step in start_step..end_step {
-        B::seed(device, crate::train::step_seed(config.seed, step));
-        let batch = config.batch_size;
-        let (windows, prompt_lens) = if config.ordered_records {
-            let windows = super::ordered_record_offsets(train.len(), span, batch, step)?
-                .map(|start| train.window(start, span))
-                .collect::<Result<_>>()?;
-            (windows, vec![prompt_len; batch])
-        } else if config.aligned_windows {
-            (
-                crate::geometry::sample_aligned_batch(train, span, batch, &mut rng)?,
-                vec![prompt_len; batch],
-            )
+    let mut codec_cache = FrozenCodeCache::new(compute_schedule.cache_codec_windows);
+    let mut feature_cache = FrozenFeatureCache::new(compute_schedule.cache_feature_windows);
+    if config.verified_updates.is_some() {
+        if let Some(reason) = verified::invalid_state(&model, &optim) {
+            bail!("cannot start verified training: {reason}");
+        }
+    }
+    let batch = config.batch_size;
+    let mut step = start_step;
+    let mut rejected_forward = 0;
+    while step < end_step {
+        // Rejected forwards replay the same rows and host randomness.
+        let pre_step = config
+            .verified_updates
+            .map(|_| (rng.clone(), level_importance.clone(), mix.clone()));
+        let retry_seed = config.seed
+            ^ crate::train::step_seed(0, rejected_forward)
+            ^ crate::train::step_seed(0, 0);
+        B::seed(device, crate::train::step_seed(retry_seed, step));
+        let mut paired_rng = compute_schedule.paired_batch_sampling.then(|| {
+            let seed = config.seed ^ u64::from_le_bytes(*b"NCM-SAMP");
+            ChaCha12Rng::seed_from_u64(crate::train::step_seed(seed, step))
+        });
+        let batch_rng = paired_rng.as_mut().unwrap_or(&mut rng);
+        let mut windows = Vec::with_capacity(batch);
+        let mut window_starts = Vec::with_capacity(batch);
+        let mut prompt_lens = Vec::with_capacity(batch);
+        let ordered_starts: Option<Vec<usize>> = if config.ordered_records {
+            Some(super::ordered_record_offsets(train.len(), span, batch, step)?.collect())
         } else {
-            let mut windows = Vec::with_capacity(batch);
-            let mut prompt_lens = Vec::with_capacity(batch);
-            for _ in 0..batch {
-                let start = rng.random_range(0..=train.len() - span);
-                windows.push(train.window(start, span)?);
-                prompt_lens.push(if prompt_len > 0 {
-                    rng.random_range(0..=prompt_len)
-                } else {
-                    0
-                });
-            }
-            (windows, prompt_lens)
+            None
         };
-        let (prompts, targets) =
-            split_windows(&windows, prompt_len, &prompt_lens, pad, codec.vocab_size())?;
-        let clean = encode_host(codec, &targets, batch, device)?;
+        for row in 0..batch {
+            let start = match (&ordered_starts, record_total) {
+                (Some(starts), _) => *starts
+                    .get(row)
+                    .context("ordered batch has fewer records than its rows")?,
+                (None, Some(count)) => batch_rng.random_range(0..count) * span,
+                (None, None) => batch_rng.random_range(0..=train.len() - span),
+            };
+            let window = train.window(start, span)?;
+            window_starts.push(start);
+            prompt_lens.push(if record_total.is_some() {
+                prompt_len
+                    - window[..prompt_len]
+                        .iter()
+                        .take_while(|&&t| usize::from(t) == pad)
+                        .count()
+            } else if prompt_len > 0 {
+                batch_rng.random_range(0..=prompt_len)
+            } else {
+                0
+            });
+            windows.push(window);
+        }
+        let (prompts, targets) = prepare_step_batches(
+            &windows,
+            &prompt_lens,
+            config.step_batches,
+            prompt_len,
+            pad,
+            codec.vocab_size(),
+        )?;
+        let encode_started = std::time::Instant::now();
+        let (clean, encoded_windows) =
+            codec_cache.encode(codec, &window_starts, &targets, device)?;
+        report.compute.codec_encode_secs += encode_started.elapsed().as_secs_f64();
+        report.compute.codec_encoded_windows += encoded_windows;
+        report.compute.codec_cache_hits += batch - encoded_windows;
+        report.compute.target_tokens += targets.len();
+        if let (Some(counted), Some(per_row)) = (
+            &mut report.compute.frozen_codec_matmul_flops,
+            codec.encoding_matmul_flops(),
+        ) {
+            *counted += encoded_windows as f64 * per_row;
+        }
+        let teacher = match &soft {
+            Some((
+                SoftTargets {
+                    kind: SoftTargetKind::Quantizer,
+                    ..
+                },
+                _,
+            )) => Some(codec.level_distances(int_tensor::<B>(&targets, batch, seq_len, device))?),
+            _ => None,
+        };
+        let importance_probabilities = level_importance
+            .as_ref()
+            .map(|state| state.probabilities(&q, 0.1));
+        let sampling: &[f64] = match &mix {
+            Some(mix) => mix.pi(),
+            None => importance_probabilities
+                .as_deref()
+                .unwrap_or(&cost_probabilities),
+        };
         let groups: Vec<(usize, Vec<usize>, f64)> = match config.estimator {
             LossEstimator::SampledLevel => {
                 let mut by_level: Vec<Vec<usize>> = vec![Vec::new(); levels];
                 for r in 0..batch {
-                    let u = rng.random::<f64>();
+                    let u = batch_rng.random::<f64>();
                     let mut acc = 0.0;
                     let mut chosen = levels - 1;
-                    for (k, &p) in q.iter().enumerate() {
+                    for (k, &p) in sampling.iter().enumerate() {
                         acc += p;
                         if u < acc {
                             chosen = k;
@@ -3232,7 +5326,12 @@ where
                     .enumerate()
                     .filter(|(_, rows)| !rows.is_empty())
                     .map(|(k, rows)| {
-                        let share = rows.len() as f64 / batch as f64;
+                        let mut share = rows.len() as f64 / batch as f64;
+                        if compute_schedule.level_cost_exponent > 0.0
+                            || importance_probabilities.is_some()
+                        {
+                            share *= q[k] / sampling[k];
+                        }
                         (k, rows, share)
                     })
                     .collect()
@@ -3241,10 +5340,82 @@ where
                 .map(|k| (k, (0..batch).collect(), q[k]))
                 .collect(),
         };
+        // Level jumps (alien idea 05): rows of a level k ≥ 2 split into
+        // ordinary (jump 1) and jump-2 rows. Without jumps no draw is made.
+        let groups: Vec<(usize, usize, Vec<usize>, f64)> = if jump_prob > 0.0 {
+            let mut split = Vec::with_capacity(groups.len() * 2);
+            for (level, rows, share) in groups {
+                if level < 2 {
+                    split.push((level, 1, rows, share));
+                    continue;
+                }
+                let (mut plain, mut jumped) = (Vec::new(), Vec::new());
+                for &r in &rows {
+                    if rng.random::<f64>() < jump_prob {
+                        jumped.push(r);
+                    } else {
+                        plain.push(r);
+                    }
+                }
+                let per_row = share / rows.len().max(1) as f64;
+                for (jump, part) in [(1, plain), (2, jumped)] {
+                    if !part.is_empty() {
+                        let part_share = per_row * part.len() as f64;
+                        split.push((level, jump, part, part_share));
+                    }
+                }
+            }
+            split
+        } else {
+            groups
+                .into_iter()
+                .map(|(level, rows, share)| (level, 1, rows, share))
+                .collect()
+        };
+        let groups: Vec<(usize, usize, Vec<usize>, f64)> = if compute_schedule.bucket_prompt_padding
+        {
+            groups
+                .into_iter()
+                .flat_map(|(level, jump, rows, share)| {
+                    let per_row = share / rows.len() as f64;
+                    let mut buckets = BTreeMap::<_, Vec<_>>::new();
+                    for row in rows {
+                        buckets
+                            .entry(
+                                prompt_lens[row]
+                                    .checked_next_power_of_two()
+                                    .unwrap_or(usize::MAX),
+                            )
+                            .or_default()
+                            .push(row);
+                    }
+                    buckets.into_values().map(move |rows| {
+                        let share = rows.len() as f64 * per_row;
+                        (level, jump, rows, share)
+                    })
+                })
+                .collect()
+        } else {
+            groups
+        };
+        let single_pass = relax_train.steps > 1
+            && scheduled_batch(compute_schedule.single_pass_probability, &mut rng);
+        let mut batch_relax = relax_train;
+        if single_pass {
+            batch_relax.steps = 1;
+            report.compute.single_pass_batches += 1;
+        }
+        let rollout = scheduled_batch(config.rollout_probability.unwrap_or(0.0), &mut rng);
+        let self_condition = !rollout
+            && config.model.corruption.self_prob > 0.0
+            && scheduled_batch(compute_schedule.self_condition_step_probability, &mut rng);
+        let grad_mode = config.relax_grad_at(step);
+        let mut anchor: Option<Tensor<B, 1>> = None;
         let mut total: Option<Tensor<B, 1>> = None;
+        let mut backward_work = ForwardWork::default();
         let mut level_rows = Vec::with_capacity(groups.len());
-        for (level, rows, share) in &groups {
-            let (level, share) = (*level, *share);
+        for (level, jump, rows, share) in &groups {
+            let (level, jump, share) = (*level, *jump, *share);
             let n = rows.len();
             level_rows.push((level, n));
             report.level_visits[level] += n;
@@ -3254,50 +5425,344 @@ where
                 .enumerate()
                 .map(|(j, &len)| rows_of(&clean[j], len, rows))
                 .collect();
-            let prompt_rows = (prompt_len > 0).then(|| {
-                let flat = rows_of(&prompts, prompt_len, rows);
-                int_tensor::<B>(&flat, n, prompt_len, device)
+            let group_prompt_len =
+                if compute_schedule.trim_prompt_padding || compute_schedule.bucket_prompt_padding {
+                    rows.iter().map(|&row| prompt_lens[row]).max().unwrap_or(0)
+                } else {
+                    prompt_len
+                };
+            let prompt_rows = (group_prompt_len > 0).then(|| {
+                let flat = rows
+                    .iter()
+                    .flat_map(|&row| {
+                        let end = (row + 1) * prompt_len;
+                        prompts[end - group_prompt_len..end].iter().copied()
+                    })
+                    .collect::<Vec<_>>();
+                int_tensor::<B>(&flat, n, group_prompt_len, device)
             });
-            let own = if config.model.corruption.self_prob > 0.0 && level > 0 {
+            let own = if self_condition && level > 0 {
                 let request = SelfConditioning {
                     clean_rows: &clean_rows,
                     level,
                     rows: n,
                     prompt: prompt_rows.as_ref(),
                 };
-                Some(self_conditioning_codes(
+                let self_started = std::time::Instant::now();
+                let (codes, work) = self_conditioning_codes(
                     &model,
                     &inner_codec,
                     request,
-                    &relax,
+                    &self_relax,
                     &mut rng,
                     &inner_device,
-                )?)
+                )?;
+                report.compute.self_condition_secs += self_started.elapsed().as_secs_f64();
+                report.compute.add_forward(work, true);
+                Some(codes)
             } else {
                 None
             };
-            let example =
-                build_level_example(&clean_rows, level, n, corruption, own.as_deref(), &mut rng)?;
+            let example = if rollout && level > 0 {
+                let started = std::time::Instant::now();
+                let (conditioning, work) = rollout_conditioning_codes(
+                    &model,
+                    &inner_codec,
+                    level,
+                    n,
+                    prompt_rows.as_ref(),
+                    &self_relax,
+                )?;
+                report.compute.self_condition_secs += started.elapsed().as_secs_f64();
+                report.compute.rollout_rows += n;
+                report.compute.add_forward(work, true);
+                LevelExample {
+                    conditioning,
+                    labels: clean_rows[level].clone(),
+                    replaced_uniform: 0,
+                    replaced_self: 0,
+                }
+            } else {
+                build_level_example(&clean_rows, level, n, corruption, own.as_deref(), &mut rng)?
+            };
             report.replaced_uniform += example.replaced_uniform;
             report.replaced_self += example.replaced_self;
-            let conditioning: Vec<Tensor<B, 2, Int>> = example
-                .conditioning
-                .iter()
-                .enumerate()
-                .map(|(j, c)| int_tensor::<B>(c, n, schedule.lengths()[j], device))
-                .collect();
-            let zhat = codec.reconstruct(&conditioning, n)?.detach();
+            // A jump-2 row is conditioned on levels 0..level−2 only.
+            let used = level + 1 - jump;
             let len = schedule.lengths()[level];
             let labels = int_tensor::<B>(&example.labels, n, len, device);
-            let forward =
-                model.forward_level(codec, level, zhat, prompt_rows.as_ref(), &relax_train)?;
+            let position_weights = target_weights.as_ref().map(|(weight, balanced, windows)| {
+                let mut weights = target_position_weights(
+                    &targets,
+                    seq_len,
+                    rows,
+                    &windows[level],
+                    pad as i64,
+                    if *balanced { 0.0 } else { *weight },
+                );
+                if *balanced {
+                    weights
+                        .chunks_exact_mut(len)
+                        .for_each(|row| super::instruction::balance_answer(row, *weight));
+                }
+                float_tensor::<B, 2>(&weights, [n, len], device)
+            });
+            let feature_keys: Vec<_> = rows
+                .iter()
+                .filter(|_| compute_schedule.cache_feature_windows > 0)
+                .map(|&row| FeatureKey {
+                    window: window_starts[row],
+                    level,
+                })
+                .collect();
+            let forward_started = std::time::Instant::now();
+            let reconstruction = || {
+                let conditioning: Vec<Tensor<B, 2, Int>> = example
+                    .conditioning
+                    .iter()
+                    .take(used)
+                    .enumerate()
+                    .map(|(j, codes)| int_tensor::<B>(codes, n, schedule.lengths()[j], device))
+                    .collect();
+                codec.reconstruct(&conditioning, n).map(Tensor::detach)
+            };
+            if let Some(chunk) = config.loss_chunk_rows {
+                let prefix = reconstruction()?;
+                if let (Some(reconstruct), Some(cost)) = (
+                    codec.reconstruction_matmul_flops(used),
+                    report.compute.frozen_codec_matmul_flops.as_mut(),
+                ) {
+                    *cost += n as f64 * reconstruct;
+                }
+                let inputs =
+                    model.level_inputs(codec, level, prefix, prompt_rows.as_ref(), jump)?;
+                let mut forward = model.relax_readout(
+                    inputs,
+                    level,
+                    0,
+                    &batch_relax,
+                    |state, book, metric, norms| {
+                        chunked_metric_ce(
+                            state,
+                            book,
+                            metric,
+                            norms,
+                            model.temperature(),
+                            model
+                                .adapter
+                                .as_ref()
+                                .map(|adapter| adapter.projection(state.clone())),
+                            (labels, position_weights.as_ref(), chunk),
+                        )
+                    },
+                )?;
+                if compute_schedule.adapter_only {
+                    forward.grad_work = ForwardWork::default();
+                }
+                if let Some(adapter) = &model.adapter {
+                    let flops = adapter.matmul_flops(forward.final_state.dims());
+                    forward.work.field_flops += flops;
+                    forward.grad_work.field_flops += flops;
+                }
+                report.compute.training_forward_secs += forward_started.elapsed().as_secs_f64();
+                report.trunk_evals += forward.usage.rounds;
+                report.compute.supervised_codes += n * len;
+                report.compute.add_forward(forward.work, false);
+                backward_work += forward.grad_work;
+                let weighted = forward.logits.mul_scalar(share);
+                total = Some(match total {
+                    Some(previous) => previous.add(weighted),
+                    None => weighted,
+                });
+                continue;
+            }
+            let decode_here = decoded_weight.filter(|_| level + 1 == levels);
+            let mut decoder_prefix = None;
+            let mut forward =
+                match feature_cache.batch(&feature_keys, len, model.hidden(), classes, device) {
+                    Some(forward) => {
+                        report.compute.feature_cache_hits += n;
+                        forward
+                    }
+                    None => {
+                        let zhat = reconstruction()?;
+                        if decode_here.is_some() {
+                            decoder_prefix = Some(zhat.clone());
+                        }
+                        if let (Some(reconstruct), Some(cost)) = (
+                            codec.reconstruction_matmul_flops(used),
+                            report.compute.frozen_codec_matmul_flops.as_mut(),
+                        ) {
+                            *cost += n as f64 * reconstruct;
+                        }
+                        if compute_schedule.adapter_only {
+                            let inputs = model.level_inputs(
+                                codec,
+                                level,
+                                zhat,
+                                prompt_rows.as_ref(),
+                                jump,
+                            )?;
+                            let mut base = model.relax(inputs, level, 0, &batch_relax)?;
+                            base.grad_work = ForwardWork::default();
+                            feature_cache.retain(&feature_keys, &base)?;
+                            base
+                        } else {
+                            match grad_mode {
+                                RelaxGrad::Full => model.forward_level_jump(
+                                    codec,
+                                    level,
+                                    zhat,
+                                    prompt_rows.as_ref(),
+                                    &batch_relax,
+                                    jump,
+                                )?,
+                                RelaxGrad::OneStep => forward_level_one_step(
+                                    &model,
+                                    codec,
+                                    level,
+                                    zhat,
+                                    prompt_rows.as_ref(),
+                                    &batch_relax,
+                                    jump,
+                                )?,
+                            }
+                        }
+                    }
+                };
+            if compute_schedule.adapter_only {
+                model.apply_adapter(&mut forward);
+            }
+            report.compute.training_forward_secs += forward_started.elapsed().as_secs_f64();
             report.trunk_evals += forward.usage.rounds;
-            let mut loss = level_cross_entropy(forward.logits, labels.clone());
+            report.compute.supervised_codes += n * len;
+            report.compute.add_forward(forward.work, false);
+            backward_work += forward.grad_work;
+            if let Some(importance) = level_importance.as_mut() {
+                let cost = forward.work.trunk_flops
+                    + forward.work.field_flops
+                    + 2.0 * (forward.grad_work.trunk_flops + forward.grad_work.field_flops);
+                let moment = efficiency::logit_gradient_second_moment(
+                    forward.logits.clone(),
+                    labels.clone(),
+                )?;
+                importance.observe(level, moment, cost / n as f64);
+            }
+            if config.model.anchor_weight > 0.0 {
+                // min_j ‖u − a_j‖²_G = −2τ · max_j logits_j.
+                let nearest = forward
+                    .logits
+                    .clone()
+                    .max_dim(2)
+                    .mean()
+                    .mul_scalar(-2.0 * model.temperature());
+                anchor = Some(match anchor {
+                    Some(a) => a.add(nearest.mul_scalar(share)),
+                    None => nearest.mul_scalar(share),
+                });
+            }
+            let hard = supervised_level_loss(
+                forward.logits.clone(),
+                labels.clone(),
+                position_weights.as_ref(),
+            );
+            if let Some(mix) = mix.as_mut() {
+                // The DoReMi reference uses unweighted validation CE.
+                let unweighted = if position_weights.is_some() {
+                    level_cross_entropy(forward.logits.clone().detach(), labels.clone())
+                } else {
+                    hard.clone().detach()
+                };
+                let value = host_f32(unweighted)?
+                    .first()
+                    .copied()
+                    .ok_or_else(|| anyhow!("empty level loss"))?;
+                if value.is_finite() || config.verified_updates.is_none() {
+                    mix.observe(level, f64::from(value))?;
+                }
+            }
+            let mut loss = match &soft {
+                None => hard,
+                Some((targets, calibration)) => {
+                    let log_p = log_softmax(forward.logits.clone(), 2);
+                    match targets.kind {
+                        SoftTargetKind::Quantizer => {
+                            let distances = teacher
+                                .as_ref()
+                                .and_then(|d| d.get(level))
+                                .ok_or_else(|| anyhow!("no teacher distances for level {level}"))?;
+                            let ids: Vec<i64> = rows.iter().map(|&r| r as i64).collect();
+                            let picked = distances
+                                .clone()
+                                .select(0, Tensor::<B, 1, Int>::from_ints(ids.as_slice(), device));
+                            let sigma2 = calibration
+                                .sigma2
+                                .get(level)
+                                .copied()
+                                .ok_or_else(|| anyhow!("no sigma for level {level}"))?;
+                            let q_soft = softmax(picked.mul_scalar(-0.5 / sigma2), 2).detach();
+                            let per_position = q_soft.mul(log_p).sum_dim(2);
+                            let soft_ce = match &position_weights {
+                                Some(weights) => mean_position_loss(
+                                    per_position.reshape([n, len]).neg(),
+                                    Some(weights),
+                                ),
+                                None => per_position.mean().neg(),
+                            };
+                            hard.mul_scalar(1.0 - targets.lambda)
+                                .add(soft_ce.mul_scalar(targets.lambda))
+                        }
+                        SoftTargetKind::Uniform => {
+                            let weight =
+                                calibration.uniform_weight.get(level).copied().ok_or_else(
+                                    || anyhow!("no uniform weight for level {level}"),
+                                )?;
+                            // Mean over positions of (1/V) Σ_j −log p_j.
+                            let uniform_ce = match &position_weights {
+                                Some(weights) => mean_position_loss(
+                                    log_p.mean_dim(2).reshape([n, len]).neg(),
+                                    Some(weights),
+                                ),
+                                None => log_p.mean().neg(),
+                            };
+                            hard.mul_scalar(1.0 - weight)
+                                .add(uniform_ce.mul_scalar(weight))
+                        }
+                    }
+                }
+            };
+            if detect && used > 0 {
+                let masks: Vec<Vec<bool>> = example
+                    .conditioning
+                    .iter()
+                    .take(used)
+                    .zip(&clean_rows)
+                    .map(|(noisy, clean)| noisy.iter().zip(clean).map(|(a, b)| a != b).collect())
+                    .collect();
+                let (targets, valid, count) = detection_labels(&schedule, level, n, &masks)?;
+                let state = forward
+                    .states
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| anyhow!("the detection head needs the final state"))?;
+                let shape = [n, len, levels];
+                let bce = masked_bce_with_logits(
+                    model.detect_logits(state)?,
+                    float_tensor::<B, 3>(&targets, shape, device),
+                    float_tensor::<B, 3>(&valid, shape, device),
+                    count,
+                );
+                loss = loss.add(bce.mul_scalar(config.model.detect_weight));
+            }
             if config.model.deep_supervision > 0.0 && forward.step_logits.len() > 1 {
                 let inner_steps = &forward.step_logits[1..];
                 let mut ds: Option<Tensor<B, 1>> = None;
                 for logits in inner_steps {
-                    let term = level_cross_entropy(logits.clone(), labels.clone());
+                    let term = supervised_level_loss(
+                        logits.clone(),
+                        labels.clone(),
+                        position_weights.as_ref(),
+                    );
                     ds = Some(match ds {
                         Some(d) => d.add(term),
                         None => term,
@@ -3309,80 +5774,250 @@ where
                     );
                 }
             }
+            if let Some(weight) = decode_here {
+                let started = std::time::Instant::now();
+                let decoder_prefix =
+                    decoder_prefix.context("missing finest-level reconstruction")?;
+                let target_ids = rows_of(&targets, seq_len, rows);
+                let pad_weight = config
+                    .target_pad_budget
+                    .map_or(config.target_pad_weight.unwrap_or(0.05), |_| 0.0)
+                    as f32;
+                let mut token_weights: Vec<f32> = target_ids
+                    .iter()
+                    .map(|&id| if id == pad as i64 { pad_weight } else { 1.0 })
+                    .collect();
+                if let Some(budget) = config.target_pad_budget {
+                    token_weights
+                        .chunks_exact_mut(seq_len)
+                        .for_each(|row| super::instruction::balance_answer(row, budget as f32));
+                }
+                let token_logits =
+                    decoded_level_logits(codec, level, decoder_prefix, forward.logits)?;
+                let target_ids = int_tensor::<B>(&target_ids, n, seq_len, device);
+                let token_weights = float_tensor::<B, 2>(&token_weights, [n, seq_len], device);
+                let token_loss =
+                    supervised_level_loss(token_logits, target_ids, Some(&token_weights));
+                loss = loss.add(token_loss.mul_scalar(weight));
+                report.compute.decoded_token_rows += n;
+                report.compute.decoded_token_forward_secs += started.elapsed().as_secs_f64();
+            }
             let weighted = loss.mul_scalar(share);
             total = Some(match total {
                 Some(t) => t.add(weighted),
                 None => weighted,
             });
         }
-        let loss = total.ok_or_else(|| anyhow!("step {step} trained no level"))?;
+        let level_mix = match mix.as_mut() {
+            Some(mix) => {
+                mix.step();
+                Some(mix.pi().to_vec())
+            }
+            None => None,
+        };
+        let mut loss = total.ok_or_else(|| anyhow!("step {step} trained no level"))?;
+        if let Some(anchor) = anchor {
+            loss = loss.add(anchor.mul_scalar(config.model.anchor_weight));
+        }
         let loss_value = f64::from(
             host_f32(loss.clone().detach())?
                 .first()
                 .copied()
                 .unwrap_or(f32::NAN),
         );
-        if !loss_value.is_finite() {
-            ensure!(
-                !config.ordered_records,
-                "non-finite loss in ordered batch at step {step}"
-            );
-            report.steps_skipped += 1;
-            continue;
+        let mut grads = GradientsParams::new();
+        if loss_value.is_finite() {
+            let backward_started = std::time::Instant::now();
+            grads = GradientsParams::from_grads(loss.backward(), &model);
+            report.compute.backward_secs += backward_started.elapsed().as_secs_f64();
+            report.compute.trunk_matmul_flops += 2.0 * backward_work.trunk_flops;
+            report.compute.field_matmul_flops += 2.0 * backward_work.field_flops;
         }
-        let mut grads = GradientsParams::from_grads(loss.backward(), &model);
+        let optimizer_started = std::time::Instant::now();
         let grad_norm = crate::quality::global_grad_norm(&model, &grads);
-        ensure!(
-            !config.ordered_records || grad_norm.is_finite(),
-            "non-finite gradient in ordered batch at step {step}"
-        );
+        let failure = if !loss_value.is_finite() {
+            Some(format!("non-finite objective {loss_value}"))
+        } else if !grad_norm.is_finite() {
+            Some(format!("non-finite gradient norm {grad_norm}"))
+        } else if config.verified_updates.is_some() && grads.is_empty() {
+            Some("backward produced no gradients".into())
+        } else {
+            None
+        };
+        if let Some(reason) = failure {
+            if let (Some(policy), Some((old_rng, old_importance, old_mix))) =
+                (config.verified_updates, pre_step)
+            {
+                (rng, level_importance, mix) = (old_rng, old_importance, old_mix);
+                if rejected_forward < policy.retries {
+                    rejected_forward += 1;
+                    report.rejected_attempts += 1;
+                    continue;
+                }
+                if let Some(dir) = &config.out_dir {
+                    save_generator_checkpoint(
+                        &model,
+                        &optim,
+                        dir,
+                        step,
+                        &rng,
+                        &meta,
+                        (level_importance.as_ref(), mix.as_ref()),
+                    )?;
+                }
+            }
+            bail!(
+                "generator step {}: {reason}; optimizer state and weights were not updated",
+                step + 1
+            );
+        }
         let clipped = config.grad_clip > 0.0 && grad_norm > config.grad_clip as f32;
         if clipped {
             crate::schedule::clip_gradients(&mut grads, &model, grad_norm, config.grad_clip as f32);
             report.steps_clipped += 1;
         }
-        let rate = config.learning_rate(step);
-        model = optim.step(rate, model, grads);
+        let mut rate = config.learning_rate(step);
+        let mut rejected_attempts = rejected_forward;
+        if let Some(mut policy) = config.verified_updates {
+            policy.retries -= rejected_forward;
+            let candidate = verified::apply(&model, &optim, &grads, rate, policy, |candidate| {
+                let evaluation = evaluate_levels(
+                    &candidate.valid(),
+                    &inner_codec,
+                    &windows,
+                    prompt_len,
+                    pad,
+                    &relax,
+                    &inner_device,
+                )?;
+                Ok(evaluation.weighted)
+            });
+            let accepted = match candidate {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    if let (Some(dir), Some((old_rng, old_importance, old_mix))) =
+                        (&config.out_dir, pre_step)
+                    {
+                        save_generator_checkpoint(
+                            &model,
+                            &optim,
+                            dir,
+                            step,
+                            &old_rng,
+                            &meta,
+                            (old_importance.as_ref(), old_mix.as_ref()),
+                        )?;
+                    }
+                    return Err(
+                        error.context(format!("generator step {} was not committed", step + 1))
+                    );
+                }
+            };
+            model = accepted.model;
+            optim = accepted.optimizer;
+            rate = accepted.rate;
+            rejected_attempts += accepted.rejected;
+            report.rejected_attempts += accepted.rejected;
+            report.verified_steps += 1;
+        } else {
+            model = optim.step(rate, model, grads);
+        }
+        report.compute.optimizer_secs += optimizer_started.elapsed().as_secs_f64();
         if report.steps_taken == 0 {
             report.first_loss = loss_value;
         }
         report.last_loss = loss_value;
         loss_sum += loss_value;
         report.steps_taken += 1;
+        if grad_mode == RelaxGrad::Full {
+            report.full_gradient_steps += 1;
+        }
         let val = if config.val_every > 0
             && (step + 1) % config.val_every == 0
             && step + 1 < config.steps
         {
-            evaluate(&model)?
+            let val_started = std::time::Instant::now();
+            let val = evaluate(&model)?;
+            val_secs += val_started.elapsed().as_secs_f64();
+            val
         } else {
             None
         };
+        let elapsed_secs = started.elapsed().as_secs_f64();
+        if let Some(val) = &val {
+            report.val_curve.push(ValPoint {
+                step: step + 1,
+                elapsed_secs,
+                train_secs: elapsed_secs - val_secs,
+                weighted: val.weighted,
+                cross_entropy: val.cross_entropy.clone(),
+                trunk_matmul_flops: report.compute.trunk_matmul_flops,
+                training_matmul_flops: report.compute.matrix_total(),
+            });
+        }
         progress(&NcmStepLog {
             step,
             loss: loss_value,
             lr: rate,
             grad_norm: f64::from(grad_norm),
             clipped,
+            rejected_attempts,
             level_rows,
             val,
+            elapsed_secs,
+            level_mix,
         });
         if step + 1 < end_step
             && config.checkpoint_every > 0
             && (step + 1) % config.checkpoint_every == 0
         {
             if let Some(dir) = &config.out_dir {
-                save_generator_checkpoint(&model, &optim, dir, step + 1, &rng, &meta)?;
+                save_generator_checkpoint(
+                    &model,
+                    &optim,
+                    dir,
+                    step + 1,
+                    &rng,
+                    &meta,
+                    (level_importance.as_ref(), mix.as_ref()),
+                )?;
             }
         }
+        step += 1;
+        rejected_forward = 0;
     }
     report.elapsed_secs = started.elapsed().as_secs_f64();
+    report.train_secs = report.elapsed_secs - val_secs;
     report.mean_loss = loss_sum / report.steps_taken.max(1) as f64;
+    // Save before the final evaluation, so a slice that ends at `stop_at`
+    // (or an evaluation failure) still leaves the trained state on disk.
     if let Some(dir) = &config.out_dir {
         report.checkpoint = Some(save_generator_checkpoint(
-            &model, &optim, dir, end_step, &rng, &meta,
+            &model,
+            &optim,
+            dir,
+            end_step,
+            &rng,
+            &meta,
+            (level_importance.as_ref(), mix.as_ref()),
         )?);
     }
     report.val_end = evaluate(&model)?;
+    if let Some(val) = &report.val_end {
+        report.val_curve.push(ValPoint {
+            step: end_step,
+            elapsed_secs: report.elapsed_secs,
+            train_secs: report.train_secs,
+            weighted: val.weighted,
+            cross_entropy: val.cross_entropy.clone(),
+            trunk_matmul_flops: report.compute.trunk_matmul_flops,
+            training_matmul_flops: report.compute.matrix_total(),
+        });
+    }
+    report.level_mix_end = mix.as_ref().map(|mix| mix.pi().to_vec());
+    report.importance_mix_end = level_importance
+        .as_ref()
+        .map(|state| state.probabilities(&q, 0.1));
     if let Some(windows) = &val_windows {
         let inner = model.valid();
         report.hull_end = Some(hull_report(
@@ -3394,6 +6029,35 @@ where
             &relax,
             &inner_device,
         )?);
+        let data = EvalWindows {
+            windows,
+            prompt_len,
+            pad,
+        };
+        if jump_prob > 0.0 {
+            report.val_jump_end = Some(evaluate_levels_jump(
+                &inner,
+                &inner_codec,
+                data,
+                &relax,
+                &inner_device,
+                2,
+            )?);
+        }
+        if config.detection_eval {
+            report.detection = Some(detection_report(
+                &inner,
+                &inner_codec,
+                data,
+                &relax,
+                &inner_device,
+            )?);
+        }
+    } else {
+        ensure!(
+            !config.detection_eval,
+            "the detection test needs a validation corpus"
+        );
     }
     Ok((model, report))
 }
@@ -3406,6 +6070,39 @@ struct SelfConditioning<'a, B: Backend> {
     prompt: Option<&'a Tensor<B, 2, Int>>,
 }
 
+/// Generate the prefix exactly as in greedy inference, with no gradient
+/// through the earlier decisions and no dependence on the target codes.
+fn rollout_conditioning_codes<B, C>(
+    model: &NcmGenerator<B>,
+    codec: &InnerCodec<'_, B, C>,
+    level: usize,
+    rows: usize,
+    prompt: Option<&Tensor<B, 2, Int>>,
+    relax: &RelaxOptions,
+) -> Result<(Vec<Vec<i64>>, ForwardWork)>
+where
+    B: AutodiffBackend<FloatElem = f32>,
+    B::InnerBackend: Backend<FloatElem = f32>,
+    C: SoftConceptCodec<B>,
+{
+    let inner = model.valid();
+    let prompt = prompt.map(|p| p.clone().inner());
+    let mut work = ForwardWork::default();
+    let mut committed = Vec::with_capacity(level);
+    let mut conditioning = Vec::with_capacity(level);
+    for (j, &len) in codec.schedule().lengths().iter().enumerate().take(level) {
+        let zhat = codec.reconstruct(&committed, rows)?;
+        let forward = inner.forward_level(codec, j, zhat, prompt.as_ref(), relax)?;
+        work += forward.work;
+        work.codec_flops += codec.reconstruction_matmul_flops(j).unwrap_or(0.0) * rows as f64;
+        let device = forward.logits.device();
+        let codes = argmax_rows(&host_f32(forward.logits)?, codec.codebook_size());
+        committed.push(int_tensor::<B::InnerBackend>(&codes, rows, len, &device));
+        conditioning.push(codes);
+    }
+    Ok((conditioning, work))
+}
+
 /// The model's own codes for every conditioning level `j < level`, each
 /// predicted from clean `ẑ^(j-1)` and sampled at temperature 1, under no
 /// gradient (the "vaccination" source of [`CorruptionSchedule::self_prob`]).
@@ -3416,7 +6113,7 @@ fn self_conditioning_codes<B, C>(
     relax: &RelaxOptions,
     rng: &mut ChaCha12Rng,
     device: &B::Device,
-) -> Result<Vec<Vec<i64>>>
+) -> Result<(Vec<Vec<i64>>, ForwardWork)>
 where
     B: AutodiffBackend<FloatElem = f32>,
     B::InnerBackend: Backend<FloatElem = f32>,
@@ -3431,6 +6128,7 @@ where
     let inner = model.valid();
     let schedule = codec.schedule().clone();
     let prompt = prompt.map(|p| p.clone().inner());
+    let mut work = ForwardWork::default();
     let mut committed: Vec<Tensor<B::InnerBackend, 2, Int>> = Vec::with_capacity(level);
     let mut own = Vec::with_capacity(level);
     let sampling = CodeSampling {
@@ -3439,11 +6137,11 @@ where
     };
     for (j, clean_j) in clean_rows.iter().enumerate().take(level) {
         let zhat = codec.reconstruct(&committed, rows)?;
-        let logits = inner
-            .forward_level(codec, j, zhat, prompt.as_ref(), relax)?
-            .logits;
+        let forward = inner.forward_level(codec, j, zhat, prompt.as_ref(), relax)?;
+        work += forward.work;
+        work.codec_flops += codec.reconstruction_matmul_flops(j).unwrap_or(0.0) * rows as f64;
         own.push(sample_rows(
-            &host_f32(logits)?,
+            &host_f32(forward.logits)?,
             codec.codebook_size(),
             &sampling,
             rng,
@@ -3455,7 +6153,831 @@ where
             device,
         ));
     }
-    Ok(own)
+    Ok((own, work))
+}
+
+// ------------------------------------------------- alien-idea trials --
+
+/// One level call under the one-step gradient ([`RelaxGrad::OneStep`],
+/// alien idea 02): `U_1..U_{T−1}` run on the inner backend, which builds no
+/// autodiff graph at all, then one differentiable step runs from
+/// `Ũ = sg[U_{T−1}] + (U_0 − sg[U_0])`. The forward value is
+/// [`NcmGenerator::forward_level_jump`]'s; only the gradient differs. The
+/// prompt context enters the last step, so prompt parameters keep their
+/// one-step gradient, and `W_in` and the level embedding reach the loss
+/// through the straight-through term. The usage counts all `T` rounds.
+pub fn forward_level_one_step<B, C>(
+    model: &NcmGenerator<B>,
+    codec: &C,
+    level: usize,
+    zhat_coarser: Tensor<B, 3>,
+    prompt: Option<&Tensor<B, 2, Int>>,
+    relax: &RelaxOptions,
+    jump: usize,
+) -> Result<LevelForward<B>>
+where
+    B: AutodiffBackend<FloatElem = f32>,
+    B::InnerBackend: Backend<FloatElem = f32>,
+    C: SoftConceptCodec<B>,
+{
+    relax.validate()?;
+    ensure!(
+        relax.adaptive.is_none(),
+        "the one-step gradient needs fixed-depth relaxation (crystal growth off)"
+    );
+    ensure!(
+        !relax.record_step_logits,
+        "the one-step gradient keeps no intermediate logits (deep supervision must be 0)"
+    );
+    let free_steps = relax.steps - 1;
+    let mut free_work = ForwardWork::default();
+    let relaxed = if free_steps == 0 {
+        None
+    } else {
+        let inner = model.valid();
+        let inner_codec = InnerCodec::<B, C>::new(codec);
+        let inner_prompt = prompt.map(|p| p.clone().inner());
+        let inputs = inner.level_inputs(
+            &inner_codec,
+            level,
+            zhat_coarser.clone().inner(),
+            inner_prompt.as_ref(),
+            jump,
+        )?;
+        let free = RelaxOptions {
+            steps: free_steps,
+            record_states: true,
+            record_prompt: false,
+            record_step_logits: false,
+            ..*relax
+        };
+        let mut forward = inner.relax(inputs, level, 0, &free)?;
+        free_work = forward.work;
+        Some(
+            forward
+                .states
+                .pop()
+                .ok_or_else(|| anyhow!("the free relaxation recorded no state"))?,
+        )
+    };
+    let mut inputs = model.level_inputs(codec, level, zhat_coarser, prompt, jump)?;
+    let u0 = &inputs.u0;
+    let value = match relaxed {
+        Some(state) => Tensor::<B, 3>::from_inner(state),
+        None => u0.clone().detach(),
+    };
+    // Straight-through: the value of the relaxed state, the gradient of U_0.
+    inputs.u0 = value.add(u0.clone().sub(u0.clone().detach()));
+    let last = RelaxOptions { steps: 1, ..*relax };
+    let mut forward = model.relax(inputs, level, free_steps, &last)?;
+    forward.work += free_work;
+    let [batch, len, _] = forward.logits.dims();
+    forward.usage.rounds += free_steps;
+    for steps in forward.usage.position_steps.iter_mut() {
+        *steps += free_steps * len;
+    }
+    forward.usage.budget = vec![len * relax.steps; batch];
+    model.apply_adapter(&mut forward);
+    Ok(forward)
+}
+
+/// Training windows the soft-target calibration reads (alien idea 08:
+/// "32 training windows before step 0").
+const SOFT_TARGET_CALIBRATION_WINDOWS: usize = 32;
+
+/// The entropy (nats) of uniform label smoothing with weight `eps` over
+/// `classes` classes: `(1 − ε)·onehot + ε·uniform`.
+fn smoothing_entropy(eps: f64, classes: usize) -> f64 {
+    let v = classes as f64;
+    let term = |p: f64| if p > 0.0 { -p * p.ln() } else { 0.0 };
+    term(1.0 - eps + eps / v) + (v - 1.0) * term(eps / v)
+}
+
+/// The label-smoothing weight whose target entropy is `entropy`.
+fn uniform_weight_for_entropy(entropy: f64, classes: usize) -> Result<f64> {
+    let top = (classes - 1) as f64 / classes as f64;
+    ensure!(
+        entropy.is_finite() && entropy >= 0.0 && entropy <= smoothing_entropy(top, classes),
+        "no label smoothing over {classes} classes has entropy {entropy}"
+    );
+    let (mut lo, mut hi) = (0.0f64, top);
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if smoothing_entropy(mid, classes) < entropy {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(0.5 * (lo + hi))
+}
+
+/// Calibrate the soft targets from host teacher distances (`distances[k]`
+/// is `[n, ℓ_k, V]` row-major): per level, `σ_k²` by bisection on `ln σ_k²`
+/// so the mean mass of the hard code (the row's argmin) under
+/// `q ∝ exp(−D/2σ²)` is `p*`; the mean entropy of `(1 − λ)·onehot + λ·q`;
+/// and the label-smoothing weight with that entropy (the control).
+pub fn calibrate_soft_targets(
+    distances: &[Vec<f32>],
+    classes: usize,
+    lambda: f64,
+    pstar: f64,
+) -> Result<SoftTargetCalibration> {
+    ensure!(classes >= 2, "soft targets need at least two codes");
+    ensure!(
+        pstar > 1.0 / classes as f64 && pstar < 1.0,
+        "p* {pstar} must lie strictly between 1/V = {} and 1",
+        1.0 / classes as f64
+    );
+    let mut out = SoftTargetCalibration {
+        sigma2: Vec::with_capacity(distances.len()),
+        hard_mass: Vec::with_capacity(distances.len()),
+        target_entropy: Vec::with_capacity(distances.len()),
+        uniform_weight: Vec::with_capacity(distances.len()),
+        positions: Vec::with_capacity(distances.len()),
+    };
+    for (level, flat) in distances.iter().enumerate() {
+        ensure!(
+            !flat.is_empty() && flat.len() % classes == 0,
+            "level {level} teacher distances are not whole rows of {classes}"
+        );
+        // Each row shifted so its minimum (the hard code) is 0.
+        let rows: Vec<(usize, Vec<f64>)> = flat
+            .chunks(classes)
+            .map(|row| {
+                let mut hard = 0usize;
+                for (j, &d) in row.iter().enumerate() {
+                    if d < row[hard] {
+                        hard = j;
+                    }
+                }
+                let min = f64::from(row[hard]);
+                (hard, row.iter().map(|&d| f64::from(d) - min).collect())
+            })
+            .collect();
+        ensure!(
+            rows.iter().all(|(_, r)| r.iter().all(|v| v.is_finite())),
+            "level {level} has a non-finite teacher distance"
+        );
+        let hard_mass = |log_sigma2: f64| -> f64 {
+            let two_s2 = 2.0 * log_sigma2.exp();
+            rows.iter()
+                .map(|(_, r)| 1.0 / r.iter().map(|&d| (-d / two_s2).exp()).sum::<f64>())
+                .sum::<f64>()
+                / rows.len() as f64
+        };
+        let (mut lo, mut hi) = (-60.0f64, 60.0f64);
+        ensure!(
+            hard_mass(lo) >= pstar && hard_mass(hi) <= pstar,
+            "level {level}: the hard-code mass cannot reach p* {pstar} (it spans {} to {})",
+            hard_mass(hi),
+            hard_mass(lo)
+        );
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            if hard_mass(mid) > pstar {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let log_sigma2 = 0.5 * (lo + hi);
+        let two_s2 = 2.0 * log_sigma2.exp();
+        let entropy = rows
+            .iter()
+            .map(|(hard, r)| {
+                let weights: Vec<f64> = r.iter().map(|&d| (-d / two_s2).exp()).collect();
+                let total: f64 = weights.iter().sum();
+                weights
+                    .iter()
+                    .enumerate()
+                    .map(|(j, w)| {
+                        let t = lambda * w / total + if j == *hard { 1.0 - lambda } else { 0.0 };
+                        if t > 0.0 {
+                            -t * t.ln()
+                        } else {
+                            0.0
+                        }
+                    })
+                    .sum::<f64>()
+            })
+            .sum::<f64>()
+            / rows.len() as f64;
+        out.sigma2.push(log_sigma2.exp());
+        out.hard_mass.push(hard_mass(log_sigma2));
+        out.target_entropy.push(entropy);
+        out.uniform_weight
+            .push(uniform_weight_for_entropy(entropy, classes)?);
+        out.positions.push(rows.len());
+    }
+    Ok(out)
+}
+
+/// Level-DoReMi's online level mixture (alien idea 16; see [`LevelDro`]).
+/// `π` starts at `q`. Each step [`Self::observe`] takes the mean training CE
+/// of every visited level and [`Self::step`] updates once.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LevelMix {
+    q: Vec<f64>,
+    /// `ln λ`, normalised.
+    log_weights: Vec<f64>,
+    excess: Vec<f64>,
+    pi: Vec<f64>,
+    /// This step's CE sum and count per level.
+    pending: Vec<(f64, usize)>,
+    dro: LevelDro,
+}
+
+impl LevelMix {
+    pub fn new(q: Vec<f64>, dro: LevelDro) -> Result<Self> {
+        ensure!(
+            dro.reference.len() == q.len(),
+            "Level-DoReMi needs one reference CE per level: {} for {} levels",
+            dro.reference.len(),
+            q.len()
+        );
+        ensure!(
+            q.iter().all(|&p| p.is_finite() && p > 0.0),
+            "the static level distribution must be positive, got {q:?}"
+        );
+        Ok(Self {
+            log_weights: q.iter().map(|p| p.ln()).collect(),
+            excess: vec![0.0; q.len()],
+            pi: q.clone(),
+            pending: vec![(0.0, 0); q.len()],
+            q,
+            dro,
+        })
+    }
+
+    /// The current sampling distribution `π`.
+    pub fn pi(&self) -> &[f64] {
+        &self.pi
+    }
+
+    fn validate_resume(&self, q: &[f64], dro: &LevelDro) -> Result<()> {
+        let compatible = self.q == q && &self.dro == dro;
+        let shape = [
+            self.pi.len(),
+            self.log_weights.len(),
+            self.excess.len(),
+            self.pending.len(),
+        ]
+        .iter()
+        .all(|&len| len == q.len());
+        let finite = self
+            .log_weights
+            .iter()
+            .chain(&self.excess)
+            .all(|value| value.is_finite());
+        let distribution = self.pi.iter().all(|&p| (0.0..=1.0).contains(&p))
+            && (self.pi.iter().sum::<f64>() - 1.0).abs() < 1e-9;
+        ensure!(
+            compatible
+                && shape
+                && finite
+                && distribution
+                && self.pending.iter().all(|&entry| entry == (0.0, 0)),
+            "invalid saved Level-DoReMi mixture state"
+        );
+        Ok(())
+    }
+
+    /// Record one level group's mean training CE of this step.
+    pub fn observe(&mut self, level: usize, cross_entropy: f64) -> Result<()> {
+        ensure!(
+            cross_entropy.is_finite(),
+            "level {level} training CE is not finite"
+        );
+        let slot = self
+            .pending
+            .get_mut(level)
+            .ok_or_else(|| anyhow!("level {level} is outside the mixture"))?;
+        slot.0 += cross_entropy;
+        slot.1 += 1;
+        Ok(())
+    }
+
+    /// The once-per-step update: for every visited level
+    /// `e_k ← 0.9 e_k + 0.1 max(CE_k − ref_k, 0)` and `λ_k ← λ_k exp(η e_k)`;
+    /// then `λ` is renormalised and `π = (1 − c) λ + c q`.
+    pub fn step(&mut self) {
+        for (((pending, excess), log_weight), reference) in self
+            .pending
+            .iter_mut()
+            .zip(self.excess.iter_mut())
+            .zip(self.log_weights.iter_mut())
+            .zip(&self.dro.reference)
+        {
+            let (sum, count) = *pending;
+            if count > 0 {
+                let ce = sum / count as f64;
+                *excess = 0.9 * *excess + 0.1 * (ce - reference).max(0.0);
+                *log_weight += self.dro.eta * *excess;
+            }
+            *pending = (0.0, 0);
+        }
+        let max = self
+            .log_weights
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        let log_total = max
+            + self
+                .log_weights
+                .iter()
+                .map(|w| (w - max).exp())
+                .sum::<f64>()
+                .ln();
+        let c = self.dro.smoothing;
+        for ((log_weight, pi), q) in self
+            .log_weights
+            .iter_mut()
+            .zip(self.pi.iter_mut())
+            .zip(&self.q)
+        {
+            *log_weight -= log_total;
+            *pi = (1.0 - c) * log_weight.exp() + c * q;
+        }
+    }
+}
+
+/// Labels of the detection head (alien idea 14) for a level-`level` call of
+/// `rows` rows: `y[r, p, j] = 1` iff some level-`j` code of row `r` whose
+/// window overlaps level-`level` window `p` was replaced. `masks[j]`
+/// (`[rows·ℓ_j]`) is true where the conditioning code differs from the clean
+/// one. Returns the `[rows, ℓ, K]` targets, the `[rows, ℓ, K]` validity mask
+/// (1 for the conditioning levels `j < masks.len()`) and the number of valid
+/// entries.
+pub fn detection_labels(
+    schedule: &LevelSchedule,
+    level: usize,
+    rows: usize,
+    masks: &[Vec<bool>],
+) -> Result<(Vec<f32>, Vec<f32>, usize)> {
+    let levels = schedule.levels();
+    let seq = schedule.seq_len();
+    let len = schedule
+        .len_of(level)
+        .ok_or_else(|| anyhow!("level {level} is outside the {levels} levels"))?;
+    ensure!(
+        masks.len() <= level,
+        "level {level} is conditioned on at most {level} levels, got {} masks",
+        masks.len()
+    );
+    let mut targets = vec![0.0f32; rows * len * levels];
+    let mut valid = vec![0.0f32; rows * len * levels];
+    for (j, mask) in masks.iter().enumerate() {
+        let len_j = schedule.len_of(j).ok_or_else(|| anyhow!("no level {j}"))?;
+        ensure!(
+            mask.len() == rows * len_j,
+            "level {j} mask has {} entries for {rows} rows of {len_j}",
+            mask.len()
+        );
+        let coarse: Vec<(usize, usize)> =
+            (0..len_j).map(|i| resize_window(i, seq, len_j)).collect();
+        for p in 0..len {
+            let (start, end) = resize_window(p, seq, len);
+            let overlapping: Vec<usize> = coarse
+                .iter()
+                .enumerate()
+                .filter(|(_, &(s, e))| s < end && start < e)
+                .map(|(i, _)| i)
+                .collect();
+            for (r, row_mask) in mask.chunks(len_j).enumerate() {
+                let hit = overlapping.iter().any(|&i| row_mask[i]);
+                let idx = (r * len + p) * levels + j;
+                targets[idx] = if hit { 1.0 } else { 0.0 };
+                valid[idx] = 1.0;
+            }
+        }
+    }
+    Ok((targets, valid, masks.len() * rows * len))
+}
+
+/// Mean binary cross-entropy with logits over the `count` entries where
+/// `valid` is 1, `[1]`: `max(x, 0) − x·y + ln(1 + e^{−|x|})`, stable for
+/// every `x`.
+fn masked_bce_with_logits<B: Backend>(
+    logits: Tensor<B, 3>,
+    targets: Tensor<B, 3>,
+    valid: Tensor<B, 3>,
+    count: usize,
+) -> Tensor<B, 1> {
+    let loss = logits
+        .clone()
+        .clamp_min(0.0)
+        .sub(logits.clone().mul(targets))
+        .add(logits.abs().neg().exp().add_scalar(1.0).log());
+    loss.mul(valid).sum().div_scalar(count.max(1) as f64)
+}
+
+/// The area under the ROC curve of `(score, label)` pairs (Mann–Whitney,
+/// tied scores share their mean rank); NaN when a class is empty or a score
+/// is NaN.
+pub fn auc(pairs: &[(f64, bool)]) -> f64 {
+    let positives = pairs.iter().filter(|p| p.1).count();
+    let negatives = pairs.len() - positives;
+    if positives == 0 || negatives == 0 || pairs.iter().any(|p| p.0.is_nan()) {
+        return f64::NAN;
+    }
+    let mut sorted = pairs.to_vec();
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut rank_sum = 0.0;
+    let mut i = 0;
+    while i < sorted.len() {
+        let mut j = i;
+        while j + 1 < sorted.len() && sorted[j + 1].0 == sorted[i].0 {
+            j += 1;
+        }
+        let rank = (i + j) as f64 / 2.0 + 1.0;
+        rank_sum += rank * sorted[i..=j].iter().filter(|p| p.1).count() as f64;
+        i = j + 1;
+    }
+    let p = positives as f64;
+    (rank_sum - p * (p + 1.0) / 2.0) / (p * negatives as f64)
+}
+
+/// Solve `A x = b` (`A` row-major `n × n`) by Gaussian elimination with
+/// partial pivoting.
+fn solve_linear(mut a: Vec<f64>, mut b: Vec<f64>) -> Result<Vec<f64>> {
+    let n = b.len();
+    ensure!(
+        a.len() == n * n,
+        "a {n}-unknown system needs {} coefficients",
+        n * n
+    );
+    for col in 0..n {
+        let pivot = (col..n)
+            .max_by(|&x, &y| a[x * n + col].abs().total_cmp(&a[y * n + col].abs()))
+            .ok_or_else(|| anyhow!("empty pivot column {col}"))?;
+        ensure!(
+            a[pivot * n + col].abs() > 1e-300,
+            "singular system at column {col}"
+        );
+        if pivot != col {
+            for k in 0..n {
+                a.swap(pivot * n + k, col * n + k);
+            }
+            b.swap(pivot, col);
+        }
+        for row in col + 1..n {
+            let factor = a[row * n + col] / a[col * n + col];
+            if factor != 0.0 {
+                for k in col..n {
+                    a[row * n + k] -= factor * a[col * n + k];
+                }
+                b[row] -= factor * b[col];
+            }
+        }
+    }
+    let mut x = vec![0.0; n];
+    for row in (0..n).rev() {
+        let tail: f64 = (row + 1..n).map(|k| a[row * n + k] * x[k]).sum();
+        x[row] = (b[row] - tail) / a[row * n + row];
+    }
+    Ok(x)
+}
+
+/// L2-regularised logistic regression by Newton's method (IRLS): minimises
+/// the mean log-loss plus `ridge/2 · ‖w‖²` over every weight but the last,
+/// which is the bias (each row ends with a constant 1).
+pub fn fit_logistic(x: &[Vec<f64>], y: &[f64], ridge: f64) -> Result<Vec<f64>> {
+    let d = x.first().map(Vec::len).unwrap_or(0);
+    ensure!(
+        !x.is_empty() && x.len() == y.len() && d >= 1 && x.iter().all(|r| r.len() == d),
+        "a probe needs equally wide rows and one label per row"
+    );
+    let n = x.len() as f64;
+    let mut w = vec![0.0f64; d];
+    for _ in 0..50 {
+        let mut grad = vec![0.0f64; d];
+        let mut hess = vec![0.0f64; d * d];
+        for (row, &label) in x.iter().zip(y) {
+            let z: f64 = row.iter().zip(&w).map(|(a, b)| a * b).sum();
+            let p = 1.0 / (1.0 + (-z).exp());
+            let curvature = (p * (1.0 - p)).max(1e-12);
+            for (g, &a) in grad.iter_mut().zip(row) {
+                *g += (p - label) * a / n;
+            }
+            for (i, &a) in row.iter().enumerate() {
+                for (h, &c) in hess[i * d..(i + 1) * d].iter_mut().zip(row) {
+                    *h += curvature * a * c / n;
+                }
+            }
+        }
+        for (i, (g, &wi)) in grad.iter_mut().zip(&w).enumerate() {
+            let penalty = if i + 1 < d { ridge } else { 1e-9 };
+            *g += penalty * wi;
+            hess[i * d + i] += penalty;
+        }
+        let step = solve_linear(hess, grad)?;
+        let largest = step.iter().fold(0.0f64, |m, s| m.max(s.abs()));
+        for (wi, s) in w.iter_mut().zip(&step) {
+            *wi -= s;
+        }
+        if largest < 1e-10 {
+            break;
+        }
+    }
+    ensure!(w.iter().all(|v| v.is_finite()), "the probe diverged");
+    Ok(w)
+}
+
+/// Per-code replacement rate of the held-out detection test.
+const DETECTION_EVAL_RATE: f64 = 0.2;
+/// Seed of the detection test's own RNG (independent of training).
+const DETECTION_EVAL_SEED: u64 = 0x5EED;
+/// Ridge of the linear-probe control.
+const PROBE_RIDGE: f64 = 1e-3;
+
+/// The held-out replaced-conditioning detection test (alien idea 14). For
+/// every evaluated level `k` (each has at least two coarser levels), every
+/// code of every coarser level is replaced with probability
+/// `DETECTION_EVAL_RATE`: set U draws uniformly from the codebook, set S
+/// samples the model's own level-`j` prediction from clean conditioning.
+/// Each AUC pools the scores of all `(p, j < k)` of a level.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DetectionReport {
+    /// The evaluated levels (0-based).
+    pub levels: Vec<usize>,
+    pub rate: f64,
+    pub windows: usize,
+    /// The trained head on every window (empty without a head).
+    pub head_uniform: Vec<f64>,
+    pub head_self: Vec<f64>,
+    /// The trained head on the probe's test windows (the second half).
+    pub head_uniform_test: Vec<f64>,
+    pub head_self_test: Vec<f64>,
+    /// The control: one logistic probe per coarser level `j` on standardised
+    /// frozen `u_T`, fitted on the first half of the windows (U ∪ S),
+    /// scored on the second half.
+    pub probe_uniform_test: Vec<f64>,
+    pub probe_self_test: Vec<f64>,
+    /// Fraction of positive labels, every window.
+    pub positive_uniform: Vec<f64>,
+    pub positive_self: Vec<f64>,
+}
+
+impl DetectionReport {
+    /// The unweighted mean over the evaluated levels (NaN when empty).
+    pub fn mean(values: &[f64]) -> f64 {
+        if values.is_empty() {
+            f64::NAN
+        } else {
+            values.iter().sum::<f64>() / values.len() as f64
+        }
+    }
+}
+
+/// One `(position, coarser level)` pair of the detection test.
+struct DetectionSample {
+    window: usize,
+    set: usize,
+    level_index: usize,
+    j: usize,
+    label: bool,
+    head: f64,
+    feature: usize,
+}
+
+/// Run the held-out detection test of [`DetectionReport`].
+pub fn detection_report<B: Backend<FloatElem = f32>, C: SoftConceptCodec<B>>(
+    model: &NcmGenerator<B>,
+    codec: &C,
+    data: EvalWindows<'_>,
+    relax: &RelaxOptions,
+    device: &B::Device,
+) -> Result<DetectionReport> {
+    let EvalWindows {
+        windows,
+        prompt_len,
+        pad,
+    } = data;
+    let schedule = codec.schedule().clone();
+    let levels = schedule.levels();
+    let classes = codec.codebook_size();
+    let hidden = model.hidden();
+    let eval_levels: Vec<usize> = (2..levels).collect();
+    ensure!(
+        !eval_levels.is_empty(),
+        "the detection test needs at least three levels"
+    );
+    ensure!(
+        windows.len() >= 2,
+        "the detection test needs at least two windows"
+    );
+    let half = windows.len() / 2;
+    let mut rng = ChaCha12Rng::seed_from_u64(DETECTION_EVAL_SEED);
+    let mut options = *relax;
+    options.record_states = true;
+    let sampling = CodeSampling {
+        temperature: 1.0,
+        top_k: 0,
+    };
+    let mut samples: Vec<DetectionSample> = Vec::new();
+    let mut features: Vec<f64> = Vec::new();
+    let mut feature_window: Vec<usize> = Vec::new();
+    for (chunk_index, chunk) in windows.chunks(8).enumerate() {
+        let rows = chunk.len();
+        let base = chunk_index * 8;
+        let lens = vec![prompt_len; rows];
+        let (prompts, targets) = split_windows(chunk, prompt_len, &lens, pad, codec.vocab_size())?;
+        let clean = encode_host(codec, &targets, rows, device)?;
+        let prompt = (prompt_len > 0).then(|| int_tensor::<B>(&prompts, rows, prompt_len, device));
+        let clean_tensors: Vec<Tensor<B, 2, Int>> = clean
+            .iter()
+            .zip(schedule.lengths())
+            .map(|(codes, &len)| int_tensor::<B>(codes, rows, len, device))
+            .collect();
+        // The model's own sample of every conditioning level, from clean
+        // coarser conditioning (set S's replacements).
+        let mut own = Vec::with_capacity(levels - 1);
+        for j in 0..levels - 1 {
+            let zhat = codec.reconstruct(&clean_tensors[..j], rows)?;
+            let logits = model
+                .forward_level(codec, j, zhat, prompt.as_ref(), relax)?
+                .logits;
+            own.push(sample_rows(
+                &host_f32(logits)?,
+                classes,
+                &sampling,
+                &mut rng,
+            )?);
+        }
+        for set in 0..2 {
+            for (level_index, &k) in eval_levels.iter().enumerate() {
+                let len = schedule.lengths()[k];
+                let mut conditioning = Vec::with_capacity(k);
+                let mut masks = Vec::with_capacity(k);
+                for ((clean_j, own_j), &len_j) in
+                    clean.iter().zip(&own).zip(schedule.lengths()).take(k)
+                {
+                    let mut codes = clean_j.clone();
+                    for (code, &mine) in codes.iter_mut().zip(own_j) {
+                        if rng.random::<f64>() < DETECTION_EVAL_RATE {
+                            *code = if set == 0 {
+                                rng.random_range(0..classes) as i64
+                            } else {
+                                mine
+                            };
+                        }
+                    }
+                    masks.push(
+                        codes
+                            .iter()
+                            .zip(clean_j)
+                            .map(|(a, b)| a != b)
+                            .collect::<Vec<bool>>(),
+                    );
+                    conditioning.push(int_tensor::<B>(&codes, rows, len_j, device));
+                }
+                let zhat = codec.reconstruct(&conditioning, rows)?;
+                let mut forward = model.forward_level(codec, k, zhat, prompt.as_ref(), &options)?;
+                let state = forward
+                    .states
+                    .pop()
+                    .ok_or_else(|| anyhow!("no relaxed state recorded"))?;
+                let head = if model.has_detector() {
+                    Some(host_f32(model.detect_logits(state.clone())?)?)
+                } else {
+                    None
+                };
+                let state = host_f32(state)?;
+                let (labels, _, _) = detection_labels(&schedule, k, rows, &masks)?;
+                for r in 0..rows {
+                    for p in 0..len {
+                        let position = r * len + p;
+                        let feature = feature_window.len();
+                        features.extend(
+                            state[position * hidden..(position + 1) * hidden]
+                                .iter()
+                                .map(|&v| f64::from(v)),
+                        );
+                        feature_window.push(base + r);
+                        for j in 0..k {
+                            let idx = position * levels + j;
+                            samples.push(DetectionSample {
+                                window: base + r,
+                                set,
+                                level_index,
+                                j,
+                                label: labels[idx] > 0.5,
+                                head: head.as_ref().map_or(f64::NAN, |h| f64::from(h[idx])),
+                                feature,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Standardise the probe's features with the training half's statistics.
+    let train_rows: Vec<usize> = feature_window
+        .iter()
+        .enumerate()
+        .filter(|(_, &w)| w < half)
+        .map(|(i, _)| i)
+        .collect();
+    ensure!(!train_rows.is_empty(), "the probe has no training rows");
+    let mut mean = vec![0.0f64; hidden];
+    let mut scale = vec![0.0f64; hidden];
+    for &row in &train_rows {
+        for (m, &v) in mean
+            .iter_mut()
+            .zip(&features[row * hidden..(row + 1) * hidden])
+        {
+            *m += v / train_rows.len() as f64;
+        }
+    }
+    for &row in &train_rows {
+        for ((s, &m), &v) in scale
+            .iter_mut()
+            .zip(&mean)
+            .zip(&features[row * hidden..(row + 1) * hidden])
+        {
+            *s += (v - m) * (v - m) / train_rows.len() as f64;
+        }
+    }
+    for s in &mut scale {
+        *s = s.sqrt().max(1e-12);
+    }
+    let standardised = |feature: usize| -> Vec<f64> {
+        let mut row: Vec<f64> = features[feature * hidden..(feature + 1) * hidden]
+            .iter()
+            .zip(mean.iter().zip(&scale))
+            .map(|(v, (m, s))| (v - m) / s)
+            .collect();
+        row.push(1.0);
+        row
+    };
+    let mut probes = Vec::with_capacity(levels - 1);
+    for j in 0..levels - 1 {
+        let (x, y): (Vec<Vec<f64>>, Vec<f64>) = samples
+            .iter()
+            .filter(|s| s.j == j && s.window < half)
+            .map(|s| (standardised(s.feature), if s.label { 1.0 } else { 0.0 }))
+            .unzip();
+        probes.push(fit_logistic(&x, &y, PROBE_RIDGE)?);
+    }
+    let probe_score = |s: &DetectionSample| -> f64 {
+        probes.get(s.j).map_or(f64::NAN, |w| {
+            standardised(s.feature)
+                .iter()
+                .zip(w)
+                .map(|(a, b)| a * b)
+                .sum()
+        })
+    };
+    let level_auc = |set: usize, level_index: usize, test_only: bool, probe: bool| -> f64 {
+        let pairs: Vec<(f64, bool)> = samples
+            .iter()
+            .filter(|s| {
+                s.set == set && s.level_index == level_index && (!test_only || s.window >= half)
+            })
+            .map(|s| (if probe { probe_score(s) } else { s.head }, s.label))
+            .collect();
+        auc(&pairs)
+    };
+    let positive = |set: usize, level_index: usize| -> f64 {
+        let picked: Vec<&DetectionSample> = samples
+            .iter()
+            .filter(|s| s.set == set && s.level_index == level_index)
+            .collect();
+        picked.iter().filter(|s| s.label).count() as f64 / picked.len().max(1) as f64
+    };
+    let indices = 0..eval_levels.len();
+    let per_level = |f: &dyn Fn(usize) -> f64| -> Vec<f64> { indices.clone().map(f).collect() };
+    let head = model.has_detector();
+    Ok(DetectionReport {
+        levels: eval_levels.clone(),
+        rate: DETECTION_EVAL_RATE,
+        windows: windows.len(),
+        head_uniform: if head {
+            per_level(&|i| level_auc(0, i, false, false))
+        } else {
+            Vec::new()
+        },
+        head_self: if head {
+            per_level(&|i| level_auc(1, i, false, false))
+        } else {
+            Vec::new()
+        },
+        head_uniform_test: if head {
+            per_level(&|i| level_auc(0, i, true, false))
+        } else {
+            Vec::new()
+        },
+        head_self_test: if head {
+            per_level(&|i| level_auc(1, i, true, false))
+        } else {
+            Vec::new()
+        },
+        probe_uniform_test: per_level(&|i| level_auc(0, i, true, true)),
+        probe_self_test: per_level(&|i| level_auc(1, i, true, true)),
+        positive_uniform: per_level(&|i| positive(0, i)),
+        positive_self: per_level(&|i| positive(1, i)),
+    })
 }
 
 /// What a checkpoint records besides weights, optimizer and RNG.
@@ -3473,47 +6995,49 @@ fn save_generator_checkpoint<B: AutodiffBackend<FloatElem = f32>>(
     step: usize,
     rng: &ChaCha12Rng,
     meta: &CheckpointMeta<'_>,
+    sampling: (Option<&LevelImportance>, Option<&LevelMix>),
 ) -> Result<PathBuf> {
+    let invalid = crate::quality::non_finite_parameters(model);
+    ensure!(
+        invalid == 0,
+        "generator step {step}: refusing to save {invalid} non-finite parameter tensors"
+    );
     let CheckpointMeta {
         config,
         spec,
         tokenizer_sha256,
         datasets,
     } = *meta;
-    let model_path = checkpoint::save_content_addressed(model.clone(), dir, "ncm-generator")?;
-    let state_dir = TrainState::dir_for(&model_path);
-    if state_dir.exists() {
-        std::fs::remove_dir_all(&state_dir)
-            .with_context(|| format!("clear {}", state_dir.display()))?;
-    }
-    let optimizer = Some(checkpoint::save_record::<B, _>(
-        optim.to_record(),
-        &state_dir,
-        "optimizer",
-    )?);
-    let extras = GeneratorExtras {
-        tokenizer_sha256: tokenizer_sha256.to_string(),
-        spec: spec.clone(),
-    };
-    let state = TrainState {
-        format_version: checkpoint::STATE_FORMAT_VERSION,
-        kind: STATE_KIND.into(),
-        step,
-        seed: config.seed,
-        host_rng: serde_json::to_value(rng).context("serialize host RNG")?,
-        config: serde_json::to_value(config).context("serialize training config")?,
-        build: checkpoint::BuildInfo::current(),
-        datasets: datasets.to_vec(),
-        model: checkpoint::model_entry(&model_path)?,
-        optimizer,
-        ema: None,
-        head: None,
-        head_optimizer: None,
-        extras: serde_json::to_value(&extras).context("serialize generator extras")?,
-        saved_unix_secs: checkpoint::unix_now(),
-    };
-    state.write(&state_dir)?;
-    Ok(model_path)
+    checkpoint::save_training_checkpoint(model, dir, "ncm-generator", |model_file, state_dir| {
+        let optimizer = Some(checkpoint::save_record::<B, _>(
+            optim.to_record(),
+            state_dir,
+            "optimizer",
+        )?);
+        let extras = GeneratorExtras {
+            tokenizer_sha256: tokenizer_sha256.to_string(),
+            spec: spec.clone(),
+            level_importance: sampling.0.cloned(),
+            level_mix: sampling.1.cloned(),
+        };
+        Ok(TrainState {
+            format_version: checkpoint::STATE_FORMAT_VERSION,
+            kind: STATE_KIND.into(),
+            step,
+            seed: config.seed,
+            host_rng: serde_json::to_value(rng).context("serialize host RNG")?,
+            config: serde_json::to_value(config).context("serialize training config")?,
+            build: checkpoint::BuildInfo::current(),
+            datasets: datasets.to_vec(),
+            model: model_file,
+            optimizer,
+            ema: None,
+            head: None,
+            head_optimizer: None,
+            extras: serde_json::to_value(&extras).context("serialize generator extras")?,
+            saved_unix_secs: checkpoint::unix_now(),
+        })
+    })
 }
 
 /// A generator loaded from its checkpoint.
@@ -3545,13 +7069,83 @@ pub fn load_generator<B: Backend<FloatElem = f32>>(
 ) -> Result<LoadedGenerator<B>> {
     let (state, extras) = read_state(path)?;
     let fresh = NcmGenerator::new(&extras.spec.config, &extras.spec.codec, device)?;
-    let model = checkpoint::load(fresh, path, device)?;
+    let model = load_generator_weights(fresh, path, device)?;
     Ok(LoadedGenerator {
         model,
         spec: extras.spec,
         tokenizer_sha256: extras.tokenizer_sha256,
         step: state.step,
     })
+}
+
+fn load_generator_weights<B: Backend<FloatElem = f32>>(
+    fresh: NcmGenerator<B>,
+    path: &Path,
+    device: &B::Device,
+) -> Result<NcmGenerator<B>> {
+    let model = checkpoint::load(fresh, path, device)?;
+    let invalid = crate::quality::non_finite_parameters(&model);
+    ensure!(
+        invalid == 0,
+        "{} contains {invalid} non-finite generator parameter tensors",
+        path.display()
+    );
+    Ok(model)
+}
+
+/// Reuse weights on a new corpus with a fresh optimizer and training schedule.
+/// A zero-block destination keeps the shared field weights and discards the trunk.
+pub fn warm_start_generator<B: Backend<FloatElem = f32>>(
+    path: &Path,
+    config: &NcmGeneratorConfig,
+    shape: &CodecShape,
+    tokenizer_sha256: &str,
+    device: &B::Device,
+) -> Result<NcmGenerator<B>> {
+    config.validate()?;
+    let (_, extras) = read_state(path)?;
+    ensure!(
+        extras.tokenizer_sha256 == tokenizer_sha256 && &extras.spec.codec == shape,
+        "warm-start checkpoint has a different tokenizer or codec shape"
+    );
+    let source = &extras.spec.config;
+    ensure!(
+        (source.blocks == config.blocks || config.blocks == 0)
+            && source.hidden == config.hidden
+            && source.heads == config.heads
+            && source.mlp_ratio == config.mlp_ratio
+            && (source.fine_local.is_none() || source.fine_local == config.fine_local)
+            && (source.adapter_rank.is_none() || source.adapter_rank == config.adapter_rank)
+            && (source.detect_weight > 0.0) == (config.detect_weight > 0.0)
+            && (source.jump_prob > 0.0) == (config.jump_prob > 0.0),
+        "warm-start checkpoint has incompatible generator layers, width, heads or auxiliary parameters"
+    );
+    let recorded_shapes = NcmGeneratorConfig {
+        blocks: source.blocks,
+        fine_local: source.fine_local,
+        adapter_rank: source.adapter_rank,
+        ..config.clone()
+    };
+    let model = NcmGenerator::new(&recorded_shapes, shape, device)?;
+    let mut model = load_generator_weights(model, path, device)?;
+    model.layers.truncate(config.blocks);
+    if let Some(fine) = config.fine_local.filter(|_| source.fine_local.is_none()) {
+        let local = FineLocal::new(config, fine, device)?;
+        crate::tensor_ext::force_initialization(&local);
+        model.fine_local = Some(local);
+    }
+    if let Some(rank) = config
+        .adapter_rank
+        .filter(|_| source.adapter_rank.is_none())
+    {
+        model.adapter = Some(CodeAdapter::new(
+            config.hidden,
+            rank,
+            shape.codebook_size,
+            device,
+        ));
+    }
+    Ok(model)
 }
 
 /// Load a checkpoint to resume training: refuses a different tokenizer (by
@@ -3581,7 +7175,7 @@ where
         shape
     );
     let current = serde_json::to_value(config).context("serialize training config")?;
-    let differences = state.config_differences(&current);
+    let differences = state.canonical_config_differences(config)?;
     ensure!(
         differences.is_empty(),
         "refusing to resume: configuration differs in {differences:?}"
@@ -3600,7 +7194,7 @@ where
         end_step
     );
     let fresh = NcmGenerator::new(&extras.spec.config, &extras.spec.codec, device)?;
-    let model = checkpoint::load(fresh, path, device)?;
+    let model = load_generator_weights(fresh, path, device)?;
     let state_dir = TrainState::dir_for(path);
     let optimizer = match &state.optimizer {
         Some(file) => Some(checkpoint::load_record::<B, GeneratorOptimRecord<B>>(
@@ -3616,6 +7210,9 @@ where
             step: state.step,
             rng,
             optimizer,
+            level_importance: extras.level_importance,
+            level_mix: extras.level_mix,
+            datasets: state.datasets,
         },
     ))
 }
@@ -3693,6 +7290,12 @@ fn cert_config() -> NcmGeneratorConfig {
         mlp_ratio: 2,
         prompt_len: 4,
         thinking_steps: 2,
+        // Pinned, whatever the presets default to: the structural
+        // certificates need a live interaction field (a zeroed one would make
+        // the attention checks vacuous), and the zero-initialised and
+        // normalised variants have their own checks.
+        zero_init_block_out: false,
+        attractor_scale: AttractorScale::Raw,
         ..NcmGeneratorConfig::tiny()
     }
 }
@@ -3701,6 +7304,75 @@ fn cert_config() -> NcmGeneratorConfig {
 fn cert_prompt(device: &burn_ndarray::NdArrayDevice) -> Tensor<CertBackend, 2, Int> {
     let pad = default_pad_id() as i64;
     int_tensor::<CertBackend>(&[72, 101, 108, 112, pad, pad, 111, 33], 2, 4, device)
+}
+
+fn cert_greedy_rollout() -> Result<f64> {
+    type B = burn_autodiff::Autodiff<CertBackend>;
+    let device = Default::default();
+    let config = cert_config();
+    let codec = ReferenceCodec::<B>::new(
+        LevelSchedule::new(vec![1, 2, 4, 8])?,
+        12,
+        6,
+        crate::tokenizer::VOCAB_SIZE,
+        7,
+        &device,
+    )?;
+    let model = NcmGenerator::<B>::new(&config, &CodecShape::of(&codec)?, &device)?;
+    crate::tensor_ext::force_initialization(&model);
+    let inner = model.valid();
+    let codec = InnerCodec::new(&codec);
+    let prompt = cert_prompt(&device);
+    let wrapped = Tensor::from_inner(prompt.clone());
+    let relax = config.relax();
+    let (actual, _) = rollout_conditioning_codes(&model, &codec, 3, 2, Some(&wrapped), &relax)?;
+    let field = ConceptFieldLm::new(&inner, &codec, relax)?;
+    let full = generate_levels(
+        &field,
+        &codec,
+        Some(prompt),
+        2,
+        &CodeSampling::greedy(),
+        false,
+        &mut ChaCha12Rng::seed_from_u64(42),
+    )?;
+    let expected = full
+        .codes
+        .into_iter()
+        .take(3)
+        .map(host_i64)
+        .collect::<Result<Vec<_>>>()?;
+    Ok(f64::from(u8::from(actual != expected)))
+}
+
+fn cert_decoded_token_gradient() -> Result<f64> {
+    type B = burn_autodiff::Autodiff<CertBackend>;
+    let device = Default::default();
+    let codec = ReferenceCodec::<B> {
+        schedule: LevelSchedule::new(vec![1, 2])?,
+        codebooks: vec![
+            Tensor::from_floats([[0.5], [-0.5]], &device),
+            Tensor::from_floats([[-1.0], [1.0]], &device),
+        ],
+        token_table: Tensor::from_floats([[-2.0], [1.0]], &device),
+        vocab: 2,
+        latent: 1,
+        codes: 2,
+    };
+    let coarse_ids = int_tensor::<B>(&[0], 1, 1, &device);
+    let prefix = codec.reconstruct(std::slice::from_ref(&coarse_ids), 1)?;
+    let full = codec.reconstruct(&[coarse_ids, int_tensor::<B>(&[0, 1], 1, 2, &device)], 1)?;
+    let spread = 3.0_f32.ln();
+    let logits =
+        Tensor::<B, 3>::from_floats([[[spread, 0.0], [0.0, spread]]], &device).require_grad();
+    let actual = decoded_level_logits(&codec, 1, prefix, logits.clone())?;
+    let expected = codec.decode_logits(full)?;
+    let forward_error = max_abs_diff(&actual, &expected)?;
+    let grad = logits
+        .grad(&actual.sum().backward())
+        .context("decoder loss did not reach code logits")?;
+    let expected = Tensor::from_floats([[[0.375, -0.375], [0.375, -0.375]]], &device);
+    Ok(forward_error.max(max_abs_diff(&grad, &expected)?))
 }
 
 /// A level model that calls its inner model twice per level: the control
@@ -3774,6 +7446,63 @@ fn cert_generation_calls() -> Result<f64> {
         residual += 1.0;
     }
     Ok(residual)
+}
+
+fn cert_parallel_thinking() -> Result<f64> {
+    let config = cert_config();
+    let (codec, model) = cert_fixture(&config)?;
+    let device = Default::default();
+    let prompt = cert_prompt(&device);
+    let options = GenerateOptions {
+        codes: CodeSampling::greedy(),
+        token_temperature: 0.0,
+        mbr_samples: 3,
+        seed: 3,
+        relax: config.relax(),
+        record_thoughts: false,
+    };
+    let serial = generate(&model, &codec, Some(prompt.clone()), 2, &options)?;
+    let parallel = generate_parallel(&model, &codec, Some(prompt), 2, &options)?;
+    let result_differs = parallel.tokens != serial.tokens || parallel.codes != serial.codes;
+    Ok(f64::from(u8::from(result_differs))
+        + parallel.nfe_total.abs_diff(codec.schedule().levels()) as f64)
+}
+
+fn cert_verified_retry() -> Result<f64> {
+    let device = Default::default();
+    let config = cert_config();
+    let (codec, _) = cert_fixture(&config)?;
+    let model = NcmGenerator::<CertAutodiff>::new(&config, &CodecShape::of(&codec)?, &device)?;
+    let optimizer = new_optimizer(&NcmTrainConfig::default());
+    let id = model.level_embed.id;
+    let mut gradients = GradientsParams::new();
+    gradients.register(
+        id,
+        Tensor::<CertBackend, 2>::ones(model.level_embed.val().dims(), &device),
+    );
+    let before = model.level_embed.val();
+    let distance = |candidate: &NcmGenerator<CertAutodiff>| {
+        max_abs_diff(&before, &candidate.level_embed.val())
+    };
+    let policy = VerifiedUpdates {
+        retries: 1,
+        backoff: 0.5,
+        max_batch_loss_increase: Some(0.075),
+    };
+    let accepted = verified::apply(&model, &optimizer, &gradients, 0.1, policy, distance)?;
+    let mut control_optimizer = optimizer.clone();
+    let control = control_optimizer.step(0.05, model.clone(), gradients);
+    let moments = accepted.optimizer.to_record();
+    let state = moments
+        .get(&id)
+        .context("accepted checkpoint has no AdamW moments")?;
+    let time = state.clone().into_state::<2>().momentum.time;
+    Ok(max_abs_diff(
+        &accepted.model.level_embed.val(),
+        &control.level_embed.val(),
+    )? + accepted.rejected.abs_diff(1) as f64
+        + time.abs_diff(1) as f64
+        + (accepted.rate - 0.05).abs())
 }
 
 fn prefix_residual(relax: RelaxOptions) -> Result<f64> {
@@ -4081,7 +7810,25 @@ fn cert_energy_descends() -> Result<f64> {
 }
 
 fn cert_soft_concept() -> Result<f64> {
-    let config = cert_config();
+    let raw = soft_concept_residual(AttractorScale::Raw)?;
+    let normalized = soft_concept_residual(AttractorScale::Normalized)?;
+    Ok(worst(raw, normalized))
+}
+
+/// `a.max(b)`, keeping a NaN from either side.
+fn worst(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else {
+        a.max(b)
+    }
+}
+
+fn soft_concept_residual(scale: AttractorScale) -> Result<f64> {
+    let config = NcmGeneratorConfig {
+        attractor_scale: scale,
+        ..cert_config()
+    };
     let (codec, model) = cert_fixture(&config)?;
     let device = Default::default();
     let level = 2;
@@ -4139,9 +7886,7 @@ fn cert_soft_concept() -> Result<f64> {
             residual = residual.max(f64::from((lo - v).max(v - hi).max(0.0)));
         }
     }
-    let lifted = model
-        .attractor_in
-        .forward(mixture.reshape([2, 4, code_dim]));
+    let lifted = model.lift_code_vectors(&codec, level, mixture.reshape([2, 4, code_dim]))?;
     residual = residual.max(max_abs_diff(&lifted, &soft_concept(p, &attractors))?);
     // Control: unnormalised weights fail the distribution check.
     let raw = distance_logits(&u, &attractors, &metric, model.temperature()).exp();
@@ -4585,6 +8330,61 @@ fn cert_adaptive_off() -> Result<f64> {
     Ok(residual)
 }
 
+/// Every recorded state's distance from one pure attractor step of the
+/// state before it, for a fixture with or without zeroed output projections.
+fn descent_gap(zero_init: bool) -> Result<f64> {
+    let device = Default::default();
+    let config = NcmGeneratorConfig {
+        zero_init_block_out: zero_init,
+        thinking_steps: 3,
+        ..cert_config()
+    };
+    let (codec, model) = cert_fixture(&config)?;
+    let prompt = cert_prompt(&device);
+    let codes = codec.encode(int_tensor::<CertBackend>(
+        &[1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3, 2],
+        2,
+        8,
+        &device,
+    ))?;
+    let level = 2;
+    let zhat = codec.reconstruct(&codes.codes[..level], 2)?;
+    let mut relax = config.relax();
+    relax.record_states = true;
+    let forward = model.forward_level(&codec, level, zhat, Some(&prompt), &relax)?;
+    ensure!(
+        forward.states.len() == config.thinking_steps + 1,
+        "expected {} recorded states, got {}",
+        config.thinking_steps + 1,
+        forward.states.len()
+    );
+    let attractors = model.attractors(&codec, level)?;
+    let metric = model.full_metric();
+    let mut gap = 0.0f64;
+    for pair in forward.states.windows(2) {
+        if let [before, after] = pair {
+            let descent = attractor_step(
+                before,
+                &attractors,
+                &metric,
+                model.temperature(),
+                relax.step_size,
+            );
+            gap = worst(gap, max_abs_diff(after, &descent)?);
+        }
+    }
+    Ok(gap)
+}
+
+fn cert_zero_init_descent() -> Result<f64> {
+    let mut residual = descent_gap(true)?;
+    // Control: with a live interaction field the states leave pure descent.
+    if descent_gap(false)? == 0.0 {
+        residual += 1.0;
+    }
+    Ok(residual)
+}
+
 fn cert_crystals_hold() -> Result<f64> {
     let fixture = adaptive_fixture()?;
     let threshold = median_confidence(&fixture)?;
@@ -4637,7 +8437,453 @@ fn cert_crystals_hold() -> Result<f64> {
     Ok(residual)
 }
 
+type CertAutodiff = burn_autodiff::Autodiff<CertBackend>;
+
+/// The largest absolute difference between two gradient sets over every
+/// parameter of `module`, and how many parameters have a gradient in one set
+/// only.
+struct GradGap<'a, B: AutodiffBackend> {
+    a: &'a GradientsParams,
+    b: &'a GradientsParams,
+    gap: f64,
+    /// The largest gradient magnitude in `a`.
+    scale: f64,
+    unmatched: usize,
+    /// The first comparison that failed (a visitor cannot return it).
+    error: Option<anyhow::Error>,
+    _backend: PhantomData<B>,
+}
+
+impl<B: AutodiffBackend<FloatElem = f32>> burn::module::ModuleVisitor<B> for GradGap<'_, B> {
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
+        match (
+            self.a.get::<B::InnerBackend, D>(param.id),
+            self.b.get::<B::InnerBackend, D>(param.id),
+        ) {
+            (Some(x), Some(y)) => {
+                let zero = x.zeros_like();
+                match (max_abs_diff(&x, &y), max_abs_diff(&x, &zero)) {
+                    (Ok(d), Ok(m)) => {
+                        self.gap = worst(self.gap, d);
+                        self.scale = worst(self.scale, m);
+                    }
+                    (Err(err), _) | (_, Err(err)) => {
+                        if self.error.is_none() {
+                            self.error = Some(err);
+                        }
+                    }
+                }
+            }
+            (None, None) => {}
+            _ => self.unmatched += 1,
+        }
+    }
+}
+
+/// `(relative gradient gap, logit gap)` between full backprop and the
+/// one-step gradient of one level's CE at depth `steps`, on one model: the
+/// largest absolute gradient difference over every parameter divided by the
+/// largest full-backprop gradient magnitude (plus one per parameter that has
+/// a gradient in one set only), and the largest logit difference.
+fn one_step_gaps(steps: usize) -> Result<(f64, f64)> {
+    let device = Default::default();
+    let config = NcmGeneratorConfig {
+        thinking_steps: steps,
+        ..cert_config()
+    };
+    let codec = ReferenceCodec::<CertAutodiff>::new(
+        LevelSchedule::new(vec![1, 2, 4, 8])?,
+        12,
+        6,
+        crate::tokenizer::VOCAB_SIZE,
+        7,
+        &device,
+    )?;
+    let shape = CodecShape::of(&codec)?;
+    let model = NcmGenerator::<CertAutodiff>::new(&config, &shape, &device)?;
+    let pad = default_pad_id() as i64;
+    let prompt = int_tensor::<CertAutodiff>(&[72, 101, 108, 112, pad, pad, 111, 33], 2, 4, &device);
+    let codes = codec.encode(int_tensor::<CertAutodiff>(
+        &[1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3, 2],
+        2,
+        8,
+        &device,
+    ))?;
+    let level = 2;
+    let zhat = codec.reconstruct(&codes.codes[..level], 2)?.detach();
+    let labels = codes.codes[level].clone();
+    let relax = config.relax();
+    let full = model.forward_level(&codec, level, zhat.clone(), Some(&prompt), &relax)?;
+    let one = forward_level_one_step(&model, &codec, level, zhat, Some(&prompt), &relax, 1)?;
+    let logit_gap = max_abs_diff(&full.logits, &one.logits)?;
+    let g_full = GradientsParams::from_grads(
+        level_cross_entropy(full.logits, labels.clone()).backward(),
+        &model,
+    );
+    let g_one =
+        GradientsParams::from_grads(level_cross_entropy(one.logits, labels).backward(), &model);
+    let mut visitor = GradGap::<CertAutodiff> {
+        a: &g_full,
+        b: &g_one,
+        gap: 0.0,
+        scale: 0.0,
+        unmatched: 0,
+        error: None,
+        _backend: PhantomData,
+    };
+    model.visit(&mut visitor);
+    if let Some(err) = visitor.error {
+        return Err(err.context("compare the two gradient sets"));
+    }
+    ensure!(
+        visitor.scale > 0.0,
+        "full backprop produced an all-zero gradient"
+    );
+    Ok((
+        visitor.gap / visitor.scale + visitor.unmatched as f64,
+        logit_gap,
+    ))
+}
+
+/// The one-step forward value against full backprop's, at T = 1 and T = 3.
+fn cert_one_step_forward_value() -> Result<f64> {
+    let (_, logits_one) = one_step_gaps(1)?;
+    let (_, logits_three) = one_step_gaps(3)?;
+    Ok(logits_one + logits_three)
+}
+
+/// The one-step gradient against full backprop's at T = 1, relative to the
+/// gradient's scale; a control at T = 3 must differ by far more.
+fn cert_one_step_gradient_at_one() -> Result<f64> {
+    let (grad_one, _) = one_step_gaps(1)?;
+    let (grad_three, _) = one_step_gaps(3)?;
+    let mut residual = grad_one;
+    if grad_three < 1e-3 {
+        residual += 1.0;
+    }
+    Ok(residual)
+}
+
+/// Mismatches between the teacher distances' argmin and `encode`'s codes,
+/// for the reference codec and a fresh tiny tokenizer.
+fn cert_teacher_argmin() -> Result<f64> {
+    let device = Default::default();
+    let mut mismatches = 0usize;
+    let argmins = |distances: Vec<Tensor<CertBackend, 3>>| -> Result<Vec<Vec<i64>>> {
+        distances
+            .into_iter()
+            .map(|d| {
+                let [_, _, classes] = d.dims();
+                Ok(argmin_rows(&host_f32(d)?, classes))
+            })
+            .collect()
+    };
+    let (codec, _) = cert_fixture(&cert_config())?;
+    let tokens = int_tensor::<CertBackend>(
+        &[1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3, 2],
+        2,
+        8,
+        &device,
+    );
+    let codes = codec.encode(tokens.clone())?;
+    for (teacher, hard) in argmins(codec.level_distances(tokens)?)?
+        .iter()
+        .zip(&codes.codes)
+    {
+        let hard = host_i64(hard.clone())?;
+        mismatches += teacher.iter().zip(&hard).filter(|(a, b)| a != b).count();
+    }
+    let tok_config = crate::ncm::tokenizer::NcmTokenizerConfig::tiny()?;
+    CertBackend::seed(&device, 9);
+    let tokenizer = crate::ncm::tokenizer::NcmTokenizer::<CertBackend>::new(&tok_config, &device)?;
+    crate::tensor_ext::force_initialization(&tokenizer);
+    let seq = tok_config.seq_len();
+    let ids: Vec<i64> = (0..3 * seq).map(|i| ((i * 37 + 11) % 256) as i64).collect();
+    let tokens = int_tensor::<CertBackend>(&ids, 3, seq, &device);
+    let codes = tokenizer.encode(tokens.clone())?;
+    for (teacher, hard) in argmins(tokenizer.level_distances(tokens)?)?
+        .iter()
+        .zip(&codes.codes)
+    {
+        let hard = host_i64(hard.clone())?;
+        mismatches += teacher.iter().zip(&hard).filter(|(a, b)| a != b).count();
+    }
+    Ok(mismatches as f64)
+}
+
+/// Argmin over the last axis, on the host (ties to the lowest index).
+fn argmin_rows(values: &[f32], classes: usize) -> Vec<i64> {
+    values
+        .chunks(classes.max(1))
+        .map(|row| {
+            let mut best = 0usize;
+            for (j, &v) in row.iter().enumerate() {
+                if v < row[best] {
+                    best = j;
+                }
+            }
+            best as i64
+        })
+        .collect()
+}
+
+/// Mismatches between the overlap-defined detection label and the label of
+/// the one containing coarser window `⌊p·ℓ_j/ℓ_k⌋`, over random masks.
+fn containing_window_mismatches(lengths: Vec<usize>) -> Result<usize> {
+    let schedule = LevelSchedule::new(lengths)?;
+    let mut rng = ChaCha12Rng::seed_from_u64(17);
+    let rows = 3;
+    let mut mismatches = 0;
+    for level in 1..schedule.levels() {
+        let len = schedule.lengths()[level];
+        let masks: Vec<Vec<bool>> = schedule.lengths()[..level]
+            .iter()
+            .map(|&len_j| {
+                (0..rows * len_j)
+                    .map(|_| rng.random::<f64>() < 0.3)
+                    .collect()
+            })
+            .collect();
+        let (labels, _, _) = detection_labels(&schedule, level, rows, &masks)?;
+        for (j, mask) in masks.iter().enumerate() {
+            let len_j = schedule.lengths()[j];
+            for r in 0..rows {
+                for p in 0..len {
+                    let shortcut = mask[r * len_j + p * len_j / len];
+                    let label = labels[(r * len + p) * schedule.levels() + j] > 0.5;
+                    if shortcut != label {
+                        mismatches += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(mismatches)
+}
+
+fn cert_detection_labels_nest() -> Result<f64> {
+    let mut residual = containing_window_mismatches(vec![2, 4, 8, 16, 32, 64])? as f64;
+    // Control: windows that do not nest break the shortcut.
+    if containing_window_mismatches(vec![3, 5, 8])? == 0 {
+        residual += 1.0;
+    }
+    Ok(residual)
+}
+
+fn cert_cost_aware_sampling() -> Result<f64> {
+    let schedule = LevelSchedule::new(vec![1, 2, 4, 8])?;
+    let q = level_sampling_distribution(&schedule, 0.5)?;
+    let control = NcmComputeSchedule::default();
+    let relative_cost = NcmComputeSchedule {
+        level_cost_exponent: 1.0,
+        ..control
+    };
+    let p = relative_cost.level_probabilities(&q, schedule.lengths(), 2);
+    let losses = [0.7, 2.1, 1.3, 4.2];
+    let expected: f64 = q.iter().zip(losses).map(|(&q, loss)| q * loss).sum();
+    let sampled: f64 = q
+        .iter()
+        .zip(&p)
+        .zip(losses)
+        .map(|((&q, &p), loss)| p * ((q / p) * loss))
+        .sum();
+    let mean_positions = |weights: &[f64]| -> f64 {
+        weights
+            .iter()
+            .zip(schedule.lengths())
+            .map(|(&weight, &length)| weight * length as f64)
+            .sum()
+    };
+    let cost_increased = f64::from(u8::from(mean_positions(&p) >= mean_positions(&q)));
+    Ok((expected - sampled).abs() + (p.iter().sum::<f64>() - 1.0).abs() + cost_increased)
+}
+
+fn cert_trim_and_cache_logits() -> Result<f64> {
+    let config = cert_config();
+    let (codec, model) = cert_fixture(&config)?;
+    let device = Default::default();
+    let padded = prompt_tensor::<CertBackend>(&[50, 42], 4, config.pad_id, 1, &device);
+    let shorter = prompt_tensor::<CertBackend>(&[50, 42], 2, config.pad_id, 1, &device);
+    let zhat = codec.reconstruct(&[], 1)?;
+    let full = config.relax();
+    let reused = RelaxOptions {
+        cache_attractor_norms: true,
+        ..full
+    };
+    let original = model.forward_level(&codec, 0, zhat.clone(), Some(&padded), &full)?;
+    let trimmed = model.forward_level(&codec, 0, zhat, Some(&shorter), &reused)?;
+    Ok(host_f32(original.logits.sub(trimmed.logits).abs().max())?
+        .first()
+        .copied()
+        .map(f64::from)
+        .unwrap_or(f64::INFINITY))
+}
+
+fn cert_zero_blocks_ignore_prompt() -> Result<f64> {
+    let config = NcmGeneratorConfig {
+        blocks: 0,
+        reuse_prompt_projections: true,
+        ..cert_config()
+    };
+    let (codec, model) = cert_fixture(&config)?;
+    let device = Default::default();
+    let first = prompt_tensor::<CertBackend>(&[3, 5], 2, config.pad_id, 1, &device);
+    let second = prompt_tensor::<CertBackend>(&[7, 9, 11], 3, config.pad_id, 1, &device);
+    let zhat = codec.reconstruct(&[], 1)?;
+    let relax = config.relax();
+    let a = model.forward_level(&codec, 0, zhat.clone(), Some(&first), &relax)?;
+    let b = model.forward_level(&codec, 0, zhat, Some(&second), &relax)?;
+    ensure!(
+        a.work.trunk_flops == 0.0 && b.work.trunk_flops == 0.0,
+        "zero blocks must do no interaction work"
+    );
+    max_abs_diff(&a.logits, &b.logits)
+}
+
+fn cert_prompt_projection_reuse() -> Result<f64> {
+    let config = cert_config();
+    let (codec, model) = cert_fixture(&config)?;
+    let device = Default::default();
+    let pad = config.pad_id as i64;
+    let prompt = int_tensor::<CertBackend>(&[pad, pad, 3, 5, pad, 21, 17, 9], 2, 4, &device);
+    let zhat = Tensor::random(
+        [2, 8, codec.latent_dim()],
+        Distribution::Normal(0.0, 0.2),
+        &device,
+    );
+    let dense = RelaxOptions {
+        steps: 3,
+        record_prompt: true,
+        ..config.relax()
+    };
+    let cached = RelaxOptions {
+        reuse_prompt_projections: true,
+        ..dense
+    };
+    let full = model.forward_level(&codec, 3, zhat.clone(), Some(&prompt), &dense)?;
+    let reused = model.forward_level(&codec, 3, zhat, Some(&prompt), &cached)?;
+    ensure!(
+        reused.work.trunk_flops < full.work.trunk_flops,
+        "the cached prompt executed no less matrix work"
+    );
+    let mut residual = max_abs_diff(&full.logits, &reused.logits)?;
+    for (a, b) in full.prompt_states.iter().zip(&reused.prompt_states) {
+        residual = residual.max(max_abs_diff(a, b)?);
+    }
+    Ok(residual)
+}
+
+fn cert_compact_queries() -> Result<f64> {
+    let config = cert_config();
+    let (codec, model) = cert_fixture(&config)?;
+    let device = Default::default();
+    let prompt = prompt_tensor::<CertBackend>(&[6, 7], 4, config.pad_id, 2, &device);
+    let zhat = Tensor::random(
+        [2, 8, codec.latent_dim()],
+        Distribution::Normal(0.0, 0.2),
+        &device,
+    );
+    let inputs = model.level_inputs(&codec, 3, zhat, Some(&prompt), 1)?;
+    let frame = inputs.frame.as_ref().context("missing certificate frame")?;
+    let active: Vec<bool> = (0..16).map(|i| i < 8 && i % 3 != 0).collect();
+    let turn = |active_queries| WideRound {
+        frame,
+        prompt: inputs.context.as_ref(),
+        cached: None,
+        active_queries,
+        depth: config.blocks,
+        record_prompt: true,
+    };
+    let dense = model.wide_round(&inputs.u0, turn(None));
+    let packed = model.wide_round(&inputs.u0, turn(Some(&active)));
+    ensure!(
+        packed.work.trunk_flops < dense.work.trunk_flops && packed.work.elided_queries > 0,
+        "packing did not eliminate any query work"
+    );
+    let dense_targets = host_f32(dense.target)?;
+    let packed_targets = host_f32(packed.target)?;
+    let mut residual = max_abs_diff(
+        &dense.prompt.context("dense prompt missing")?,
+        &packed.prompt.context("packed prompt missing")?,
+    )?;
+    for (i, (a, b)) in dense_targets.iter().zip(&packed_targets).enumerate() {
+        if active[i / config.hidden] {
+            residual = residual.max(f64::from((a - b).abs()));
+        }
+    }
+    Ok(residual)
+}
+
 /// The generator's certificates (group `ncm`).
+fn chunked_metric_residual(with_adapter: bool) -> Result<f64> {
+    type B = burn_autodiff::Autodiff<CertBackend>;
+    let device = Default::default();
+    let state = Tensor::<B, 3>::from_floats(
+        [[[1., -0.2], [0.5, 1.]], [[-0.3, 0.4], [0.1, 1.2]]],
+        &device,
+    )
+    .require_grad();
+    let book =
+        Tensor::<B, 2>::from_floats([[0.1, 0.2], [1., 0.1], [0.4, -0.9]], &device).require_grad();
+    // Use a differentiable symmetric metric like the field's Gram matrix.
+    let basis = Tensor::<B, 2>::from_floats([[1.1, 0.2], [0.0, 0.9]], &device).require_grad();
+    let low = Tensor::<B, 2>::from_floats([[0.3, -0.2], [0.1, 0.4]], &device).require_grad();
+    let high =
+        Tensor::<B, 2>::from_floats([[0.2, 0.1, -0.4], [0.5, -0.2, 0.3]], &device).require_grad();
+    let project = || state.clone().reshape([4, 2]).matmul(low.clone());
+    let weights = Tensor::<B, 2>::from_floats([[1.0, 0.1], [0.0, 0.0]], &device);
+    let labels = Tensor::<B, 2, Int>::from_ints([[0, 2], [1, 0]], &device);
+    let compare = |loss: Tensor<B, 1>| -> Result<Vec<f32>> {
+        let value = loss.clone().into_scalar();
+        let grad = loss.backward();
+        let dx = state
+            .grad(&grad)
+            .context("missing metric state derivative")?;
+        let da = book.grad(&grad).context("missing attractor derivative")?;
+        let dg = basis
+            .grad(&grad)
+            .context("missing metric-basis derivative")?;
+        let mut gradients: Vec<_> = [value]
+            .into_iter()
+            .chain(host_f32(dx)?)
+            .chain(host_f32(da)?)
+            .chain(host_f32(dg)?)
+            .collect();
+        if with_adapter {
+            gradients.extend(host_f32(
+                low.grad(&grad)
+                    .context("missing adapter input derivative")?,
+            )?);
+            gradients.extend(host_f32(
+                high.grad(&grad)
+                    .context("missing adapter output derivative")?,
+            )?);
+        }
+        Ok(gradients)
+    };
+    let metric = || basis.clone().matmul(basis.clone().transpose());
+    let mut logits = distance_logits(&state, &book, &metric(), 0.7);
+    if with_adapter {
+        logits = logits + project().matmul(high.clone()).reshape([2, 2, 3]);
+    }
+    let full = supervised_level_loss(logits, labels.clone(), Some(&weights));
+    let dense = compare(full)?;
+    let bounded = compare(chunked_metric_ce(
+        &state,
+        &book,
+        &metric(),
+        None,
+        0.7,
+        with_adapter.then(|| (project().reshape([2, 2, 2]), high.clone())),
+        (labels, Some(&weights), 3),
+    )?)?;
+    Ok(dense
+        .into_iter()
+        .zip(bounded)
+        .map(|(reference, actual)| f64::from((reference - actual).abs()))
+        .fold(0.0, f64::max))
+}
+
 pub fn certificates() -> Result<Vec<Certificate>> {
     let wsd = NcmTrainConfig {
         steps: 16,
@@ -4673,6 +8919,13 @@ pub fn certificates() -> Result<Vec<Certificate>> {
         attractor: false,
         ..cert_config().relax()
     };
+    let weights =
+        supervised_level_distribution(&LevelSchedule::new(vec![1, 4, 16])?, 0.5, Some(0.5))?;
+    let finest_share = weights
+        .iter()
+        .zip([1.0 / 6.0, 1.0 / 3.0, 0.5])
+        .map(|(&actual, expected)| (actual - expected).abs())
+        .fold(0.0, f64::max);
     Ok(vec![
         ncm_cert(
             "prepare_prompt_and_attractor_norms_preserves_logits",
@@ -4685,6 +8938,72 @@ pub fn certificates() -> Result<Vec<Certificate>> {
             "The WSD learning rate follows linear warmup, a stable plateau, and linear decay at every absolute step of a dyadic fixture.",
             wsd_residual,
             0.0,
+        ),
+        ncm_cert(
+            "zero_blocks_ignore_prompt_without_interaction_work",
+            "Changing the prompt leaves zero-block level logits identical, with no interaction FLOPs.",
+            cert_zero_blocks_ignore_prompt()?, 0.0,
+        ),
+        ncm_cert(
+            "parallel_thinking_preserves_greedy_rows_and_shares_level_calls",
+            "Batched greedy trajectories return the serial answers for each prompt and invoke the field once per level.",
+            cert_parallel_thinking()?, 0.0,
+        ),
+        ncm_cert(
+            "verified_retry_preserves_weights_and_adamw_transaction",
+            "Rejecting a candidate and retrying at half the rate gives the direct half-rate update with one AdamW iteration.",
+            cert_verified_retry()?, 0.0,
+        ),
+        ncm_cert("chunked_metric_readout_matches_dense_value_and_gradients",
+            "The chunked metric readout matches full cross-entropy and its state, attractor, and metric derivatives.",
+            chunked_metric_residual(false)?, 1e-5),
+        ncm_cert("chunked_adapter_matches_dense_value_and_gradients",
+            "A residual classifier in the chunked readout preserves cross-entropy and derivatives of the field and both adapter projections.",
+            chunked_metric_residual(true)?, 1e-5),
+        ncm_cert("finest_loss_share_preserves_the_coarse_ratios",
+            "The finest concept level receives its requested mass and the coarse level weights keep their prior ratios.",
+            finest_share, 1e-12),
+        ncm_cert(
+            "rollout_conditioning_matches_greedy_generation",
+            "A training rollout of the coarser levels commits the same codes as greedy inference.",
+            cert_greedy_rollout()?, 0.0,
+        ),
+        ncm_cert(
+            "decoded_token_gradient_preserves_hard_codes",
+            "Response-token logits match hard code decoding, and their straight-through gradient matches the expected-vector derivative at the hard forward value.",
+            cert_decoded_token_gradient()?, 1e-6,
+        ),
+        ncm_cert(
+            "target_padding_weights_preserve_content_and_eos",
+            "Windows containing content or EOS receive unit weight. Padding-only windows receive the configured weight, and the loss and gradients use normalized weights within each example.",
+            cert_target_padding_loss()?, 1e-6,
+        ),
+        ncm_cert(
+            "cached_prompt_projections_preserve_the_prefix_and_logits",
+            "Computing prompt-only queries and projections once per level preserves the prompt and target outputs across rounds at lower matrix cost.",
+            cert_prompt_projection_reuse()?, 1e-5,
+        ),
+        ncm_cert(
+            "gathered_queries_match_dense_queries_with_full_context",
+            "Keeping the full keys and values in the last layer preserves each selected query and any recorded prefix output while skipping work on other queries.",
+            cert_compact_queries()?, 1e-5,
+        ),
+        ncm_cert(
+            "importance_sampler_reaches_the_second_moment_cost_bound",
+            "With a fixed cost and gradient second moment per level, q times sqrt(moment/cost) reaches the Cauchy-Schwarz bound for the product of expected cost and uncentered second moment.",
+            efficiency::importance_optimum_residual(), 1e-12,
+        ),
+        ncm_cert(
+            "cost_aware_level_sampling_preserves_expected_loss",
+            "The sampled mean loss weighted by q/p has the same expectation as the all-level loss under q.",
+            cert_cost_aware_sampling()?,
+            1e-12,
+        ),
+        ncm_cert(
+            "trimming_prompt_padding_and_caching_norms_preserve_logits",
+            "Removing common leading prompt padding and reusing attractor norms preserves the target logits.",
+            cert_trim_and_cache_logits()?,
+            1e-5,
         ),
         ncm_cert(
             "generation_takes_exactly_k_calls",
@@ -4764,6 +9083,36 @@ pub fn certificates() -> Result<Vec<Certificate>> {
             cert_crystals_hold()?,
             0.0,
         ),
+        ncm_cert(
+            "zero_initialised_operator_is_pure_attractor_descent",
+            "With the field layers' output projections zero-initialised, every relaxation step equals one attractor step U - eta (U - P A) bit for bit (Block(U) = U exactly); with a live field it does not.",
+            cert_zero_init_descent()?,
+            0.0,
+        ),
+        ncm_cert(
+            "one_step_relaxation_keeps_the_forward_value",
+            "Running U_1..U_{T-1} on the inner backend and the last step from sg[U_{T-1}] + (U_0 - sg[U_0]) leaves the level logits bit-identical to the fully differentiated relaxation, at T = 1 and at T = 3.",
+            cert_one_step_forward_value()?,
+            0.0,
+        ),
+        ncm_cert(
+            "one_step_gradient_equals_full_backprop_at_one_step",
+            "At T = 1 the one-step (Jacobian-free) relaxation gradient equals full backprop for every parameter (exact in arithmetic; the residual is the largest difference relative to the largest gradient, f32 summation order only); at T = 3 they differ by more than 1e-3 relative (control).",
+            cert_one_step_gradient_at_one()?,
+            1e-6,
+        ),
+        ncm_cert(
+            "quantizer_teacher_argmin_is_the_hard_code",
+            "The soft-target teacher's per-position argmin over code distances is exactly the code encode returns, for the reference codec and the residual-VQ tokenizer.",
+            cert_teacher_argmin()?,
+            0.0,
+        ),
+        ncm_cert(
+            "detection_label_reads_the_containing_window",
+            "For the nested geometric schedule 2..64, the overlap-defined replaced-conditioning label of level-k position p and coarser level j equals the mask of the containing window floor(p·l_j/l_k); a non-nested schedule breaks the shortcut (control).",
+            cert_detection_labels_nest()?,
+            0.0,
+        ),
     ])
 }
 
@@ -4832,25 +9181,6 @@ fn cert_invariant_reuse() -> Result<f64> {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
 
@@ -4858,7 +9188,7 @@ mod tests {
     type AB = burn_autodiff::Autodiff<B>;
 
     #[test]
-    fn test_resize_windows_partition_and_pool() {
+    fn test_resize_windows_partition_and_pool() -> anyhow::Result<()> {
         for (from, to) in [(8, 1), (8, 3), (8, 8), (10, 4), (5, 5)] {
             let mut covered = vec![0; from];
             for i in 0..to {
@@ -4873,53 +9203,46 @@ mod tests {
         let device = Default::default();
         let x = Tensor::<B, 1>::from_floats([1.0, 2.0, 3.0, 4.0, 5.0, 6.0].as_slice(), &device)
             .reshape([1, 6, 1]);
-        let pooled = host_f32(resize_positions(x, 2).unwrap()).unwrap();
+        let pooled = host_f32(resize_positions(x, 2)?)?;
         assert_eq!(pooled, vec![2.0, 5.0]);
+        Ok(())
     }
 
     #[test]
-    fn test_reference_codec_round_trips_its_own_contract() {
+    fn test_reference_codec_round_trips_its_own_contract() -> anyhow::Result<()> {
         let device = Default::default();
-        let codec = ReferenceCodec::<B>::new(
-            LevelSchedule::new(vec![1, 2, 4]).unwrap(),
-            6,
-            4,
-            10,
-            3,
-            &device,
-        )
-        .unwrap();
+        let codec =
+            ReferenceCodec::<B>::new(LevelSchedule::new(vec![1, 2, 4])?, 6, 4, 10, 3, &device)?;
         let tokens = int_tensor::<B>(&[1, 2, 3, 4, 5, 6, 7, 8], 2, 4, &device);
-        let codes = codec.encode(tokens).unwrap();
+        let codes = codec.encode(tokens)?;
         assert_eq!(codes.codes.len(), 3);
         // reconstruct(..=k) − reconstruct(..k) is the level-k code vectors,
         // repeated over their windows.
-        let full = codec.reconstruct(&codes.codes, 2).unwrap();
-        let partial = codec.reconstruct(&codes.codes[..2], 2).unwrap();
-        let book = codec.level_codebook(2).unwrap();
+        let full = codec.reconstruct(&codes.codes, 2)?;
+        let partial = codec.reconstruct(&codes.codes[..2], 2)?;
+        let book = codec.level_codebook(2)?;
         let rows = book
             .select(0, codes.codes[2].clone().reshape([8]))
             .reshape([2, 4, 4]);
-        assert!(max_abs_diff(&full.clone().sub(partial), &rows).unwrap() < 1e-6);
-        assert_eq!(codec.decode_logits(full).unwrap().dims(), [2, 4, 10]);
+        assert!(max_abs_diff(&full.clone().sub(partial), &rows)? < 1e-6);
+        assert_eq!(codec.decode_logits(full)?.dims(), [2, 4, 10]);
+        Ok(())
     }
 
     #[test]
-    fn test_forward_level_shapes_and_usage() {
+    fn test_forward_level_shapes_and_usage() -> anyhow::Result<()> {
         let config = cert_config();
-        let (codec, model) = cert_fixture(&config).unwrap();
+        let (codec, model) = cert_fixture(&config)?;
         let device = Default::default();
         let prompt = cert_prompt(&device);
         for level in 0..4 {
-            let zhat = codec.reconstruct(&[], 2).unwrap();
+            let zhat = codec.reconstruct(&[], 2)?;
             let zhat = if level == 0 {
                 zhat
             } else {
                 zhat.add_scalar(0.1)
             };
-            let out = model
-                .forward_level(&codec, level, zhat, Some(&prompt), &config.relax())
-                .unwrap();
+            let out = model.forward_level(&codec, level, zhat, Some(&prompt), &config.relax())?;
             let len = codec.schedule().lengths()[level];
             assert_eq!(out.logits.dims(), [2, len, 12]);
             assert_eq!(out.usage.rounds, config.thinking_steps);
@@ -4928,13 +9251,14 @@ mod tests {
                 vec![len * config.thinking_steps; 2]
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_sampler_respects_top_k_and_greedy() {
+    fn test_sampler_respects_top_k_and_greedy() -> anyhow::Result<()> {
         let mut rng = ChaCha12Rng::seed_from_u64(0);
         let logits = [0.0f32, 5.0, 4.9, -1.0];
-        let greedy = sample_rows(&logits, 4, &CodeSampling::greedy(), &mut rng).unwrap();
+        let greedy = sample_rows(&logits, 4, &CodeSampling::greedy(), &mut rng)?;
         assert_eq!(greedy, vec![1]);
         for _ in 0..50 {
             let s = sample_rows(
@@ -4945,19 +9269,20 @@ mod tests {
                     top_k: 2,
                 },
                 &mut rng,
-            )
-            .unwrap();
+            )?;
             assert!(s[0] == 1 || s[0] == 2);
         }
+        Ok(())
     }
 
     #[test]
-    fn test_level_sampling_distribution_sums_to_one() {
-        let s = LevelSchedule::geometric(64, 6).unwrap();
+    fn test_level_sampling_distribution_sums_to_one() -> anyhow::Result<()> {
+        let s = LevelSchedule::geometric(64, 6)?;
         for alpha in [0.0, 0.5, 1.0] {
-            let q = level_sampling_distribution(&s, alpha).unwrap();
+            let q = level_sampling_distribution(&s, alpha)?;
             assert!((q.iter().sum::<f64>() - 1.0).abs() < 1e-12);
         }
+        Ok(())
     }
 
     #[test]
@@ -4994,9 +9319,9 @@ mod tests {
     }
 
     #[test]
-    fn test_generation_reports_measured_costs_and_thoughts() {
+    fn test_generation_reports_measured_costs_and_thoughts() -> anyhow::Result<()> {
         let config = cert_config();
-        let (codec, model) = cert_fixture(&config).unwrap();
+        let (codec, model) = cert_fixture(&config)?;
         let device = Default::default();
         let options = GenerateOptions {
             codes: CodeSampling {
@@ -5009,7 +9334,7 @@ mod tests {
             relax: config.relax(),
             record_thoughts: true,
         };
-        let generation = generate(&model, &codec, Some(cert_prompt(&device)), 2, &options).unwrap();
+        let generation = generate(&model, &codec, Some(cert_prompt(&device)), 2, &options)?;
         assert_eq!(generation.nfe_per_sample, 4);
         assert_eq!(generation.trunk_evals, 4 * config.thinking_steps);
         assert_eq!(generation.tokens.len(), 2);
@@ -5025,8 +9350,7 @@ mod tests {
             &thoughts.state_codes[0],
             2,
             &device,
-        )
-        .unwrap();
+        )?;
         assert_eq!(text.len(), 2);
         // Greedy decoding twice gives the same output (deterministic).
         let greedy = GenerateOptions {
@@ -5034,50 +9358,151 @@ mod tests {
             record_thoughts: false,
             ..options
         };
-        let a = generate(&model, &codec, None, 1, &greedy).unwrap();
-        let b = generate(&model, &codec, None, 1, &greedy).unwrap();
+        let a = generate(&model, &codec, None, 1, &greedy)?;
+        let b = generate(&model, &codec, None, 1, &greedy)?;
         assert_eq!(a.tokens, b.tokens);
+        Ok(())
     }
 
-    fn tiny_corpus(name: &str) -> (PathBuf, TokenCorpus) {
+    #[test]
+    fn windowed_generation_continues_from_the_previous_window() -> anyhow::Result<()> {
+        let config = cert_config();
+        let (codec, model) = cert_fixture(&config)?;
+        let device = Default::default();
+        let options = GenerateOptions {
+            codes: CodeSampling::greedy(),
+            token_temperature: 0.0,
+            mbr_samples: 1,
+            seed: 5,
+            relax: config.relax(),
+            record_thoughts: false,
+        };
+        let prompt = [72u16, 101, 108];
+        // An EOS id no window produces: only PAD or the cap ends the answer.
+        let plan = WindowPlan {
+            prompt: &prompt,
+            prompt_len: config.prompt_len,
+            pad: config.pad_id,
+            eos: u32::MAX,
+            max_windows: 3,
+        };
+        let windowed = generate_windows(&model, &codec, &plan, &options, &device)?;
+        // The reference: the same calls made by hand.
+        let mut context = prompt.to_vec();
+        let mut expected = Vec::new();
+        let mut windows = 0;
+        for window in 0..plan.max_windows {
+            let seed = if window == 0 {
+                options.seed
+            } else {
+                crate::train::step_seed(options.seed, window)
+            };
+            let one = generate(
+                &model,
+                &codec,
+                Some(prompt_tensor::<CertBackend>(
+                    &context,
+                    config.prompt_len,
+                    config.pad_id,
+                    1,
+                    &device,
+                )),
+                1,
+                &GenerateOptions { seed, ..options },
+            )?;
+            windows += 1;
+            let (answer, ended) = window_answer(&one.tokens[0], plan.eos, plan.pad);
+            expected.extend_from_slice(answer);
+            context.extend(answer.iter().filter_map(|&t| u16::try_from(t).ok()));
+            if ended.is_some() {
+                break;
+            }
+        }
+        assert_eq!(windowed.tokens, expected);
+        assert_eq!(windowed.windows, windows);
+        assert!(!windowed.terminated);
+        // One window is the single-window generator, token for token.
+        let single = generate_windows(
+            &model,
+            &codec,
+            &WindowPlan {
+                max_windows: 1,
+                ..plan
+            },
+            &options,
+            &device,
+        )?;
+        let plain = generate(
+            &model,
+            &codec,
+            Some(prompt_tensor::<CertBackend>(
+                &prompt,
+                config.prompt_len,
+                config.pad_id,
+                1,
+                &device,
+            )),
+            1,
+            &options,
+        )?;
+        assert_eq!(
+            single.tokens,
+            window_answer(&plain.tokens[0], plan.eos, plan.pad).0
+        );
+        assert!(generate_windows(
+            &model,
+            &codec,
+            &WindowPlan {
+                prompt_len: 0,
+                ..plan
+            },
+            &options,
+            &device
+        )
+        .is_err());
+        Ok(())
+    }
+
+    fn tiny_corpus(name: &str) -> anyhow::Result<(PathBuf, TokenCorpus)> {
         let dir = std::env::temp_dir().join(format!("ncm-gen-{}-{name}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir)?;
         let path = dir.join("corpus.bin");
         let text = "the quick brown fox jumps over the lazy dog; ".repeat(40);
         let tokens: Vec<u16> = text.bytes().map(u16::from).collect();
-        TokenCorpus::write(&path, &tokens).unwrap();
-        let corpus = TokenCorpus::in_memory(&path).unwrap();
-        (dir, corpus)
+        TokenCorpus::write(&path, &tokens)?;
+        let corpus = TokenCorpus::in_memory(&path)?;
+        Ok((dir, corpus))
     }
 
     #[test]
-    fn aligned_validation_windows_never_split_fixed_records() {
-        let (dir, mut corpus) = tiny_corpus("aligned");
+    fn aligned_validation_windows_never_split_fixed_records() -> anyhow::Result<()> {
+        let (dir, mut corpus) = tiny_corpus("aligned")?;
         let span = corpus.len() / 40;
-        let windows = spaced_windows(&mut corpus, 9, span, span).unwrap();
+        let windows = spaced_windows(&mut corpus, 9, span, span)?;
         assert!(windows.iter().all(|row| row == &windows[0]));
-        let staggered = fixed_windows(&mut corpus, 9, span).unwrap();
+        let staggered = fixed_windows(&mut corpus, 9, span)?;
         assert!(staggered.iter().any(|row| row != &staggered[0]));
-        let config = serde_json::to_value(NcmTrainConfig::default()).unwrap();
+        let config = serde_json::to_value(NcmTrainConfig::default())?;
         assert!(config.get("aligned_windows").is_none());
-        std::fs::remove_dir_all(dir).unwrap();
+        assert!(config.get("lr_shape").is_none());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]
-    fn test_training_lowers_the_loss_and_resume_checks_the_tokenizer() {
+    fn test_training_lowers_the_loss_and_resume_checks_the_tokenizer() -> anyhow::Result<()> {
         let device = Default::default();
-        let (dir, mut corpus) = tiny_corpus("train");
-        let (_, mut val) = tiny_corpus("val");
+        let (dir, mut corpus) = tiny_corpus("train")?;
+        let (_, mut val) = tiny_corpus("val")?;
         let codec = ReferenceCodec::<AB>::new(
-            LevelSchedule::new(vec![1, 2, 4, 8]).unwrap(),
+            LevelSchedule::new(vec![1, 2, 4, 8])?,
             12,
             6,
             crate::tokenizer::VOCAB_SIZE,
             7,
             &device,
-        )
-        .unwrap();
-        let shape = CodecShape::of(&codec).unwrap();
+        )?;
+        let shape = CodecShape::of(&codec)?;
         let model_config = NcmGeneratorConfig {
             blocks: 1,
             hidden: 16,
@@ -5102,7 +9527,7 @@ mod tests {
             ..NcmTrainConfig::default()
         };
         AB::seed(&device, 1);
-        let model = NcmGenerator::<AB>::new(&model_config, &shape, &device).unwrap();
+        let model = NcmGenerator::<AB>::new(&model_config, &shape, &device)?;
         let mut logs = Vec::new();
         let data = NcmTrainData {
             train: &mut corpus,
@@ -5115,22 +9540,29 @@ mod tests {
         let (_, report) =
             train_generator(model, &codec, data, &config, session, &device, &mut |l| {
                 logs.push(l.loss)
-            })
-            .unwrap();
+            })?;
         assert_eq!(report.steps_taken, 30);
-        let start = report.val_start.as_ref().unwrap().weighted;
-        let end = report.val_end.as_ref().unwrap().weighted;
+        let start = report
+            .val_start
+            .as_ref()
+            .context("expected val start")?
+            .weighted;
+        let end = report
+            .val_end
+            .as_ref()
+            .context("expected val end")?
+            .weighted;
         assert!(end < start, "val loss did not fall: {start} -> {end}");
         assert!(report.replaced_self > 0 && report.replaced_uniform > 0);
         assert!(report.hull_end.is_some());
-        let path = report.checkpoint.clone().unwrap();
+        let path = report.checkpoint.clone().context("expected checkpoint")?;
         // A different tokenizer is refused; the right one resumes.
         let more = NcmTrainConfig {
             steps: 32,
             ..config.clone()
         };
         assert!(resume_point::<AB>(&path, &more, &shape, "tok-b", &device).is_err());
-        let (model, point) = resume_point::<AB>(&path, &more, &shape, "tok-a", &device).unwrap();
+        let (model, point) = resume_point::<AB>(&path, &more, &shape, "tok-a", &device)?;
         assert_eq!(point.step, 30);
         let data = NcmTrainData {
             train: &mut corpus,
@@ -5141,25 +9573,379 @@ mod tests {
             resume: Some(point),
         };
         let (_, resumed) =
-            train_generator(model, &codec, data, &more, session, &device, &mut |_| {}).unwrap();
+            train_generator(model, &codec, data, &more, session, &device, &mut |_| {})?;
         assert_eq!(resumed.steps_taken, 2);
-        let loaded = load_generator::<B>(&resumed.checkpoint.unwrap(), &device).unwrap();
+        let loaded =
+            load_generator::<B>(&resumed.checkpoint.context("expected checkpoint")?, &device)?;
         assert_eq!(loaded.tokenizer_sha256, "tok-a");
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// Train a small generator on the reference codec; returns the loss
+    /// trace and the report.
+    fn small_run(
+        name: &str,
+        model_config: NcmGeneratorConfig,
+        adjust: impl Fn(NcmTrainConfig) -> NcmTrainConfig,
+    ) -> anyhow::Result<(Vec<f64>, NcmTrainReport)> {
+        let device = Default::default();
+        let (dir, mut corpus) = tiny_corpus(name)?;
+        let (val_dir, mut val) = tiny_corpus(&format!("{name}-val"))?;
+        let codec = ReferenceCodec::<AB>::new(
+            LevelSchedule::new(vec![1, 2, 4, 8])?,
+            12,
+            6,
+            crate::tokenizer::VOCAB_SIZE,
+            7,
+            &device,
+        )?;
+        let shape = CodecShape::of(&codec)?;
+        let config = adjust(NcmTrainConfig {
+            model: model_config.clone(),
+            steps: 6,
+            batch_size: 4,
+            peak_lr: 3e-3,
+            min_lr: 3e-4,
+            warmup_steps: 2,
+            val_windows: 4,
+            ..NcmTrainConfig::default()
+        });
+        AB::seed(&device, 3);
+        let model = NcmGenerator::<AB>::new(&model_config, &shape, &device)?;
+        let mut losses = Vec::new();
+        let data = NcmTrainData {
+            train: &mut corpus,
+            validation: Some(&mut val),
+        };
+        let session = TrainSession {
+            tokenizer_sha256: "small".into(),
+            resume: None,
+        };
+        let (_, report) =
+            train_generator(model, &codec, data, &config, session, &device, &mut |l| {
+                losses.push(l.loss)
+            })?;
+        std::fs::remove_dir_all(&dir)?;
+        std::fs::remove_dir_all(&val_dir)?;
+        Ok((losses, report))
+    }
+
+    fn small_config() -> NcmGeneratorConfig {
+        NcmGeneratorConfig {
+            blocks: 1,
+            hidden: 16,
+            heads: 2,
+            prompt_len: 4,
+            ..NcmGeneratorConfig::tiny()
+        }
     }
 
     #[test]
-    fn test_concept_field_drives_the_real_tokenizer() {
+    fn verified_parallel_training_matches_the_same_effective_batch() -> anyhow::Result<()> {
+        let verify = Some(VerifiedUpdates::default());
+        let (serial, _) = small_run("verified-serial", small_config(), |cfg| NcmTrainConfig {
+            verified_updates: verify,
+            ..cfg
+        })?;
+        let (parallel, report) =
+            small_run("verified-parallel", small_config(), |cfg| NcmTrainConfig {
+                step_batches: 2,
+                verified_updates: verify,
+                ..cfg
+            })?;
+        assert_eq!(serial, parallel);
+        assert_eq!(report.verified_steps, report.steps_taken);
+        assert_eq!(report.rejected_attempts, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_frozen_code_cache_reuses_and_evicts_rows() -> anyhow::Result<()> {
+        let device = Default::default();
+        let codec = ReferenceCodec::<AB>::new(
+            LevelSchedule::new(vec![1, 2, 4, 8])?,
+            12,
+            6,
+            crate::tokenizer::VOCAB_SIZE,
+            7,
+            &device,
+        )?;
+        let tokens: Vec<i64> = (0..24).collect();
+        let mut cache = FrozenCodeCache::new(2);
+        let (first, encoded) = cache.encode(&codec, &[0, 8], &tokens[..16], &device)?;
+        assert_eq!(encoded, 2);
+        assert_eq!(first, encode_host(&codec, &tokens[..16], 2, &device)?);
+        let (second, encoded) = cache.encode(&codec, &[8, 16], &tokens[8..], &device)?;
+        assert_eq!(encoded, 1);
+        assert_eq!(second, encode_host(&codec, &tokens[8..], 2, &device)?);
+        let reordered = [&tokens[16..], &tokens[..8]].concat();
+        let (third, encoded) = cache.encode(&codec, &[16, 0], &reordered, &device)?;
+        assert_eq!(encoded, 1);
+        assert_eq!(third, encode_host(&codec, &reordered, 2, &device)?);
+        Ok(())
+    }
+
+    #[test]
+    fn test_compute_schedule_reduces_executed_positions() -> anyhow::Result<()> {
+        let model = NcmGeneratorConfig {
+            blocks: 2,
+            corruption: CorruptionSchedule {
+                self_prob: 0.5,
+                ..CorruptionSchedule::default()
+            },
+            ..small_config()
+        };
+        let (_, baseline) = small_run("compute-full", model.clone(), |config| config)?;
+        let faster = NcmGeneratorConfig {
+            refinement_blocks: Some(1),
+            fine_level_depth: Some(FineLevelDepth {
+                start: 2,
+                blocks: 1,
+            }),
+            ..model
+        };
+        let (losses, reduced) = small_run("compute-reduced", faster, |mut config| {
+            config.compute_schedule = Some(NcmComputeSchedule {
+                single_pass_probability: 1.0,
+                self_condition_step_probability: 0.0,
+                level_cost_exponent: 0.5,
+                trim_prompt_padding: true,
+                cache_attractor_norms: true,
+                cache_codec_windows: 0,
+                paired_batch_sampling: true,
+                ..NcmComputeSchedule::default()
+            });
+            config
+        })?;
+        assert_eq!(baseline.steps_taken, 6);
+        assert_eq!(reduced.steps_taken, 6);
+        assert!(losses.iter().all(|loss| loss.is_finite()));
+        assert_eq!(
+            baseline.compute.target_tokens,
+            reduced.compute.target_tokens
+        );
+        assert_eq!(reduced.compute.single_pass_batches, 6);
+        assert!(baseline.compute.self_condition_layer_positions > 0);
+        assert_eq!(reduced.compute.self_condition_layer_positions, 0);
+        assert!(reduced.compute.layer_positions < baseline.compute.layer_positions);
+        assert_eq!(baseline.validation_id, reduced.validation_id);
+        Ok(())
+    }
+
+    #[test]
+    fn test_exactness_annealing_switches_and_wsd_shapes_the_rate() -> anyhow::Result<()> {
+        let config = NcmTrainConfig {
+            steps: 10,
+            warmup_steps: 2,
+            relax_grad: RelaxGrad::OneStep,
+            exact_fraction: 0.2,
+            lr_shape: LrShape::WarmupStableDecay { decay_start: 8 },
+            ..NcmTrainConfig::default()
+        };
+        config.validate()?;
+        assert_eq!(config.exact_switch(), 8);
+        assert_eq!(config.relax_grad_at(7), RelaxGrad::OneStep);
+        assert_eq!(config.relax_grad_at(8), RelaxGrad::Full);
+        assert_eq!(config.learning_rate(1), config.peak_lr);
+        assert_eq!(config.learning_rate(7), config.peak_lr);
+        assert!(config.learning_rate(9) < config.peak_lr);
+        // The default shape is the cosine schedule, value for value.
+        let cosine = NcmTrainConfig {
+            steps: 10,
+            ..NcmTrainConfig::default()
+        };
+        for step in 0..10 {
+            assert_eq!(cosine.learning_rate(step), cosine.lr_schedule().at(step));
+        }
+        // An exact phase without the one-step gradient is refused.
+        let bad = NcmTrainConfig {
+            relax_grad: RelaxGrad::Full,
+            ..config
+        };
+        assert!(bad.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_every_trial_flag_trains_end_to_end() -> anyhow::Result<()> {
+        let model_config = NcmGeneratorConfig {
+            detect_weight: 0.1,
+            jump_prob: 0.5,
+            corruption: CorruptionSchedule {
+                self_prob: 0.5,
+                ..CorruptionSchedule::default()
+            },
+            ..small_config()
+        };
+        let (losses, report) = small_run("all-flags", model_config.clone(), |c| NcmTrainConfig {
+            relax_grad: RelaxGrad::OneStep,
+            exact_fraction: 0.5,
+            lr_shape: LrShape::WarmupStableDecay { decay_start: 3 },
+            soft_targets: Some(SoftTargets {
+                lambda: 0.5,
+                pstar: 0.6,
+                kind: SoftTargetKind::Quantizer,
+            }),
+            level_dro: Some(LevelDro {
+                eta: 1.0,
+                smoothing: 0.1,
+                reference: vec![1.0, 1.0, 1.0, 1.0],
+            }),
+            detection_eval: true,
+            ..c
+        })?;
+        assert!(losses.iter().all(|l| l.is_finite()));
+        assert_eq!(report.full_gradient_steps, 3);
+        let mix = report
+            .level_mix_end
+            .as_ref()
+            .context("expected level mix end")?;
+        assert!((mix.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+        let calibration = report
+            .soft_targets
+            .as_ref()
+            .context("expected soft targets")?;
+        assert!(calibration.hard_mass.iter().all(|m| (m - 0.6).abs() < 1e-6));
+        assert_eq!(
+            report
+                .val_jump_end
+                .as_ref()
+                .context("expected val jump end")?
+                .cross_entropy
+                .len(),
+            4
+        );
+        let detection = report.detection.as_ref().context("expected detection")?;
+        assert_eq!(detection.levels, vec![2, 3]);
+        assert_eq!(detection.head_uniform.len(), 2);
+        assert_eq!(detection.probe_self_test.len(), 2);
+        assert!(detection
+            .positive_uniform
+            .iter()
+            .all(|p| (0.0..=1.0).contains(p)));
+        assert_eq!(report.val_curve.len(), 2);
+        // The matched-entropy control trains too.
+        let (losses, _) = small_run("uniform-control", small_config(), |c| NcmTrainConfig {
+            soft_targets: Some(SoftTargets {
+                lambda: 0.5,
+                pstar: 0.6,
+                kind: SoftTargetKind::Uniform,
+            }),
+            ..c
+        })?;
+        assert!(losses.iter().all(|l| l.is_finite()));
+        Ok(())
+    }
+
+    #[test]
+    fn test_soft_target_calibration_hits_pstar_and_matches_entropy() -> anyhow::Result<()> {
+        let classes = 5;
+        // Two levels of three rows each, with the argmin in different places.
+        let level: Vec<f32> = vec![
+            0.0, 1.0, 2.0, 3.0, 4.0, //
+            2.0, 0.5, 0.7, 3.0, 9.0, //
+            1.0, 1.5, 1.2, 0.2, 5.0,
+        ];
+        let distances = vec![level.clone(), level.iter().map(|d| d * 10.0).collect()];
+        let calibration = calibrate_soft_targets(&distances, classes, 0.5, 0.6)?;
+        for k in 0..2 {
+            assert!((calibration.hard_mass[k] - 0.6).abs() < 1e-9);
+            let eps = calibration.uniform_weight[k];
+            assert!((smoothing_entropy(eps, classes) - calibration.target_entropy[k]).abs() < 1e-9);
+        }
+        // Scaling the distances scales σ² and nothing else.
+        assert!((calibration.sigma2[1] / calibration.sigma2[0] - 10.0).abs() < 1e-6);
+        assert!((calibration.target_entropy[1] - calibration.target_entropy[0]).abs() < 1e-9);
+        // p* at or below 1/V is unreachable.
+        assert!(calibrate_soft_targets(&distances, classes, 0.5, 0.2).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_level_mix_moves_mass_to_the_level_with_excess() -> anyhow::Result<()> {
+        let q = vec![0.25, 0.25, 0.5];
+        let mut mix = LevelMix::new(
+            q.clone(),
+            LevelDro {
+                eta: 1.0,
+                smoothing: 0.1,
+                reference: vec![1.0, 1.0, 1.0],
+            },
+        )?;
+        assert_eq!(mix.pi(), q.as_slice());
+        for _ in 0..20 {
+            mix.observe(0, 3.0)?;
+            mix.observe(2, 0.5)?;
+            mix.step();
+        }
+        let pi = mix.pi();
+        assert!((pi.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+        assert!(pi[0] > 0.9, "{pi:?}");
+        // The smoothing keeps every level reachable.
+        assert!(pi.iter().zip(&q).all(|(p, q)| *p >= 0.1 * q - 1e-12));
+        let extras = serde_json::to_value(&mix)?;
+        let extras = serde_json::from_slice(&serde_json::to_vec(&extras)?)?;
+        let mut resumed: LevelMix = serde_json::from_value(extras)?;
+        resumed.validate_resume(&q, &mix.dro)?;
+        for sampler in [&mut mix, &mut resumed] {
+            sampler.observe(1, 4.0)?;
+            sampler.step();
+        }
+        assert_eq!(resumed, mix);
+        assert!(LevelMix::new(
+            q,
+            LevelDro {
+                eta: 1.0,
+                smoothing: 0.1,
+                reference: vec![1.0],
+            }
+        )
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_auc_and_logistic_probe() -> anyhow::Result<()> {
+        let perfect = [(0.1, false), (0.2, false), (0.8, true), (0.9, true)];
+        assert_eq!(auc(&perfect), 1.0);
+        let reversed: Vec<(f64, bool)> = perfect.iter().map(|&(s, l)| (-s, l)).collect();
+        assert_eq!(auc(&reversed), 0.0);
+        let tied = [(0.5, false), (0.5, true), (0.5, false), (0.5, true)];
+        assert_eq!(auc(&tied), 0.5);
+        assert!(auc(&[(0.5, true)]).is_nan());
+        // A separable problem: the label is the sign of the first feature.
+        let mut rng = ChaCha12Rng::seed_from_u64(4);
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        for _ in 0..200 {
+            let a = rng.random::<f64>() * 2.0 - 1.0;
+            let b = rng.random::<f64>() * 2.0 - 1.0;
+            x.push(vec![a, b, 1.0]);
+            y.push(if a > 0.0 { 1.0 } else { 0.0 });
+        }
+        let w = fit_logistic(&x, &y, 1e-3)?;
+        let scored: Vec<(f64, bool)> = x
+            .iter()
+            .zip(&y)
+            .map(|(row, &label)| (row.iter().zip(&w).map(|(a, b)| a * b).sum(), label > 0.5))
+            .collect();
+        assert!(auc(&scored) > 0.99);
+        assert!(w[0] > 1.0 && w[1].abs() < w[0]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_concept_field_drives_the_real_tokenizer() -> anyhow::Result<()> {
         // The trained tokenizer's type, freshly initialised: the contract is
         // about shapes and the level loop, not about reconstruction quality.
         let device = Default::default();
-        let tok_config = crate::ncm::tokenizer::NcmTokenizerConfig::tiny().unwrap();
+        let tok_config = crate::ncm::tokenizer::NcmTokenizerConfig::tiny()?;
         AB::seed(&device, 5);
-        let tokenizer =
-            crate::ncm::tokenizer::NcmTokenizer::<AB>::new(&tok_config, &device).unwrap();
+        let tokenizer = crate::ncm::tokenizer::NcmTokenizer::<AB>::new(&tok_config, &device)?;
         crate::tensor_ext::force_initialization(&tokenizer);
         let tokenizer = tokenizer.no_grad();
-        let shape = CodecShape::of(&tokenizer).unwrap();
+        let shape = CodecShape::of(&tokenizer)?;
         assert_eq!(shape.lengths, vec![2, 4, 8, 16, 32, 64]);
         let model_config = NcmGeneratorConfig {
             blocks: 1,
@@ -5168,8 +9954,8 @@ mod tests {
             prompt_len: 8,
             ..NcmGeneratorConfig::tiny()
         };
-        let model = NcmGenerator::<AB>::new(&model_config, &shape, &device).unwrap();
-        let (dir, mut corpus) = tiny_corpus("real-tokenizer");
+        let model = NcmGenerator::<AB>::new(&model_config, &shape, &device)?;
+        let (dir, mut corpus) = tiny_corpus("real-tokenizer")?;
         let config = NcmTrainConfig {
             model: model_config.clone(),
             steps: 3,
@@ -5192,8 +9978,7 @@ mod tests {
             session,
             &device,
             &mut |_| {},
-        )
-        .unwrap();
+        )?;
         assert_eq!(report.steps_taken, 3);
         assert!(report.last_loss.is_finite());
         // Generation on the inner backend through the same codec.
@@ -5212,7 +9997,7 @@ mod tests {
         };
         let ids = crate::tokenizer::ByteTokenizer::new().encode("GET /index");
         let prompt = prompt_tensor::<B>(&ids, 8, model_config.pad_id, 1, &device);
-        let generation = generate(&inner, &inner_codec, Some(prompt), 1, &options).unwrap();
+        let generation = generate(&inner, &inner_codec, Some(prompt), 1, &options)?;
         assert_eq!(generation.nfe_per_sample, 6);
         assert_eq!(generation.trunk_evals, 6 * model_config.thinking_steps);
         assert_eq!(generation.tokens[0].len(), 64);
@@ -5224,17 +10009,17 @@ mod tests {
             thought,
             1,
             &device,
-        )
-        .unwrap();
+        )?;
         assert_eq!(text[0].len(), 64);
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn test_generator_certificates_hold() {
-        let certificates = certificates().unwrap();
+    fn test_generator_certificates_hold() -> anyhow::Result<()> {
+        let certificates = certificates()?;
         for c in &certificates {
-            println!(
+            eprintln!(
                 "{:<66} residual {:.3e} tolerance {:.1e}",
                 c.name, c.residual, c.tolerance
             );
@@ -5245,6 +10030,7 @@ mod tests {
             .map(|c| format!("{}: residual {} > {}", c.name, c.residual, c.tolerance))
             .collect();
         assert!(failed.is_empty(), "{failed:#?}");
-        assert_eq!(certificates.len(), 15);
+        assert_eq!(certificates.len(), 34);
+        Ok(())
     }
 }

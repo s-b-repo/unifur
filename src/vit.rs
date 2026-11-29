@@ -2236,6 +2236,11 @@ impl<B: Backend> ViTDiTForImageClassification<B> {
         self.vit.label_embedding_weight()
     }
 
+    /// The label embedding table in the clean latent space used for noising.
+    pub(crate) fn normalized_label_embedding_weight(&self) -> Tensor<B, 2> {
+        l2_normalize_rows(self.label_embedding_weight())
+    }
+
     /// Project a (denoised) hidden state through the adaLN-modulated
     /// classification head (`forward_output_embeddings`).
     pub fn forward_output_embeddings(
@@ -2271,28 +2276,10 @@ fn zero_linear_params<B: Backend>(linear: &mut burn_nn::LinearRecord<B>) {
     }
 }
 
-// A test says "this must have worked" with `unwrap`, which is the right thing
-// for a test to say. The grant is scoped to this module: production code in the
-// same file is still denied it (see the `[lints]` table in `Cargo.toml` and the
-// contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
     use burn_ndarray::NdArray;
 
     type B = NdArray<f32>;
@@ -2302,33 +2289,36 @@ mod tests {
     }
 
     #[test]
-    fn test_ffn_config_defaults_and_roundtrip() {
+    fn test_ffn_config_defaults_and_roundtrip() -> anyhow::Result<()> {
         for cfg in [
             ViTDiTConfig::tiny(10),
             ViTDiTConfig::cifar(10),
             ViTDiTConfig::tiny_imagenet(200),
         ] {
             assert_eq!(cfg.ffn_kind, FfnKind::Gelu);
-            let mut old = serde_json::to_value(&cfg).unwrap();
-            old.as_object_mut().unwrap().remove("ffn_kind");
-            let parsed: ViTDiTConfig = serde_json::from_value(old).unwrap();
+            let mut old = serde_json::to_value(&cfg)?;
+            old.as_object_mut()
+                .context("expected as object mut")?
+                .remove("ffn_kind");
+            let parsed: ViTDiTConfig = serde_json::from_value(old)?;
             assert_eq!(parsed.ffn_kind, FfnKind::Gelu);
             for kind in [FfnKind::Gelu, FfnKind::SwiGlu] {
-                let value = serde_json::to_value(cfg.clone().with_ffn_kind(kind)).unwrap();
+                let value = serde_json::to_value(cfg.clone().with_ffn_kind(kind))?;
                 assert_eq!(value["ffn_kind"], kind.name());
-                let back: ViTDiTConfig = serde_json::from_value(value.clone()).unwrap();
+                let back: ViTDiTConfig = serde_json::from_value(value.clone())?;
                 assert_eq!(back.ffn_kind, kind);
-                assert_eq!(serde_json::to_value(back).unwrap(), value);
+                assert_eq!(serde_json::to_value(back)?, value);
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn test_default_ffn_is_unchanged_gelu() {
+    fn test_default_ffn_is_unchanged_gelu() -> anyhow::Result<()> {
         let device = Default::default();
-        let layer = DbLayer::<B>::new(&tiny_config(), 0, &device).unwrap();
+        let layer = DbLayer::<B>::new(&tiny_config(), 0, &device)?;
         let FeedForward::Dense(mlp) = layer.mlp else {
-            panic!("default must use the legacy dense MLP")
+            anyhow::bail!("default must use the legacy dense MLP")
         };
         let x = Tensor::<B, 3>::random([2, 3, 32], Distribution::Uniform(-2.0, 2.0), &device);
         let expected = mlp.fc_out.forward(exact_gelu(mlp.fc_in.forward(x.clone())));
@@ -2337,10 +2327,11 @@ mod tests {
             mlp.num_params(),
             crate::cost::dense_mlp_cost(32, 64).active_params
         );
+        Ok(())
     }
 
     #[test]
-    fn test_swiglu_formula_and_gradients() {
+    fn test_swiglu_formula_and_gradients() -> anyhow::Result<()> {
         use burn_autodiff::Autodiff;
         type A = Autodiff<B>;
         let device = Default::default();
@@ -2361,7 +2352,12 @@ mod tests {
         assert_eq!(y.dims(), [2, 2, 1]);
         let values: Vec<f32> = y.clone().into_data().iter::<f32>().collect();
         let grads = y.sum().backward();
-        let dx: Vec<f32> = x.grad(&grads).unwrap().into_data().iter::<f32>().collect();
+        let dx: Vec<f32> = x
+            .grad(&grads)
+            .context("expected grad")?
+            .into_data()
+            .iter::<f32>()
+            .collect();
         let mut expected_params = [0.0f32; 6];
         for (i, x) in xs.into_iter().enumerate() {
             let up = 2.0 * x + 0.3;
@@ -2395,7 +2391,7 @@ mod tests {
                     .weight
                     .val()
                     .grad(&grads)
-                    .unwrap()
+                    .context("expected grad")?
                     .reshape([1])
                     .into_scalar(),
             );
@@ -2403,10 +2399,10 @@ mod tests {
                 linear
                     .bias
                     .as_ref()
-                    .unwrap()
+                    .context("expected a value")?
                     .val()
                     .grad(&grads)
-                    .unwrap()
+                    .context("expected grad")?
                     .into_scalar(),
             );
         }
@@ -2416,15 +2412,16 @@ mod tests {
                 "{got} vs {expected}"
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_swiglu_layer_shape_and_parameter_cost() {
+    fn test_swiglu_layer_shape_and_parameter_cost() -> anyhow::Result<()> {
         let device = Default::default();
         let cfg = tiny_config().with_ffn_kind(FfnKind::SwiGlu);
-        let layer = DbLayer::<B>::new(&cfg, 0, &device).unwrap();
+        let layer = DbLayer::<B>::new(&cfg, 0, &device)?;
         let FeedForward::DenseSwiGlu(mlp) = layer.mlp else {
-            panic!("SwiGLU was not selected")
+            anyhow::bail!("SwiGLU was not selected")
         };
         assert_eq!(mlp.fc_gate.weight.dims(), [32, 64]);
         assert_eq!(
@@ -2433,27 +2430,30 @@ mod tests {
         );
         let x = Tensor::<B, 3>::ones([2, 3, 32], &device);
         assert_eq!(mlp.forward(x).dims(), [2, 3, 32]);
+        Ok(())
     }
 
     #[test]
-    fn test_swiglu_rejects_expert_trunks() {
+    fn test_swiglu_rejects_expert_trunks() -> anyhow::Result<()> {
         let cfg = tiny_config()
             .with_ffn_kind(FfnKind::SwiGlu)
             .with_moe(MoeTrunkConfig::default());
         let err = ViTDiTModel::<B>::new(&cfg, &Default::default())
-            .expect_err("SwiGLU cannot be combined with an expert trunk");
+            .err()
+            .context("SwiGLU cannot be combined with an expert trunk")?;
         assert!(
             err.to_string()
                 .contains("cannot be combined with MoE or MoSME"),
             "the error must name the conflict, got: {err}"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_forward_shapes() {
+    fn test_forward_shapes() -> anyhow::Result<()> {
         let device = Default::default();
         let cfg = tiny_config();
-        let model = ViTDiTForImageClassification::new(&cfg, &device).unwrap();
+        let model = ViTDiTForImageClassification::new(&cfg, &device)?;
 
         let pixels = Tensor::<B, 4>::zeros([2, 3, 32, 32], &device);
         let zt = Tensor::<B, 2>::zeros([2, 32], &device);
@@ -2461,13 +2461,14 @@ mod tests {
 
         let logits = model.forward_block(0..2, pixels, zt, t);
         assert_eq!(logits.dims(), [2, 10]);
+        Ok(())
     }
 
     #[test]
-    fn test_layer_subset_changes_output() {
+    fn test_layer_subset_changes_output() -> anyhow::Result<()> {
         let device = Default::default();
         let cfg = tiny_config();
-        let model = ViTDiTForImageClassification::new(&cfg, &device).unwrap();
+        let model = ViTDiTForImageClassification::new(&cfg, &device)?;
 
         let pixels = Tensor::<B, 4>::ones([1, 3, 32, 32], &device);
         let zt = Tensor::<B, 2>::ones([1, 32], &device);
@@ -2477,23 +2478,25 @@ mod tests {
         let full = model.forward_all(pixels, zt, t);
         let diff = (full - partial).abs().max().into_scalar();
         assert!(diff > 1e-5, "different layer subsets must differ");
+        Ok(())
     }
 
     #[test]
-    fn test_normalized_label_embeds_unit_norm() {
+    fn test_normalized_label_embeds_unit_norm() -> anyhow::Result<()> {
         let device = Default::default();
         let cfg = tiny_config();
-        let model = ViTDiTForImageClassification::new(&cfg, &device).unwrap();
+        let model = ViTDiTForImageClassification::new(&cfg, &device)?;
         let labels = Tensor::<B, 1, Int>::from_ints([0, 3, 9], &device);
         let e = model.normalized_label_embeds(labels);
         assert_eq!(e.dims(), [3, 32]);
         let norms = e.powf_scalar(2.0).sum_dim(1).sqrt();
         let err = (norms - 1.0).abs().max().into_scalar();
         assert!(err < 1e-5, "unit-norm violated, max err {err}");
+        Ok(())
     }
 
     #[test]
-    fn test_moe_trunk_placement_and_balance_loss() {
+    fn test_moe_trunk_placement_and_balance_loss() -> anyhow::Result<()> {
         let device = Default::default();
         let moe = MoeTrunkConfig {
             num_experts: 4,
@@ -2520,7 +2523,7 @@ mod tests {
         );
 
         let cfg = ViTDiTConfig::tiny(10).with_moe(moe);
-        let model = ViTDiTForImageClassification::<B>::new(&cfg, &device).unwrap();
+        let model = ViTDiTForImageClassification::<B>::new(&cfg, &device)?;
 
         let pixels = Tensor::<B, 4>::ones([2, 3, 32, 32], &device);
         let zt = Tensor::<B, 2>::ones([2, 32], &device);
@@ -2539,7 +2542,7 @@ mod tests {
         let aux: f32 = sparse_span
             .balance_loss
             .map(|a| a.balance)
-            .expect("layers 1 and 3 are sparse")
+            .context("layers 1 and 3 are sparse")?
             .into_scalar();
         assert!(
             aux.is_finite() && aux > 0.0,
@@ -2554,10 +2557,11 @@ mod tests {
 
         // The sparse trunk still produces well-shaped logits.
         assert_eq!(model.forward_all(pixels, zt, t).dims(), [2, 10]);
+        Ok(())
     }
 
     #[test]
-    fn test_mosme_trunk_placement_and_balance_loss() {
+    fn test_mosme_trunk_placement_and_balance_loss() -> anyhow::Result<()> {
         use crate::expert_index::{BoxSpec, ExpertSpec, MosmeSpec};
 
         let device = Default::default();
@@ -2592,7 +2596,7 @@ mod tests {
         assert_eq!(trunk.num_hierarchical_layers(4), 2);
 
         let cfg = ViTDiTConfig::tiny(10).with_mosme(trunk);
-        let model = ViTDiTForImageClassification::<B>::new(&cfg, &device).unwrap();
+        let model = ViTDiTForImageClassification::<B>::new(&cfg, &device)?;
 
         let pixels = Tensor::<B, 4>::ones([2, 3, 32, 32], &device);
         let zt = Tensor::<B, 2>::ones([2, 32], &device);
@@ -2612,7 +2616,7 @@ mod tests {
             .forward_block(0..4, pixels.clone(), zt.clone(), t.clone());
         let aux: f32 = sparse
             .balance_loss
-            .expect("layers 1 and 3 are hierarchical")
+            .context("layers 1 and 3 are hierarchical")?
             .balance
             .into_scalar();
         assert!(
@@ -2625,10 +2629,11 @@ mod tests {
         );
 
         assert_eq!(model.forward_all(pixels, zt, t).dims(), [2, 10]);
+        Ok(())
     }
 
     #[test]
-    fn test_mosme_takes_precedence_over_flat_moe() {
+    fn test_mosme_takes_precedence_over_flat_moe() -> anyhow::Result<()> {
         // Both configured is a configuration error the CLI rejects, but the
         // model must still behave predictably: hierarchical wins, because it
         // is the strict generalization.
@@ -2643,7 +2648,7 @@ mod tests {
                 balance_bias: false,
             })
             .with_mosme(MosmeTrunkConfig::new(MosmeSpec::flat(2)).with_every_n_layers(1));
-        let model = ViTDiTForImageClassification::<B>::new(&cfg, &device).unwrap();
+        let model = ViTDiTForImageClassification::<B>::new(&cfg, &device)?;
 
         // The layout itself, not a loss magnitude a flat layer could also
         // reach: every layer must have been built hierarchical.
@@ -2664,10 +2669,11 @@ mod tests {
         );
         let aux: f32 = out
             .balance_loss
-            .expect("layer 0 is hierarchical")
+            .context("layer 0 is hierarchical")?
             .balance
             .into_scalar();
         assert!(aux >= 1.0, "hierarchical path should be active, got {aux}");
+        Ok(())
     }
 
     /// Perturb the last position of a sequence and report how much the
@@ -2853,13 +2859,11 @@ mod tests {
     }
 
     #[test]
-    fn test_dit_init_zero_logits_and_gates() {
+    fn test_dit_init_zero_logits_and_gates() -> anyhow::Result<()> {
         let device = Default::default();
         let cfg = tiny_config();
-        let model = ViTDiTForImageClassification::new(&cfg, &device)
-            .unwrap()
-            .with_dit_init(&cfg, &device)
-            .unwrap();
+        let model =
+            ViTDiTForImageClassification::new(&cfg, &device)?.with_dit_init(&cfg, &device)?;
 
         let pixels = Tensor::<B, 4>::zeros([1, 3, 32, 32], &device);
         let zt = Tensor::<B, 2>::zeros([1, 32], &device);
@@ -2913,5 +2917,6 @@ mod tests {
         let w = model.label_embedding_weight();
         let w_abs = w.abs().max().into_scalar();
         assert!(w_abs > 0.001 && w_abs < 0.15, "embedding std off: {w_abs}");
+        Ok(())
     }
 }

@@ -327,25 +327,6 @@ pub fn bf16_to_f32(bits: u16) -> f32 {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use std::io::Write;
@@ -359,7 +340,9 @@ mod tests {
 
     /// Write a minimal safetensors file: header JSON + raw LE data section.
     /// `tensors` is `(name, dtype_str, shape, raw_data_bytes)`.
-    fn write_fixture(tensors: &[(&str, &str, Vec<usize>, Vec<u8>)]) -> std::path::PathBuf {
+    fn write_fixture(
+        tensors: &[(&str, &str, Vec<usize>, Vec<u8>)],
+    ) -> anyhow::Result<std::path::PathBuf> {
         let mut header = serde_json::Map::new();
         let mut offset = 0u64;
         let mut data = Vec::new();
@@ -376,18 +359,17 @@ mod tests {
             offset = end;
             data.extend_from_slice(bytes);
         }
-        let header_str = serde_json::to_string(&header).unwrap();
+        let header_str = serde_json::to_string(&header)?;
         let path = std::env::temp_dir().join(format!(
             "dblocks-import-fixture-{}-{}.st",
             std::process::id(),
             FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        let mut file = File::create(&path).unwrap();
-        file.write_all(&(header_str.len() as u64).to_le_bytes())
-            .unwrap();
-        file.write_all(header_str.as_bytes()).unwrap();
-        file.write_all(&data).unwrap();
-        path
+        let mut file = File::create(&path)?;
+        file.write_all(&(header_str.len() as u64).to_le_bytes())?;
+        file.write_all(header_str.as_bytes())?;
+        file.write_all(&data)?;
+        Ok(path)
     }
 
     fn f32le(values: &[f32]) -> Vec<u8> {
@@ -434,80 +416,82 @@ mod tests {
     }
 
     #[test]
-    fn test_header_indexes_without_touching_weights() {
+    fn test_header_indexes_without_touching_weights() -> anyhow::Result<()> {
         let path = write_fixture(&[
             ("w.f32", "F32", vec![2, 2], f32le(&[1.0, 2.0, 3.0, 4.0])),
             ("w.bf16", "BF16", vec![3], u16le(&[0x3F80, 0xC000, 0x7F80])),
             ("w.f16", "F16", vec![2], u16le(&[0x3C00, 0x0001])),
-        ]);
-        let index = open_index(&path).unwrap();
+        ])?;
+        let index = open_index(&path)?;
         assert_eq!(index.len(), 3);
-        let meta = index.find("w.bf16").unwrap();
+        let meta = index.find("w.bf16").context("expected a matching item")?;
         assert_eq!(meta.shape, vec![3]);
         assert_eq!(meta.dtype, ImportDtype::BF16);
         assert!(index.find("missing").is_none());
-        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&path)?;
+        Ok(())
     }
 
     #[test]
-    fn test_ranged_reads_decode_all_three_dtypes() {
+    fn test_ranged_reads_decode_all_three_dtypes() -> anyhow::Result<()> {
         let path = write_fixture(&[
             ("w.f32", "F32", vec![2, 2], f32le(&[1.0, 2.0, 3.0, 4.0])),
             ("w.bf16", "BF16", vec![3], u16le(&[0x3F80, 0xC000, 0x7F80])),
             ("w.f16", "F16", vec![2], u16le(&[0x3C00, 0x0001])),
-        ]);
-        let index = open_index(&path).unwrap();
-        let f32t = read_tensor_f32(&path, &index, "w.f32").unwrap();
+        ])?;
+        let index = open_index(&path)?;
+        let f32t = read_tensor_f32(&path, &index, "w.f32")?;
         assert_eq!(f32t.shape, vec![2, 2]);
         assert_eq!(f32t.data, vec![1.0, 2.0, 3.0, 4.0]);
-        let bf16t = read_tensor_f32(&path, &index, "w.bf16").unwrap();
+        let bf16t = read_tensor_f32(&path, &index, "w.bf16")?;
         assert_eq!(bf16t.data, vec![1.0, -2.0, f32::INFINITY]);
-        let f16t = read_tensor_f32(&path, &index, "w.f16").unwrap();
+        let f16t = read_tensor_f32(&path, &index, "w.f16")?;
         assert_eq!(f16t.data, vec![1.0, 2f32.powi(-24)]);
         // Missing-name and shape queries fail loudly.
         assert!(read_tensor_f32(&path, &index, "nope").is_err());
-        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&path)?;
+        Ok(())
     }
 
     #[test]
-    fn test_corrupt_headers_are_refused_not_misread() {
+    fn test_corrupt_headers_are_refused_not_misread() -> anyhow::Result<()> {
         // Unknown dtype.
-        let path = write_fixture(&[("w.q", "Q4_K", vec![4], vec![0u8; 4])]);
+        let path = write_fixture(&[("w.q", "Q4_K", vec![4], vec![0u8; 4])])?;
         assert!(open_index(&path).is_err());
-        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&path)?;
         // Range longer than shape x dtype.
-        let path = write_fixture(&[("w.bad", "F32", vec![2], f32le(&[1.0, 2.0, 3.0]))]);
+        let path = write_fixture(&[("w.bad", "F32", vec![2], f32le(&[1.0, 2.0, 3.0]))])?;
         assert!(open_index(&path).is_err());
-        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&path)?;
         // Truncated file (header claims more than exists).
-        let full = write_fixture(&[("w.ok", "F32", vec![2], f32le(&[1.0, 2.0]))]);
-        let bytes = std::fs::read(&full).unwrap();
+        let full = write_fixture(&[("w.ok", "F32", vec![2], f32le(&[1.0, 2.0]))])?;
+        let bytes = std::fs::read(&full)?;
         let cut =
             std::env::temp_dir().join(format!("dblocks-import-cut-{}.st", std::process::id()));
-        std::fs::write(&cut, &bytes[..bytes.len() - 3]).unwrap();
+        std::fs::write(&cut, &bytes[..bytes.len() - 3])?;
         assert!(open_index(&cut).is_err());
-        std::fs::remove_file(&full).unwrap();
-        std::fs::remove_file(&cut).unwrap();
+        std::fs::remove_file(&full)?;
+        std::fs::remove_file(&cut)?;
+        Ok(())
     }
 
     /// Write a file from a hand-built header (offsets as given, not derived).
-    fn write_raw(header: serde_json::Value, data: &[u8]) -> std::path::PathBuf {
-        let header_str = serde_json::to_string(&header).unwrap();
+    fn write_raw(header: serde_json::Value, data: &[u8]) -> anyhow::Result<std::path::PathBuf> {
+        let header_str = serde_json::to_string(&header)?;
         let path = std::env::temp_dir().join(format!(
             "dblocks-import-raw-{}-{}.st",
             std::process::id(),
             FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        let mut file = File::create(&path).unwrap();
-        file.write_all(&(header_str.len() as u64).to_le_bytes())
-            .unwrap();
-        file.write_all(header_str.as_bytes()).unwrap();
-        file.write_all(data).unwrap();
-        path
+        let mut file = File::create(&path)?;
+        file.write_all(&(header_str.len() as u64).to_le_bytes())?;
+        file.write_all(header_str.as_bytes())?;
+        file.write_all(data)?;
+        Ok(path)
     }
 
     #[test]
-    fn test_ranges_must_tile_the_data_section() {
+    fn test_ranges_must_tile_the_data_section() -> anyhow::Result<()> {
         let data = f32le(&[1.0, 2.0, 3.0, 4.0]);
         // Exact tiling is accepted (the control case).
         let ok = write_raw(
@@ -516,9 +500,9 @@ mod tests {
                 "b": {"dtype": "F32", "shape": [2], "data_offsets": [8, 16]},
             }),
             &data,
-        );
-        assert_eq!(open_index(&ok).unwrap().len(), 2);
-        std::fs::remove_file(&ok).unwrap();
+        )?;
+        assert_eq!(open_index(&ok)?.len(), 2);
+        std::fs::remove_file(&ok)?;
         // Two names aliasing overlapping bytes: each range is in bounds and
         // matches its shape, so only the tiling check can refuse it.
         let overlap = write_raw(
@@ -527,9 +511,9 @@ mod tests {
                 "b": {"dtype": "F32", "shape": [2], "data_offsets": [8, 16]},
             }),
             &data,
-        );
+        )?;
         assert!(open_index(&overlap).is_err(), "overlapping ranges accepted");
-        std::fs::remove_file(&overlap).unwrap();
+        std::fs::remove_file(&overlap)?;
         // A hole between ranges.
         let hole = write_raw(
             serde_json::json!({
@@ -537,25 +521,26 @@ mod tests {
                 "b": {"dtype": "F32", "shape": [2], "data_offsets": [8, 16]},
             }),
             &data,
-        );
+        )?;
         assert!(
             open_index(&hole).is_err(),
             "a hole in the data was accepted"
         );
-        std::fs::remove_file(&hole).unwrap();
+        std::fs::remove_file(&hole)?;
         // Trailing bytes no tensor claims.
         let trailing = write_raw(
             serde_json::json!({
                 "a": {"dtype": "F32", "shape": [3], "data_offsets": [0, 12]},
             }),
             &data,
-        );
+        )?;
         assert!(open_index(&trailing).is_err(), "trailing bytes accepted");
-        std::fs::remove_file(&trailing).unwrap();
+        std::fs::remove_file(&trailing)?;
+        Ok(())
     }
 
     #[test]
-    fn test_oversized_header_length_is_refused_before_allocating() {
+    fn test_oversized_header_length_is_refused_before_allocating() -> anyhow::Result<()> {
         // A length word claiming more than the format's 100 MB header cap
         // is refused outright (here it also exceeds the file).
         let path = std::env::temp_dir().join(format!(
@@ -563,9 +548,15 @@ mod tests {
             std::process::id(),
             FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::write(&path, (MAX_HEADER_BYTES + 1).to_le_bytes()).unwrap();
-        let err = format!("{:#}", open_index(&path).unwrap_err());
+        std::fs::write(&path, (MAX_HEADER_BYTES + 1).to_le_bytes())?;
+        let err = format!(
+            "{:#}",
+            open_index(&path)
+                .err()
+                .context("expected the operation to fail")?
+        );
         assert!(err.contains("limit"), "unexpected error: {err}");
-        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&path)?;
+        Ok(())
     }
 }

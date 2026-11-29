@@ -9,8 +9,10 @@ with warnings as errors, the test suite, the pattern audit, the docs, and the
 numerical certificate suite. It takes several minutes. CI runs exactly these
 targets, so a green `make gate` and a green CI are the same command.
 
-The default suite has 1,620 library tests including seven explicit opt-ins,
-39 CLI tests, 38 integration and resume tests, and 334 numerical certificates.
+The default suite has 1,916 library tests including seven explicit opt-ins,
+39 CLI tests, 42 integration and resume tests, 37 example tests, and 428
+numerical certificates. If your change makes a number smaller, that is the
+finding.
 
 ---
 
@@ -19,7 +21,7 @@ The default suite has 1,620 library tests including seven explicit opt-ins,
 ### 1. Errors are returned, not raised
 
 ```rust
-// No. Neither of these is accepted anywhere outside a test.
+// Avoid panicking or leaving the failure unexplained.
 let weights = self.experts[0].unwrap();
 anyhow::ensure!(count > 0, "need at least one expert");
 
@@ -31,19 +33,9 @@ let weights = self.experts.first().ok_or_else(|| anyhow::anyhow!(
 ```
 
 `unwrap`, `expect`, `panic!`, `todo!`, `unimplemented!` and `unreachable!` are
-**denied** in `Cargo.toml`'s `[lints]` table. That is a compiler error, not a
-review comment.
-
-The exemptions are narrow and scoped:
-
-- **A `#[cfg(test)]` module** carries a file-scoped `#[allow]` for exactly these
-  lints, with a comment saying why. Production code in the same file is still
-  denied. There is no crate-root exemption, so a new module cannot inherit one.
-- **`tests/*.rs`** is a test binary and carries the same grant for the same
-  reason.
-- **`assert!` is allowed.** It states an invariant the caller established, and
-  there is no error channel at the point it fires. Prefer it to `unwrap` for
-  "this cannot happen, and if it does the message should say why".
+**denied** across all targets in `Cargo.toml`'s `[lints]` table. Fallible
+test setup and fixture loading use `anyhow::Result<()>` and `?`. Use
+`assert!` to check test expectations and invariants.
 
 ### 2. Errors are not swallowed
 
@@ -83,10 +75,8 @@ certificate with an infinite residual. Certificate groups return
 
 ### 4. Suppressions are visible and cost something
 
-`clippy::allow_attributes` is deliberately **not** enabled — it would flag the
-test grants above, and a rule that makes you exempt your own exemptions is a rule
-you delete. `./audit-bad-patterns.sh --strict` does that job instead, where a
-grant inside a test module is distinguishable from one in production code.
+`./audit-bad-patterns.sh --strict` rejects attributes that suppress
+the error-handling and source-hygiene lints across all targets.
 
 `#[allow(clippy::all)]`, `#[allow(unused)]`, `#[allow(dead_code)]` and a
 crate-level `#![allow(...)]` in `src/` are all failures. Fix the code the
@@ -169,11 +159,83 @@ in and fix what the compiler finds before trusting any claim about it.
 
 ## Training feasibility on the dev laptop (for agents)
 
-The laptop has an i5-1235U with 12 threads, 23 GiB RAM and no discrete GPU.
-Release-build Burn NdArray samples measured 3.9 GFLOP/s for the tiny codec
-and 2.7–15.3 GFLOP/s for generator widths 64–512. Use it for CPU pilots,
-corpus preparation, and checkpoint replay. Profile the exact batch, sequence
-and latent depth before budgeting a larger fit.
+Read this before you promise a user that a model "can be trained here", or
+before you start a long training run on this machine. The throughput below
+was measured on a busy machine (see "Measured"); re-measure when the model
+shape changes much. Recompute the times; don't round them down.
+
+**Machine (2026-11-20):** i5-1235U (12 threads, AVX2, no AVX-512), 23 GB RAM,
+**no GPU**. Training here runs on Burn's `NdArray` CPU backend. The GPU box
+is a single RTX 3090 (24 GB).
+
+**Rules:**
+
+1. **NCM's speed-up is a decode result, not a training result.** The paper
+   (arXiv:2610.14162) reports 10–31× fewer *generation-time* network calls
+   (NFE = K level calls instead of many diffusion steps). It does not reduce
+   training FLOPs, and the paper's models were trained on GPUs for
+   50k–350k updates. Never cite it as a reason training is cheap.
+2. **Training cost** is about `FLOPs ≈ 6 · N · D`, where N is the parameter
+   count and D is the number of training tokens.
+   - The unified TRISKELE generator (`ncm::generator`, the concept-field
+     operator) runs its block `T = thinking_steps` times per level call
+     (`T ≥ 1`; `T = 1` is one pass, plain NCM's cost). Its generator cost is
+     therefore × `T`; the presets use `T = 2`.
+   - At the smoke settings (prompt prefix 32, self-conditioning 0.25) the
+     analytic count is ≈ 2.2 × `6 · N · D · T`: self-conditioning is ~40 % of
+     a step's FLOPs, and every level call re-processes the prompt rows.
+   - The NCM tokenizer (0 encoder + 1 decoder block) is cheap by comparison.
+     It is trained once and shared by every field.
+3. **Throughput: measured 2.7e9–1.5e10 FLOP/s** (below), for the `NdArray`
+   backend in a *release* build, rising with model width. Use 7.5e9 for
+   widths around 256 and 1.5e10 for 512 and up. A debug build is 10–13×
+   slower: never time or train in debug.
+4. **Decision rule:**
+   `days ≈ 6 · N · D · T / (throughput · 86 400)`. Train here only if
+   that is ≤ ~10 days. Anything bigger goes to the 3090, which is roughly
+   30–100× faster.
+
+| N (params) | D (tokens, ≈20·N) | Throughput used (measured) | Laptop time at T = 1 | Verdict |
+|---|---|---|---|---|
+| ~5M | ~100M | 7.5e9 (width 256) | ~4.6 days | train here (≈ 9 days at T = 2) |
+| ~10M | ~200M | 7.5e9–1.5e10 (width 256–512) | ~9–19 days | borderline: 3090 at T = 2 |
+| ~25M (paper's smallest, Sudoku config) | ~500M | 1.5e10 (width 512) | ~58 days | 3090 |
+| ~90M (paper's TinyStories config) | ~2B | 1.5e10 measured, 2e10 extrapolated (width 768) | ~1.7–2.3 years | 3090 only |
+
+**Why small fused models work here:**
+- The on-device target is small anyway: 2–10M parameters per field.
+- At D ≈ 20·N, that is 5e14–1.2e16 FLOPs: about 1 day (2M) to 9–19 days
+  (10M) at the measured throughput, before the × T thinking factor. So the
+  low end trains here and 10M already wants the 3090.
+- 23 GB RAM holds activations for an unrolled thinking loop at these sizes.
+
+**The real blocker is data, not compute.** The shared tokenizer corpus is
+~142k tokens (`nina-data/field-corpora/all-fields.corpus.bin`, 2026-11-20).
+That is enough for smoke tests only; a useful specialist needs tens of
+millions of tokens per field.
+
+**Measured (2026-11-20, release build, other agents running: load average
+18–54 on 12 threads, so these are lower bounds for an idle machine).**
+FLOPs are counted analytically (multiply-add = 2; backward = 2 × forward for
+trained parts; frozen codec and no-grad self-conditioning forwards counted
+once).
+
+- **`dblocks ncm tokenizer train --config tiny`** (L = 64, d = 64, 256 codes,
+  K = 6, batch 16 = 1 024 tokens/step): 300 steps in 44.0 s, 0.147 s/step
+  (debug: 573.9 s, 13× slower). ≈ 0.57 GFLOP/step, so **≈ 3.9 GFLOP/s**.
+- **`dblocks ncm train --config tiny`** (width 64, 2 layers, T = 2, prompt
+  32, self-conditioning 0.25, batch 8 = 768 tokens/step of which 512 are
+  targets): 0.66 s/step alone, 1.04 s/step with two runs in parallel,
+  1.42 s/step with five. ≈ 1.76 GFLOP/step, so **≈ 2.7 GFLOP/s**.
+- **Generator width sweep** (same settings, 2 layers): **4.3** (width 128),
+  **7.5** (256) and **15.3 GFLOP/s** (512, 5.95 s/step, 90.7 GFLOP/step).
+- **Small-tensor overhead dominates at toy size.** Per-op overhead swamps
+  matrices of width 64 and sequences of 64. Throughput roughly doubles per
+  doubling of width from 256 to 512 and had not plateaued at 512, so wider
+  models probably run faster per FLOP, but nothing above width 512 was
+  measured.
+- **A release build takes 38–56 min** on this machine when other agents
+  are compiling.
 
 Public GitHub Actions completed 40 independent Geometry3K fits, with up to
 20 active jobs and 80 verified checkpoints. The single-device 4B recipe

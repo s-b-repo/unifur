@@ -1491,6 +1491,20 @@ pub fn load_stream(
     max_bytes: usize,
     context: usize,
 ) -> Result<StreamWindows> {
+    load_stream_screened(path, max_bytes, context, false).map(|(windows, _)| windows)
+}
+
+/// [`load_stream`], and with `admit` every document first goes through the
+/// training gate ([`crate::admission::admit_documents`], AntiCheat AC-04):
+/// offending documents are dropped before the split, and the gate's counts
+/// come back with the windows. Without `admit` the summary is `None` and
+/// the windows are exactly [`load_stream`]'s.
+pub fn load_stream_screened(
+    path: &std::path::Path,
+    max_bytes: usize,
+    context: usize,
+    admit: bool,
+) -> Result<(StreamWindows, Option<crate::cheat::ScanSummary>)> {
     use crate::tokenizer::ByteTokenizer;
     use std::io::Read as _;
     anyhow::ensure!(context > 0, "context must be positive");
@@ -1514,6 +1528,13 @@ pub fn load_stream(
     }
     let text = String::from_utf8_lossy(&raw);
     let docs: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let (docs, screen) = if admit {
+        let (kept, summary) =
+            crate::admission::admit_documents(&docs, crate::cheat::SnippetLanguage::Other);
+        (kept, Some(summary))
+    } else {
+        (docs, None)
+    };
     anyhow::ensure!(
         docs.len() >= 20,
         "corpus too small: {} documents",
@@ -1543,7 +1564,7 @@ pub fn load_stream(
         path.display()
     );
     anyhow::ensure!(!test.is_empty(), "no test windows from {}", path.display());
-    Ok(StreamWindows { train, val, test })
+    Ok((StreamWindows { train, val, test }, screen))
 }
 
 /// Teacher-forced NLL of a generated continuation, block by block: for each
@@ -1781,17 +1802,6 @@ pub fn load_checkpoint(
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it.
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable
-)]
 mod tests {
     use super::*;
     use burn::module::AutodiffModule;
@@ -1835,10 +1845,10 @@ mod tests {
     }
 
     #[test]
-    fn forward_shapes_hold() {
+    fn forward_shapes_hold() -> anyhow::Result<()> {
         let device = device();
         let config = TbConfig::tiny();
-        let model = TokenBlockModel::<Nd>::new(&config, &device).unwrap();
+        let model = TokenBlockModel::<Nd>::new(&config, &device)?;
         let n = config.context;
         let tokens = pattern(&config);
         let bias = block_causal_bias::<Nd>(n, config.block_len, &device);
@@ -1853,10 +1863,11 @@ mod tests {
             &bias,
         );
         assert_eq!(out.dims(), [2, n, TB_VOCAB]);
+        Ok(())
     }
 
     #[test]
-    fn tiny_training_reduces_loss() {
+    fn tiny_training_reduces_loss() -> anyhow::Result<()> {
         let device = device();
         let config = TbConfig::tiny();
         let window = pattern(&config);
@@ -1874,8 +1885,7 @@ mod tests {
                 eval_every: 10,
                 seed: 42,
             },
-        )
-        .unwrap();
+        )?;
         assert!(
             report.final_val_loss < report.val_curve[0].1,
             "validation loss must fall: first {} final {}",
@@ -1894,17 +1904,17 @@ mod tests {
             &window[..8],
             config.context,
             &plan,
-        )
-        .unwrap();
+        )?;
         assert_eq!(out.len(), config.context);
         assert!(!stats.blocks.is_empty());
+        Ok(())
     }
 
     #[test]
-    fn adaptive_decode_runs_and_stays_bounded() {
+    fn adaptive_decode_runs_and_stays_bounded() -> anyhow::Result<()> {
         let device = device();
         let config = TbConfig::tiny();
-        let model = TokenBlockModel::<Nd>::new(&config, &device).unwrap();
+        let model = TokenBlockModel::<Nd>::new(&config, &device)?;
         let window = pattern(&config);
         let plan = DecodePlan {
             sizing: Sizing::Entropy,
@@ -1918,8 +1928,7 @@ mod tests {
             &window[..8],
             config.context,
             &plan,
-        )
-        .unwrap();
+        )?;
         assert_eq!(out.len(), config.context);
         // Halo and revision re-open generated tokens only: the caller's
         // prompt comes back exactly as given.
@@ -1944,13 +1953,14 @@ mod tests {
             stats.flips.keys().all(|p| *p >= 8),
             "a prompt position flipped"
         );
+        Ok(())
     }
 
     #[test]
-    fn generation_stops_at_total_len_and_rejects_empty_blocks() {
+    fn generation_stops_at_total_len_and_rejects_empty_blocks() -> anyhow::Result<()> {
         let device = device();
         let config = TbConfig::tiny();
-        let model = TokenBlockModel::<Nd>::new(&config, &device).unwrap();
+        let model = TokenBlockModel::<Nd>::new(&config, &device)?;
         let prompt = &pattern(&config)[..8];
         // 5 tokens asked for with blocks of 8: exactly 5 come back.
         let (out, stats) = generate::<Nd>(
@@ -1960,8 +1970,7 @@ mod tests {
             prompt,
             13,
             &DecodePlan::baseline(config.block_len),
-        )
-        .unwrap();
+        )?;
         assert_eq!(out.len(), 13, "generation overshot total_len");
         assert_eq!(stats.blocks.iter().map(|b| b.size).sum::<usize>(), 5);
         // A zero-size fixed block can never advance: an error, not a hang.
@@ -1974,25 +1983,26 @@ mod tests {
             &DecodePlan::baseline(0)
         )
         .is_err());
+        Ok(())
     }
 
     #[test]
-    fn continuation_scores_are_predictions_not_copies() {
+    fn continuation_scores_are_predictions_not_copies() -> anyhow::Result<()> {
         // Every one-token continuation is scored from the same masked
         // distribution, so the implied probabilities over the whole
         // vocabulary sum to one. Scoring the visible token (the old leak)
         // let each candidate see itself and broke this badly.
         let device = device();
         let config = TbConfig::tiny();
-        let model = TokenBlockModel::<Nd>::new(&config, &device).unwrap();
+        let model = TokenBlockModel::<Nd>::new(&config, &device)?;
         let prompt = &pattern(&config)[..8];
-        let total: f64 = (0..TB_VOCAB as u16)
-            .map(|t| {
-                let nll = score_continuation(&model, &config, &device, prompt, &[t]).unwrap();
-                (-nll).exp()
-            })
-            .sum();
+        let mut total = 0.0;
+        for token in 0..TB_VOCAB as u16 {
+            let nll = score_continuation(&model, &config, &device, prompt, &[token])?;
+            total += (-nll).exp();
+        }
         assert!((total - 1.0).abs() < 1e-3, "probabilities sum to {total}");
+        Ok(())
     }
 
     #[test]
@@ -2008,10 +2018,10 @@ mod tests {
     }
 
     #[test]
-    fn rebuild_restores_the_block_causal_cache_after_a_halo_window() {
+    fn rebuild_restores_the_block_causal_cache_after_a_halo_window() -> anyhow::Result<()> {
         let device = device();
         let config = TbConfig::tiny();
-        let model = TokenBlockModel::<Nd>::new(&config, &device).unwrap();
+        let model = TokenBlockModel::<Nd>::new(&config, &device)?;
         let bl = config.block_len;
         let n = 4 * bl;
         let seq: Vec<u16> = pattern(&config)[..n].to_vec();
@@ -2078,6 +2088,7 @@ mod tests {
         assert_eq!(rebuilt.len, 3 * bl);
         let got = flat(model.forward_cached(to_tensor(&seq[3 * bl..]), &mut rebuilt));
         assert!(max_diff(&got, &expected) < 1e-4);
+        Ok(())
     }
 
     #[test]

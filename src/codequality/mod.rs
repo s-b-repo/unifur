@@ -640,27 +640,9 @@ impl ExternalAnalyzer {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
 
     #[test]
     fn test_language_round_trip() {
@@ -683,18 +665,19 @@ mod tests {
     }
 
     #[test]
-    fn test_lexical_density_is_one_for_clean_source() {
-        let labeler = crate::antipattern::Labeler::builtin().expect("built-in rules");
+    fn test_lexical_density_is_one_for_clean_source() -> anyhow::Result<()> {
+        let labeler = crate::antipattern::Labeler::builtin().context("built-in rules")?;
         let score = lexical_density(&labeler, "def add(x, y):\n    return x + y\n");
         assert!(
             (score - 1.0).abs() < 1e-6,
             "clean source must score 1.0, got {score}"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_lexical_density_falls_as_flagged_fraction_grows() {
-        let labeler = crate::antipattern::Labeler::builtin().expect("built-in rules");
+    fn test_lexical_density_falls_as_flagged_fraction_grows() -> anyhow::Result<()> {
+        let labeler = crate::antipattern::Labeler::builtin().context("built-in rules")?;
         // A window that is one-quarter flagged tokens: half-life is exactly
         // 0.25, so this is 0.5.
         let text = "try:\n    f()\nexcept:\n    pass\n";
@@ -705,10 +688,11 @@ mod tests {
         let expected = (-frac / 0.25_f32).exp2();
         assert!((score - expected).abs() < 1e-5, "{score} vs {expected}");
         assert!(score < 1.0, "flagged text must score below 1.0: {score}");
+        Ok(())
     }
 
     #[test]
-    fn test_lexical_density_clamps_above_zero_for_a_pathological_window() {
+    fn test_lexical_density_clamps_above_zero_for_a_pathological_window() -> anyhow::Result<()> {
         // A window where every token is flagged: score must still be > 0
         // so the geometric mean does not collapse to an exact zero. The
         // built-in rules need a context (`except:`) before any body, so a
@@ -730,7 +714,7 @@ mod tests {
                 counterexamples: vec!["y".into()],
             }],
         })
-        .expect("a valid one-rule set");
+        .context("a valid one-rule set")?;
         let tokens = crate::antipattern::text_tokens("xxxxxxxx");
         assert!(
             labeler.label(&tokens).iter().all(|l| *l != 0),
@@ -742,6 +726,7 @@ mod tests {
             "2^-4 at frac = 1, got {score}"
         );
         assert!(score > 0.0);
+        Ok(())
     }
 
     #[test]
@@ -871,8 +856,8 @@ mod tests {
     }
 
     #[test]
-    fn test_composite_analyzer_with_just_lexical_matches_lexical_density() {
-        let labeler = crate::antipattern::Labeler::builtin().expect("built-in rules");
+    fn test_composite_analyzer_with_just_lexical_matches_lexical_density() -> anyhow::Result<()> {
+        let labeler = crate::antipattern::Labeler::builtin().context("built-in rules")?;
         let analyzer = CompositeAnalyzer::<LexicalOnly>::new(
             Language::Rust,
             Some(labeler.clone()),
@@ -885,6 +870,7 @@ mod tests {
         assert!((score.overall - expected).abs() < 1e-5);
         assert_eq!(score.dimensions.len(), 1);
         assert_eq!(score.dimensions[0].name, "lexical");
+        Ok(())
     }
 
     struct LexicalOnly;
@@ -898,12 +884,12 @@ mod tests {
     }
 
     #[test]
-    fn test_an_analyzer_is_a_pure_function_of_its_source() {
+    fn test_an_analyzer_is_a_pure_function_of_its_source() -> anyhow::Result<()> {
         // The contract downstream modules rely on: the same source produces
         // the same score, every call, with no hidden state. Random hashing
         // would silently invalidate sidecar files; tested here so a
         // regression in a future dimension is a named failure.
-        let labeler = crate::antipattern::Labeler::builtin().expect("built-in rules");
+        let labeler = crate::antipattern::Labeler::builtin().context("built-in rules")?;
         let analyzer = CompositeAnalyzer::<LexicalOnly>::new(
             Language::Python,
             Some(labeler),
@@ -916,6 +902,7 @@ mod tests {
         let c = analyzer.analyze(text);
         assert_eq!(a, b);
         assert_eq!(b, c);
+        Ok(())
     }
 
     #[test]
@@ -927,8 +914,9 @@ mod tests {
     }
 
     #[test]
-    fn test_the_polyglot_dimension_is_off_by_default_and_changes_no_existing_score() {
-        let labeler = crate::antipattern::Labeler::builtin().expect("built-in rules");
+    fn test_the_polyglot_dimension_is_off_by_default_and_changes_no_existing_score(
+    ) -> anyhow::Result<()> {
+        let labeler = crate::antipattern::Labeler::builtin().context("built-in rules")?;
         let text = "import pytest\n@pytest.mark.skipif(True, reason=\"flaky\")\ndef test_add():\n    assert add(1, 1) == 2  # noqa\n";
         let base = CompositeAnalyzer::<LexicalOnly>::new(
             Language::Python,
@@ -962,7 +950,7 @@ mod tests {
             .dimensions
             .iter()
             .find(|d| d.name == "polyglot")
-            .expect("polyglot dimension");
+            .context("polyglot dimension")?;
         assert!(poly.score < 1.0, "{poly:?}");
         assert!(with.overall < before.overall);
         // Generic has no catalog: no dimension, not a clean one.
@@ -970,6 +958,7 @@ mod tests {
             .with_polyglot()
             .analyze(text);
         assert!(generic.dimensions.is_empty());
+        Ok(())
     }
 
     #[test]
@@ -990,7 +979,7 @@ mod tests {
     }
 
     #[test]
-    fn test_the_lint_runner_never_runs_code_executing_tools() {
+    fn test_the_lint_runner_never_runs_code_executing_tools() -> anyhow::Result<()> {
         let ext = ExternalAnalyzer::lint_runner(
             crate::polyglot::Lang::Python,
             crate::lintrunner::RunOptions {
@@ -998,9 +987,10 @@ mod tests {
                 ..crate::lintrunner::RunOptions::default()
             },
         );
-        let (_, options) = ext.runner.expect("runner configured");
+        let (_, options) = ext.runner.context("runner configured")?;
         assert!(!options.allow_executing);
         assert!(ext.command.is_empty());
+        Ok(())
     }
 
     #[test]

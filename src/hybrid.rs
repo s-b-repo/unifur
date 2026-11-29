@@ -714,27 +714,9 @@ pub fn positions_tensor<B: Backend>(
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
     use burn::tensor::{activation::softmax, Distribution};
     use burn_ndarray::NdArray;
 
@@ -745,34 +727,23 @@ mod tests {
     }
 
     #[test]
-    fn test_schedule_parsing_covers_every_form() {
-        let d = AttentionSchedule::parse("", 4, 8, 4).unwrap();
+    fn test_schedule_parsing_covers_every_form() -> anyhow::Result<()> {
+        let d = AttentionSchedule::parse("", 4, 8, 4)?;
         assert!(d.is_all_dense());
+        assert_eq!(AttentionSchedule::parse("dense", 3, 8, 4)?.pattern(), "DDD");
         assert_eq!(
-            AttentionSchedule::parse("dense", 3, 8, 4)
-                .unwrap()
-                .pattern(),
-            "DDD"
-        );
-        assert_eq!(
-            AttentionSchedule::parse("3:1", 8, 8, 4).unwrap().pattern(),
+            AttentionSchedule::parse("3:1", 8, 8, 4)?.pattern(),
             "LLLDLLLD"
         );
-        assert_eq!(
-            AttentionSchedule::parse("1:1", 4, 8, 4).unwrap().pattern(),
-            "LDLD"
-        );
-        let s = AttentionSchedule::parse("2:1@sliding16", 6, 8, 4).unwrap();
+        assert_eq!(AttentionSchedule::parse("1:1", 4, 8, 4)?.pattern(), "LDLD");
+        let s = AttentionSchedule::parse("2:1@sliding16", 6, 8, 4)?;
         assert_eq!(s.pattern(), "SSDSSD");
         assert_eq!(s.mode(0), AttentionMode::Sliding { window: 16 });
-        let list = AttentionSchedule::parse("linear,retrieval3,dense,learned", 4, 8, 4).unwrap();
+        let list = AttentionSchedule::parse("linear,retrieval3,dense,learned", 4, 8, 4)?;
         assert_eq!(list.modes[1], AttentionMode::Retrieval { top_k: 3 });
         assert_eq!(list.pattern(), "LRDM");
         assert_eq!(list.summary(), "1L 1R 1D 1M");
-        assert_eq!(
-            AttentionSchedule::parse("LLD", 5, 8, 4).unwrap().pattern(),
-            "LLDLL"
-        );
+        assert_eq!(AttentionSchedule::parse("LLD", 5, 8, 4)?.pattern(), "LLDLL");
         assert!(
             AttentionSchedule::parse("linear,dense", 3, 8, 4).is_err(),
             "wrong length"
@@ -780,21 +751,20 @@ mod tests {
         assert!(AttentionSchedule::parse("2:2", 4, 8, 4).is_err());
         assert!(AttentionSchedule::parse("sliding0", 4, 8, 4).is_err());
         assert!(AttentionMode::parse("hyper", 8, 4).is_err());
-        let json = serde_json::to_string(&s).unwrap();
-        let back: AttentionSchedule = serde_json::from_str(&json).unwrap();
+        let json = serde_json::to_string(&s)?;
+        let back: AttentionSchedule = serde_json::from_str(&json)?;
         assert_eq!(back, s);
+        Ok(())
     }
 
     #[test]
-    fn test_position_kind_parses_and_reports_bounds() {
-        assert_eq!(PositionKind::parse("rope").unwrap(), PositionKind::Rotary);
-        assert_eq!(
-            PositionKind::parse("learned").unwrap(),
-            PositionKind::Learned
-        );
-        assert_eq!(PositionKind::parse("nope").unwrap(), PositionKind::None);
+    fn test_position_kind_parses_and_reports_bounds() -> anyhow::Result<()> {
+        assert_eq!(PositionKind::parse("rope")?, PositionKind::Rotary);
+        assert_eq!(PositionKind::parse("learned")?, PositionKind::Learned);
+        assert_eq!(PositionKind::parse("nope")?, PositionKind::None);
         assert!(PositionKind::parse("alibi").is_err());
         assert!(PositionKind::Learned.is_bounded() && !PositionKind::Rotary.is_bounded());
+        Ok(())
     }
 
     #[test]
@@ -984,7 +954,7 @@ mod tests {
     }
 
     #[test]
-    fn test_layer_state_window_keeps_the_newest_keys() {
+    fn test_layer_state_window_keeps_the_newest_keys() -> anyhow::Result<()> {
         let device = Default::default();
         let mut state = LayerState::<B>::new();
         let k = |v: f32| Tensor::<B, 4>::full([1, 1, 1, 2], v, &device);
@@ -993,7 +963,7 @@ mod tests {
         }
         assert_eq!(state.len(), 2);
         assert_eq!(state.first_key_position, 3);
-        let kept = to_vec(state.keys.clone().unwrap());
+        let kept = to_vec(state.keys.clone().context("expected keys")?);
         assert_eq!(kept, vec![3.0, 3.0, 4.0, 4.0]);
         assert!(state.resident_floats() == 8);
         // Trimming to nothing forgets every key but keeps counting positions.
@@ -1016,5 +986,6 @@ mod tests {
         );
         assert_eq!(keys_read_per_query(AttentionMode::Linear, 100), 0);
         assert_eq!(keys_read_per_query(AttentionMode::Dense, 100), 100);
+        Ok(())
     }
 }

@@ -9,10 +9,18 @@ and disjoint. ~1.5% to val. Rewrites <field>-scale.corpus.bin to TRAIN ONLY
 pipeline's own frame_document (BOS + UTF-8 bytes as LE u16 + EOS), so the splits
 are byte-compatible with `dblocks lm train --corpus`. Prints sha256 of every
 output for the manifest.
+
+Opt-in family split (research finding D05): ``--assignments FILE`` reads the
+JSONL written by ``data_provenance family-split --assignments-out`` and sends
+each document to the side its *family* (upstream project, document, template
+or near-duplicate group) was assigned, instead of hashing the document ID on
+its own. Every kept document must be listed; an unlisted ID is an error, never
+a silent fallback. Without the flag the output is unchanged.
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import sys
@@ -41,7 +49,41 @@ def sha256_file(p: Path) -> str:
     return h.hexdigest()
 
 
-def main() -> int:
+def read_assignments(path: Path) -> dict[str, bool]:
+    """id -> is-validation from a family-split assignments JSONL."""
+    out: dict[str, bool] = {}
+    with path.open(encoding="utf-8") as fh:
+        for line in fh:
+            if line.strip():
+                row = json.loads(line)
+                if row["split"] not in ("train", "validation"):
+                    raise SystemExit(f"{path}: unknown split {row['split']!r} for {row['id']}")
+                out[row["id"]] = row["split"] == "validation"
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--assignments", type=Path,
+                    help="family-split assignments JSONL (default: per-ID hash split)")
+    args = ap.parse_args(argv)
+    assigned = read_assignments(args.assignments) if args.assignments else None
+    if assigned is not None:
+        # Check every kept document before any output is opened, so a missing
+        # assignment never leaves a half-written corpus behind.
+        for field in FIELDS:
+            clean = RAW / f"{field}.clean.jsonl"
+            if clean.is_file():
+                with clean.open(encoding="utf-8") as fh:
+                    for line in fh:
+                        if line.strip() and json.loads(line)["id"] not in assigned:
+                            raise SystemExit(f"{json.loads(line)['id']} has no family assignment "
+                                             f"in {args.assignments}")
+
+    def validation(doc_id: str) -> bool:
+        return is_val(doc_id) if assigned is None else assigned[doc_id]
+
     all_train = OUT / "all-fields-scale.corpus.bin"
     all_val = OUT / "all-fields-scale.val.corpus.bin"
     atf = all_train.open("wb")
@@ -64,7 +106,7 @@ def main() -> int:
                     continue
                 r = json.loads(line)
                 frame = frame_document(r["text"])
-                if is_val(r["id"]):
+                if validation(r["id"]):
                     vf.write(frame)
                     avf.write(frame)
                     nv += 1

@@ -19,6 +19,9 @@ use std::path::Path;
 
 use crate::checkpoint::BuildInfo;
 
+pub mod guard;
+pub mod run;
+
 /// JSON has no NaN. A statistic that does not exist (the standard deviation
 /// of one sample) is written as `null` and read back as NaN, so a record
 /// round-trips instead of failing to parse.
@@ -394,60 +397,43 @@ pub fn render_comparison(rows: &[ComparisonRow]) -> String {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_summary_statistics_by_hand() {
-        let s = Summary::of(&[1.0, 2.0, 3.0, 4.0, 5.0]).unwrap();
+    fn test_summary_statistics_by_hand() -> anyhow::Result<()> {
+        let s = Summary::of(&[1.0, 2.0, 3.0, 4.0, 5.0]).context("expected of")?;
         assert_eq!(
             (s.n, s.mean, s.median, s.min, s.max),
             (5, 3.0, 3.0, 1.0, 5.0)
         );
         assert!((s.std - 2.5f64.sqrt()).abs() < 1e-12);
         assert!((s.ci95_half_width - 2.7764 * 2.5f64.sqrt() / 5f64.sqrt()).abs() < 1e-12);
-        let single = Summary::of(&[7.0]).unwrap();
+        let single = Summary::of(&[7.0]).context("expected of")?;
         assert!(single.std.is_nan() && single.ci95_half_width.is_nan());
-        let text = serde_json::to_string(&single).unwrap();
+        let text = serde_json::to_string(&single)?;
         assert!(text.contains("\"std\":null"), "{text}");
-        let back: Summary = serde_json::from_str(&text).unwrap();
+        let back: Summary = serde_json::from_str(&text)?;
         assert!(back.std.is_nan() && back.ci95_half_width.is_nan() && back.mean == 7.0);
         assert!(Summary::of(&[]).is_none());
         assert_eq!(median(&[4.0, 1.0, 3.0, 2.0]), 2.5);
         assert!(median(&[]).is_nan());
+        Ok(())
     }
 
     #[test]
-    fn test_a_record_with_a_nan_trial_reads_back() {
+    fn test_a_record_with_a_nan_trial_reads_back() -> anyhow::Result<()> {
         // A diverged run's loss is NaN; its record must not poison the log.
         let mut r = Record::new("nan", "loss", serde_json::Value::Null, vec![1, 2]);
         r.push(f64::NAN, false);
         r.push(1.0, false);
-        let line = serde_json::to_string(&r).unwrap();
-        let back: Record = serde_json::from_str(&line).unwrap();
-        let s = back.summary.unwrap();
+        let line = serde_json::to_string(&r)?;
+        let back: Record = serde_json::from_str(&line)?;
+        let s = back.summary.context("expected summary")?;
         assert_eq!(s.n, 2);
         assert!(s.mean.is_nan());
         assert!(back.trials[0].value.is_nan() && back.trials[1].value == 1.0);
+        Ok(())
     }
 
     #[test]
@@ -482,35 +468,36 @@ mod tests {
     }
 
     #[test]
-    fn test_record_keeps_warmups_out_of_the_summary_but_in_the_trials() {
+    fn test_record_keeps_warmups_out_of_the_summary_but_in_the_trials() -> anyhow::Result<()> {
         let mut r = Record::new("x", "ms", serde_json::json!({"k": 1}), vec![42]);
         r.push(100.0, true);
         r.push(1.0, false);
         r.push(3.0, false);
         assert_eq!(r.trials.len(), 3);
         assert_eq!(r.measured(), vec![1.0, 3.0]);
-        assert_eq!(r.summary.unwrap().mean, 2.0);
+        assert_eq!(r.summary.context("expected summary")?.mean, 2.0);
+        Ok(())
     }
 
     #[test]
-    fn test_run_log_appends_without_touching_earlier_bytes() {
+    fn test_run_log_appends_without_touching_earlier_bytes() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join("dblocks-experiment-tests");
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("log-{}.jsonl", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        crate::ignore_missing_test_path(std::fs::remove_file(&path))?;
         let mut a = Record::new("a", "ms", serde_json::Value::Null, vec![]);
         a.push(1.0, false);
-        RunLog::append(&path, &a).unwrap();
-        let before = std::fs::read(&path).unwrap();
+        RunLog::append(&path, &a)?;
+        let before = std::fs::read(&path)?;
         let mut b = Record::new("b", "ms", serde_json::Value::Null, vec![]);
         b.push(2.0, false);
-        RunLog::append(&path, &b).unwrap();
-        let after = std::fs::read(&path).unwrap();
+        RunLog::append(&path, &b)?;
+        let after = std::fs::read(&path)?;
         assert!(
             after.starts_with(&before),
             "earlier bytes must be untouched"
         );
-        let records = RunLog::read(&path).unwrap();
+        let records = RunLog::read(&path)?;
         assert_eq!(
             records.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
             ["a", "b"]
@@ -525,6 +512,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].ratio, 2.0);
         assert!(render_comparison(&rows).contains("b/a"));
+        Ok(())
     }
 
     #[test]

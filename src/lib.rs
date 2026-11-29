@@ -18,35 +18,21 @@
 //! Two rules, both machine-enforced rather than conventional (see the `[lints]`
 //! table in `Cargo.toml`):
 //!
-//! 1. **No panicking escape hatch in production code.** `unwrap`, `expect`,
-//!    `panic!`, `todo!`, `unimplemented!` and `unreachable!` are all denied
-//!    outside `#[cfg(test)]`. A fallible path returns
-//!    [`anyhow::Result`] and names the value that made it fail.
-//! 2. **Tests are exempt, not exempt-by-default.** A `#[cfg(test)]` module may
-//!    `unwrap`; that is the point of a test. An exemption is scoped to the
-//!    module or file that asked for it, so it cannot leak into the next one.
+//! 1. **Return errors from fallible paths.** Clippy denies `unwrap`,
+//!    `expect`, `panic!`, `todo!`, `unimplemented!` and `unreachable!`
+//!    across all targets. Use [`anyhow::Result`] and describe the operation
+//!    or value that failed where it adds context.
+//! 2. **Use assertions to verify behavior.** A test can return
+//!    [`anyhow::Result`] to propagate setup and fixture errors. Assertions
+//!    check the outcome the test is meant to verify.
 //!
 //! `assert!` is *not* denied, and that is deliberate. An assertion states an
 //! invariant the caller established -- "the block index is in range", "these
 //! two shapes match" -- and there is no error channel to return through at that
 //! point. What is denied is reaching for a runtime value that might be absent.
 //!
-//! # Testing exemptions
-//!
-//! A `#[cfg(test)]` module gets the unwrap family back, and only that module
-//! does. The grant is written per module rather than once at the crate root
-//! precisely so that adding a production module cannot inherit it.
-//!
-//! Two things read these grants and would otherwise have to be kept in sync by
-//! hand:
-//!
-//! - `audit-bad-patterns.sh` section C, which distinguishes a grant inside a test
-//!   module from one in production code by where it sits in the file.
-//! - `crate::cheat`, whose detector does the same check in Rust and reports a
-//!   grant in production code as gate tampering.
-//!
-//! A new test module therefore needs its grant written the same way, or both
-//! will report it.
+//! `audit-bad-patterns.sh --strict --section C` checks for attributes that
+//! suppress the error-handling and source-hygiene lints.
 //!
 //! # Layout
 //!
@@ -137,12 +123,18 @@
 //!   specialist vectors (affine-hull coherence x KDE unlikelihood), with
 //!   pilot-outcome records and a survival predictor that refuses tiny samples
 //! - [`logging`]: JSONL metrics logger
+//! - [`defaults`]: quality profiles -- the recorded table of defaults a new
+//!   run gets (`--profile legacy|q1`; absent in a record means legacy)
+//! - [`admission`]: AntiCheat admission for text and token corpora that
+//!   reach a tokenizer outside the trace loader (AC-04)
 //! - [`verify`]: numerical certificate suite (the quality gate)
 
 pub mod ablation;
 pub mod accuracy;
 pub mod adaptive;
+pub mod admission;
 pub mod alien;
+pub mod alienset;
 pub mod antipattern;
 pub mod audit;
 pub mod blockexec;
@@ -159,7 +151,9 @@ pub mod consistency;
 pub mod corpus;
 pub mod cost;
 pub mod data;
+pub mod datasel;
 pub mod dblock;
+pub mod defaults;
 pub mod deltanet;
 pub mod distill;
 pub mod experiment;
@@ -187,18 +181,23 @@ pub mod integrity;
 pub mod interop;
 pub mod langdata;
 pub mod lintrunner;
+pub mod llmjudge;
 pub mod lm;
 pub mod logging;
 pub mod loopgraph;
+pub mod lowrank;
 pub mod merge;
 pub mod mix;
 pub mod mlcheat;
+pub mod modules;
 pub mod moe;
 pub mod mosme;
 pub mod multi_block;
 pub mod ncm;
 pub mod nim;
 pub mod nina;
+pub mod nina_eval;
+pub mod nina_research;
 pub mod ninagui;
 pub mod peregrine;
 pub mod planner;
@@ -206,6 +205,7 @@ pub mod policy;
 pub mod polyglot;
 pub mod precision;
 pub mod profile;
+pub mod provenance;
 pub mod quality;
 pub mod quality_coder;
 pub mod quantize;
@@ -218,10 +218,12 @@ pub mod reweight;
 pub mod rogue;
 pub mod routeprobe;
 pub mod routing;
+pub mod routing_experts;
 pub mod schedule;
 pub mod sigma;
 pub mod smuggle;
 pub mod solver;
+pub mod specialist;
 pub mod stats;
 pub mod student;
 pub mod sweep;
@@ -236,3 +238,11 @@ pub mod train;
 pub mod vecread;
 pub mod verify;
 pub mod vit;
+
+#[cfg(test)]
+pub(crate) fn ignore_missing_test_path(result: std::io::Result<()>) -> std::io::Result<()> {
+    match result {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}

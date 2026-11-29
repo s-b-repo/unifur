@@ -51,15 +51,45 @@
 //! (`intent_weight_zero_matches_gradients`). The head is built after the
 //! tokenizer and draws nothing from the host RNG, so turning the term on never
 //! changes the tokenizer's initialization or its batches.
+//!
+//! # Optional field-DRO sampling (off by default)
+//!
+//! With [`TokenizerTrainConfig::field_dro`] set, each field has its own
+//! training stream and every window is drawn as "field `f ~ π`, then a window
+//! uniformly inside `f`'s stream" (Group-DRO with a reference, as in DoReMi,
+//! arXiv:2305.10429). The training corpus then only seeds the codebooks, so
+//! with the same seed a field-DRO run starts from the initialization of a
+//! plain run on the same corpus. After each optimizer step the per-row
+//! reconstruction CE (at each row's nested-dropout cutoff `c`) is compared
+//! with a reference `ref_f[c]`, and the field weights take one
+//! exponentiated-gradient step ([`field_dro_step`]):
+//!
+//! ```text
+//! x_f = mean over f's rows of (CE − ref_f[c])         (fields present in the step)
+//! e_f ← (1 − s)·e_f + s·max(x_f, 0)
+//! λ_f ← λ_f·exp(η·e_f),  λ ← λ / Σλ                    (in log space)
+//! π   = (1 − ρ)·λ + ρ·size_share
+//! ```
+//!
+//! The loss stays the plain mean over rows. Dead codes are then restarted
+//! from the rows of the field with the largest excess (when one is
+//! positive). Without a reference the fields are drawn by size share and
+//! nothing is reweighted. The closed form of the weights under a fixed loss
+//! vector is the certificate `field_dro_weights_match_the_closed_form`. With
+//! the option off (`None`, the default) the trainer makes exactly the host-RNG
+//! draws and the forward passes it made before the option existed, and the
+//! option is left out of the recorded configuration.
 
 use super::{code_usage, straight_through, LevelStats, NcmTokenizer, NcmTokenizerConfig};
 use crate::checkpoint::{self, DatasetIdentity, TrainState};
 use crate::corpus::TokenCorpus;
+use crate::ncm::generator::{verified, VerifiedUpdates};
 use crate::ncm::ConceptCodec;
 use crate::quality::global_grad_norm;
 use crate::schedule::{clip_gradients, Cycle, GradientAccumulator, LrSchedule};
 use anyhow::{bail, ensure, Context as _, Result};
 use burn::module::{AutodiffModule, Module, ModuleVisitor, Param};
+use burn::tensor::activation::log_softmax;
 use burn::tensor::backend::{AutodiffBackend, Backend};
 use burn::tensor::{Int, Tensor};
 use burn_nn::{Linear, LinearConfig};
@@ -303,6 +333,9 @@ pub struct MicroOutcome<B: AutodiffBackend> {
     pub losses: LossParts,
     pub stats: Vec<LevelStats<B>>,
     pub pooled: Vec<Tensor<B, 3>>,
+    /// Per-row reconstruction CE (each row at its cutoff), read from the
+    /// detached logits; empty unless requested.
+    pub row_ce: Vec<f64>,
 }
 
 fn scalar<B: Backend>(t: Tensor<B, 1>) -> f64 {
@@ -358,19 +391,175 @@ pub fn micro_step<B: AutodiffBackend>(
     loss_scale: f64,
     intent: Option<(&IntentConfig, &dyn IntentReader<B::InnerBackend>)>,
 ) -> Result<MicroOutcome<B>> {
+    micro_step_with_rows(trainee, tokens, cutoffs, loss_scale, intent, false)
+}
+
+/// [`micro_step`], also returning the per-row reconstruction CE when
+/// `per_row` is set. The rows are read from detached logits, so the loss and
+/// its gradients are those of [`micro_step`]; with `per_row` unset nothing
+/// extra is computed.
+pub fn micro_step_with_rows<B: AutodiffBackend>(
+    trainee: &NcmTrainee<B>,
+    tokens: Tensor<B, 2, Int>,
+    cutoffs: &[usize],
+    loss_scale: f64,
+    intent: Option<(&IntentConfig, &dyn IntentReader<B::InnerBackend>)>,
+    per_row: bool,
+) -> Result<MicroOutcome<B>> {
+    micro_step_with_padding_loss(
+        trainee,
+        tokens,
+        cutoffs,
+        loss_scale,
+        intent,
+        per_row,
+        (None, None),
+    )
+}
+
+/// The relative weight of the padding token in codec-training losses.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PaddingLoss {
+    pub pad_id: u16,
+    pub weight: f64,
+    /// Apply `weight` as a total mass budget per answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub balanced: bool,
+}
+
+impl PaddingLoss {
+    fn weights<B: Backend>(self, tokens: Tensor<B, 2, Int>) -> Tensor<B, 2> {
+        if self.balanced {
+            let [batch, len] = tokens.dims();
+            let device = tokens.device();
+            let mut weights: Vec<f32> = tokens
+                .into_data()
+                .iter::<i64>()
+                .map(|id| f32::from(u8::from(id != i64::from(self.pad_id))))
+                .collect();
+            weights
+                .chunks_exact_mut(len)
+                .for_each(|row| crate::ncm::instruction::balance_answer(row, self.weight as f32));
+            return Tensor::<B, 1>::from_floats(weights.as_slice(), &device).reshape([batch, len]);
+        }
+        let weights = Tensor::ones(tokens.dims(), &tokens.device());
+        weights.mask_fill(tokens.equal_elem(self.pad_id), self.weight)
+    }
+}
+
+/// Reduce a loss of shape `[b, L, features]`. Weight one applies to every
+/// response position, including EOS. An all-PAD batch at weight zero has no
+/// reconstruction or latent loss and contributes zero gradient to both.
+fn position_loss<B: Backend>(loss: Tensor<B, 3>, weights: Option<&Tensor<B, 2>>) -> Tensor<B, 1> {
+    match weights {
+        Some(weights) => {
+            let [b, l, _] = loss.dims();
+            let normalizer = weights.clone().sum().clamp_min(f32::MIN_POSITIVE);
+            (loss.mean_dim(2).reshape([b, l]) * weights.clone()).sum() / normalizer
+        }
+        None => loss.mean(),
+    }
+}
+
+/// Compare the weighted loss and per-position gradient with the host formula.
+pub(super) fn padding_loss_residual() -> Result<f64> {
+    type B = burn_autodiff::Autodiff<burn_ndarray::NdArray<f32>>;
+    let device = Default::default();
+    let ids = Tensor::<B, 2, Int>::from_ints([[10, 1, 2, 2]], &device);
+    let loss = Tensor::<B, 3>::from_floats(
+        [[[2.0, 4.0], [2.0, 4.0], [10.0, 10.0], [10.0, 10.0]]],
+        &device,
+    )
+    .require_grad();
+    let positions = PaddingLoss {
+        pad_id: 2,
+        weight: 0.125,
+        balanced: false,
+    }
+    .weights(ids);
+    let actual = position_loss(loss.clone(), Some(&positions));
+    let value_error = (scalar(actual.clone()) - 8.5 / 2.25).abs();
+    let grads = actual.backward();
+    let grad = loss
+        .grad(&grads)
+        .context("no gradient reached the weighted loss inputs")?;
+    let gradient_error = grad
+        .into_data()
+        .iter::<f64>()
+        .zip([1.0, 1.0, 1.0, 1.0, 0.125, 0.125, 0.125, 0.125])
+        .map(|(actual, weight)| (actual - weight / 4.5).abs())
+        .fold(0.0, f64::max);
+    let only_pad = Tensor::<B, 2, Int>::from_ints([[2, 2, 2, 2]], &device);
+    let zeros = PaddingLoss {
+        pad_id: 2,
+        weight: 0.0,
+        balanced: false,
+    }
+    .weights(only_pad);
+    let empty_error = scalar(position_loss(loss, Some(&zeros))).abs();
+    Ok(value_error.max(gradient_error).max(empty_error))
+}
+
+fn micro_step_with_padding_loss<B: AutodiffBackend>(
+    trainee: &NcmTrainee<B>,
+    tokens: Tensor<B, 2, Int>,
+    cutoffs: &[usize],
+    loss_scale: f64,
+    intent: Option<(&IntentConfig, &dyn IntentReader<B::InnerBackend>)>,
+    per_row: bool,
+    objective: (Option<PaddingLoss>, Option<usize>),
+) -> Result<MicroOutcome<B>> {
     let tokenizer = &trainee.tokenizer;
     let beta = tokenizer.config().commitment_beta;
     let [b, l] = tokens.dims();
     let z = tokenizer.latents(tokens.clone())?;
     let q = tokenizer.quantize(z.clone(), Some(cutoffs), true)?;
-    let logits = tokenizer.decode(straight_through(z.clone(), q.selected.clone()))?;
-    let recon = NcmTokenizer::cross_entropy(logits.clone(), tokens.clone());
-    let commitment = (z.clone() - q.selected.clone().detach())
-        .powf_scalar(2.0)
-        .mean();
-    let codebook = (z.clone().detach() - q.selected.clone())
-        .powf_scalar(2.0)
-        .mean();
+    let reconstruction = straight_through(z.clone(), q.selected.clone());
+    let weights = objective
+        .0
+        .filter(|padding| padding.balanced || padding.weight < 1.0)
+        .map(|padding| padding.weights(tokens.clone()));
+    let (recon, nll, correct) = match objective.1 {
+        Some(chunk) => {
+            let hidden = tokenizer.decode_hidden(reconstruction)?;
+            let projected = crate::ncm::projection::cross_entropy(
+                hidden,
+                tokenizer.token_projection(),
+                tokens.clone(),
+                weights.as_ref(),
+                chunk,
+            )?;
+            (projected.loss, projected.nll, projected.correct)
+        }
+        None => {
+            let logits = tokenizer.decode(reconstruction)?;
+            let nll = log_softmax(logits.clone(), 2)
+                .gather(2, tokens.clone().reshape([b, l, 1]))
+                .neg();
+            let recon = position_loss(nll.clone(), weights.as_ref());
+            let correct = logits
+                .argmax(2)
+                .reshape([b, l])
+                .equal(tokens.clone())
+                .int()
+                .sum();
+            (recon, nll.detach().reshape([b, l]), correct)
+        }
+    };
+    // Field-DRO references and tokenizer evaluation use unweighted CE.
+    let row_ce: Vec<f64> = if per_row {
+        nll.mean_dim(1).into_data().iter::<f64>().collect()
+    } else {
+        Vec::new()
+    };
+    let commitment = position_loss(
+        (z.clone() - q.selected.clone().detach()).powf_scalar(2.0),
+        weights.as_ref(),
+    );
+    let codebook = position_loss(
+        (z.clone().detach() - q.selected.clone()).powf_scalar(2.0),
+        weights.as_ref(),
+    );
     let mut total = recon.clone() + commitment.clone().mul_scalar(beta) + codebook.clone();
     let mut intent_value = 0.0;
     if let Some((config, reader)) = intent.filter(|(config, _)| config.is_active()) {
@@ -382,16 +571,7 @@ pub fn micro_step<B: AutodiffBackend>(
         intent_value = scalar(term.clone());
         total = total + term.mul_scalar(config.weight);
     }
-    let correct = logits
-        .argmax(2)
-        .reshape([b, l])
-        .equal(tokens)
-        .int()
-        .sum()
-        .into_data()
-        .iter::<i64>()
-        .next()
-        .unwrap_or(0);
+    let correct = correct.into_data().iter::<i64>().next().unwrap_or(0);
     let losses = LossParts {
         total: scalar(total.clone()),
         recon_ce: scalar(recon),
@@ -406,6 +586,7 @@ pub fn micro_step<B: AutodiffBackend>(
         losses,
         stats: q.stats,
         pooled: q.pooled,
+        row_ce,
     })
 }
 
@@ -446,6 +627,33 @@ pub struct TokenizerTrainConfig {
     pub resume: Option<PathBuf>,
     #[serde(default)]
     pub intent: Option<IntentConfig>,
+    /// Field-DRO window sampling; `None` (the default) keeps uniform
+    /// sampling from `corpus`. Left out of the serialised config when off,
+    /// so a plain run records exactly the configuration it did before the
+    /// option existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_dro: Option<FieldDroConfig>,
+    /// Sample complete records of one codec window each.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub aligned_records: bool,
+    /// Optional PAD weighting for reconstruction and latent losses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub padding_loss: Option<PaddingLoss>,
+    /// Maximum vocabulary projection rows held during codec loss computation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss_chunk_rows: Option<usize>,
+    /// The quality profile the run's CLI defaults came from
+    /// ([`crate::defaults`]); omitted when legacy, so a legacy record equals
+    /// a pre-profile one and an old record reads as legacy.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::defaults::QualityProfile::is_legacy"
+    )]
+    pub quality_profile: crate::defaults::QualityProfile,
+    /// Trained on corpora without admission records although the profile
+    /// requires them (`--unadmitted-corpus`, AntiCheat AC-04).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unadmitted_corpus: bool,
 }
 
 impl TokenizerTrainConfig {
@@ -479,11 +687,25 @@ impl TokenizerTrainConfig {
             out_dir: None,
             resume: None,
             intent: None,
+            field_dro: None,
+            aligned_records: false,
+            padding_loss: None,
+            loss_chunk_rows: None,
+            quality_profile: crate::defaults::QualityProfile::Legacy,
+            unadmitted_corpus: false,
         }
     }
 
     pub fn validate(&self) -> Result<()> {
         self.tokenizer.validate()?;
+        ensure!(
+            self.tokenizer.lexical.is_none(),
+            "train the residual codec before lexical conversion"
+        );
+        ensure!(
+            self.loss_chunk_rows != Some(0),
+            "loss_chunk_rows must be positive"
+        );
         ensure!(self.steps >= 1, "steps must be at least 1");
         super::super::check_stop_step(self.steps, self.stop_at, self.out_dir.is_some())?;
         ensure!(self.batch_size >= 1, "batch_size must be at least 1");
@@ -507,9 +729,26 @@ impl TokenizerTrainConfig {
             self.val_fraction
         );
         ensure!(self.val_windows >= 1, "val_windows must be at least 1");
+        if let Some(padding) = self.padding_loss {
+            ensure!(
+                usize::from(padding.pad_id) < self.tokenizer.vocab,
+                "recon_pad_id {} is outside the vocabulary of size {}",
+                padding.pad_id,
+                self.tokenizer.vocab
+            );
+            ensure!(
+                (0.0..=1.0).contains(&padding.weight),
+                "recon_pad_weight must be in [0, 1], got {}",
+                padding.weight
+            );
+        }
         ensure!(
             !self.ordered_records || !self.val_corpora.is_empty(),
             "ordered codec records require a separate validation corpus"
+        );
+        ensure!(
+            !self.ordered_records || self.field_dro.is_none(),
+            "ordered codec records visit the corpus in order; field-DRO sampling cannot be combined with it"
         );
         if let Some(intent) = &self.intent {
             ensure!(
@@ -522,6 +761,13 @@ impl TokenizerTrainConfig {
                 "intent levels must be in 1..={}, got {}",
                 self.tokenizer.schedule.levels(),
                 intent.levels
+            );
+        }
+        if let Some(field_dro) = &self.field_dro {
+            field_dro.validate(self.tokenizer.schedule.levels())?;
+            ensure!(
+                !self.aligned_records,
+                "aligned records require uniform tokenizer sampling"
             );
         }
         Ok(())
@@ -574,10 +820,27 @@ pub fn set_name(path: &Path) -> String {
     stem.strip_suffix(".val").unwrap_or(stem).to_string()
 }
 
-fn read_tokens(path: &Path) -> Result<Vec<u16>> {
+fn read_tokens(path: &Path, vocab: usize) -> Result<Vec<u16>> {
     let mut corpus = TokenCorpus::in_memory(path)?;
     let len = corpus.len();
-    corpus.window(0, len)
+    let tokens = corpus.window(0, len)?;
+    check_token_ids(&tokens, path, vocab, 0)?;
+    Ok(tokens)
+}
+
+fn check_token_ids(tokens: &[u16], path: &Path, vocab: usize, start: usize) -> Result<()> {
+    if let Some((index, &token)) = tokens
+        .iter()
+        .enumerate()
+        .find(|(_, token)| usize::from(**token) >= vocab)
+    {
+        bail!(
+            "{}: token id {token} at position {} is outside the configured vocabulary 0..{vocab}",
+            path.display(),
+            start + index
+        );
+    }
+    Ok(())
 }
 
 /// Non-overlapping windows of `len` from the start of `tokens`, at most `max`.
@@ -607,7 +870,14 @@ pub fn tail_cut(tokens: &[u16], fraction: f64) -> usize {
 /// The training stream and the validation sets a config describes.
 pub fn load_data(config: &TokenizerTrainConfig) -> Result<(Vec<u16>, Vec<ValSet>)> {
     let l = config.tokenizer.seq_len();
-    let tokens = read_tokens(&config.corpus)?;
+    let tokens = read_tokens(&config.corpus, config.tokenizer.vocab)?;
+    if config.aligned_records {
+        ensure!(
+            tokens.len() % l == 0,
+            "{} is not a multiple of the {l}-token record width",
+            config.corpus.display()
+        );
+    }
     ensure!(
         !config.ordered_records || tokens.len().is_multiple_of(l),
         "ordered codec training data must contain whole records of {l} tokens"
@@ -627,7 +897,12 @@ pub fn load_data(config: &TokenizerTrainConfig) -> Result<(Vec<u16>, Vec<ValSet>
         }
     };
     let (train, sets) = if config.val_corpora.is_empty() {
-        let cut = tail_cut(&tokens, config.val_fraction);
+        let cut = if config.aligned_records {
+            let held = ((tokens.len() / l) as f64 * config.val_fraction).ceil() as usize;
+            tokens.len().saturating_sub(held * l)
+        } else {
+            tail_cut(&tokens, config.val_fraction)
+        };
         let train = tokens.get(..cut).unwrap_or(&[]).to_vec();
         let held = tokens.get(cut..).unwrap_or(&[]);
         let set = make_set(
@@ -638,12 +913,19 @@ pub fn load_data(config: &TokenizerTrainConfig) -> Result<(Vec<u16>, Vec<ValSet>
     } else {
         let mut sets = Vec::with_capacity(config.val_corpora.len());
         for path in &config.val_corpora {
-            let tokens = read_tokens(path)?;
+            let validation = read_tokens(path, config.tokenizer.vocab)?;
+            if config.aligned_records {
+                ensure!(
+                    validation.len() % l == 0,
+                    "{} is not a multiple of the {l}-token record width",
+                    path.display()
+                );
+            }
             ensure!(
-                !config.ordered_records || tokens.len().is_multiple_of(l),
+                !config.ordered_records || validation.len().is_multiple_of(l),
                 "ordered codec validation data must contain whole records of {l} tokens"
             );
-            sets.push(make_set(set_name(path), &tokens));
+            sets.push(make_set(set_name(path), &validation));
         }
         (tokens, sets)
     };
@@ -672,14 +954,131 @@ fn tokens_tensor<B: Backend>(
     Tensor::<B, 1, Int>::from_ints(flat.as_slice(), device).reshape([windows.len(), len])
 }
 
-fn draw_windows<R: Rng>(stream: &[u16], len: usize, count: usize, rng: &mut R) -> Vec<Vec<u16>> {
-    let last = stream.len().saturating_sub(len);
+fn draw_windows<R: Rng>(
+    stream: &[u16],
+    len: usize,
+    count: usize,
+    stride: usize,
+    rng: &mut R,
+) -> Vec<Vec<u16>> {
+    let last = stream.len().saturating_sub(len) / stride;
     (0..count)
         .map(|_| {
-            let start = rng.random_range(0..=last);
+            let start = rng.random_range(0..=last) * stride;
             stream.get(start..start + len).unwrap_or(&[]).to_vec()
         })
         .collect()
+}
+
+enum TrainingTokens {
+    Resident(Vec<u16>),
+    Aligned(TokenCorpus),
+}
+
+impl TrainingTokens {
+    fn len(&self) -> usize {
+        match self {
+            Self::Resident(tokens) => tokens.len(),
+            Self::Aligned(corpus) => corpus.len(),
+        }
+    }
+
+    /// The `len` tokens starting at `start`.
+    fn window(&mut self, start: usize, len: usize) -> Result<Vec<u16>> {
+        match self {
+            Self::Resident(tokens) => {
+                let total = tokens.len();
+                tokens
+                    .get(start..start.saturating_add(len))
+                    .map(<[u16]>::to_vec)
+                    .with_context(|| {
+                        format!("window {start}+{len} is past the {total} training tokens")
+                    })
+            }
+            Self::Aligned(corpus) => corpus.window(start, len),
+        }
+    }
+
+    /// The first `count` whole `len`-token records, in corpus order.
+    fn tile(&mut self, len: usize, count: usize) -> Result<Vec<Vec<u16>>> {
+        match self {
+            Self::Resident(tokens) => Ok(tile_windows(tokens, len, count)),
+            Self::Aligned(corpus) => {
+                let count = count.min(corpus.len() / len);
+                Ok(tile_windows(&corpus.window(0, count * len)?, len, count))
+            }
+        }
+    }
+
+    fn draw<R: Rng>(
+        &mut self,
+        len: usize,
+        count: usize,
+        stride: usize,
+        rng: &mut R,
+    ) -> Result<Vec<Vec<u16>>> {
+        match self {
+            Self::Resident(tokens) => Ok(draw_windows(tokens, len, count, stride, rng)),
+            Self::Aligned(corpus) => {
+                let last = (corpus.len() - len) / stride;
+                (0..count)
+                    .map(|_| corpus.window(rng.random_range(0..=last) * stride, len))
+                    .collect()
+            }
+        }
+    }
+}
+
+fn open_aligned_corpus(path: &Path, len: usize, vocab: usize) -> Result<TokenCorpus> {
+    let mut corpus = TokenCorpus::streaming(path)?;
+    ensure!(
+        corpus.len() % len == 0,
+        "{} is not a multiple of the {len}-token record width",
+        path.display()
+    );
+    const BLOCK_TOKENS: usize = 64 * 1024;
+    for start in (0..corpus.len()).step_by(BLOCK_TOKENS) {
+        let tokens = corpus.window(start, BLOCK_TOKENS.min(corpus.len() - start))?;
+        check_token_ids(&tokens, path, vocab, start)?;
+    }
+    Ok(corpus)
+}
+
+fn training_data(config: &TokenizerTrainConfig) -> Result<(TrainingTokens, Vec<ValSet>)> {
+    if !config.aligned_records || config.val_corpora.is_empty() {
+        let (tokens, sets) = load_data(config)?;
+        return Ok((TrainingTokens::Resident(tokens), sets));
+    }
+
+    let len = config.tokenizer.seq_len();
+    let vocab = config.tokenizer.vocab;
+    let train = open_aligned_corpus(&config.corpus, len, vocab)?;
+    ensure!(
+        train.len() >= len,
+        "{} has fewer than {len} training tokens",
+        config.corpus.display()
+    );
+    let mut sets = Vec::with_capacity(config.val_corpora.len());
+    for path in &config.val_corpora {
+        let mut validation = open_aligned_corpus(path, len, vocab)?;
+        let count = (validation.len() / len).min(config.val_windows);
+        let windows = tile_windows(&validation.window(0, count * len)?, len, count);
+        sets.push(ValSet {
+            name: set_name(path),
+            windows,
+            note: (count == 0).then(|| {
+                format!(
+                    "{} tokens is shorter than one {len}-token window; not evaluated",
+                    validation.len()
+                )
+            }),
+        });
+    }
+    ensure!(
+        sets.iter().any(|set| !set.windows.is_empty()),
+        "no validation set has a full {len}-token window"
+    );
+    Ok((TrainingTokens::Aligned(train), sets))
 }
 
 fn draw_cutoffs<R: Rng>(batch: usize, levels: usize, p: f64, rng: &mut R) -> Vec<usize> {
@@ -690,6 +1089,508 @@ fn draw_cutoffs<R: Rng>(batch: usize, levels: usize, p: f64, rng: &mut R) -> Vec
             } else {
                 levels
             }
+        })
+        .collect()
+}
+
+// --------------------------------------------------------------- field-DRO --
+
+/// One field's own training stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FieldCorpus {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+impl FieldCorpus {
+    /// `NAME=PATH`.
+    pub fn parse(spec: &str) -> Result<Self> {
+        let (name, path) = spec
+            .split_once('=')
+            .with_context(|| format!("a field corpus is NAME=PATH, got '{spec}'"))?;
+        ensure!(
+            !name.is_empty() && !path.is_empty(),
+            "a field corpus is NAME=PATH with both parts non-empty, got '{spec}'"
+        );
+        Ok(Self {
+            name: name.to_string(),
+            path: PathBuf::from(path),
+        })
+    }
+}
+
+/// Field-DRO window sampling (see the module docs).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FieldDroConfig {
+    pub fields: Vec<FieldCorpus>,
+    /// `η` of the exponentiated-gradient step.
+    pub eta: f64,
+    /// `s`: `e_f ← (1 − s)·e_f + s·max(x_f, 0)`.
+    pub smoothing: f64,
+    /// `ρ`: `π = (1 − ρ)·λ + ρ·size_share`.
+    pub floor: f64,
+    /// `ref[f][k − 1]`: the reference reconstruction CE of field `f` at
+    /// cutoff `k`. `None` draws fields by size share and reweights nothing.
+    pub reference: Option<Vec<Vec<f64>>>,
+    /// Where the reference came from, for the record.
+    #[serde(default)]
+    pub reference_source: Option<String>,
+    /// Restart dead codes from the rows of the field with the largest
+    /// positive excess instead of from every row of the batch.
+    pub targeted_restarts: bool,
+}
+
+impl FieldDroConfig {
+    /// The pre-registered settings (η = 1, s = 0.1, ρ = 0.1, targeted
+    /// restarts) over `fields`, with no reference yet.
+    pub fn new(fields: Vec<FieldCorpus>) -> Self {
+        Self {
+            fields,
+            eta: 1.0,
+            smoothing: 0.1,
+            floor: 0.1,
+            reference: None,
+            reference_source: None,
+            targeted_restarts: true,
+        }
+    }
+
+    /// Check every field against a tokenizer of `levels` levels.
+    pub fn validate(&self, levels: usize) -> Result<()> {
+        ensure!(
+            !self.fields.is_empty(),
+            "field-DRO needs at least one field"
+        );
+        for (i, field) in self.fields.iter().enumerate() {
+            ensure!(!field.name.is_empty(), "field {i} has an empty name");
+            ensure!(
+                self.fields
+                    .iter()
+                    .skip(i + 1)
+                    .all(|other| other.name != field.name),
+                "field '{}' is given twice",
+                field.name
+            );
+        }
+        ensure!(
+            self.eta >= 0.0 && self.eta.is_finite(),
+            "the field-DRO eta must be non-negative and finite, got {}",
+            self.eta
+        );
+        ensure!(
+            self.smoothing > 0.0 && self.smoothing <= 1.0,
+            "the field-DRO excess smoothing must be in (0, 1], got {}",
+            self.smoothing
+        );
+        ensure!(
+            (0.0..=1.0).contains(&self.floor),
+            "the field-DRO floor must be in [0, 1], got {}",
+            self.floor
+        );
+        if let Some(reference) = &self.reference {
+            ensure!(
+                reference.len() == self.fields.len(),
+                "the field-DRO reference has {} fields, the config {}",
+                reference.len(),
+                self.fields.len()
+            );
+            for (field, row) in self.fields.iter().zip(reference) {
+                ensure!(
+                    row.len() == levels && row.iter().all(|v| v.is_finite()),
+                    "the reference of field '{}' must hold {levels} finite values, got {row:?}",
+                    field.name
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One training row's field, nested-dropout cutoff (1-based) and
+/// reconstruction CE.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RowLoss {
+    pub field: usize,
+    pub cutoff: usize,
+    pub ce: f64,
+}
+
+/// The Group-DRO state over the fields.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FieldDroState {
+    /// `log λ_f`, normalised so that `Σ exp = 1`.
+    pub log_weights: Vec<f64>,
+    /// `e_f`, the smoothed clipped excess.
+    pub excess: Vec<f64>,
+    /// Windows drawn per field so far.
+    pub draws: Vec<u64>,
+}
+
+impl FieldDroState {
+    /// Uniform weights, zero excess, nothing drawn.
+    pub fn uniform(fields: usize) -> Self {
+        let log_uniform = -(fields.max(1) as f64).ln();
+        Self {
+            log_weights: vec![log_uniform; fields],
+            excess: vec![0.0; fields],
+            draws: vec![0; fields],
+        }
+    }
+
+    /// `λ`.
+    pub fn weights(&self) -> Vec<f64> {
+        self.log_weights.iter().map(|w| w.exp()).collect()
+    }
+}
+
+/// An update of [`FieldDroState`] from one step's rows, shaped like
+/// [`field_dro_step`] so a check can be handed a wrong one.
+pub(crate) type FieldDroStep =
+    fn(&mut FieldDroState, &[Vec<f64>], f64, f64, &[RowLoss]) -> Result<()>;
+
+/// Per-field mean of `ce − ref_f[cutoff]` over `rows`; `None` for a field
+/// with no row.
+fn field_excess(
+    fields: usize,
+    reference: &[Vec<f64>],
+    rows: &[RowLoss],
+) -> Result<Vec<Option<f64>>> {
+    let mut sum = vec![0.0f64; fields];
+    let mut count = vec![0usize; fields];
+    for row in rows {
+        let reference = reference
+            .get(row.field)
+            .and_then(|r| r.get(row.cutoff.wrapping_sub(1)))
+            .with_context(|| {
+                format!(
+                    "no reference for field {} at cutoff {} ({fields} fields)",
+                    row.field, row.cutoff
+                )
+            })?;
+        ensure!(
+            row.ce.is_finite(),
+            "row of field {} has CE {}",
+            row.field,
+            row.ce
+        );
+        if let (Some(s), Some(c)) = (sum.get_mut(row.field), count.get_mut(row.field)) {
+            *s += row.ce - reference;
+            *c += 1;
+        }
+    }
+    Ok(sum
+        .iter()
+        .zip(&count)
+        .map(|(&s, &c)| (c > 0).then_some(s / c as f64))
+        .collect())
+}
+
+/// Renormalise log weights so that `Σ exp = 1` (log-sum-exp).
+fn normalise_log_weights(log_weights: &mut [f64]) -> Result<()> {
+    let max = log_weights
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    ensure!(
+        max.is_finite(),
+        "the field log weights are not finite: {log_weights:?}"
+    );
+    let lse = max
+        + log_weights
+            .iter()
+            .map(|w| (w - max).exp())
+            .sum::<f64>()
+            .ln();
+    for w in log_weights.iter_mut() {
+        *w -= lse;
+    }
+    Ok(())
+}
+
+/// One exponentiated-gradient step of the field weights. For every field
+/// with rows, `x_f` is the mean over its rows of `ce − ref_f[cutoff]` and
+/// `e_f ← (1 − s)·e_f + s·max(x_f, 0)`; a field without rows keeps its `e_f`.
+/// Then `log λ_f += η·e_f` for every field and `λ` is renormalised in log
+/// space, which is `λ_f ← λ_f·exp(η·e_f) / Σ_g λ_g·exp(η·e_g)` without
+/// overflow.
+pub fn field_dro_step(
+    state: &mut FieldDroState,
+    reference: &[Vec<f64>],
+    eta: f64,
+    smoothing: f64,
+    rows: &[RowLoss],
+) -> Result<()> {
+    let fields = state.log_weights.len();
+    ensure!(
+        state.excess.len() == fields && reference.len() == fields,
+        "field-DRO state of {fields} fields with {} excesses and {} references",
+        state.excess.len(),
+        reference.len()
+    );
+    for (e, x) in state
+        .excess
+        .iter_mut()
+        .zip(field_excess(fields, reference, rows)?)
+    {
+        if let Some(x) = x {
+            *e = (1.0 - smoothing) * *e + smoothing * x.max(0.0);
+        }
+    }
+    for (w, e) in state.log_weights.iter_mut().zip(&state.excess) {
+        *w += eta * e;
+    }
+    normalise_log_weights(&mut state.log_weights)
+}
+
+/// A plain additive step `λ ← (λ + η·e) / Σ` in probability space: the
+/// wrong update, kept so the closed-form certificate can show it fails.
+fn additive_field_step(
+    state: &mut FieldDroState,
+    reference: &[Vec<f64>],
+    eta: f64,
+    smoothing: f64,
+    rows: &[RowLoss],
+) -> Result<()> {
+    let fields = state.log_weights.len();
+    for (e, x) in state
+        .excess
+        .iter_mut()
+        .zip(field_excess(fields, reference, rows)?)
+    {
+        if let Some(x) = x {
+            *e = (1.0 - smoothing) * *e + smoothing * x.max(0.0);
+        }
+    }
+    let raw: Vec<f64> = state
+        .weights()
+        .iter()
+        .zip(&state.excess)
+        .map(|(w, e)| w + eta * e)
+        .collect();
+    let total: f64 = raw.iter().sum();
+    ensure!(total > 0.0, "the additive weights sum to {total}");
+    state.log_weights = raw.iter().map(|w| (w / total).ln()).collect();
+    Ok(())
+}
+
+/// `π = (1 − ρ)·λ + ρ·share`.
+pub fn field_mixture(weights: &[f64], share: &[f64], floor: f64) -> Vec<f64> {
+    weights
+        .iter()
+        .zip(share)
+        .map(|(w, s)| (1.0 - floor) * w + floor * s)
+        .collect()
+}
+
+/// The field whose cumulative mass first exceeds `u ∈ [0, 1)`; the last
+/// field with positive mass when rounding leaves `u` past the total.
+fn pick_field(mixture: &[f64], u: f64) -> usize {
+    let mut cumulative = 0.0;
+    let mut last = 0;
+    for (f, &p) in mixture.iter().enumerate() {
+        if p > 0.0 {
+            last = f;
+        }
+        cumulative += p;
+        if u < cumulative {
+            return f;
+        }
+    }
+    last
+}
+
+/// The field-DRO sampler of one run: the streams, their size shares and the
+/// state.
+struct FieldMix<'a> {
+    config: &'a FieldDroConfig,
+    streams: Vec<Vec<u16>>,
+    share: Vec<f64>,
+    state: FieldDroState,
+}
+
+impl<'a> FieldMix<'a> {
+    fn new(config: &'a FieldDroConfig, len: usize, vocab: usize) -> Result<Self> {
+        let mut streams = Vec::with_capacity(config.fields.len());
+        for field in &config.fields {
+            let tokens = read_tokens(&field.path, vocab)
+                .with_context(|| format!("read the corpus of field '{}'", field.name))?;
+            ensure!(
+                tokens.len() >= len,
+                "field '{}' ({}) has {} tokens, fewer than one {len}-token window",
+                field.name,
+                field.path.display(),
+                tokens.len()
+            );
+            streams.push(tokens);
+        }
+        let total: f64 = streams.iter().map(|s| s.len() as f64).sum();
+        let share = streams.iter().map(|s| s.len() as f64 / total).collect();
+        Ok(Self {
+            config,
+            streams,
+            share,
+            state: FieldDroState::uniform(config.fields.len()),
+        })
+    }
+
+    /// `π`; the size share when there is no reference.
+    fn mixture(&self) -> Vec<f64> {
+        match &self.config.reference {
+            Some(_) => field_mixture(&self.state.weights(), &self.share, self.config.floor),
+            None => self.share.clone(),
+        }
+    }
+
+    /// `count` windows of `len`, each from a field drawn from `π`, and the
+    /// field of each.
+    fn draw<R: Rng>(
+        &mut self,
+        len: usize,
+        count: usize,
+        rng: &mut R,
+    ) -> Result<(Vec<Vec<u16>>, Vec<usize>)> {
+        let mixture = self.mixture();
+        let mut windows = Vec::with_capacity(count);
+        let mut fields = Vec::with_capacity(count);
+        for _ in 0..count {
+            let field = pick_field(&mixture, rng.random::<f64>());
+            let stream = self
+                .streams
+                .get(field)
+                .with_context(|| format!("no stream for field {field}"))?;
+            let start = rng.random_range(0..=stream.len().saturating_sub(len));
+            let window = stream
+                .get(start..start + len)
+                .with_context(|| format!("window {start}+{len} is past field {field}"))?;
+            windows.push(window.to_vec());
+            fields.push(field);
+            if let Some(n) = self.state.draws.get_mut(field) {
+                *n += 1;
+            }
+        }
+        Ok((windows, fields))
+    }
+
+    /// One step of the weights from the step's rows; nothing without a
+    /// reference.
+    fn update(&mut self, rows: &[RowLoss]) -> Result<()> {
+        match &self.config.reference {
+            Some(reference) => field_dro_step(
+                &mut self.state,
+                reference,
+                self.config.eta,
+                self.config.smoothing,
+                rows,
+            ),
+            None => Ok(()),
+        }
+    }
+
+    /// The batch samples dead codes restart from: those of the field with
+    /// the largest positive excess. `None` (every sample) when restarts are
+    /// untargeted, no excess is positive, or that field has no sample.
+    fn restart_samples(&self, fields: &[usize]) -> Option<Vec<usize>> {
+        if !self.config.targeted_restarts || self.config.reference.is_none() {
+            return None;
+        }
+        let (source, &excess) = self.state.excess.iter().enumerate().fold(
+            None,
+            |best: Option<(usize, &f64)>, (f, e)| match best {
+                Some((_, b)) if *b >= *e => best,
+                _ => Some((f, e)),
+            },
+        )?;
+        if excess <= 0.0 {
+            return None;
+        }
+        let samples: Vec<usize> = fields
+            .iter()
+            .enumerate()
+            .filter(|&(_, &f)| f == source)
+            .map(|(b, _)| b)
+            .collect();
+        (!samples.is_empty()).then_some(samples)
+    }
+
+    fn summary(&self) -> FieldDroSummary {
+        FieldDroSummary {
+            fields: self.config.fields.iter().map(|f| f.name.clone()).collect(),
+            share: self.share.clone(),
+            weights: self.state.weights(),
+            mixture: self.mixture(),
+            excess: self.state.excess.clone(),
+            draws: self.state.draws.clone(),
+            reference_source: self.config.reference_source.clone(),
+        }
+    }
+}
+
+/// What a field-DRO run ended with.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FieldDroSummary {
+    pub fields: Vec<String>,
+    pub share: Vec<f64>,
+    /// Final `λ`.
+    pub weights: Vec<f64>,
+    /// Final `π`.
+    pub mixture: Vec<f64>,
+    /// Final `e`.
+    pub excess: Vec<f64>,
+    pub draws: Vec<u64>,
+    pub reference_source: Option<String>,
+}
+
+/// The DRO reference from a tokenizer checkpoint: its final evaluation's
+/// reconstruction CE per cutoff, for the validation set named like each
+/// field (`cyber.val.corpus.bin` is the set `cyber`).
+pub fn field_reference_from_checkpoint(
+    checkpoint_path: &Path,
+    fields: &[String],
+    levels: usize,
+) -> Result<Vec<Vec<f64>>> {
+    let state = TrainState::for_model(checkpoint_path)?.with_context(|| {
+        format!(
+            "{} has no training state to read a reference evaluation from",
+            checkpoint_path.display()
+        )
+    })?;
+    ensure!(
+        state.kind == STATE_KIND,
+        "{} was written by the '{}' trainer, not '{STATE_KIND}'",
+        checkpoint_path.display(),
+        state.kind
+    );
+    let extras: TokenizerExtras = serde_json::from_value(state.extras.clone())
+        .context("parse the reference run's training extras")?;
+    let last = extras
+        .evals
+        .last()
+        .context("the reference run recorded no evaluation")?;
+    ensure!(
+        last.step == state.step,
+        "the reference run's last evaluation is at step {}, its checkpoint at step {}",
+        last.step,
+        state.step
+    );
+    fields
+        .iter()
+        .map(|name| {
+            let set = last
+                .sets
+                .iter()
+                .find(|s| &s.name == name)
+                .with_context(|| {
+                    format!(
+                        "the reference evaluation has no set named '{name}' (it has {:?})",
+                        last.sets.iter().map(|s| &s.name).collect::<Vec<_>>()
+                    )
+                })?;
+            ensure!(
+                set.levels.len() == levels,
+                "the reference set '{name}' has {} levels, this tokenizer {levels}",
+                set.levels.len()
+            );
+            Ok(set.levels.iter().map(|l| l.recon_ce).collect())
         })
         .collect()
 }
@@ -822,16 +1723,28 @@ pub fn evaluate<B: Backend>(
     })
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 /// One logged optimizer step.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StepLog {
     pub step: usize,
     pub lr: f64,
     pub grad_norm: f64,
+    /// Optimizer attempts the step rejected before one was accepted; left out
+    /// of the record when zero, so plain runs log the pre-change keys.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rejected_attempts: usize,
     /// The scale clipping applied (1.0 when the norm was under the limit).
     pub clip_scale: f64,
     /// Mean over the step's micro-batches.
     pub losses: LossParts,
+    /// The field mixture `π` the next step draws from (field-DRO runs only;
+    /// left out of the record otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_mixture: Option<Vec<f64>>,
 }
 
 /// Host state carried in [`TrainState::extras`].
@@ -842,6 +1755,9 @@ struct TokenizerExtras {
     restarts: Vec<usize>,
     elapsed_secs: f64,
     windows_seen: usize,
+    /// The field-DRO state (field-DRO runs only; left out otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    field_dro: Option<FieldDroState>,
 }
 
 /// What a training run did.
@@ -863,7 +1779,13 @@ pub struct TokenizerTrainReport {
     pub checkpoint: Option<PathBuf>,
     /// Wall time of the training loop, this process and any resumed-from one.
     pub elapsed_secs: f64,
+    /// Estimated matrix work for optimizer batches, including resumed steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub training_matmul_flops: Option<f64>,
     pub intent: Option<String>,
+    /// Where field-DRO left the field weights (field-DRO runs only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_dro: Option<FieldDroSummary>,
 }
 
 fn trainable_parameters<B: Backend, M: Module<B>>(module: &M) -> usize {
@@ -938,44 +1860,53 @@ fn save_state<B: AutodiffBackend<FloatElem = f32>>(
     let Some(dir) = &ctx.config.out_dir else {
         return Ok(None);
     };
-    let model_path =
-        checkpoint::save_content_addressed(trainee.tokenizer.clone(), dir, CHECKPOINT_STEM)?;
-    let state_dir = TrainState::dir_for(&model_path);
-    if state_dir.exists() {
-        std::fs::remove_dir_all(&state_dir)
-            .with_context(|| format!("clear {}", state_dir.display()))?;
-    }
-    let optimizer = Some(checkpoint::save_record::<B, _>(
-        optim.to_record(),
-        &state_dir,
-        "optimizer",
-    )?);
-    let head = trainee
-        .intent
-        .as_ref()
-        .map(|h| {
-            checkpoint::save_record::<B, _>(h.clone().into_record(), &state_dir, "intent_head")
-        })
-        .transpose()?;
-    let state = TrainState {
-        format_version: checkpoint::STATE_FORMAT_VERSION,
-        kind: STATE_KIND.into(),
-        step,
-        seed: ctx.config.seed,
-        host_rng: serde_json::to_value(rng).context("serialize host RNG")?,
-        config: ctx.config_json.clone(),
-        build: checkpoint::BuildInfo::current(),
-        datasets: ctx.datasets.to_vec(),
-        model: checkpoint::model_entry(&model_path)?,
-        optimizer,
-        ema: None,
-        head,
-        head_optimizer: None,
-        extras: serde_json::to_value(extras).context("serialize tokenizer training extras")?,
-        saved_unix_secs: checkpoint::unix_now(),
-    };
-    state.write(&state_dir)?;
-    Ok(Some(model_path))
+    let invalid = crate::quality::non_finite_parameters(trainee);
+    ensure!(
+        invalid == 0,
+        "codec step {step}: refusing to save {invalid} non-finite parameter tensors"
+    );
+    checkpoint::save_training_checkpoint(
+        &trainee.tokenizer,
+        dir,
+        CHECKPOINT_STEM,
+        |model_file, state_dir| {
+            let optimizer = Some(checkpoint::save_record::<B, _>(
+                optim.to_record(),
+                state_dir,
+                "optimizer",
+            )?);
+            let head = trainee
+                .intent
+                .as_ref()
+                .map(|h| {
+                    checkpoint::save_record::<B, _>(
+                        h.clone().into_record(),
+                        state_dir,
+                        "intent_head",
+                    )
+                })
+                .transpose()?;
+            Ok(TrainState {
+                format_version: checkpoint::STATE_FORMAT_VERSION,
+                kind: STATE_KIND.into(),
+                step,
+                seed: ctx.config.seed,
+                host_rng: serde_json::to_value(rng).context("serialize host RNG")?,
+                config: ctx.config_json.clone(),
+                build: checkpoint::BuildInfo::current(),
+                datasets: ctx.datasets.to_vec(),
+                model: model_file,
+                optimizer,
+                ema: None,
+                head,
+                head_optimizer: None,
+                extras: serde_json::to_value(extras)
+                    .context("serialize tokenizer training extras")?,
+                saved_unix_secs: checkpoint::unix_now(),
+            })
+        },
+    )
+    .map(Some)
 }
 
 /// Train the tokenizer. `reader` is required when the intent term is on and
@@ -985,6 +1916,16 @@ pub fn train_tokenizer<B: AutodiffBackend<FloatElem = f32>>(
     reader: Option<&dyn IntentReader<B::InnerBackend>>,
     device: &B::Device,
     progress: &mut dyn FnMut(&str),
+) -> Result<TokenizerTrainReport> {
+    train_tokenizer_reporting::<B>(config, reader, device, progress, false)
+}
+
+pub(in crate::ncm) fn train_tokenizer_reporting<B: AutodiffBackend<FloatElem = f32>>(
+    config: &TokenizerTrainConfig,
+    reader: Option<&dyn IntentReader<B::InnerBackend>>,
+    device: &B::Device,
+    progress: &mut dyn FnMut(&str),
+    report_every_step: bool,
 ) -> Result<TokenizerTrainReport> {
     config.validate()?;
     let intent = match (&config.intent, reader) {
@@ -999,9 +1940,18 @@ pub fn train_tokenizer<B: AutodiffBackend<FloatElem = f32>>(
     let tok_config = &config.tokenizer;
     let l = tok_config.seq_len();
     let levels = tok_config.schedule.levels();
-    let (train, sets) = load_data(config)?;
+    let (mut train, sets) = training_data(config)?;
+    let stride = if config.aligned_records { l } else { 1 };
+    let mut mix = config
+        .field_dro
+        .as_ref()
+        .map(|dro| FieldMix::new(dro, l, tok_config.vocab))
+        .transpose()?;
     let mut dataset_paths = vec![config.corpus.clone()];
     dataset_paths.extend(config.val_corpora.iter().cloned());
+    if let Some(dro) = &config.field_dro {
+        dataset_paths.extend(dro.fields.iter().map(|f| f.path.clone()));
+    }
     let datasets = vec![DatasetIdentity::of_paths(
         &dataset_paths,
         "ncm tokenizer train + validation corpora",
@@ -1088,9 +2038,9 @@ pub fn train_tokenizer<B: AutodiffBackend<FloatElem = f32>>(
                 )
                 .min(config.batch_size * 8);
             let windows = if config.ordered_records {
-                tile_windows(&train, l, init_count)
+                train.tile(l, init_count)?
             } else {
-                draw_windows(&train, l, init_count, &mut rng)
+                train.draw(l, init_count, stride, &mut rng)?
             };
             let tokenizer = tokenizer
                 .init_codebooks_from_data(tokens_tensor::<B>(&windows, l, device), &mut rng)?;
@@ -1108,6 +2058,26 @@ pub fn train_tokenizer<B: AutodiffBackend<FloatElem = f32>>(
             }
         }
     };
+    let invalid = crate::quality::non_finite_parameters(&trainee);
+    ensure!(
+        invalid == 0,
+        "codec initial state contains {invalid} non-finite parameter tensors"
+    );
+    if let Some(mix) = mix.as_mut() {
+        if start_step > 0 {
+            let state = extras
+                .field_dro
+                .clone()
+                .context("field-DRO is on but the resumed checkpoint carries no field-DRO state")?;
+            ensure!(
+                state.log_weights.len() == mix.state.log_weights.len(),
+                "the resumed field-DRO state has {} fields, the config {}",
+                state.log_weights.len(),
+                mix.state.log_weights.len()
+            );
+            mix.state = state;
+        }
+    }
     let end_step = config.stop_at.unwrap_or(config.steps);
     ensure!(
         start_step <= end_step,
@@ -1138,6 +2108,34 @@ pub fn train_tokenizer<B: AutodiffBackend<FloatElem = f32>>(
     if let Some(note) = &intent_note {
         progress(&format!("intent term (unvalidated): {note}"));
     }
+    if let Some(mix) = &mix {
+        progress(&format!(
+            "field-DRO: {} | eta {} smoothing {} floor {} | reference {} | {} restarts",
+            mix.config
+                .fields
+                .iter()
+                .zip(&mix.streams)
+                .map(|(f, s)| format!("{} {} tokens", f.name, s.len()))
+                .collect::<Vec<_>>()
+                .join(", "),
+            mix.config.eta,
+            mix.config.smoothing,
+            mix.config.floor,
+            mix.config
+                .reference_source
+                .as_deref()
+                .unwrap_or(if mix.config.reference.is_some() {
+                    "given"
+                } else {
+                    "none (size-share mix, no reweighting)"
+                }),
+            if mix.config.targeted_restarts {
+                "targeted"
+            } else {
+                "uniform"
+            }
+        ));
+    }
     if start_step == 0 {
         let eval = evaluate(
             &trainee.tokenizer.valid(),
@@ -1164,17 +2162,32 @@ pub fn train_tokenizer<B: AutodiffBackend<FloatElem = f32>>(
         let mut pooled = Vec::new();
         let mut losses = LossParts::default();
         let mut ready = None;
+        let mut rows: Vec<RowLoss> = Vec::new();
+        let mut last_fields: Vec<usize> = Vec::new();
         for micro in 0..config.accumulate {
-            let windows = if config.ordered_records {
-                let batch_index = step
-                    .checked_mul(config.accumulate)
-                    .and_then(|index| index.checked_add(micro))
-                    .context("ordered codec batch index overflow")?;
-                crate::ncm::ordered_record_offsets(train.len(), l, config.batch_size, batch_index)?
-                    .map(|start| train[start..start + l].to_vec())
-                    .collect()
-            } else {
-                draw_windows(&train, l, config.batch_size, &mut rng)
+            let (windows, fields) = match mix.as_mut() {
+                None if config.ordered_records => {
+                    let batch_index = step
+                        .checked_mul(config.accumulate)
+                        .and_then(|index| index.checked_add(micro))
+                        .context("ordered codec batch index overflow")?;
+                    let starts = crate::ncm::ordered_record_offsets(
+                        train.len(),
+                        l,
+                        config.batch_size,
+                        batch_index,
+                    )?;
+                    let mut windows = Vec::with_capacity(config.batch_size);
+                    for start in starts {
+                        windows.push(train.window(start, l)?);
+                    }
+                    (windows, Vec::new())
+                }
+                None => (
+                    train.draw(l, config.batch_size, stride, &mut rng)?,
+                    Vec::new(),
+                ),
+                Some(mix) => mix.draw(l, config.batch_size, &mut rng)?,
             };
             let cutoffs = draw_cutoffs(
                 config.batch_size,
@@ -1182,13 +2195,32 @@ pub fn train_tokenizer<B: AutodiffBackend<FloatElem = f32>>(
                 tok_config.nested_dropout,
                 &mut rng,
             );
-            let out = micro_step(
+            let out = micro_step_with_padding_loss(
                 &trainee,
                 tokens_tensor::<B>(&windows, l, device),
                 &cutoffs,
                 accumulator.loss_scale(),
                 intent,
+                mix.is_some(),
+                (config.padding_loss, config.loss_chunk_rows),
             )?;
+            if mix.is_some() {
+                ensure!(
+                    out.row_ce.len() == fields.len() && cutoffs.len() == fields.len(),
+                    "{} row losses and {} cutoffs for {} drawn windows",
+                    out.row_ce.len(),
+                    cutoffs.len(),
+                    fields.len()
+                );
+                rows.extend(
+                    fields
+                        .iter()
+                        .zip(&cutoffs)
+                        .zip(&out.row_ce)
+                        .map(|((&field, &cutoff), &ce)| RowLoss { field, cutoff, ce }),
+                );
+            }
+            last_fields = fields;
             losses.accumulate(&out.losses, accumulator.loss_scale());
             step_stats = Some(match step_stats {
                 None => out.stats,
@@ -1205,21 +2237,44 @@ pub fn train_tokenizer<B: AutodiffBackend<FloatElem = f32>>(
             }
         }
         let mut grads = ready.context("the accumulation cycle completed without gradients")?;
+        ensure!(
+            losses.total.is_finite(),
+            "codec step {}: non-finite objective {}; optimizer state and weights were not updated",
+            step + 1,
+            losses.total
+        );
         let grad_norm = global_grad_norm(&trainee, &grads);
         ensure!(
             grad_norm.is_finite(),
             "step {step}: the gradient norm is {grad_norm}; refusing to apply it"
         );
         let clip_scale = clip_gradients(&mut grads, &trainee, grad_norm, config.clip_norm as f32);
-        trainee = optim.step(lr, trainee, grads);
+        let accepted = verified::apply(
+            &trainee,
+            &optim,
+            &grads,
+            lr,
+            VerifiedUpdates::default(),
+            |_| Ok(0.0),
+        )
+        .with_context(|| format!("codec step {} was not committed", step + 1))?;
+        let lr = accepted.rate;
+        let rejected_attempts = accepted.rejected;
+        trainee = accepted.model;
+        optim = accepted.optimizer;
         let NcmTrainee {
             tokenizer,
             intent: head,
         } = trainee;
         let stats = step_stats.context("a step ran no micro-batches")?;
         let mut tokenizer = tokenizer.apply_codebook_ema(&stats)?;
+        if let Some(mix) = mix.as_mut() {
+            mix.update(&rows)?;
+        }
         if (step + 1) % tok_config.restart_every == 0 {
-            let (swept, restarted) = tokenizer.restart_dead_codes(&pooled, &mut rng)?;
+            let source = mix.as_ref().and_then(|m| m.restart_samples(&last_fields));
+            let (swept, restarted) =
+                tokenizer.restart_dead_codes_from(&pooled, source.as_deref(), &mut rng)?;
             tokenizer = swept;
             for (total, now) in extras.restarts.iter_mut().zip(&restarted) {
                 *total += now;
@@ -1229,17 +2284,26 @@ pub fn train_tokenizer<B: AutodiffBackend<FloatElem = f32>>(
             tokenizer,
             intent: head,
         };
+        let invalid = crate::quality::non_finite_parameters(&trainee);
+        ensure!(
+            invalid == 0,
+            "codec step {}: codebook maintenance produced {invalid} non-finite tensors",
+            step + 1
+        );
         let done = step + 1 == end_step;
-        if config.log_every > 0 && (step % config.log_every == 0 || done) {
+        let save_log = config.log_every > 0 && (step % config.log_every == 0 || done);
+        if report_every_step || save_log {
             let log = StepLog {
                 step: step + 1,
                 lr,
                 grad_norm: f64::from(grad_norm),
+                rejected_attempts,
                 clip_scale: f64::from(clip_scale),
                 losses,
+                field_mixture: mix.as_ref().map(FieldMix::mixture),
             };
             progress(&format!(
-                "step {}/{} loss {:.4} ce {:.4} commit {:.4} cb {:.4}{} acc {:.3} lr {:.2e} |g| {:.3}",
+                "step {}/{} loss {:.4} ce {:.4} commit {:.4} cb {:.4}{} acc {:.3} lr {:.2e} |g| {:.3} rejected {}",
                 log.step,
                 config.steps,
                 losses.total,
@@ -1253,9 +2317,25 @@ pub fn train_tokenizer<B: AutodiffBackend<FloatElem = f32>>(
                 },
                 losses.accuracy,
                 lr,
-                grad_norm
+                grad_norm,
+                rejected_attempts
             ));
-            extras.history.push(log);
+            if let Some(mix) = &mix {
+                let show = |v: &[f64]| {
+                    v.iter()
+                        .map(|x| format!("{x:.3}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                progress(&format!(
+                    "  field pi [{}] excess [{}]",
+                    show(&mix.mixture()),
+                    show(&mix.state.excess)
+                ));
+            }
+            if save_log {
+                extras.history.push(log);
+            }
         }
         if done || (config.eval_every > 0 && (step + 1) % config.eval_every == 0) {
             let eval = evaluate(
@@ -1273,6 +2353,9 @@ pub fn train_tokenizer<B: AutodiffBackend<FloatElem = f32>>(
         }
         if done || (config.checkpoint_every > 0 && (step + 1) % config.checkpoint_every == 0) {
             extras.elapsed_secs = elapsed_before + clock.elapsed().as_secs_f64();
+            if let Some(mix) = &mix {
+                extras.field_dro = Some(mix.state.clone());
+            }
             last_checkpoint = save_state(&ctx, step + 1, &trainee, &optim, &rng, &extras)?;
             if let Some(path) = &last_checkpoint {
                 progress(&format!("checkpoint {}", path.display()));
@@ -1283,6 +2366,9 @@ pub fn train_tokenizer<B: AutodiffBackend<FloatElem = f32>>(
     let codebook_floats = levels * tok_config.codebook_size * (tok_config.latent_dim + 1);
     Ok(TokenizerTrainReport {
         config: tok_config.clone(),
+        training_matmul_flops: intent
+            .is_none()
+            .then(|| extras.windows_seen as f64 * tok_config.training_window_matmul_flops()),
         trainable_parameters: trainable_parameters::<B, _>(&trainee),
         codebook_floats,
         total_steps: end_step,
@@ -1295,6 +2381,7 @@ pub fn train_tokenizer<B: AutodiffBackend<FloatElem = f32>>(
         checkpoint: last_checkpoint,
         elapsed_secs: extras.elapsed_secs,
         intent: intent_note,
+        field_dro: mix.as_ref().map(FieldMix::summary),
     })
 }
 
@@ -1359,6 +2446,24 @@ impl TokenizerTrainReport {
             "dead codes restarted per level: {:?}\n",
             self.restarts
         ));
+        if let Some(dro) = &self.field_dro {
+            out.push_str(&format!(
+                "field-DRO (reference: {}):\n    field          share   lambda  pi      excess  draws\n",
+                dro.reference_source.as_deref().unwrap_or("none")
+            ));
+            for (i, name) in dro.fields.iter().enumerate() {
+                let at = |v: &[f64]| v.get(i).copied().unwrap_or(f64::NAN);
+                out.push_str(&format!(
+                    "    {:<14} {:<7.4} {:<7.4} {:<7.4} {:<7.4} {}\n",
+                    name,
+                    at(&dro.share),
+                    at(&dro.weights),
+                    at(&dro.mixture),
+                    at(&dro.excess),
+                    dro.draws.get(i).copied().unwrap_or(0)
+                ));
+            }
+        }
         if let Some(path) = &self.checkpoint {
             out.push_str(&format!("checkpoint: {}\n", path.display()));
         }
@@ -1416,7 +2521,7 @@ pub fn evaluate_checkpoint<B: Backend>(
     let l = config.seq_len();
     let mut sets = Vec::with_capacity(val_corpora.len());
     for path in val_corpora {
-        let tokens = read_tokens(path)?;
+        let tokens = read_tokens(path, config.vocab)?;
         let windows = tile_windows(&tokens, l, max_windows);
         let note = windows.is_empty().then(|| {
             format!(
@@ -1612,26 +2717,93 @@ pub(crate) fn intent_off_check() -> Result<IntentOffCheck> {
     })
 }
 
+/// The fixed problem of the field-DRO closed-form check: 4 fields, 3
+/// cutoffs, and one step's rows in which field 0 is above its reference,
+/// field 1 below it (so the clip at 0 is exercised), field 2 above it at
+/// every cutoff, and field 3 absent (so it keeps `e = 0`).
+fn field_dro_fixture() -> (Vec<Vec<f64>>, Vec<RowLoss>) {
+    let reference = vec![
+        vec![2.0, 1.5, 1.0],
+        vec![2.2, 1.6, 1.1],
+        vec![1.8, 1.2, 0.9],
+        vec![2.5, 2.0, 1.5],
+    ];
+    let row = |field, cutoff, ce| RowLoss { field, cutoff, ce };
+    let rows = vec![
+        row(0, 1, 2.10),
+        row(2, 2, 1.40),
+        row(0, 3, 1.02),
+        row(1, 2, 1.30),
+        row(2, 1, 2.00),
+        row(2, 3, 1.05),
+    ];
+    (reference, rows)
+}
+
+/// `n` steps of `step` on the fixed rows of [`field_dro_fixture`] against
+/// the closed form. With the rows fixed, `x̄_f = max(x_f, 0)` is constant,
+/// `e_n = (1 − (1 − s)^n)·x̄` and `log λ_n = log λ_0 + η·x̄·S_n − log Z` with
+/// `S_n = Σ_{t=1..n} (1 − (1 − s)^t) = n − (1 − s)(1 − (1 − s)^n)/s`.
+/// Returns the largest of: `|Σλ − 1|`, the most negative weight, `|Σπ − 1|`,
+/// `max|λ − λ*|`, `max|π − π*|` and `max|e − e*|`.
+pub(crate) fn field_dro_closed_form_residual(step: FieldDroStep) -> Result<f64> {
+    let (reference, rows) = field_dro_fixture();
+    let fields = reference.len();
+    let (eta, smoothing, floor, n) = (0.7f64, 0.1f64, 0.1f64, 60u32);
+    let share = [0.1, 0.2, 0.3, 0.4];
+    let mut state = FieldDroState::uniform(fields);
+    for _ in 0..n {
+        step(&mut state, &reference, eta, smoothing, &rows)?;
+    }
+    // `max(x_f, 0)` worked by hand from the fixture: field 0 is
+    // mean(0.10, 0.02), field 1 is clipped from -0.30, field 2 is
+    // mean(0.20, 0.20, 0.15), field 3 has no rows.
+    let clipped = [0.06, 0.0, 0.55 / 3.0, 0.0];
+    let keep = (1.0 - smoothing).powi(i32::try_from(n)?);
+    let s_n = f64::from(n) - (1.0 - smoothing) * (1.0 - keep) / smoothing;
+    let mut log_target: Vec<f64> = clipped
+        .iter()
+        .map(|x| -(fields as f64).ln() + eta * x * s_n)
+        .collect();
+    normalise_log_weights(&mut log_target)?;
+    let target: Vec<f64> = log_target.iter().map(|w| w.exp()).collect();
+    let excess_target: Vec<f64> = clipped.iter().map(|x| (1.0 - keep) * x).collect();
+    let weights = state.weights();
+    let mixture = field_mixture(&weights, &share, floor);
+    let mixture_target = field_mixture(&target, &share, floor);
+    let gap = |a: &[f64], b: &[f64]| {
+        if a.len() != b.len() {
+            return f64::INFINITY;
+        }
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0, super::worst)
+    };
+    let simplex = (weights.iter().sum::<f64>() - 1.0)
+        .abs()
+        .max(-weights.iter().copied().fold(0.0, f64::min))
+        .max((mixture.iter().sum::<f64>() - 1.0).abs());
+    Ok([
+        simplex,
+        gap(&weights, &target),
+        gap(&mixture, &mixture_target),
+        gap(&state.excess, &excess_target),
+    ]
+    .into_iter()
+    .fold(0.0, super::worst))
+}
+
+/// The certificate's residual: the closed-form residual of
+/// [`field_dro_step`], or infinity when a wrong (additive) step would pass
+/// the same check, since a check that cannot fail certifies nothing.
+pub(crate) fn field_dro_check() -> Result<f64> {
+    let control = field_dro_closed_form_residual(additive_field_step)?;
+    let real = field_dro_closed_form_residual(field_dro_step)?;
+    Ok(if control > 1e-6 { real } else { f64::INFINITY })
+}
+
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use crate::ncm::LevelSchedule;
@@ -1641,48 +2813,48 @@ mod tests {
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-    fn scratch(tag: &str) -> PathBuf {
+    fn scratch(tag: &str) -> anyhow::Result<PathBuf> {
         let dir = std::env::temp_dir().join(format!(
             "ncm-tok-{tag}-{}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 
     /// A corpus of `docs` short documents, BOS-delimited.
-    fn write_corpus(dir: &Path, name: &str, docs: usize) -> PathBuf {
+    fn write_corpus(dir: &Path, name: &str, docs: usize) -> anyhow::Result<PathBuf> {
         let mut tokens = Vec::new();
         for i in 0..docs {
             tokens.push(crate::tokenizer::Special::Bos.id());
             for j in 0..(20 + i % 7) {
-                tokens.push(u16::try_from((i * 31 + j * 7) % 256).unwrap());
+                tokens.push(u16::try_from((i * 31 + j * 7) % 256)?);
             }
             tokens.push(crate::tokenizer::Special::Eos.id());
         }
         let path = dir.join(name);
-        TokenCorpus::write(&path, &tokens).unwrap();
-        path
+        TokenCorpus::write(&path, &tokens)?;
+        Ok(path)
     }
 
-    fn small_config(corpus: PathBuf, out: &Path) -> TokenizerTrainConfig {
+    fn small_config(corpus: PathBuf, out: &Path) -> anyhow::Result<TokenizerTrainConfig> {
         let tokenizer = NcmTokenizerConfig {
             latent_dim: 16,
             codebook_size: 32,
-            schedule: LevelSchedule::new(vec![2, 5, 16]).unwrap(),
+            schedule: LevelSchedule::new(vec![2, 5, 16])?,
             heads: 2,
             restart_every: 2,
-            ..NcmTokenizerConfig::tiny().unwrap()
+            ..NcmTokenizerConfig::tiny()?
         };
-        TokenizerTrainConfig {
+        Ok(TokenizerTrainConfig {
             steps: 4,
             batch_size: 4,
             log_every: 1,
             val_windows: 4,
             out_dir: Some(out.to_path_buf()),
             ..TokenizerTrainConfig::new(tokenizer, corpus)
-        }
+        })
     }
 
     #[test]
@@ -1704,38 +2876,41 @@ mod tests {
     }
 
     #[test]
-    fn test_intent_weight_zero_skips_the_term() {
+    fn test_intent_weight_zero_skips_the_term() -> anyhow::Result<()> {
         // Independent of the process-global RNG: both sides share one
         // tokenizer and nothing in a micro-step draws random numbers, so
         // concurrent tests cannot change what is compared.
-        let check = intent_off_check().unwrap();
+        let check = intent_off_check()?;
         assert_eq!(check.skipped, 0.0);
         assert!(
             check.gradient <= crate::ncm::tokenizer::CROSS_PASS_GRADIENT_TOLERANCE / 10.0,
             "gradient gap {}",
             check.gradient
         );
+        Ok(())
     }
 
     #[test]
-    fn test_intent_without_reader_is_refused() {
-        let dir = scratch("noreader");
-        let corpus = write_corpus(&dir, "c.corpus.bin", 40);
-        let mut config = small_config(corpus, &dir);
+    fn test_intent_without_reader_is_refused() -> anyhow::Result<()> {
+        let dir = scratch("noreader")?;
+        let corpus = write_corpus(&dir, "c.corpus.bin", 40)?;
+        let mut config = small_config(corpus, &dir)?;
         config.intent = Some(IntentConfig {
             weight: 0.1,
             levels: 1,
             loss: IntentLoss::Cosine,
             reader: None,
         });
-        let err =
-            train_tokenizer::<Ad>(&config, None, &Default::default(), &mut |_| {}).unwrap_err();
+        let err = train_tokenizer::<Ad>(&config, None, &Default::default(), &mut |_| {})
+            .err()
+            .context("expected the operation to fail")?;
         assert!(format!("{err:#}").contains("no reader"), "{err:#}");
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]
-    fn test_resume_restores_the_exact_state() {
+    fn test_resume_restores_the_exact_state() -> anyhow::Result<()> {
         // What can be bit-exact is checked bit-exactly: the first resumed
         // step's forward pass reads the restored weights, codebook EMA
         // state, host RNG (windows and cutoffs) and LR schedule, so its
@@ -1745,36 +2920,40 @@ mod tests {
         // rounding: this backend's backward is not bit-reproducible
         // (see `CROSS_PASS_GRADIENT_TOLERANCE`).
         let device = Default::default();
-        let dir = scratch("resume");
-        let corpus = write_corpus(&dir, "c.corpus.bin", 60);
-        let val = write_corpus(&dir, "v.val.corpus.bin", 12);
-        let mut first = small_config(corpus.clone(), &dir.join("first"));
+        let dir = scratch("resume")?;
+        let corpus = write_corpus(&dir, "c.corpus.bin", 60)?;
+        let val = write_corpus(&dir, "v.val.corpus.bin", 12)?;
+        let mut first = small_config(corpus.clone(), &dir.join("first"))?;
         first.val_corpora = vec![val.clone()];
         first.checkpoint_every = 2;
         let mut lines = Vec::new();
-        let full = train_tokenizer::<Ad>(&first, None, &device, &mut |l| lines.push(l.to_string()))
-            .unwrap();
+        let full =
+            train_tokenizer::<Ad>(&first, None, &device, &mut |l| lines.push(l.to_string()))?;
         let step2 = lines
             .iter()
             .find_map(|l| l.strip_prefix("checkpoint "))
             .map(PathBuf::from)
-            .unwrap();
-        let mut resumed = small_config(corpus, &dir.join("resumed"));
+            .context("expected map")?;
+        let mut resumed = small_config(corpus, &dir.join("resumed"))?;
         resumed.val_corpora = vec![val.clone()];
         resumed.resume = Some(step2);
-        let after = train_tokenizer::<Ad>(&resumed, None, &device, &mut |_| {}).unwrap();
+        let after = train_tokenizer::<Ad>(&resumed, None, &device, &mut |_| {})?;
         assert_eq!(after.resumed_from, 2);
         let at = |r: &TokenizerTrainReport, step: usize| {
-            r.history.iter().find(|h| h.step == step).cloned().unwrap()
+            r.history
+                .iter()
+                .find(|h| h.step == step)
+                .cloned()
+                .context("expected a matching item")
         };
         // The carried history is the interrupted run's (through JSON).
-        assert!((at(&full, 2).losses.total - at(&after, 2).losses.total).abs() < 1e-12);
+        assert!((at(&full, 2)?.losses.total - at(&after, 2)?.losses.total).abs() < 1e-12);
         // First resumed step: exact.
-        let (a, b) = (at(&full, 3), at(&after, 3));
+        let (a, b) = (at(&full, 3)?, at(&after, 3)?);
         assert_eq!(a.losses, b.losses);
         assert_eq!(a.lr, b.lr);
         // After a backward pass: equal to rounding.
-        let (a, b) = (at(&full, 4), at(&after, 4));
+        let (a, b) = (at(&full, 4)?, at(&after, 4)?);
         assert!(
             (a.losses.total - b.losses.total).abs() <= 1e-4 * a.losses.total.abs(),
             "step 4 loss {} vs {}",
@@ -1783,33 +2962,413 @@ mod tests {
         );
         // A checkpoint evaluates to exactly what its run reported.
         let eval = evaluate_checkpoint::<burn_ndarray::NdArray<f32>>(
-            full.checkpoint.as_ref().unwrap(),
+            full.checkpoint.as_ref().context("expected checkpoint")?,
             None,
             &[val],
             4,
             4,
             &device,
-        )
-        .unwrap();
+        )?;
         assert_eq!(eval.step, 4);
-        assert_eq!(&eval, full.evals.last().unwrap());
-        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(&eval, full.evals.last().context("expected a last item")?);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// The pre-change key sets of the recorded state, read from a
+    /// `state.json` written by the trainer before field-DRO existed
+    /// (`measurements/trials/field-dro/golden-prechange`, 2026-11-20).
+    const PRE_CHANGE_CONFIG_KEYS: [&str; 15] = [
+        "accumulate",
+        "batch_size",
+        "checkpoint_every",
+        "clip_norm",
+        "corpus",
+        "intent",
+        "lr",
+        "out_dir",
+        "resume",
+        "seed",
+        "steps",
+        "tokenizer",
+        "val_corpora",
+        "val_fraction",
+        "weight_decay",
+    ];
+    const PRE_CHANGE_EXTRAS_KEYS: [&str; 5] = [
+        "elapsed_secs",
+        "evals",
+        "history",
+        "restarts",
+        "windows_seen",
+    ];
+    const PRE_CHANGE_STEP_KEYS: [&str; 5] = ["clip_scale", "grad_norm", "losses", "lr", "step"];
+
+    fn keys(value: &serde_json::Value) -> anyhow::Result<Vec<String>> {
+        let mut keys: Vec<String> = value
+            .as_object()
+            .context("expected a JSON object")?
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        Ok(keys)
+    }
+
+    /// The host-RNG draws the trainer made before field-DRO existed, for a
+    /// run without restarts: the codebook-seeding windows and picks, then
+    /// per step the batch windows and the cutoffs.
+    fn replay_plain_host_draws(config: &TokenizerTrainConfig) -> anyhow::Result<ChaCha12Rng> {
+        let device = Default::default();
+        let tok = &config.tokenizer;
+        let l = tok.seq_len();
+        let (train, _) = load_data(config)?;
+        let mut rng = ChaCha12Rng::seed_from_u64(config.seed);
+        let init_count = config
+            .batch_size
+            .max(
+                tok.codebook_size
+                    .div_ceil(tok.schedule.len_of(0).context("expected len of")?),
+            )
+            .min(config.batch_size * 8);
+        let windows = draw_windows(&train, l, init_count, 1, &mut rng);
+        // The picks of `init_codebooks_from_data` depend on shapes only, so
+        // any tokenizer of this config makes the same host draws.
+        NcmTokenizer::<Ad>::new(tok, &device)?
+            .init_codebooks_from_data(tokens_tensor::<Ad>(&windows, l, &device), &mut rng)?;
+        for _ in 0..config.steps * config.accumulate {
+            draw_windows(&train, l, config.batch_size, 1, &mut rng);
+            draw_cutoffs(
+                config.batch_size,
+                tok.schedule.levels(),
+                tok.nested_dropout,
+                &mut rng,
+            );
+        }
+        Ok(rng)
+    }
+
+    fn final_state(report: &TokenizerTrainReport) -> anyhow::Result<(serde_json::Value, String)> {
+        let dir = TrainState::dir_for(report.checkpoint.as_ref().context("expected checkpoint")?);
+        let text = std::fs::read_to_string(dir.join("state.json"))?;
+        Ok((serde_json::from_str(&text)?, text))
     }
 
     #[test]
-    fn test_training_lowers_reconstruction_error() {
+    fn test_field_dro_off_is_the_plain_trainer() -> anyhow::Result<()> {
+        // With the option off the trainer must be the pre-change trainer:
+        // (1) the recorded config, extras and step logs have exactly the
+        // pre-change keys, so nothing about the option reaches a plain
+        // run's record; (2) the host RNG ends where the pre-change draw
+        // sequence ends, so not one extra draw was made; (3) the restart
+        // entry point the loop now calls is the old sweep. A field-DRO run
+        // on the same corpus ends elsewhere, so (2) can fail. Losses are
+        // not compared here: they depend on the process-global device RNG
+        // that parallel tests share (the CLI comparison against the
+        // pre-change binary, recorded with the trial, covers them).
         let device = Default::default();
-        let dir = scratch("learn");
-        let corpus = write_corpus(&dir, "c.corpus.bin", 80);
-        let mut config = small_config(corpus, &dir);
+        let dir = scratch("drooff")?;
+        let corpus = write_corpus(&dir, "c.corpus.bin", 60)?;
+        let val = write_corpus(&dir, "v.val.corpus.bin", 12)?;
+        let mut config = small_config(corpus.clone(), &dir.join("plain"))?;
+        config.val_corpora = vec![val];
+        config.tokenizer.dead_code_threshold = 0.0;
+        let report = train_tokenizer::<Ad>(&config, None, &device, &mut |_| {})?;
+        assert!(report.field_dro.is_none());
+        let (state, text) = final_state(&report)?;
+        assert!(!text.contains("field_dro") && !text.contains("field_mixture"));
+        assert_eq!(keys(&state["config"])?, PRE_CHANGE_CONFIG_KEYS);
+        assert_eq!(keys(&state["extras"])?, PRE_CHANGE_EXTRAS_KEYS);
+        for log in state["extras"]["history"]
+            .as_array()
+            .context("expected a JSON array for history")?
+        {
+            assert_eq!(keys(log)?, PRE_CHANGE_STEP_KEYS);
+        }
+        let recorded: ChaCha12Rng = serde_json::from_value(state["host_rng"].clone())?;
+        assert!(recorded == replay_plain_host_draws(&config)?);
+
+        let mut dro = config.clone();
+        dro.out_dir = Some(dir.join("dro"));
+        dro.field_dro = Some(FieldDroConfig::new(vec![FieldCorpus {
+            name: "c".into(),
+            path: corpus,
+        }]));
+        let report = train_tokenizer::<Ad>(&dro, None, &device, &mut |_| {})?;
+        let (state, _) = final_state(&report)?;
+        let recorded: ChaCha12Rng = serde_json::from_value(state["host_rng"].clone())?;
+        assert!(recorded != replay_plain_host_draws(&config)?);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_untargeted_restart_is_the_plain_sweep() -> anyhow::Result<()> {
+        let device = Default::default();
+        let (model, tokens) = crate::ncm::tokenizer::micro_tokenizer::<Ad>(9, 3, &device)?;
+        let q = model.quantize(model.latents(tokens)?, None, true)?;
+        // Concentrate every level's counts on code 0 so the rest die.
+        let mut model = model;
+        for _ in 0..200 {
+            let stats: Vec<LevelStats<Ad>> = (0..3)
+                .map(|_| {
+                    let mut counts = vec![0.0f32; 16];
+                    counts[0] = 50.0;
+                    LevelStats {
+                        counts: Tensor::from_floats(counts.as_slice(), &device),
+                        sums: Tensor::<Ad, 2>::zeros([16, 8], &device),
+                    }
+                })
+                .collect();
+            model = model.apply_codebook_ema(&stats)?;
+        }
+        let host = |m: &NcmTokenizer<Ad>, k: usize| -> anyhow::Result<Vec<f64>> {
+            Ok(m.codebook(k)?.into_data().iter::<f64>().collect())
+        };
+        let mut plain_rng = ChaCha12Rng::seed_from_u64(5);
+        let mut from_rng = ChaCha12Rng::seed_from_u64(5);
+        let (plain, plain_n) = model
+            .clone()
+            .restart_dead_codes(&q.pooled, &mut plain_rng)?;
+        let (from, from_n) =
+            model
+                .clone()
+                .restart_dead_codes_from(&q.pooled, None, &mut from_rng)?;
+        assert_eq!(plain_n, vec![15, 15, 15]);
+        assert_eq!(plain_n, from_n);
+        assert!(plain_rng == from_rng);
+        // Same picks: the codes agree up to the 1e-3 relative jitter (drawn
+        // from the shared device RNG, so not compared bit for bit).
+        for k in 0..3 {
+            let (a, b) = (host(&plain, k)?, host(&from, k)?);
+            let scale = a.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            let gap = a
+                .iter()
+                .zip(&b)
+                .fold(0.0f64, |m, (x, y)| m.max((x - y).abs()));
+            assert!(gap <= 1e-2 * scale, "level {k}: gap {gap} at scale {scale}");
+        }
+        // Targeted: every restarted code sits next to a row of sample 1.
+        let mut rng = ChaCha12Rng::seed_from_u64(5);
+        let (targeted, _) =
+            model
+                .clone()
+                .restart_dead_codes_from(&q.pooled, Some(&[1usize][..]), &mut rng)?;
+        let pooled = q.pooled[2].clone();
+        let [b, len, d] = pooled.dims();
+        let rows: Vec<f64> = pooled.into_data().iter::<f64>().collect();
+        let code = host(&targeted, 2)?;
+        for j in 1..16 {
+            let row_of = |r: usize| -> f64 {
+                (0..d)
+                    .map(|i| (rows[r * d + i] - code[j * d + i]).powi(2))
+                    .sum::<f64>()
+            };
+            let nearest = (0..b * len).min_by(|&x, &y| row_of(x).total_cmp(&row_of(y)));
+            assert_eq!(
+                nearest.context("expected nearest")? / len,
+                1,
+                "code {j} came from another sample"
+            );
+        }
+        assert!(model
+            .restart_dead_codes_from(&q.pooled, Some(&[][..]), &mut rng)
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_field_dro_step_matches_the_closed_form_and_wrong_steps_fail() -> anyhow::Result<()> {
+        let real = field_dro_closed_form_residual(field_dro_step)?;
+        assert!(real <= 1e-12, "closed-form residual {real}");
+        assert!(field_dro_check()? <= 1e-12);
+        let additive = field_dro_closed_form_residual(additive_field_step)?;
+        assert!(additive > 1e-6, "additive step passed: {additive}");
+        // Without the clip at 0, the field below its reference loses weight.
+        fn unclipped(
+            state: &mut FieldDroState,
+            reference: &[Vec<f64>],
+            eta: f64,
+            smoothing: f64,
+            rows: &[RowLoss],
+        ) -> Result<()> {
+            let fields = state.log_weights.len();
+            for (e, x) in state
+                .excess
+                .iter_mut()
+                .zip(field_excess(fields, reference, rows)?)
+            {
+                if let Some(x) = x {
+                    *e = (1.0 - smoothing) * *e + smoothing * x;
+                }
+            }
+            for (w, e) in state.log_weights.iter_mut().zip(&state.excess) {
+                *w += eta * e;
+            }
+            normalise_log_weights(&mut state.log_weights)
+        }
+        let no_clip = field_dro_closed_form_residual(unclipped)?;
+        assert!(no_clip > 1e-6, "unclipped step passed: {no_clip}");
+        // Large excesses do not overflow: the update is in log space.
+        let mut state = FieldDroState::uniform(2);
+        let reference = vec![vec![0.0], vec![0.0]];
+        let rows = [
+            RowLoss {
+                field: 0,
+                cutoff: 1,
+                ce: 900.0,
+            },
+            RowLoss {
+                field: 1,
+                cutoff: 1,
+                ce: 0.0,
+            },
+        ];
+        for _ in 0..50 {
+            field_dro_step(&mut state, &reference, 1.0, 1.0, &rows)?;
+        }
+        let w = state.weights();
+        assert!(w.iter().all(|v| v.is_finite()) && (w[0] - 1.0).abs() < 1e-12);
+        assert_eq!(pick_field(&[0.25, 0.0, 0.75], 0.25), 2);
+        assert_eq!(pick_field(&[0.25, 0.0, 0.75], 0.1), 0);
+        // Rounding can leave u past the total: the last field with mass.
+        assert_eq!(pick_field(&[0.5, 0.5, 0.0], 1.0), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_field_dro_run_moves_weight_to_the_field_above_its_reference() -> anyhow::Result<()> {
+        // Field "noise" is measured against a zero reference, so its excess
+        // is positive at every step; field "flat" against an unreachable
+        // high one (100 nats), so its clipped excess is exactly 0. Its
+        // weight can then only fall relative to "noise".
+        let device = Default::default();
+        let dir = scratch("drorun")?;
+        let bos = crate::tokenizer::Special::Bos.id();
+        let eos = crate::tokenizer::Special::Eos.id();
+        let mut flat = Vec::new();
+        let mut noise = Vec::new();
+        let mut state = 12345u64;
+        for _ in 0..40 {
+            flat.push(bos);
+            noise.push(bos);
+            for _ in 0..30 {
+                flat.push(97);
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                noise.push(u16::try_from(state >> 56)?);
+            }
+            flat.push(eos);
+            noise.push(eos);
+        }
+        let flat_path = dir.join("flat.corpus.bin");
+        let noise_path = dir.join("noise.corpus.bin");
+        TokenCorpus::write(&flat_path, &flat)?;
+        TokenCorpus::write(&noise_path, &noise)?;
+        let mut both = flat.clone();
+        both.extend(&noise);
+        let all = dir.join("all.corpus.bin");
+        TokenCorpus::write(&all, &both)?;
+        let flat_val = dir.join("flat.val.corpus.bin");
+        let noise_val = dir.join("noise.val.corpus.bin");
+        TokenCorpus::write(&flat_val, &flat)?;
+        TokenCorpus::write(&noise_val, &noise)?;
+
+        // A plain run is the reference source: its final evaluation is read
+        // back per field by name.
+        let mut plain = small_config(all.clone(), &dir.join("plain"))?;
+        plain.val_corpora = vec![flat_val.clone(), noise_val.clone()];
+        let base = train_tokenizer::<Ad>(&plain, None, &device, &mut |_| {})?;
+        let names = vec!["flat".to_string(), "noise".to_string()];
+        let levels = plain.tokenizer.schedule.levels();
+        let reference = field_reference_from_checkpoint(
+            base.checkpoint.as_ref().context("expected checkpoint")?,
+            &names,
+            levels,
+        )?;
+        let last = base.evals.last().context("expected a last item")?;
+        assert_eq!(reference[1][0], last.sets[1].levels[0].recon_ce);
+        assert!(field_reference_from_checkpoint(
+            base.checkpoint.as_ref().context("expected checkpoint")?,
+            &["missing".to_string()],
+            levels
+        )
+        .is_err());
+
+        let mut dro = small_config(all, &dir.join("dro"))?;
+        dro.val_corpora = vec![flat_val, noise_val];
+        dro.steps = 6;
+        let mut field = FieldDroConfig::new(vec![
+            FieldCorpus {
+                name: "flat".into(),
+                path: flat_path,
+            },
+            FieldCorpus {
+                name: "noise".into(),
+                path: noise_path,
+            },
+        ]);
+        field.reference = Some(vec![vec![100.0; levels], vec![0.0; levels]]);
+        field.reference_source = Some("fixed".into());
+        dro.field_dro = Some(field);
+        let report = train_tokenizer::<Ad>(&dro, None, &device, &mut |_| {})?;
+        let summary = report.field_dro.clone().context("expected field dro")?;
+        assert!((summary.weights.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+        assert!((summary.mixture.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+        assert_eq!(
+            summary.draws.iter().sum::<u64>(),
+            u64::try_from(report.windows_seen)?
+        );
+        assert_eq!(summary.excess[0], 0.0);
+        assert!(summary.excess[1] > 0.0);
+        assert!(
+            summary.weights[1] > summary.weights[0],
+            "weights {:?}, excess {:?}",
+            summary.weights,
+            summary.excess
+        );
+        assert!(report.render().contains("field-DRO"));
+        // The state resumes: the recorded weights come back.
+        let (state, _) = final_state(&report)?;
+        let extras: TokenizerExtras = serde_json::from_value(state["extras"].clone())?;
+        let carried = extras.field_dro.context("expected field dro")?;
+        assert_eq!(carried.weights(), summary.weights);
+        // A config with a mis-shaped reference is refused.
+        let mut bad = dro.clone();
+        if let Some(f) = bad.field_dro.as_mut() {
+            f.reference = Some(vec![vec![0.0; levels]]);
+        }
+        assert!(bad.validate().is_err());
+        assert!(FieldCorpus::parse("cyber=/x/y.bin").is_ok());
+        assert!(FieldCorpus::parse("/x/y.bin").is_err());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_training_lowers_reconstruction_error() -> anyhow::Result<()> {
+        let device = Default::default();
+        let dir = scratch("learn")?;
+        let corpus = write_corpus(&dir, "c.corpus.bin", 80)?;
+        let mut config = small_config(corpus, &dir)?;
         config.steps = 40;
         config.out_dir = None;
-        let report = train_tokenizer::<Ad>(&config, None, &device, &mut |_| {}).unwrap();
-        let first = report.evals.first().unwrap();
-        let last = report.evals.last().unwrap();
-        let ce = |e: &EvalReport| e.sets[0].levels.last().unwrap().recon_ce;
-        assert!(ce(last) < ce(first), "CE {} -> {}", ce(first), ce(last));
+        let report = train_tokenizer::<Ad>(&config, None, &device, &mut |_| {})?;
+        let first = report.evals.first().context("expected a first item")?;
+        let last = report.evals.last().context("expected a last item")?;
+        let ce = |e: &EvalReport| {
+            Ok::<_, anyhow::Error>(
+                e.sets[0]
+                    .levels
+                    .last()
+                    .context("expected a last item")?
+                    .recon_ce,
+            )
+        };
+        assert!(ce(last)? < ce(first)?, "CE {} -> {}", ce(first)?, ce(last)?);
         assert!(report.render().contains("codebook usage"));
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 }

@@ -371,7 +371,10 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
         } else {
             None
         };
-        (probs.matmul(self.model.label_embedding_weight()), probs_out)
+        (
+            probs.matmul(self.model.normalized_label_embedding_weight()),
+            probs_out,
+        )
     }
 
     /// x0 estimate with the image conditioning removed.
@@ -425,13 +428,17 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
         )
         .mul_scalar((1.0 + s0 * s0).sqrt() as f32);
 
-        let z_end = crate::solver::integrate(
-            initial,
-            &schedule,
-            |sigma, z| self.x0_estimate(pixel_values, z, sigma, span.clone()),
-            kind,
-            rng,
-        );
+        let z_end = if schedule.len() == 1 {
+            initial
+        } else {
+            crate::solver::integrate(
+                initial,
+                &schedule,
+                |sigma, z| self.x0_estimate(pixel_values, z, sigma, span.clone()),
+                kind,
+                rng,
+            )
+        };
 
         // The schedule is non-empty (at least one step, above), so this is
         // its smallest sigma.
@@ -676,7 +683,7 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
         let mut z = Tensor::<B, 2>::random([b, h], Distribution::Normal(0.0, 1.0), &device)
             .mul_scalar((1.0 + sigma0 * sigma0).sqrt());
 
-        let w = self.model.label_embedding_weight(); // [V, H]
+        let w = self.model.normalized_label_embedding_weight(); // [V, H]
 
         for window in self.inference_sigmas.windows(2) {
             let sigma = window[0];
@@ -710,34 +717,17 @@ pub fn precondition(sigma: f64, sigma_data: f64) -> EdmPreconditioning {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use crate::vit::ViTDiTConfig;
+    use anyhow::Context as _;
     use burn::tensor::Distribution;
     use burn_ndarray::NdArray;
 
     type B = NdArray<f32>;
+    type Fixture = (DblockClassifier<B>, Tensor<B, 4>, Tensor<B, 1, Int>);
 
-    fn fixture() -> (DblockClassifier<B>, Tensor<B, 4>, Tensor<B, 1, Int>) {
+    fn fixture() -> anyhow::Result<Fixture> {
         let device = Default::default();
         <B as Backend>::seed(&device, 5);
         let model = DblockClassifier::<B>::new(
@@ -747,12 +737,11 @@ mod tests {
                 ..DblockConfig::default()
             },
             &device,
-        )
-        .unwrap();
+        )?;
         let pixels =
             Tensor::<B, 4>::random([3, 3, 32, 32], Distribution::Uniform(-0.5, 0.5), &device);
         let labels = Tensor::<B, 1, Int>::from_ints([1i64, 4, 7].as_slice(), &device);
-        (model, pixels, labels)
+        Ok((model, pixels, labels))
     }
 
     fn values(t: Tensor<B, 1>) -> Vec<f32> {
@@ -760,7 +749,7 @@ mod tests {
     }
 
     #[test]
-    fn test_importance_weights_stay_out_of_the_per_sample_losses() {
+    fn test_importance_weights_stay_out_of_the_per_sample_losses() -> anyhow::Result<()> {
         // Two things read `per_sample`, and both break if the importance
         // weight is folded into it:
         //
@@ -770,7 +759,7 @@ mod tests {
         //    of the transformed objective is `w * f(L)`, not `f(w * L)`.
         //
         // So the weights are carried out separately and applied at aggregation.
-        let (model, pixels, labels) = fixture();
+        let (model, pixels, labels) = fixture()?;
         let sigmas = vec![0.5, 1.5, 4.0];
         let weights = vec![2.0, 0.25, 1.0];
 
@@ -792,7 +781,7 @@ mod tests {
             weighted
                 .importance
                 .clone()
-                .expect("weights are carried out"),
+                .context("weights are carried out")?,
         );
         for (got, want) in carried.iter().zip(&weights) {
             assert!((f64::from(*got) - want).abs() < 1e-6);
@@ -814,10 +803,11 @@ mod tests {
             (got - expected).abs() < 1e-4,
             "aggregated loss {got} != weighted mean {expected}"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_zero_inference_steps_is_refused_at_construction() {
+    fn test_zero_inference_steps_is_refused_at_construction() -> anyhow::Result<()> {
         // An empty schedule used to build fine and then panic indexing its
         // first sigma inside `diffusion_step`.
         let device = Default::default();
@@ -830,7 +820,8 @@ mod tests {
             },
             &device,
         )
-        .expect_err("zero inference steps must be refused");
+        .err()
+        .context("zero inference steps must be refused")?;
         assert!(err.to_string().contains("num_inference_steps"), "{err}");
 
         // One step is the smallest schedule, and it runs.
@@ -842,19 +833,20 @@ mod tests {
                 ..DblockConfig::default()
             },
             &device,
-        )
-        .unwrap();
+        )?;
         assert_eq!(one.inference_sigmas().len(), 1);
         let pixels = Tensor::<B, 4>::zeros([2, 3, 32, 32], &device);
         assert_eq!(one.diffusion_step(pixels).dims(), [2, 10]);
+        Ok(())
     }
 
     #[test]
-    fn test_a_dense_trunk_reports_no_routing_auxiliaries() {
-        let (model, pixels, labels) = fixture();
+    fn test_a_dense_trunk_reports_no_routing_auxiliaries() -> anyhow::Result<()> {
+        let (model, pixels, labels) = fixture()?;
         let parts = model.training_step_on(pixels, labels, &[1.0, 1.0, 1.0], 0, None);
         assert!(parts.balance.is_none(), "a dense trunk has no balance loss");
         assert!(parts.z.is_none(), "and no router z-loss");
         assert_eq!(parts.metrics.balance_loss, 0.0);
+        Ok(())
     }
 }

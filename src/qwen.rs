@@ -367,25 +367,6 @@ fn check_rank1(name: &str, slot: &QwenSlot, shape: &[usize], len: usize) -> Slot
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use crate::import::{open_index, read_tensor_f32};
@@ -428,18 +409,18 @@ mod tests {
     }
 
     #[test]
-    fn test_all_landed_shards_audit_clean() {
+    fn test_all_landed_shards_audit_clean() -> anyhow::Result<()> {
         let shards = landed_shards();
         if shards.is_empty() {
             eprintln!("skip: no weight shards landed yet");
-            return;
+            return Ok(());
         }
         let d = dims();
         let mut tensors_total = 0usize;
         let mut decoded = 0usize;
         for path in &shards {
             let index =
-                open_index(path).unwrap_or_else(|e| panic!("index {}: {e}", path.display()));
+                open_index(path).map_err(|e| anyhow::anyhow!("index {}: {e}", path.display()))?;
             let entries: Vec<(String, Vec<usize>)> = index
                 .tensors
                 .iter()
@@ -452,7 +433,7 @@ mod tests {
                 "model.language_model",
                 &["mtp.", "model.visual."],
             )
-            .unwrap_or_else(|e| panic!("audit {}: {e}", path.display()));
+            .map_err(|e| anyhow::anyhow!("audit {}: {e}", path.display()))?;
             let bad: Vec<_> = reports.iter().filter(|r| !r.shape_ok).collect();
             assert!(
                 bad.is_empty(),
@@ -467,8 +448,9 @@ mod tests {
                 .iter()
                 .find(|t| t.byte_len().unwrap_or(u64::MAX) <= 1 << 20)
             {
-                let tensor = read_tensor_f32(path, &index, &meta.name)
-                    .unwrap_or_else(|e| panic!("decode {} in {}: {e}", meta.name, path.display()));
+                let tensor = read_tensor_f32(path, &index, &meta.name).map_err(|e| {
+                    anyhow::anyhow!("decode {} in {}: {e}", meta.name, path.display())
+                })?;
                 assert!(
                     tensor.data.iter().all(|v| v.is_finite()),
                     "non-finite weights in {}",
@@ -479,15 +461,16 @@ mod tests {
         }
         assert!(tensors_total > 0);
         eprintln!("audited {tensors_total} tensors, decoded {decoded} spot-checks");
+        Ok(())
     }
 
     #[test]
-    fn test_shard1_header_indexes_and_audits_clean() {
+    fn test_shard1_header_indexes_and_audits_clean() -> anyhow::Result<()> {
         let Some(path) = real_shard1() else {
             eprintln!("skip: shard 1 not landed yet");
-            return;
+            return Ok(());
         };
-        let index = open_index(&path).expect("index a real 2.5 GB shard header");
+        let index = open_index(&path).context("index a real 2.5 GB shard header")?;
         assert!(!index.is_empty());
         let entries: Vec<(String, Vec<usize>)> = index
             .tensors
@@ -500,7 +483,7 @@ mod tests {
             "model.language_model",
             &["mtp.", "model.visual."],
         )
-        .expect("audit must not fail structurally");
+        .context("audit must not fail structurally")?;
         assert_eq!(reports.len(), entries.len());
         let bad: Vec<_> = reports.iter().filter(|r| !r.shape_ok).collect();
         assert!(bad.is_empty(), "shape mismatches: {bad:?}");
@@ -508,11 +491,12 @@ mod tests {
         // row-range read, so this decodes the WHOLE head (2.5 GB of BF16 ->
         // ~5 GB of f32 in RAM) and then checks its first row for finite,
         // nonzero weights.
-        let head = read_tensor_f32(&path, &index, "lm_head.weight").expect("ranged head read");
+        let head = read_tensor_f32(&path, &index, "lm_head.weight").context("ranged head read")?;
         assert_eq!(head.shape, vec![248320, 5120]);
         let row: Vec<f32> = head.data[..5120].to_vec();
         assert!(row.iter().all(|v| v.is_finite()), "non-finite head weights");
         assert!(row.iter().any(|v| *v != 0.0), "all-zero head row");
+        Ok(())
     }
 
     /// Real shard map (`model.safetensors.index.json`): validates names,
@@ -536,10 +520,10 @@ mod tests {
     }
 
     #[test]
-    fn test_remap_covers_the_real_shard_map() {
+    fn test_remap_covers_the_real_shard_map() -> anyhow::Result<()> {
         let Some(names) = real_index_names() else {
             eprintln!("skip: no model.safetensors.index.json (weights still downloading?)");
-            return;
+            return Ok(());
         };
         let d = dims();
         let prefix = "model.language_model";
@@ -549,7 +533,7 @@ mod tests {
         let mut per_layer: std::collections::HashMap<usize, Vec<QwenPart>> =
             std::collections::HashMap::new();
         for name in &names {
-            match parse_name(name, prefix).expect("parse must not fail on real names") {
+            match parse_name(name, prefix).context("parse must not fail on real names")? {
                 QwenSlot::Layer { idx, part } => {
                     text += 1;
                     per_layer.entry(idx).or_default().push(part);
@@ -561,7 +545,7 @@ mod tests {
                     } else if name.contains("model.visual.") {
                         visual += 1;
                     } else {
-                        panic!("unexpected foreign tensor {name:?}");
+                        anyhow::bail!("unexpected foreign tensor {name:?}");
                     }
                 }
                 _ => text += 1,
@@ -608,6 +592,7 @@ mod tests {
             want.sort_by_key(|p| format!("{p:?}"));
             assert_eq!(parts, want, "layer {idx} part inventory mismatch");
         }
+        Ok(())
     }
 
     #[test]
@@ -639,50 +624,50 @@ mod tests {
     }
 
     #[test]
-    fn test_every_name_class_parses() {
+    fn test_every_name_class_parses() -> anyhow::Result<()> {
         // One of each, with the model prefix this repo's shards are expected
         // to use (confirmed against shard 1 when it lands; both tried).
         for prefix in ["model", "language_model"] {
-            let p = |tail: &str| parse_name(&format!("{prefix}.{tail}"), prefix).unwrap();
-            assert!(matches!(p("embed_tokens.weight"), QwenSlot::Embed));
-            assert!(matches!(p("norm.weight"), QwenSlot::FinalNorm));
+            let p = |tail: &str| parse_name(&format!("{prefix}.{tail}"), prefix);
+            assert!(matches!(p("embed_tokens.weight")?, QwenSlot::Embed));
+            assert!(matches!(p("norm.weight")?, QwenSlot::FinalNorm));
             assert!(matches!(
-                p("layers.7.linear_attn.in_proj_qkv.weight"),
+                p("layers.7.linear_attn.in_proj_qkv.weight")?,
                 QwenSlot::Layer {
                     idx: 7,
                     part: QwenPart::LinearQkv
                 }
             ));
             assert!(matches!(
-                p("layers.7.linear_attn.conv1d.bias"),
+                p("layers.7.linear_attn.conv1d.bias")?,
                 QwenSlot::Layer {
                     idx: 7,
                     part: QwenPart::LinearConvBias
                 }
             ));
             assert!(matches!(
-                p("layers.7.linear_attn.A_log"),
+                p("layers.7.linear_attn.A_log")?,
                 QwenSlot::Layer {
                     idx: 7,
                     part: QwenPart::DeltaALog
                 }
             ));
             assert!(matches!(
-                p("layers.3.self_attn.q_norm.weight"),
+                p("layers.3.self_attn.q_norm.weight")?,
                 QwenSlot::Layer {
                     idx: 3,
                     part: QwenPart::FullQNorm
                 }
             ));
             assert!(matches!(
-                p("layers.0.mlp.down_proj.weight"),
+                p("layers.0.mlp.down_proj.weight")?,
                 QwenSlot::Layer {
                     idx: 0,
                     part: QwenPart::MlpDown
                 }
             ));
             assert!(matches!(
-                p("layers.0.input_layernorm.weight"),
+                p("layers.0.input_layernorm.weight")?,
                 QwenSlot::Layer {
                     idx: 0,
                     part: QwenPart::InputNorm
@@ -692,20 +677,18 @@ mod tests {
         // vLLM-internal fused names must NOT parse as text slots: they never
         // appear in checkpoints, and accepting them would mis-split layers.
         assert!(matches!(
-            parse_name("model.layers.7.linear_attn.in_proj_qkvz.weight", "model").unwrap(),
+            parse_name("model.layers.7.linear_attn.in_proj_qkvz.weight", "model")?,
             QwenSlot::Foreign(_)
         ));
-        assert_eq!(
-            parse_name("lm_head.weight", "model").unwrap(),
-            QwenSlot::LmHead
-        );
+        assert_eq!(parse_name("lm_head.weight", "model")?, QwenSlot::LmHead);
         // A non-numeric layer index under a matching root is malformed.
         assert!(parse_name("model.layers.x.mlp.weight", "model").is_err());
         // A name outside the root is foreign, not malformed.
         assert!(matches!(
-            parse_name("other.layers.0.mlp.weight", "model").unwrap(),
+            parse_name("other.layers.0.mlp.weight", "model")?,
             QwenSlot::Foreign(_)
         ));
+        Ok(())
     }
 
     #[test]
@@ -728,7 +711,7 @@ mod tests {
     }
 
     #[test]
-    fn test_audit_accepts_full_layer_and_refuses_strays() {
+    fn test_audit_accepts_full_layer_and_refuses_strays() -> anyhow::Result<()> {
         let d = dims();
         // A complete linear layer 0 plus globals, PyTorch [out, in] shapes.
         let entries = vec![
@@ -796,7 +779,7 @@ mod tests {
             // Allow-listed foreign (MTP-style): reported, not failed.
             ("mtp.head.weight".to_string(), vec![5120, 5120]),
         ];
-        let reports = audit_tensors(&entries, &d, "model", &["mtp"]).unwrap();
+        let reports = audit_tensors(&entries, &d, "model", &["mtp"])?;
         assert!(reports.iter().all(|r| r.shape_ok), "all shapes must pass");
         assert_eq!(reports.len(), entries.len());
         // A linear part on a full layer (3) must fail the audit.
@@ -813,7 +796,8 @@ mod tests {
             "model.layers.0.mlp.gate_proj.weight".to_string(),
             vec![5120, 17407],
         )];
-        let rep = audit_tensors(&wrong, &d, "model", &[]).unwrap();
+        let rep = audit_tensors(&wrong, &d, "model", &[])?;
         assert!(!rep[0].shape_ok);
+        Ok(())
     }
 }

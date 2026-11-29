@@ -52,28 +52,10 @@ pub fn open(
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use crate::data::TrainDataset;
+    use anyhow::Context as _;
     use burn_ndarray::NdArray;
     use rand::{rngs::StdRng, SeedableRng};
     use std::fs::File;
@@ -101,13 +83,13 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_fixture_records() {
+    fn test_parse_fixture_records() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!("cifar-fix-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        write_fixture(&dir.join("train.bin")).unwrap();
+        std::fs::create_dir_all(&dir)?;
+        write_fixture(&dir.join("train.bin"))?;
 
         // The *fine* label is the 100-way target, not the coarse one.
-        let split = read_split(&dir.join("train.bin")).unwrap();
+        let split = read_split(&dir.join("train.bin"))?;
         assert_eq!(split.len(), 5);
         assert_eq!(split.labels, vec![0, 7, 14, 21, 28]);
         // First red-plane pixel of record 2 equals 2*10 + 0.
@@ -115,38 +97,44 @@ mod tests {
         // ...and its green plane starts at 2*10 + 1.
         assert_eq!(split.record(2)[32 * 32], 21);
 
-        let mut ds = open(&dir, true, 2, false).unwrap();
+        let mut ds = open(&dir, true, 2, false)?;
         let batch = <RawImageDataset as TrainDataset<B>>::next_batch(
             &mut ds,
             &mut StdRng::seed_from_u64(1),
             &Default::default(),
         )
-        .expect("batch");
+        .context("batch")?;
         assert_eq!(batch.pixel_values.dims(), [2, 3, 32, 32]);
         assert_eq!(batch.labels.dims(), [2]);
 
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn test_rejects_truncated_file() {
+    fn test_rejects_truncated_file() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!("cifar-trunc-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("train.bin"), vec![0u8; RECORD_BYTES - 1]).unwrap();
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("train.bin"), vec![0u8; RECORD_BYTES - 1])?;
         assert!(open(&dir, true, 1, false).is_err());
         assert!(open(&dir, true, 1, true).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn test_missing_split_is_an_error_not_a_panic() {
+    fn test_missing_split_is_an_error_not_a_panic() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!("cifar-missing-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let err = open(&dir, false, 1, false).unwrap_err().to_string();
+        std::fs::create_dir_all(&dir)?;
+        let err = open(&dir, false, 1, false)
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
         assert!(
             err.contains("test.bin"),
             "error should name the missing file: {err}"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }

@@ -257,35 +257,17 @@ fn merge_stats(acc: &mut SamplingStats, batch: SamplingStats) {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use crate::{dblock::DblockConfig, vit::ViTDiTConfig};
+    use anyhow::Context as _;
     use burn::tensor::Distribution;
     use burn_ndarray::NdArray;
     use rand::{rngs::StdRng, SeedableRng};
 
     type B = NdArray<f32>;
 
-    fn engine(batch_size: usize) -> InferenceEngine<B> {
+    fn engine(batch_size: usize) -> anyhow::Result<InferenceEngine<B>> {
         let device = Default::default();
         <B as Backend>::seed(&device, 7);
         let model = DblockClassifier::<B>::new(
@@ -295,16 +277,15 @@ mod tests {
                 ..DblockConfig::default()
             },
             &device,
-        )
-        .unwrap();
-        InferenceEngine::new(
+        )?;
+        Ok(InferenceEngine::new(
             model,
             InferenceConfig {
                 batch_size,
                 num_steps: Some(3),
                 ..InferenceConfig::default()
             },
-        )
+        ))
     }
 
     fn inputs(n: usize) -> Tensor<B, 4> {
@@ -316,8 +297,8 @@ mod tests {
     }
 
     #[test]
-    fn test_shapes_and_confidence_range() {
-        let e = engine(64);
+    fn test_shapes_and_confidence_range() -> anyhow::Result<()> {
+        let e = engine(64)?;
         let preds = e.classify(inputs(5), &mut StdRng::seed_from_u64(0));
         assert_eq!(preds.len(), 5);
         assert_eq!(preds.logits.len(), 5);
@@ -327,15 +308,16 @@ mod tests {
             "confidence must be a probability"
         );
         assert!(preds.labels.iter().all(|&l| l < 10));
+        Ok(())
     }
 
     #[test]
-    fn test_batching_does_not_change_the_number_of_results() {
+    fn test_batching_does_not_change_the_number_of_results() -> anyhow::Result<()> {
         // Splitting is an implementation detail of memory use; it must not
         // change how many predictions come back or their shape.
         let n = 7usize;
         for batch_size in [1usize, 2, 3, 64] {
-            let e = engine(batch_size);
+            let e = engine(batch_size)?;
             let preds = e.classify(inputs(n), &mut StdRng::seed_from_u64(1));
             assert_eq!(preds.len(), n, "batch_size {batch_size} lost results");
             // Every batch performs its own sampling run, so calls scale with
@@ -346,6 +328,7 @@ mod tests {
                 "stats must accumulate across {chunks} chunks"
             );
         }
+        Ok(())
     }
 
     #[test]
@@ -438,10 +421,10 @@ mod tests {
     }
 
     #[test]
-    fn test_merged_gate_rates_stay_in_range() {
+    fn test_merged_gate_rates_stay_in_range() -> anyhow::Result<()> {
         // Regression guard for the ledger merge: rates must remain
         // probabilities after accumulating across batches.
-        let e = engine(2);
+        let e = engine(2)?;
         let preds = e.classify(inputs(5), &mut StdRng::seed_from_u64(4));
         for block in 0..preds.stats.ledger.num_blocks() {
             let rate = preds.stats.ledger.rejection_rate(block);
@@ -454,14 +437,22 @@ mod tests {
                 "more rejections than evaluations in block {block}"
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_profiler_records_each_batch() {
-        let e = engine(2);
+    fn test_profiler_records_each_batch() -> anyhow::Result<()> {
+        let e = engine(2)?;
         let mut profiler = Profiler::new();
         let _ = e.classify_profiled(inputs(5), &mut StdRng::seed_from_u64(3), &mut profiler);
         // 5 inputs at batch size 2 => 3 sampling runs.
-        assert_eq!(profiler.stats("sample_multi_block").unwrap().count(), 3);
+        assert_eq!(
+            profiler
+                .stats("sample_multi_block")
+                .context("expected stats")?
+                .count(),
+            3
+        );
+        Ok(())
     }
 }

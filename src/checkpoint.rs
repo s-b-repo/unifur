@@ -1,9 +1,10 @@
-//! Content-addressed checkpointing (first slice of roadmap item 1.5).
+//! Weight files and resumable training checkpoints.
 //!
 //! The filename embeds a *canonical content hash*: an ordered traversal of
 //! every parameter tensor (shapes, dtypes, raw bytes) in struct-field
-//! declaration order. Two models with identical weights therefore always map
-//! to the same filename, even across processes.
+//! declaration order. Weights-only saves use that hash to deduplicate files.
+//! Training checkpoints also identify a particular save so each model file
+//! keeps its matching optimizer and training state.
 //!
 //! Why not hash the serialized file bytes? Burn records are keyed by randomly
 //! generated `ParamId`s and stored in hash maps, so byte-identical weights
@@ -66,6 +67,65 @@ pub fn save_content_addressed<B: Backend, M: Module<B>>(
         publish(&tmp, &final_path, dir)?;
     }
     Ok(final_path)
+}
+
+/// Publish a new training checkpoint without reusing another run's parameter
+/// IDs or disturbing an existing optimizer record. The model filename is the
+/// publication point and only appears after its sidecar is durable.
+pub(crate) fn save_training_checkpoint<B: Backend, M: Module<B>>(
+    model: &M,
+    dir: &Path,
+    stem: &str,
+    prepare: impl FnOnce(StateFile, &Path) -> anyhow::Result<TrainState>,
+) -> anyhow::Result<PathBuf> {
+    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let sequence = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("checkpoint clock is before the Unix epoch")?
+        .as_nanos();
+    let nonce = format!("{time:x}-{:x}-{sequence:x}", std::process::id());
+    let staging = dir.join(format!(".checkpoint-{nonce}"));
+    fs::create_dir(&staging).with_context(|| format!("stage {}", staging.display()))?;
+    let staging = StagedCheckpoint(staging);
+
+    let ext = <MpkRecorder as FileRecorder<B>>::file_extension();
+    // Hashing also materializes the original parameters before cloning.
+    let hash = canonical_hash_hex::<B, M>(model);
+    let filename = format!("{stem}-{}-{nonce}.{ext}", &hash[..HASH_LEN]);
+    let model_path = dir.join(&filename);
+    let staged_model = staging.0.join(filename);
+    model
+        .clone()
+        .save_file(&staged_model, &MpkRecorder::new())
+        .map_err(|err| anyhow::anyhow!("serialize training checkpoint: {err}"))?;
+    let mut model_file = model_entry(&staged_model)?;
+    model_file.path = model_path.display().to_string();
+
+    let staged_state = TrainState::dir_for(&staged_model);
+    prepare(model_file, &staged_state)?.write(&staged_state)?;
+    let state_dir = TrainState::dir_for(&model_path);
+    fs::rename(&staged_state, &state_dir)
+        .with_context(|| format!("publish {}", state_dir.display()))?;
+    fs::File::open(dir)
+        .and_then(|file| file.sync_all())
+        .with_context(|| format!("flush checkpoint sidecar in {}", dir.display()))?;
+    publish(&staged_model, &model_path, dir)?;
+    Ok(model_path)
+}
+
+struct StagedCheckpoint(PathBuf);
+
+impl Drop for StagedCheckpoint {
+    fn drop(&mut self) {
+        // Cleanup affects only this unpublished staging directory.
+        if let Err(err) = fs::remove_dir_all(&self.0) {
+            eprintln!(
+                "remove checkpoint staging directory {}: {err}",
+                self.0.display()
+            );
+        }
+    }
 }
 
 /// Make a fully written temporary file durable, rename it over `dest`, and
@@ -345,6 +405,62 @@ impl BuildInfo {
     }
 }
 
+/// [`BuildInfo`] plus what a `-dirty` revision leaves out: which uncommitted
+/// library source the binary was compiled from, and the exact Cargo profile.
+///
+/// Kept separate from [`BuildInfo`] so the `build` field of every existing
+/// training-state sidecar keeps its shape; run records and the low-memory
+/// trainer's state extras carry this one. `build.rs` computes the digest and
+/// never fails the build when git is absent: the fields read `unknown`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BuildProvenance {
+    pub build: BuildInfo,
+    /// Whether `git status --porcelain` listed anything; `None` without git.
+    #[serde(default)]
+    pub git_dirty: Option<bool>,
+    /// `clean`, `unknown`, or `git-blob-sha1:<id>` of the binary
+    /// `git diff HEAD` of [`Self::source_diff_paths`] followed by one
+    /// `untracked <path> <blob id>` line per untracked file under them.
+    /// Outside a git repository it is `sha256-tree:<hex>` of every file under
+    /// those paths (see `build.rs`), so a non-git build still names its source.
+    #[serde(default)]
+    pub source_diff_digest: String,
+    /// The pathspecs the digest covers, space-separated.
+    #[serde(default)]
+    pub source_diff_paths: String,
+    /// Untracked files under those paths that entered the digest.
+    #[serde(default)]
+    pub untracked_source_files: Option<usize>,
+    /// Cargo's `PROFILE`, `OPT_LEVEL` and `TARGET` for the build script run.
+    #[serde(default)]
+    pub cargo_profile: String,
+    #[serde(default)]
+    pub opt_level: String,
+    #[serde(default)]
+    pub target: String,
+}
+
+impl BuildProvenance {
+    pub fn current() -> Self {
+        let text = |value: Option<&str>| value.unwrap_or("unknown").to_string();
+        Self {
+            build: BuildInfo::current(),
+            git_dirty: match option_env!("DBLOCKS_GIT_DIRTY") {
+                Some("true") => Some(true),
+                Some("false") => Some(false),
+                _ => None,
+            },
+            source_diff_digest: text(option_env!("DBLOCKS_SOURCE_DIFF_DIGEST")),
+            source_diff_paths: text(option_env!("DBLOCKS_SOURCE_DIFF_PATHS")),
+            untracked_source_files: option_env!("DBLOCKS_SOURCE_UNTRACKED_FILES")
+                .and_then(|count| count.parse().ok()),
+            cargo_profile: text(option_env!("DBLOCKS_CARGO_PROFILE")),
+            opt_level: text(option_env!("DBLOCKS_OPT_LEVEL")),
+            target: text(option_env!("DBLOCKS_BUILD_TARGET")),
+        }
+    }
+}
+
 /// Which data a run trained on, hashed **once** at startup.
 ///
 /// A result that cannot say what it was trained on cannot be reproduced. The
@@ -441,7 +557,7 @@ pub fn describe_datasets(list: &[DatasetIdentity]) -> String {
                 d.bytes,
                 d.sha256
                     .as_deref()
-                    .map_or("no hash".to_string(), |h| h[..12.min(h.len())].to_string())
+                    .map_or("no hash".to_string(), |h| h.chars().take(12).collect())
             )
         })
         .collect::<Vec<_>>()
@@ -468,9 +584,29 @@ pub struct StateFile {
     pub sha256: String,
 }
 
+impl StateFile {
+    pub(crate) fn verify(&self, dir: &Path, what: &str) -> anyhow::Result<()> {
+        self.verify_at(&resolve(dir, &self.path), what)
+    }
+
+    fn verify_at(&self, path: &Path, what: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(path.exists(), "{what} file {} is missing", path.display());
+        let actual = file_sha256_hex(path)?;
+        let short = |hash: &str| hash.get(..16).unwrap_or(hash).to_string();
+        anyhow::ensure!(
+            actual == self.sha256,
+            "{what} file {} is corrupted: sha256 {} does not match the recorded {}",
+            path.display(),
+            short(&actual),
+            short(&self.sha256)
+        );
+        Ok(())
+    }
+}
+
 /// Everything a resumed run needs beyond the weights (roadmap Phase 28).
 ///
-/// Written as `<model>.state/state.json` next to the content-addressed model
+/// Written as `<model>.state/state.json` next to the model
 /// file, with the tensor-valued parts as separate records in the same
 /// directory. Every file carries its sha256 so a truncated or corrupted
 /// checkpoint is refused rather than resumed from.
@@ -501,7 +637,7 @@ pub struct TrainState {
 }
 
 impl TrainState {
-    /// `dblocks-<hash>.mpk` -> `dblocks-<hash>.state`, a directory.
+    /// Replace the model file extension with `.state` to get the directory.
     pub fn dir_for(model_path: &Path) -> PathBuf {
         model_path.with_extension("state")
     }
@@ -534,7 +670,7 @@ impl TrainState {
     }
 
     /// Write atomically and durably: to a unique temporary name, flushed to
-    /// disk, then renamed into place by `publish`.
+    /// disk, then renamed into place.
     pub fn write(&self, dir: &Path) -> anyhow::Result<PathBuf> {
         fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         let path = Self::json_path(dir);
@@ -554,23 +690,6 @@ impl TrainState {
     /// overwritten, or paired with the wrong sidecar fails here by name
     /// instead of loading into a model that is subtly wrong.
     pub fn verify_files(&self, dir: &Path) -> anyhow::Result<()> {
-        let check_at = |path: &Path, file: &StateFile, what: &str| -> anyhow::Result<()> {
-            anyhow::ensure!(path.exists(), "{what} file {} is missing", path.display());
-            let actual = file_sha256_hex(path)?;
-            // `file.sha256` comes from a JSON file on disk: a truncated or
-            // hand-edited entry shorter than 16 bytes (or not ASCII) must be
-            // reported as a mismatch, not panic the slice that prints it.
-            let short = |hash: &str| hash.get(..16).unwrap_or(hash).to_string();
-            anyhow::ensure!(
-                actual == file.sha256,
-                "{what} file {} is corrupted: sha256 {} does not match the recorded {}",
-                path.display(),
-                short(&actual),
-                short(&file.sha256)
-            );
-            Ok(())
-        };
-        let check = |file: &StateFile, what: &str| check_at(&resolve(dir, &file.path), file, what);
         // The model is verified where it is actually loaded from. Every caller
         // passes `dir_for(model)`, i.e. `model.with_extension("state")`, so the
         // loaded file is that directory's sibling. The *recorded* path is where
@@ -584,7 +703,7 @@ impl TrainState {
         } else {
             resolve(dir, &self.model.path)
         };
-        check_at(&model_path, &self.model, "model")?;
+        self.model.verify_at(&model_path, "model")?;
         for (file, what) in [
             (&self.optimizer, "optimizer"),
             (&self.ema, "EMA shadow"),
@@ -592,7 +711,7 @@ impl TrainState {
             (&self.head_optimizer, "uncertainty-head optimizer"),
         ] {
             if let Some(file) = file {
-                check(file, what)?;
+                file.verify(dir, what)?;
             }
         }
         Ok(())
@@ -601,26 +720,47 @@ impl TrainState {
     /// Keys of `config` whose values differ from `other`, ignoring the keys
     /// that legitimately change between a run and its continuation.
     pub fn config_differences(&self, other: &serde_json::Value) -> Vec<String> {
-        const VOLATILE: [&str; 6] = [
-            "resume",
-            "steps",
-            "out_dir",
-            "checkpoint_every",
-            "log_file",
-            "log_path",
-        ];
-        let (Some(a), Some(b)) = (self.config.as_object(), other.as_object()) else {
-            return vec!["config is not an object".into()];
-        };
-        let mut keys: Vec<&String> = a.keys().chain(b.keys()).collect();
-        keys.sort();
-        keys.dedup();
-        keys.into_iter()
-            .filter(|k| !VOLATILE.contains(&k.as_str()))
-            .filter(|k| a.get(*k) != b.get(*k))
-            .cloned()
-            .collect()
+        config_value_differences(&self.config, other)
     }
+
+    /// [`Self::config_differences`] in this build's canonical form: the saved
+    /// config is parsed as `T` and written back before the comparison. A
+    /// field an older build did not record reads as its `serde` default
+    /// (the behaviour that build had), and a default this build leaves out
+    /// of the record compares equal to one an older build wrote explicitly.
+    pub fn canonical_config_differences<T>(&self, current: &T) -> anyhow::Result<Vec<String>>
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned,
+    {
+        let saved: T = serde_json::from_value(self.config.clone())
+            .context("parse the saved training config")?;
+        let saved = serde_json::to_value(saved).context("serialize the saved training config")?;
+        let current = serde_json::to_value(current).context("serialize the training config")?;
+        Ok(config_value_differences(&saved, &current))
+    }
+}
+
+/// The non-volatile keys whose values differ between two config objects.
+fn config_value_differences(a: &serde_json::Value, b: &serde_json::Value) -> Vec<String> {
+    const VOLATILE: [&str; 6] = [
+        "resume",
+        "steps",
+        "out_dir",
+        "checkpoint_every",
+        "log_file",
+        "log_path",
+    ];
+    let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else {
+        return vec!["config is not an object".into()];
+    };
+    let mut keys: Vec<&String> = a.keys().chain(b.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    keys.into_iter()
+        .filter(|k| !VOLATILE.contains(&k.as_str()))
+        .filter(|k| a.get(*k) != b.get(*k))
+        .cloned()
+        .collect()
 }
 
 /// A path recorded in a state file, relative to the state directory unless
@@ -690,25 +830,6 @@ pub fn unix_now() -> u64 {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use crate::dblock::{DblockClassifier, DblockConfig};
@@ -724,7 +845,7 @@ mod tests {
         ViTDiTConfig::tiny(10)
     }
 
-    fn tiny_model(device: &Device) -> DblockClassifier<B> {
+    fn tiny_model(device: &Device) -> anyhow::Result<DblockClassifier<B>> {
         DblockClassifier::<B>::new(
             &tiny_vit_config(),
             &DblockConfig {
@@ -733,7 +854,6 @@ mod tests {
             },
             device,
         )
-        .unwrap()
     }
 
     fn probe_logits(model: &DblockClassifier<B>, device: &Device) -> Tensor<B, 2> {
@@ -742,19 +862,21 @@ mod tests {
     }
 
     /// Unique scratch directory per test invocation.
-    fn scratch_dir(tag: &str) -> PathBuf {
+    fn scratch_dir(tag: &str) -> anyhow::Result<PathBuf> {
         let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
-        std::env::temp_dir().join(format!("dblocks-test-{}-{tag}-{nanos}", std::process::id()))
+        Ok(std::env::temp_dir().join(format!("dblocks-test-{}-{tag}-{nanos}", std::process::id())))
     }
 
     /// Every execution mode loads the same checkpoints into the same modules,
     /// in the same order. This is the property that makes the mode a
     /// performance decision: a load that came back permuted would pair a model
     /// with the wrong weights, and nothing downstream would notice.
-    fn tiny_model_with_blocks(device: &Device, num_blocks: usize) -> DblockClassifier<B> {
+    fn tiny_model_with_blocks(
+        device: &Device,
+        num_blocks: usize,
+    ) -> anyhow::Result<DblockClassifier<B>> {
         DblockClassifier::<B>::new(
             &tiny_vit_config(),
             &DblockConfig {
@@ -763,14 +885,13 @@ mod tests {
             },
             device,
         )
-        .unwrap()
     }
 
     #[test]
-    fn load_all_is_order_preserving_in_every_mode() {
+    fn load_all_is_order_preserving_in_every_mode() -> anyhow::Result<()> {
         use crate::blockexec::BlockExecMode;
         let device = Default::default();
-        let dir = scratch_dir("load-all");
+        let dir = scratch_dir("load-all")?;
         // The modules differ in a non-parameter setting, so a module handed
         // the wrong index is visible even though loading overwrites every
         // weight: module i must come back still carrying `blocks[i]`.
@@ -778,23 +899,18 @@ mod tests {
 
         // Three distinct checkpoints, so a permutation would be visible.
         let mut paths = Vec::new();
-        for (index, &count) in blocks.iter().enumerate() {
-            let sub = dir.join(format!("m{index}"));
-            let model = tiny_model_with_blocks(&device, count);
-            paths.push(save_content_addressed(model, &sub, "ckpt").expect("save"));
+        for (i, &block) in blocks.iter().enumerate() {
+            let sub = dir.join(format!("m{i}"));
+            let model = tiny_model_with_blocks(&device, block)?;
+            paths.push(save_content_addressed(model, &sub, "ckpt").context("save")?);
         }
 
         // Reference: load them one at a time and record each model's output.
         let mut reference = Vec::new();
         for (i, path) in paths.iter().enumerate() {
-            let loaded = load(tiny_model_with_blocks(&device, blocks[i]), path, &device)
-                .expect("serial load");
-            reference.push(
-                probe_logits(&loaded, &device)
-                    .to_data()
-                    .to_vec::<f32>()
-                    .unwrap(),
-            );
+            let loaded = load(tiny_model_with_blocks(&device, blocks[i])?, path, &device)
+                .context("serial load")?;
+            reference.push(probe_logits(&loaded, &device).to_data().to_vec::<f32>()?);
         }
 
         for mode in [
@@ -805,9 +921,9 @@ mod tests {
             let modules: Vec<DblockClassifier<B>> = blocks
                 .iter()
                 .map(|&b| tiny_model_with_blocks(&device, b))
-                .collect();
+                .collect::<anyhow::Result<_>>()?;
             let loaded = load_all(modules, &paths, &device, mode)
-                .unwrap_or_else(|e| panic!("{} load_all failed: {e:#}", mode.as_str()));
+                .map_err(|e| anyhow::anyhow!("{} load_all failed: {e:#}", mode.as_str()))?;
             assert_eq!(
                 loaded.len(),
                 3,
@@ -821,10 +937,7 @@ mod tests {
                     "{} handed module {i} another index's slot",
                     mode.as_str()
                 );
-                let got = probe_logits(model, &device)
-                    .to_data()
-                    .to_vec::<f32>()
-                    .unwrap();
+                let got = probe_logits(model, &device).to_data().to_vec::<f32>()?;
                 assert_eq!(
                     got,
                     reference[i],
@@ -833,29 +946,34 @@ mod tests {
                 );
             }
         }
-        let _ = fs::remove_dir_all(&dir);
+        crate::ignore_missing_test_path(fs::remove_dir_all(&dir))?;
+        Ok(())
     }
 
     /// A module/path count mismatch is refused rather than paired by index.
     /// Silently truncating to the shorter list would load some models and leave
     /// the rest at their random initialization.
     #[test]
-    fn load_all_refuses_a_module_path_mismatch() {
+    fn load_all_refuses_a_module_path_mismatch() -> anyhow::Result<()> {
         use crate::blockexec::BlockExecMode;
         let device = Default::default();
-        let modules: Vec<DblockClassifier<B>> = (0..3).map(|_| tiny_model(&device)).collect();
+        let modules: Vec<DblockClassifier<B>> = (0..3)
+            .map(|_| tiny_model(&device))
+            .collect::<anyhow::Result<_>>()?;
         let paths = vec![PathBuf::from("a"), PathBuf::from("b")];
         let err = load_all(modules, &paths, &device, BlockExecMode::Sync)
-            .expect_err("a mismatch must be refused");
+            .err()
+            .context("a mismatch must be refused")?;
         let text = format!("{err}");
         assert!(text.contains("3 modules for 2 paths"), "unhelpful: {text}");
+        Ok(())
     }
 
     /// An empty batch is refused, and so is a missing file -- naming the index,
     /// because "load failed" without an index is unactionable in a sweep over
     /// dozens of checkpoints.
     #[test]
-    fn load_all_reports_a_missing_file_by_index() {
+    fn load_all_reports_a_missing_file_by_index() -> anyhow::Result<()> {
         use crate::blockexec::BlockExecMode;
         let device = Default::default();
         let err = load_all(
@@ -864,36 +982,41 @@ mod tests {
             &device,
             BlockExecMode::Sync,
         )
-        .expect_err("an empty batch must be refused");
+        .err()
+        .context("an empty batch must be refused")?;
         assert!(
             format!("{err}").contains("at least one module"),
             "unhelpful: {err}"
         );
 
-        let dir = scratch_dir("load-all-missing");
-        let modules: Vec<DblockClassifier<B>> = (0..2).map(|_| tiny_model(&device)).collect();
+        let dir = scratch_dir("load-all-missing")?;
+        let modules: Vec<DblockClassifier<B>> = (0..2)
+            .map(|_| tiny_model(&device))
+            .collect::<anyhow::Result<_>>()?;
         let paths = vec![dir.join("nope-0"), dir.join("nope-1")];
         let err = load_all(modules, &paths, &device, BlockExecMode::Parallel)
-            .expect_err("a missing file must be refused");
+            .err()
+            .context("a missing file must be refused")?;
         let text = format!("{err:#}");
         assert!(
             text.contains("load checkpoint 0") || text.contains("load checkpoint 1"),
             "the error does not name an index: {text}"
         );
-        let _ = fs::remove_dir_all(&dir);
+        crate::ignore_missing_test_path(fs::remove_dir_all(&dir))?;
+        Ok(())
     }
 
     /// A sidecar whose recorded hash is shorter than the 16 characters the
     /// error message prints (a truncated or hand-edited `state.json`) is a
     /// reported mismatch, not a slice panic.
     #[test]
-    fn verify_files_reports_a_short_recorded_hash_without_panicking() {
-        let base = scratch_dir("short-hash");
-        fs::create_dir_all(&base).unwrap();
+    fn verify_files_reports_a_short_recorded_hash_without_panicking() -> anyhow::Result<()> {
+        let base = scratch_dir("short-hash")?;
+        fs::create_dir_all(&base)?;
         let model = base.join("model.mpk");
-        fs::write(&model, b"weights").unwrap();
+        fs::write(&model, b"weights")?;
         let dir = TrainState::dir_for(&model);
-        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&dir)?;
         let mut state = TrainState {
             format_version: STATE_FORMAT_VERSION,
             kind: "dblock".into(),
@@ -916,17 +1039,21 @@ mod tests {
         };
         let err = state
             .verify_files(&dir)
-            .expect_err("a wrong hash must fail");
+            .err()
+            .context("a wrong hash must fail")?;
         assert!(format!("{err}").contains("corrupted"), "{err}");
 
         // ...and the real hash passes, so the check is a comparison and not a
         // refusal of everything.
-        state.model.sha256 = file_sha256_hex(&model).unwrap();
-        state.verify_files(&dir).expect("the recorded hash matches");
-        let written = state.write(&dir).unwrap();
-        let back = TrainState::read(&written).unwrap();
+        state.model.sha256 = file_sha256_hex(&model)?;
+        state
+            .verify_files(&dir)
+            .context("the recorded hash matches")?;
+        let written = state.write(&dir)?;
+        let back = TrainState::read(&written)?;
         assert_eq!(back.model, state.model);
-        fs::remove_dir_all(&base).unwrap();
+        fs::remove_dir_all(&base)?;
+        Ok(())
     }
 
     /// The model is verified where it is loaded from, not where it was
@@ -934,14 +1061,14 @@ mod tests {
     /// directory with a tampered model is refused even though the original
     /// recorded file is intact.
     #[test]
-    fn verify_files_checks_the_loaded_model_not_the_recorded_path() {
-        let base = scratch_dir("loaded-model");
+    fn verify_files_checks_the_loaded_model_not_the_recorded_path() -> anyhow::Result<()> {
+        let base = scratch_dir("loaded-model")?;
         let original = base.join("orig");
         let copy = base.join("copy");
-        fs::create_dir_all(&original).unwrap();
-        fs::create_dir_all(&copy).unwrap();
+        fs::create_dir_all(&original)?;
+        fs::create_dir_all(&copy)?;
         let model = original.join("model.mpk");
-        fs::write(&model, b"weights").unwrap();
+        fs::write(&model, b"weights")?;
         let state = TrainState {
             format_version: STATE_FORMAT_VERSION,
             kind: "dblock".into(),
@@ -954,7 +1081,7 @@ mod tests {
             // A relative recorded path, as `model_entry` writes for `--out runs`.
             model: StateFile {
                 path: "runs/model.mpk".into(),
-                sha256: file_sha256_hex(&model).unwrap(),
+                sha256: file_sha256_hex(&model)?,
             },
             optimizer: None,
             ema: None,
@@ -965,57 +1092,79 @@ mod tests {
         };
         state
             .verify_files(&TrainState::dir_for(&model))
-            .expect("a relative recorded path must not make resume impossible");
+            .context("a relative recorded path must not make resume impossible")?;
 
         let copied = copy.join("model.mpk");
-        fs::write(&copied, b"tampered").unwrap();
+        fs::write(&copied, b"tampered")?;
         let mut absolute = state.clone();
         absolute.model.path = model.display().to_string();
         let err = absolute
             .verify_files(&TrainState::dir_for(&copied))
-            .expect_err("the copy that is loaded is not the file that was hashed");
+            .err()
+            .context("the copy that is loaded is not the file that was hashed")?;
         assert!(format!("{err}").contains("corrupted"), "{err}");
-        fs::remove_dir_all(&base).unwrap();
+        fs::remove_dir_all(&base)?;
+        Ok(())
     }
 
     /// Two records saved under one name land in the final file, and no
     /// temporary file is left behind; the temp name keeps its per-call
     /// counter (it used to be erased by the recorder's `set_extension`).
     #[test]
-    fn save_record_publishes_and_leaves_no_temporaries() {
+    fn save_record_publishes_and_leaves_no_temporaries() -> anyhow::Result<()> {
         let device = Default::default();
-        let dir = scratch_dir("save-record");
-        let first = save_record::<B, _>(tiny_model(&device).into_record(), &dir, "rec").unwrap();
-        let second = save_record::<B, _>(tiny_model(&device).into_record(), &dir, "rec").unwrap();
+        let dir = scratch_dir("save-record")?;
+        let first = save_record::<B, _>(tiny_model(&device)?.into_record(), &dir, "rec")?;
+        let second = save_record::<B, _>(tiny_model(&device)?.into_record(), &dir, "rec")?;
         assert_eq!(first.path, second.path);
         assert_eq!(
-            file_sha256_hex(&resolve(&dir, &second.path)).unwrap(),
+            file_sha256_hex(&resolve(&dir, &second.path))?,
             second.sha256
         );
-        let names: Vec<String> = fs::read_dir(&dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
+        let names: Vec<String> = fs::read_dir(&dir)?
+            .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+            .collect::<anyhow::Result<_>>()?;
         assert_eq!(names, vec![second.path.clone()], "leftovers: {names:?}");
-        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn test_save_produces_hashed_filename_and_dedupes() {
+    fn an_incomplete_training_checkpoint_is_never_published() -> anyhow::Result<()> {
+        let dir = scratch_dir("unfinished-checkpoint")?;
         let device = Default::default();
-        let dir = scratch_dir("dedupe");
+        let model = tiny_model(&device)?;
+        let save = save_training_checkpoint(&model, &dir, "dblocks", |_, state_dir| {
+            save_record::<B, _>(model.clone().into_record(), state_dir, "optimizer")?;
+            anyhow::bail!("interrupted before writing training state")
+        });
+        assert!(save.is_err());
+        assert_eq!(fs::read_dir(&dir)?.count(), 0);
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_save_produces_hashed_filename_and_dedupes() -> anyhow::Result<()> {
+        let device = Default::default();
+        let dir = scratch_dir("dedupe")?;
 
         // Save the SAME weights twice; fresh models would differ due to
         // random initialization.
-        let model = tiny_model(&device);
+        let model = tiny_model(&device)?;
 
-        let path1 = save_content_addressed(model.clone(), &dir, "dblocks").expect("first save");
-        let name1 = path1.file_name().unwrap().to_str().unwrap().to_owned();
+        let path1 = save_content_addressed(model.clone(), &dir, "dblocks").context("first save")?;
+        let name1 = path1
+            .file_name()
+            .context("expected a file name")?
+            .to_str()
+            .context("expected a UTF-8 path")?
+            .to_owned();
 
-        let path2 = save_content_addressed(model, &dir, "dblocks").expect("second save");
+        let path2 = save_content_addressed(model, &dir, "dblocks").context("second save")?;
         assert_eq!(path1, path2);
 
-        let entries: Vec<_> = fs::read_dir(&dir).unwrap().collect();
+        let entries: Vec<_> = fs::read_dir(&dir)?.collect();
         assert_eq!(entries.len(), 1, "dedupe must leave exactly one file");
 
         // Filename shape: dblocks-<16 hex>.mpk
@@ -1026,18 +1175,19 @@ mod tests {
         assert_eq!(hash_part.len(), HASH_LEN, "{name1}");
         assert!(hash_part.chars().all(|c| c.is_ascii_hexdigit()), "{name1}");
 
-        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn test_different_weights_get_different_names() {
+    fn test_different_weights_get_different_names() -> anyhow::Result<()> {
         let device = Default::default();
-        let dir = scratch_dir("distinct");
+        let dir = scratch_dir("distinct")?;
 
-        let a = tiny_model(&device);
+        let a = tiny_model(&device)?;
 
         // Perturb one parameter so contents differ.
-        let mut rec = tiny_model(&device).into_record();
+        let mut rec = tiny_model(&device)?.into_record();
         let w = rec
             .model
             .vit
@@ -1048,79 +1198,115 @@ mod tests {
             .set_require_grad(false)
             + 1.0;
         rec.model.vit.embeddings.label_embeddings.weight = burn::module::Param::from_tensor(w);
-        let b = tiny_model(&device).load_record(rec);
+        let b = tiny_model(&device)?.load_record(rec);
 
-        let pa = save_content_addressed(a, &dir, "dblocks").unwrap();
-        let pb = save_content_addressed(b, &dir, "dblocks").unwrap();
+        let pa = save_content_addressed(a, &dir, "dblocks")?;
+        let pb = save_content_addressed(b, &dir, "dblocks")?;
         assert_ne!(pa, pb, "different content must map to different files");
 
-        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn test_latest_in_dir_picks_the_newest_matching_file() {
-        let dir = scratch_dir("latest");
-        std::fs::create_dir_all(&dir).unwrap();
-        assert!(
-            latest_in_dir(&dir, "dblocks").unwrap().is_none(),
-            "empty dir"
-        );
+    fn test_latest_in_dir_picks_the_newest_matching_file() -> anyhow::Result<()> {
+        let dir = scratch_dir("latest")?;
+        std::fs::create_dir_all(&dir)?;
+        assert!(latest_in_dir(&dir, "dblocks")?.is_none(), "empty dir");
 
-        std::fs::write(dir.join("dblocks-aaaa.mpk"), b"a").unwrap();
+        std::fs::write(dir.join("dblocks-aaaa.mpk"), b"a")?;
         std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(dir.join("dblocks-bbbb.mpk"), b"b").unwrap();
+        std::fs::write(dir.join("dblocks-bbbb.mpk"), b"b")?;
         // Decoys: wrong stem, wrong extension.
-        std::fs::write(dir.join("other-cccc.mpk"), b"c").unwrap();
-        std::fs::write(dir.join("dblocks-dddd.txt"), b"d").unwrap();
+        std::fs::write(dir.join("other-cccc.mpk"), b"c")?;
+        std::fs::write(dir.join("dblocks-dddd.txt"), b"d")?;
 
-        let latest = latest_in_dir(&dir, "dblocks").unwrap().unwrap();
-        assert_eq!(latest.file_name().unwrap(), "dblocks-bbbb.mpk");
+        let latest = latest_in_dir(&dir, "dblocks")?.context("expected a value")?;
+        assert_eq!(
+            latest.file_name().context("expected a file name")?,
+            "dblocks-bbbb.mpk"
+        );
 
         // A directory that does not exist is "no checkpoint", not an error:
         // a first run has nothing to resume from.
-        assert!(latest_in_dir(&dir.join("missing"), "dblocks")
-            .unwrap()
-            .is_none());
+        assert!(latest_in_dir(&dir.join("missing"), "dblocks")?.is_none());
 
-        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn test_load_restores_a_saved_model() {
+    fn test_load_restores_a_saved_model() -> anyhow::Result<()> {
         let device = Default::default();
-        let dir = scratch_dir("load");
-        let model = tiny_model(&device);
+        let dir = scratch_dir("load")?;
+        let model = tiny_model(&device)?;
         let before = probe_logits(&model, &device);
-        let path = save_content_addressed(model, &dir, "dblocks").unwrap();
+        let path = save_content_addressed(model, &dir, "dblocks")?;
 
-        let restored = load::<B, _>(tiny_model(&device), &path, &device).unwrap();
+        let restored = load::<B, _>(tiny_model(&device)?, &path, &device)?;
         let after = probe_logits(&restored, &device);
         assert_eq!((before - after).abs().max().into_scalar(), 0.0);
 
         // A missing file is a reported error, not a panic.
-        assert!(load::<B, _>(tiny_model(&device), &dir.join("nope.mpk"), &device).is_err());
+        assert!(load::<B, _>(tiny_model(&device)?, &dir.join("nope.mpk"), &device).is_err());
 
-        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn test_roundtrip_preserves_outputs() {
+    fn test_roundtrip_preserves_outputs() -> anyhow::Result<()> {
         let device = Default::default();
-        let dir = scratch_dir("roundtrip");
+        let dir = scratch_dir("roundtrip")?;
 
-        let model = tiny_model(&device);
+        let model = tiny_model(&device)?;
         let before = probe_logits(&model, &device);
 
-        let path = save_content_addressed(model, &dir, "dblocks").expect("save");
+        let path = save_content_addressed(model, &dir, "dblocks").context("save")?;
 
-        let restored = tiny_model(&device)
+        let restored = tiny_model(&device)?
             .load_file(&path, &MpkRecorder::new(), &device)
-            .expect("load");
+            .context("load")?;
         let after = probe_logits(&restored, &device);
 
         let diff = (before - after).abs().max().into_scalar();
         assert!(diff == 0.0, "roundtrip must be exact, max |diff| = {diff}");
 
-        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_build_provenance_is_complete_and_reads_old_records() -> anyhow::Result<()> {
+        let provenance = BuildProvenance::current();
+        assert_eq!(provenance.build, BuildInfo::current());
+        // build.rs always sets every field, to `unknown` at worst.
+        for field in [
+            &provenance.source_diff_digest,
+            &provenance.source_diff_paths,
+            &provenance.cargo_profile,
+            &provenance.opt_level,
+            &provenance.target,
+        ] {
+            assert!(!field.is_empty(), "{provenance:?}");
+        }
+        assert!(
+            provenance.source_diff_digest == "clean"
+                || provenance.source_diff_digest == "unknown"
+                || provenance.source_diff_digest.starts_with("git-blob-sha1:"),
+            "{}",
+            provenance.source_diff_digest
+        );
+        if provenance.source_diff_digest == "clean" {
+            assert_eq!(provenance.untracked_source_files, Some(0));
+        }
+        let text = serde_json::to_string(&provenance)?;
+        let back: BuildProvenance = serde_json::from_str(&text)?;
+        assert_eq!(back, provenance);
+        // A record holding only the older build fields still parses.
+        let old = serde_json::json!({ "build": BuildInfo::current() });
+        let parsed: BuildProvenance = serde_json::from_value(old)?;
+        assert_eq!(parsed.git_dirty, None);
+        Ok(())
     }
 }

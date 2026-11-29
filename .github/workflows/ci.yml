@@ -85,6 +85,9 @@ jobs:
       - name: Unit and integration tests
         run: make test
 
+      - name: Anti-cheat scan (release binary)
+        run: make anti-cheat
+
       # The numerical certificate suite, through the shipped binary rather than
       # through `cargo test`. The binary is what users run, so it is what gets
       # checked -- and it catches a build that compiles but does not link the

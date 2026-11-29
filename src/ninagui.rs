@@ -12,7 +12,7 @@
 //! - `/thinking?prompt=…` — the vecread thought trace ([`crate::vecread`]) of
 //!   the newest student checkpoint, with its `APPROXIMATION` header intact;
 //!   without a checkpoint the page says so loudly instead of faking a trace;
-//! - `/chat?prompt=…` — one chat turn: the prompt is routed through the same
+//! - `POST /chat` — one chat turn: the prompt is routed through the same
 //!   [`crate::nina::route_prompt`] the MCP server uses, the student's greedy
 //!   seeded answer is generated when a checkpoint exists (and "pending" is
 //!   said out loud when none does), and the turn is appended to
@@ -30,6 +30,7 @@
 
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -48,6 +49,7 @@ const MAX_REQUEST_LINE: usize = 8192;
 const MAX_HEADER_LINE: usize = 4096;
 /// Total header bytes accepted per request.
 const MAX_HEADER_BYTES: usize = 16384;
+const MAX_CHAT_BODY: usize = 8192;
 /// How long a connection may stall before its thread lets go of it.
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default number of tail lines `/live` shows per log.
@@ -68,11 +70,22 @@ const THINK_DEPTHS: [usize; 4] = [1, 2, 4, 8];
 /// Everything a request handler needs, shared across connection threads.
 struct GuiState {
     root: PathBuf,
+    csrf_token: String,
     /// Serializes chat-log appends. Each connection runs on its own thread,
     /// and `ChainedLog::append` is open-head-then-append: two concurrent turns
     /// would both chain onto the same head with the same `seq`, forking the
     /// log so it never verifies again.
     chat_lock: std::sync::Mutex<()>,
+    /// `--modules`: chat turns are answered by base + the selected expert of
+    /// this store instead of the approved checkpoint.
+    modules: Option<GuiModules>,
+}
+
+/// The module store the chat page serves from, and how it selects experts.
+struct GuiModules {
+    serving: crate::routing_experts::ModuleServing,
+    choice: crate::routing_experts::DomainChoice,
+    threshold: f64,
 }
 
 impl GuiState {
@@ -110,9 +123,31 @@ impl GuiServer {
             listener,
             state: Arc::new(GuiState {
                 root,
+                csrf_token: format!("{:032x}", rand::random::<u128>()),
                 chat_lock: std::sync::Mutex::new(()),
+                modules: None,
             }),
         })
+    }
+
+    /// Answer chat turns from a layered expert-module store: base + the
+    /// expert `domain` selects (`box/key[,...]` or `auto`), minimal layout.
+    /// The store is opened and its manifest checked here, before serving.
+    pub fn with_modules(mut self, store: &Path, domain: &str, threshold: f64) -> Result<Self> {
+        let serving = crate::routing_experts::ModuleServing::open(store)?;
+        let choice = crate::routing_experts::DomainChoice::parse(domain)?;
+        ensure!(
+            threshold.is_finite() && (0.0..=1.0).contains(&threshold),
+            "the routing threshold must be in [0, 1], got {threshold}"
+        );
+        let state = Arc::get_mut(&mut self.state)
+            .context("the dashboard state is already shared; configure it before serving")?;
+        state.modules = Some(GuiModules {
+            serving,
+            choice,
+            threshold,
+        });
+        Ok(self)
     }
 
     /// The address the socket actually bound (the reason `--port 0` is
@@ -153,7 +188,7 @@ fn handle_connection(state: Arc<GuiState>, stream: TcpStream) {
         drop(write_response(
             &stream,
             500,
-            &format!("internal error: {err:#}\n"),
+            &format!("internal error: {}\n", esc(&format!("{err:#}"))),
         ));
     }
 }
@@ -171,31 +206,90 @@ fn try_handle(state: &GuiState, stream: &TcpStream) -> Result<()> {
     };
     let request = match parse_request_line(&line) {
         Ok(request) => request,
-        Err(err) => return write_response(stream, 400, &format!("bad request: {err:#}\n")),
+        Err(err) => {
+            return write_response(
+                stream,
+                400,
+                &format!("bad request: {}\n", esc(&format!("{err:#}"))),
+            )
+        }
     };
-    if let Err(err) = read_headers(&mut reader) {
-        return write_response(stream, 400, &format!("bad request: {err:#}\n"));
-    }
-    if request.method != "GET" {
+    let headers = match read_headers(&mut reader) {
+        Ok(headers) => headers,
+        Err(err) => {
+            return write_response(
+                stream,
+                400,
+                &format!("bad request: {}\n", esc(&format!("{err:#}"))),
+            )
+        }
+    };
+    let addr = stream.local_addr().context("read the dashboard address")?;
+    let Some(host) = headers.get("host").map(|host| host.to_ascii_lowercase()) else {
+        return write_response(stream, 400, "bad request: Host is required\n");
+    };
+    let local_name = format!("localhost:{}", addr.port());
+    if host != addr.to_string()
+        && host != local_name
+        && !(addr.port() == 80 && matches!(host.as_str(), "localhost" | "127.0.0.1"))
+    {
         return write_response(
             stream,
-            405,
-            &format!(
-                "method not allowed: {} — the dashboard is read-only over HTTP; \
-                 writes go through the chained logs\n",
-                request.method
-            ),
+            403,
+            "the dashboard accepts its loopback host only\n",
         );
     }
-    let (status, body) = route(state, &request.target)?;
-    write_response(stream, status, &body)
+    match (request.method.as_str(), request.target.as_str()) {
+        ("GET", target) => {
+            let (status, body) = route(state, target)?;
+            write_response(stream, status, &body)
+        }
+        ("POST", "/chat") => {
+            let origin = format!("http://{host}");
+            if headers.get("origin") != Some(&origin) {
+                return write_response(
+                    stream,
+                    403,
+                    "chat submissions require the dashboard origin\n",
+                );
+            }
+            if headers.contains_key("transfer-encoding")
+                || headers.get("content-type").map(String::as_str)
+                    != Some("application/x-www-form-urlencoded")
+            {
+                return write_response(stream, 400, "expected a URL-encoded form body\n");
+            }
+            let Some(length) = headers
+                .get("content-length")
+                .and_then(|value| value.parse::<usize>().ok())
+                .filter(|length| *length <= MAX_CHAT_BODY)
+            else {
+                return write_response(stream, 400, "missing or invalid chat body length\n");
+            };
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).context("read chat form")?;
+            let Ok(body) = std::str::from_utf8(&body) else {
+                return write_response(stream, 400, "chat form must be UTF-8\n");
+            };
+            let params = parse_query(body);
+            if query_param(&params, "csrf") != Some(state.csrf_token.as_str()) {
+                return write_response(stream, 403, "invalid chat form token\n");
+            }
+            write_response(
+                stream,
+                200,
+                &page_chat(state, query_param(&params, "prompt")),
+            )
+        }
+        _ => write_response(stream, 405, "method not allowed\n"),
+    }
 }
 
 // ---------------------------------------------------------------------------
 // The strict, tiny HTTP parser
 // ---------------------------------------------------------------------------
 
-/// One parsed request line. The dashboard speaks GET only.
+/// Method and target of one request.
 struct Request {
     method: String,
     /// Path plus query, exactly as sent (`/chat?prompt=…`).
@@ -259,10 +353,11 @@ fn parse_request_line(line: &str) -> Result<Request> {
     })
 }
 
-/// Consume headers up to the blank line. Their contents are ignored — the
-/// dashboard needs nothing from them — but they are bounded and must end.
-fn read_headers<R: BufRead>(reader: &mut R) -> Result<()> {
+/// Read bounded request headers. Reject duplicate fields used for routing or
+/// body framing so each has one unambiguous value.
+fn read_headers<R: BufRead>(reader: &mut R) -> Result<HashMap<String, String>> {
     let mut total = 0usize;
+    let mut headers = HashMap::new();
     loop {
         let line = read_line_limited(reader, MAX_HEADER_LINE)?
             .ok_or_else(|| anyhow::anyhow!("the connection closed mid-headers"))?;
@@ -273,7 +368,18 @@ fn read_headers<R: BufRead>(reader: &mut R) -> Result<()> {
             "the headers exceed {MAX_HEADER_BYTES} bytes in total"
         );
         if line.is_empty() {
-            return Ok(());
+            return Ok(headers);
+        }
+        let (key, value) = line
+            .split_once(':')
+            .context("header has no field separator")?;
+        let key = key.to_ascii_lowercase();
+        if matches!(
+            key.as_str(),
+            "host" | "origin" | "content-type" | "content-length" | "transfer-encoding"
+        ) {
+            ensure!(!headers.contains_key(&key), "duplicate {key} header");
+            headers.insert(key, value.trim().to_owned());
         }
     }
 }
@@ -282,6 +388,7 @@ fn status_text(status: u16) -> &'static str {
     match status {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         _ => "Internal Server Error",
@@ -290,7 +397,7 @@ fn status_text(status: u16) -> &'static str {
 
 fn write_response(stream: &TcpStream, status: u16, body: &str) -> Result<()> {
     let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         status,
         status_text(status),
         body.len()
@@ -372,7 +479,7 @@ fn route(state: &GuiState, target: &str) -> Result<(u16, String)> {
         "/" => Ok((200, page_overview(state))),
         "/live" => Ok((200, page_live(state, &params))),
         "/thinking" => Ok((200, page_thinking(state, &params))),
-        "/chat" => Ok((200, page_chat(state, &params))),
+        "/chat" => Ok((200, page_chat(state, None))),
         "/data" => Ok((200, page_data(state))),
         _ => Ok((404, page_not_found(path))),
     }
@@ -705,30 +812,19 @@ struct LoadedStudent {
     context: usize,
 }
 
-/// Load the newest student checkpoint under `<root>/student/`, or `None` when
-/// there is none — the skip-if-absent discipline: pages that need a model
-/// say so loudly instead of inventing one.
+/// Use the same approved weights as native chat.
 fn load_student(paths: &NinaPaths) -> Result<Option<LoadedStudent>> {
-    use crate::student::GeometricStudent;
-    let Some(path) = crate::checkpoint::latest_in_dir(&paths.student_dir(), "student")? else {
-        return Ok(None);
-    };
-    // The same resolution `nina::route_prompt` uses for this checkpoint
-    // (training state, then the `config.json` deployment manifest, then the
-    // default), so the router and the generator on one page can never build
-    // the student at two different shapes.
-    let config = crate::nina::student_config_for_checkpoint(&path)?;
-    let context = config.context;
     let device: <Eval as burn::tensor::backend::BackendTypes>::Device = Default::default();
     <Eval as burn::tensor::backend::Backend>::seed(&device, 0);
-    let model = GeometricStudent::<Eval>::new(&config, &device)?;
-    crate::tensor_ext::force_initialization(&model);
-    let model = crate::checkpoint::load::<Eval, _>(model, &path, &device)?;
-    Ok(Some(LoadedStudent {
-        model,
-        path,
-        context,
-    }))
+    Ok(
+        crate::nina::load_approved_student::<Eval>(paths, None, &device)?.map(|loaded| {
+            LoadedStudent {
+                model: loaded.model,
+                path: loaded.path,
+                context: loaded.config.context,
+            }
+        }),
+    )
 }
 
 /// Encode a prompt for the student, truncating to the last `context` tokens
@@ -765,11 +861,12 @@ fn token_tensor(ids: &[u16]) -> Result<burn::tensor::Tensor<Eval, 2, burn::tenso
 /// Plain greedy, seeded generation: `≤ GENERATE_MAX_NEW` tokens, stopping at
 /// `<eos>`. This is the cheapest honest answer the student can give — no
 /// sampler, no temperature, and the page labels it as exactly that.
-fn generate_greedy(loaded: &LoadedStudent, prompt: &str) -> Result<String> {
+fn generate_greedy(loaded: &LoadedStudent, prompt: &str, paths: &NinaPaths) -> Result<String> {
     let (mut ids, _) = encode_window(loaded, prompt);
     strip_closing_eos(&mut ids);
     let prompt_len = ids.len();
     for _ in 0..GENERATE_MAX_NEW {
+        crate::nina::control::check_running(paths)?;
         let window_start = ids.len().saturating_sub(loaded.context);
         let window: Vec<u16> = ids.iter().skip(window_start).copied().collect();
         let out = loaded.model.forward(token_tensor(&window)?)?;
@@ -803,9 +900,8 @@ fn generate_greedy(loaded: &LoadedStudent, prompt: &str) -> Result<String> {
 fn page_thinking(state: &GuiState, params: &[(String, String)]) -> String {
     let paths = state.paths();
     let badge = format!(
-        "<span class=\"chain-none\">reads the newest checkpoint under <code>{}</code> \
-         (content-addressed .mpk); no log is read on this page</span>",
-        esc(&paths.student_dir().display().to_string())
+        "<span class=\"chain-none\">loads an approved specialist recorded in <code>{}</code></span>",
+        esc(&paths.registry_json().display().to_string())
     );
     let mut body = String::from(
         "<h2>what the model is thinking</h2>\
@@ -859,15 +955,17 @@ fn think_inner(state: &GuiState, prompt: &str) -> Result<String> {
 // /chat — routed, answered, and logged into the chain
 // ---------------------------------------------------------------------------
 
-fn page_chat(state: &GuiState, params: &[(String, String)]) -> String {
+fn page_chat(state: &GuiState, prompt: Option<&str>) -> String {
     let chat_log = state.chat_log();
     let badge = chain_badge(&chat_log);
-    let mut body = String::from(
+    let mut body = format!(
         "<h2>chat</h2>\
-         <form action=\"/chat\" method=\"get\">\
+         <form action=\"/chat\" method=\"post\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
          <input name=\"prompt\" placeholder=\"ask nina…\"><button>send</button></form>",
+        esc(&state.csrf_token),
     );
-    if let Some(prompt) = query_param(params, "prompt") {
+    if let Some(prompt) = prompt {
         body.push_str(&chat_turn(state, prompt));
     }
     body.push_str(&chat_history(&chat_log, 10));
@@ -898,33 +996,41 @@ fn chat_turn_inner(state: &GuiState, prompt: &str) -> Result<String> {
             )),
         ),
     };
-    let checkpoint = crate::checkpoint::latest_in_dir(&paths.student_dir(), "student")?;
-    // The same routing the MCP server's `nina.route` tool computes.
-    let routed = crate::nina::route_prompt(prompt, checkpoint.as_deref(), &fields)?;
-
-    // The answer: greedy text when a student is loaded, an honest "pending"
-    // otherwise. A failed generation is recorded as failed, never invented.
-    let (answer, generation_note) = match checkpoint.as_deref() {
+    crate::nina::control::check_running(&paths)?;
+    let routed = crate::nina::route_prompt(prompt, None, &fields)?;
+    let mut served_by: Option<crate::routing_experts::ServedBy> = None;
+    let loaded = match &state.modules {
+        Some(modules) => {
+            let selection =
+                modules
+                    .serving
+                    .select(&modules.choice, prompt, &[], modules.threshold)?;
+            served_by = Some(modules.serving.served_by(&selection)?);
+            let device: <Eval as burn::tensor::backend::BackendTypes>::Device = Default::default();
+            <Eval as burn::tensor::backend::Backend>::seed(&device, 0);
+            let (model, config) = modules.serving.compose::<Eval>(&selection, &device)?;
+            Some(LoadedStudent {
+                model,
+                path: modules.serving.root().to_path_buf(),
+                context: config.context,
+            })
+        }
+        None => load_student(&paths)?,
+    };
+    let (answer, generation_note) = match loaded {
+        Some(loaded) => (
+            Some(generate_greedy(&loaded, prompt, &paths)?),
+            format!(
+                "greedy, seeded, at most {GENERATE_MAX_NEW} new tokens, checkpoint {}",
+                loaded.path.display()
+            ),
+        ),
         None => (
             None,
-            "pending: no student checkpoint, so there is no model to answer with".to_string(),
+            "pending: approve a specialist checkpoint for serving".to_string(),
         ),
-        Some(_) => match load_student(&paths).and_then(|loaded| {
-            let loaded = loaded.ok_or_else(|| {
-                anyhow::anyhow!("the checkpoint listed a moment ago no longer loads")
-            })?;
-            Ok((generate_greedy(&loaded, prompt)?, loaded.path))
-        }) {
-            Ok((text, path)) => (
-                Some(text),
-                format!(
-                    "greedy, seeded, at most {GENERATE_MAX_NEW} new tokens, checkpoint {}",
-                    path.display()
-                ),
-            ),
-            Err(err) => (None, format!("failed loudly: {err:#}")),
-        },
     };
+    crate::nina::control::check_running(&paths)?;
 
     // The turn is history: append it to the chained chat log *before*
     // rendering, so what the page shows and what the chain holds cannot drift.
@@ -937,12 +1043,13 @@ fn chat_turn_inner(state: &GuiState, prompt: &str) -> Result<String> {
         let mut log = ChainedLog::open(state.chat_log())?;
         let record = log.append(&json!({
             "event": "chat",
-            "prompt": prompt,
+            "prompt_bytes": prompt.len(),
             "router": routed.get("router").cloned().unwrap_or(Value::Null),
             "top": routed.get("top").cloned().unwrap_or(Value::Null),
-            "answer": answer,
+            "answer_bytes": answer.as_ref().map(String::len),
             "generation": generation_note,
             "registry_note": registry_note,
+            "served_by": served_by,
         }))?;
         (log, record)
     };
@@ -950,6 +1057,23 @@ fn chat_turn_inner(state: &GuiState, prompt: &str) -> Result<String> {
     let mut out = String::from("<div class=\"turn\">");
     out.push_str(&format!("<p><b>you:</b> {}</p>", esc(prompt)));
     out.push_str(&render_route(&routed));
+    if let Some(served) = &served_by {
+        let experts: Vec<&str> = served
+            .experts
+            .iter()
+            .map(|e| e.contract_domain.as_str())
+            .collect();
+        out.push_str(&format!(
+            "<p><b>served by:</b> {} <span class=\"meta\">({}; store manifest sha256 {})</span></p>",
+            esc(&if experts.is_empty() {
+                "base only".to_string()
+            } else {
+                experts.join(", ")
+            }),
+            esc(&served.selection.reason),
+            esc(&served.manifest_sha256),
+        ));
+    }
     match &answer {
         Some(text) => out.push_str(&format!(
             "<p><b>nina:</b> <span class=\"meta\">({})</span></p><pre>{}</pre>",
@@ -1064,27 +1188,20 @@ fn chat_history(chat_log: &Path, n: usize) -> String {
             Ok(record) => {
                 let payload = record.get("payload").cloned().unwrap_or(Value::Null);
                 let seq = record.get("seq").and_then(Value::as_u64).unwrap_or(0);
-                let prompt = payload.get("prompt").and_then(Value::as_str).unwrap_or("?");
-                let top = payload.get("top").and_then(Value::as_str);
-                let answer = payload.get("answer").and_then(Value::as_str);
+                let prompt_bytes = payload.get("prompt_bytes").and_then(Value::as_u64);
+                let answer_bytes = payload.get("answer_bytes").and_then(Value::as_u64);
                 out.push_str(&format!(
-                    "<div class=\"turn\"><p class=\"meta\">seq={seq}</p><p><b>you:</b> {}</p>",
-                    esc(prompt)
+                    "<div class=\"turn\"><p class=\"meta\">seq={seq}</p>"
                 ));
-                if let Some(top) = top {
-                    out.push_str(&format!("<p><b>routed to:</b> {}</p>", esc(top)));
+                if let Some(count) = prompt_bytes {
+                    out.push_str(&format!("<p>Prompt encoded as {count} bytes.</p>"));
                 }
-                match answer {
-                    Some(text) => out.push_str(&format!("<pre>{}</pre>", esc(text))),
-                    None => out.push_str(
-                        "<p class=\"meta\">(no generated answer recorded for this turn)</p>",
-                    ),
+                if let Some(count) = answer_bytes {
+                    out.push_str(&format!("<p>Answer generated in {count} bytes.</p>"));
                 }
                 out.push_str("</div>");
             }
-            // A line that no longer parses is exactly what the red badge above
-            // is reporting; show it raw rather than hiding it.
-            Err(_) => out.push_str(&format!("<pre>{}</pre>", esc(line))),
+            Err(_) => out.push_str("<p class=\"error\">Invalid audit record.</p>"),
         }
     }
     out
@@ -1207,25 +1324,6 @@ fn page_not_found(path: &str) -> String {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use crate::nina::{ModelEntry, Registry};
@@ -1233,210 +1331,287 @@ mod tests {
 
     static SCRATCH: AtomicUsize = AtomicUsize::new(0);
 
-    fn scratch(stem: &str) -> PathBuf {
+    fn scratch(stem: &str) -> anyhow::Result<PathBuf> {
         let n = SCRATCH.fetch_add(1, Ordering::Relaxed);
         let dir =
             std::env::temp_dir().join(format!("dblocks-ninagui-{stem}-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        crate::ignore_missing_test_path(std::fs::remove_dir_all(&dir))?;
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 
     /// Bind on an ephemeral port and serve on a thread that outlives the
     /// test; the test process reaps it at exit.
-    fn start(root: &Path) -> SocketAddr {
-        let server = GuiServer::bind(root, 0).unwrap();
-        let addr = server.local_addr().unwrap();
+    fn start(root: &Path) -> anyhow::Result<SocketAddr> {
+        let server = GuiServer::bind(root, 0)?;
+        let addr = server.local_addr()?;
         std::thread::spawn(move || server.serve());
-        addr
+        Ok(addr)
     }
 
     /// Send a raw request and read the whole response (Connection: close).
-    fn raw_exchange(addr: SocketAddr, request: &[u8]) -> String {
-        let mut stream = TcpStream::connect(addr).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(15)))
-            .unwrap();
-        stream.write_all(request).unwrap();
+    fn raw_exchange(addr: SocketAddr, request: &[u8]) -> anyhow::Result<String> {
+        let mut stream = TcpStream::connect(addr)?;
+        stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+        stream.write_all(request)?;
         let mut buf = Vec::new();
-        stream.read_to_end(&mut buf).unwrap();
-        String::from_utf8_lossy(&buf).into_owned()
+        stream.read_to_end(&mut buf)?;
+        Ok(String::from_utf8_lossy(&buf).into_owned())
     }
 
-    fn http_get(addr: SocketAddr, target: &str) -> (u16, String) {
+    fn http_get(addr: SocketAddr, target: &str) -> anyhow::Result<(u16, String)> {
         let response = raw_exchange(
             addr,
-            format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes(),
-        );
+            format!("GET {target} HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
+        )?;
+        response_status(response)
+    }
+
+    fn response_status(response: String) -> anyhow::Result<(u16, String)> {
         let status: u16 = response
             .split_whitespace()
             .nth(1)
             .and_then(|s| s.parse().ok())
-            .unwrap();
-        (status, response)
+            .context("expected the requested item")?;
+        Ok((status, response))
     }
 
-    fn seed_registry(root: &Path) -> PathBuf {
+    fn chat_form_token(addr: SocketAddr) -> anyhow::Result<String> {
+        let (_, page) = http_get(addr, "/chat")?;
+        let (_, value) = page
+            .split_once("name=\"csrf\" value=\"")
+            .context("chat form token")?;
+        let (token, _) = value
+            .split_once('"')
+            .context("chat form token terminator")?;
+        Ok(token.to_string())
+    }
+
+    fn http_chat(
+        addr: SocketAddr,
+        origin: &str,
+        token: &str,
+        prompt: &str,
+    ) -> anyhow::Result<(u16, String)> {
+        let body = format!("csrf={token}&prompt={prompt}");
+        let request = format!(
+            "POST /chat HTTP/1.1\r\nHost: {addr}\r\nOrigin: {origin}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len(),
+        );
+        response_status(raw_exchange(addr, request.as_bytes())?)
+    }
+
+    fn seed_registry(root: &Path) -> anyhow::Result<PathBuf> {
         let mut registry =
-            Registry::open(root.join("registry.json"), root.join("logs/registry.jsonl")).unwrap();
-        registry
-            .register(ModelEntry {
-                name: "coding/rust".into(),
-                field: "coding".into(),
-                subfield: "rust".into(),
-                box_id: "coding:rust".into(),
-                bytes: 12_884_901_888,
-                eval: crate::nina::EvalEvidence {
-                    accuracy: Some(0.91),
-                    router_top1: Some(1.0),
-                    date: "2026-10-10".into(),
-                },
-                ..ModelEntry::default()
-            })
-            .unwrap();
-        root.join("logs/registry.jsonl")
+            Registry::open(root.join("registry.json"), root.join("logs/registry.jsonl"))?;
+        registry.register(ModelEntry {
+            name: "coding/rust".into(),
+            field: "coding".into(),
+            subfield: "rust".into(),
+            box_id: "coding:rust".into(),
+            bytes: 12_884_901_888,
+            eval: crate::nina::EvalEvidence {
+                accuracy: Some(0.91),
+                router_top1: Some(1.0),
+                date: "2026-10-10".into(),
+            },
+            ..ModelEntry::default()
+        })?;
+        Ok(root.join("logs/registry.jsonl"))
     }
 
     #[test]
-    fn overview_on_an_empty_root_is_200_html_with_empty_states() {
-        let dir = scratch("empty");
-        let addr = start(&dir);
-        let (status, response) = http_get(addr, "/");
+    fn overview_on_an_empty_root_is_200_html_with_empty_states() -> anyhow::Result<()> {
+        let dir = scratch("empty")?;
+        let addr = start(&dir)?;
+        let (status, response) = http_get(addr, "/")?;
         assert_eq!(status, 200, "{response}");
         assert!(response.contains("Content-Type: text/html"), "{response}");
         assert!(response.contains("no registry at"), "{response}");
         assert!(response.contains("no logs directory"), "{response}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn overview_renders_the_registry_and_the_chain_state() {
-        let dir = scratch("seeded");
-        seed_registry(&dir);
-        let addr = start(&dir);
-        let (status, body) = http_get(addr, "/");
+    fn overview_renders_the_registry_and_the_chain_state() -> anyhow::Result<()> {
+        let dir = scratch("seeded")?;
+        seed_registry(&dir)?;
+        let addr = start(&dir)?;
+        let (status, body) = http_get(addr, "/")?;
         assert_eq!(status, 200, "{body}");
         assert!(body.contains("coding/rust"), "{body}");
         assert!(body.contains("0.9100"), "{body}");
         assert!(body.contains("12.0 GiB"), "{body}");
         assert!(body.contains("chain ok · lines=1 · head="), "{body}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn a_tampered_log_turns_the_overview_red() {
-        let dir = scratch("tampered");
-        let log_path = seed_registry(&dir);
-        let text = std::fs::read_to_string(&log_path).unwrap();
+    fn a_tampered_log_turns_the_overview_red() -> anyhow::Result<()> {
+        let dir = scratch("tampered")?;
+        let log_path = seed_registry(&dir)?;
+        let text = std::fs::read_to_string(&log_path)?;
         let edited = text.replacen("coding/rust", "coding/ruby", 1);
         assert_ne!(edited, text);
-        std::fs::write(&log_path, edited).unwrap();
-        let addr = start(&dir);
-        let (status, body) = http_get(addr, "/");
+        std::fs::write(&log_path, edited)?;
+        let addr = start(&dir)?;
+        let (status, body) = http_get(addr, "/")?;
         assert_eq!(status, 200, "{body}");
         assert!(body.contains("TAMPERED"), "{body}");
         assert!(body.contains("line 1"), "{body}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn live_tails_the_chained_logs() {
-        let dir = scratch("live");
-        let mut queue = ChainedLog::open(dir.join("logs/queue.jsonl")).unwrap();
-        queue
-            .append(&json!({"event": "queue.add", "name": "pentest/recon"}))
-            .unwrap();
-        let addr = start(&dir);
-        let (status, body) = http_get(addr, "/live");
+    fn live_tails_the_chained_logs() -> anyhow::Result<()> {
+        let dir = scratch("live")?;
+        let mut queue = ChainedLog::open(dir.join("logs/queue.jsonl"))?;
+        queue.append(&json!({"event": "queue.add", "name": "pentest/recon"}))?;
+        let addr = start(&dir)?;
+        let (status, body) = http_get(addr, "/live")?;
         assert_eq!(status, 200, "{body}");
         assert!(body.contains("pentest/recon"), "{body}");
         assert!(body.contains("chain ok · lines=1"), "{body}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn a_chat_turn_appends_a_record_that_verifies() {
-        let dir = scratch("chat");
-        let addr = start(&dir);
-        let (status, body) = http_get(addr, "/chat?prompt=hello%20nina");
+    fn a_chat_turn_appends_a_record_that_verifies() -> anyhow::Result<()> {
+        let dir = scratch("chat")?;
+        let addr = start(&dir)?;
+        let (status, body) = http_get(addr, "/chat?prompt=hello%20nina")?;
+        assert_eq!(status, 200, "{body}");
+        assert!(!dir.join("logs/chat.jsonl").exists());
+        let token = chat_form_token(addr)?;
+        let origin = format!("http://{addr}");
+        assert_eq!(
+            http_chat(addr, "https://example.invalid", &token, "test")?.0,
+            403
+        );
+        assert_eq!(http_chat(addr, &origin, "invalid", "test")?.0, 403);
+        assert!(!dir.join("logs/chat.jsonl").exists());
+        let (status, body) = http_chat(addr, &origin, &token, "hello%20nina")?;
         assert_eq!(status, 200, "{body}");
         assert!(body.contains("hello nina"), "{body}");
         // No checkpoint under the root: the router's honest fallback and a
         // pending generation, not a fabricated reply.
         assert!(body.contains("no trained router is loaded"), "{body}");
-        assert!(body.contains("pending: no student checkpoint"), "{body}");
+        assert!(
+            body.contains("pending: approve a specialist checkpoint"),
+            "{body}"
+        );
         // The turn landed in the chained log and the chain verifies.
-        let report = ChainedLog::verify(&dir.join("logs/chat.jsonl")).unwrap();
+        let report = ChainedLog::verify(&dir.join("logs/chat.jsonl"))?;
         assert_eq!(report.lines, 1);
-        let line = std::fs::read_to_string(dir.join("logs/chat.jsonl")).unwrap();
+        let line = std::fs::read_to_string(dir.join("logs/chat.jsonl"))?;
         assert!(line.contains("\"event\":\"chat\""), "{line}");
-        assert!(line.contains("hello nina"), "{line}");
+        assert!(line.contains("\"prompt_bytes\":10"), "{line}");
         // And the history section renders it back out of the log.
-        let (_, body) = http_get(addr, "/chat");
+        let (_, body) = http_get(addr, "/chat")?;
         assert!(body.contains("recent turns"), "{body}");
-        assert!(body.contains("hello nina"), "{body}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn thinking_without_a_checkpoint_is_a_loud_note() {
-        let dir = scratch("thinking");
-        let addr = start(&dir);
-        let (status, body) = http_get(addr, "/thinking?prompt=fn%20main");
+    fn a_chat_turn_from_a_module_store_records_the_expert() -> anyhow::Result<()> {
+        let dir = scratch("chat-modules")?;
+        let store = dir.join("store");
+        let modules = vec![
+            crate::modules::ModuleId::parse("coding/python")?,
+            crate::modules::ModuleId::parse("cybersecurity/hardening")?,
+        ];
+        crate::routing_experts::write_fixture_store(&store, &modules, 96, 2)?;
+        let server = GuiServer::bind(&dir, 0)?.with_modules(&store, "auto", 0.55)?;
+        let addr = server.local_addr()?;
+        std::thread::spawn(move || server.serve());
+        let token = chat_form_token(addr)?;
+        let origin = format!("http://{addr}");
+        let (status, body) = http_chat(addr, &origin, &token, "harden%20sshd_config%20please")?;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("served by:"), "{body}");
+        assert!(body.contains("cybersecurity/hardening"), "{body}");
+        let (status, body) = http_chat(addr, &origin, &token, "good%20morning")?;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("base only"), "{body}");
+        let log = std::fs::read_to_string(dir.join("logs/chat.jsonl"))?;
+        assert!(log.contains("manifest_sha256"), "{log}");
+        assert!(log.contains("\"base_only\":true"), "{log}");
+        assert_eq!(ChainedLog::verify(&dir.join("logs/chat.jsonl"))?.lines, 2);
+        // A malformed domain is refused before serving.
+        assert!(GuiServer::bind(&dir, 0)?
+            .with_modules(&store, "coding/cobol", 0.55)
+            .is_err());
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn thinking_without_a_checkpoint_is_a_loud_note() -> anyhow::Result<()> {
+        let dir = scratch("thinking")?;
+        let addr = start(&dir)?;
+        let (status, body) = http_get(addr, "/thinking?prompt=fn%20main")?;
         assert_eq!(status, 200, "{body}");
         assert!(body.contains("no student checkpoint"), "{body}");
         assert!(body.contains("dblocks student train"), "{body}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn data_page_lists_manifests_and_empty_states() {
-        let dir = scratch("data");
-        let addr = start(&dir);
-        let (status, body) = http_get(addr, "/data");
+    fn data_page_lists_manifests_and_empty_states() -> anyhow::Result<()> {
+        let dir = scratch("data")?;
+        let addr = start(&dir)?;
+        let (status, body) = http_get(addr, "/data")?;
         assert_eq!(status, 200, "{body}");
         assert!(body.contains("no corpus manifests"), "{body}");
 
         let dataset = dir.join("pentestcorpus/dataset");
-        std::fs::create_dir_all(&dataset).unwrap();
+        std::fs::create_dir_all(&dataset)?;
         std::fs::write(
             dataset.join("manifest.json"),
             r#"{"seclists": {"documents": 10, "chars": 1234}, "cve": {"documents": 3, "chars": 99}}"#,
-        )
-        .unwrap();
-        let (status, body) = http_get(addr, "/data");
+        )?;
+        let (status, body) = http_get(addr, "/data")?;
         assert_eq!(status, 200, "{body}");
         assert!(body.contains("pentestcorpus"), "{body}");
         assert!(body.contains("seclists"), "{body}");
         assert!(body.contains("<th>13</th>"), "{body}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn unknown_path_is_a_404_naming_the_routes() {
-        let dir = scratch("404");
-        let addr = start(&dir);
-        let (status, body) = http_get(addr, "/nope");
+    fn unknown_path_is_a_404_naming_the_routes() -> anyhow::Result<()> {
+        let dir = scratch("404")?;
+        let addr = start(&dir)?;
+        let (status, body) = http_get(addr, "/nope")?;
         assert_eq!(status, 404, "{body}");
         assert!(body.contains("unknown path"), "{body}");
         assert!(body.contains("/chat"), "{body}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn a_malformed_request_is_400_and_the_server_stays_up() {
-        let dir = scratch("400");
-        let addr = start(&dir);
-        let response = raw_exchange(addr, b"GARBAGE\r\n\r\n");
+    fn a_malformed_request_is_400_and_the_server_stays_up() -> anyhow::Result<()> {
+        let dir = scratch("400")?;
+        let addr = start(&dir)?;
+        let response = raw_exchange(addr, b"GARBAGE\r\n\r\n")?;
         assert!(response.starts_with("HTTP/1.1 400"), "{response}");
         assert!(response.contains("bad request"), "{response}");
-        let response = raw_exchange(addr, b"GET / HTTP/1.9\r\n\r\n");
+        let response = raw_exchange(addr, b"GET / HTTP/1.9\r\n\r\n")?;
         assert!(response.starts_with("HTTP/1.1 400"), "{response}");
         // The server survived both: a valid request still gets its page.
-        let (status, body) = http_get(addr, "/");
+        let (status, body) = http_get(addr, "/")?;
         assert_eq!(status, 200, "{body}");
         assert!(body.contains("nina"), "{body}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
@@ -1450,8 +1625,8 @@ mod tests {
     }
 
     #[test]
-    fn the_request_line_parser_is_strict() {
-        let request = parse_request_line("GET /chat?prompt=x HTTP/1.1").unwrap();
+    fn the_request_line_parser_is_strict() -> anyhow::Result<()> {
+        let request = parse_request_line("GET /chat?prompt=x HTTP/1.1")?;
         assert_eq!(request.method, "GET");
         assert_eq!(request.target, "/chat?prompt=x");
         assert!(parse_request_line("GET / HTTP/1.1").is_ok());
@@ -1460,41 +1635,54 @@ mod tests {
         assert!(parse_request_line("GET / HTTP/2").is_err());
         assert!(parse_request_line("GET http://x/ HTTP/1.1").is_err());
         assert!(parse_request_line("GET /").is_err());
+        Ok(())
     }
 
     #[test]
-    fn concurrent_chat_turns_keep_the_chain_verifiable() {
+    fn concurrent_chat_turns_keep_the_chain_verifiable() -> anyhow::Result<()> {
         // One thread per connection: unserialized open+append let two turns
         // chain onto the same head, and the log never verified again.
-        let dir = scratch("chat-race");
-        let addr = start(&dir);
-        std::thread::scope(|scope| {
+        let dir = scratch("chat-race")?;
+        let addr = start(&dir)?;
+        let token = chat_form_token(addr)?;
+        let origin = format!("http://{addr}");
+        std::thread::scope(|scope| -> anyhow::Result<()> {
+            let mut workers = Vec::new();
             for i in 0..8 {
-                scope.spawn(move || {
-                    let (status, body) = http_get(addr, &format!("/chat?prompt=turn{i}"));
+                let (origin, token) = (&origin, &token);
+                workers.push(scope.spawn(move || -> anyhow::Result<()> {
+                    let (status, body) = http_chat(addr, origin, token, &format!("turn{i}"))?;
                     assert_eq!(status, 200, "{body}");
-                });
+                    Ok(())
+                }));
             }
-        });
-        let report = ChainedLog::verify(&dir.join("logs/chat.jsonl")).unwrap();
+            for worker in workers {
+                worker
+                    .join()
+                    .map_err(|err| anyhow::anyhow!("chat worker panicked: {err:?}"))??;
+            }
+            Ok(())
+        })?;
+        let report = ChainedLog::verify(&dir.join("logs/chat.jsonl"))?;
         assert_eq!(report.lines, 8);
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn a_tampered_badge_escapes_what_it_quotes_from_the_log() {
-        let dir = scratch("badge-xss");
+    fn a_tampered_badge_escapes_what_it_quotes_from_the_log() -> anyhow::Result<()> {
+        let dir = scratch("badge-xss")?;
         let path = dir.join("evil.jsonl");
         std::fs::write(
             &path,
             "{\"seq\":0,\"ts\":1,\"prev\":\"<script>alert(1)</script>\",\"hash\":\"h\",\"payload\":{}}\n",
-        )
-        .unwrap();
+        )?;
         let badge = chain_badge(&path);
         assert!(badge.contains("TAMPERED"), "{badge}");
         assert!(!badge.contains("<script>"), "{badge}");
         assert!(badge.contains("&lt;script&gt;"), "{badge}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
@@ -1531,16 +1719,16 @@ mod tests {
     }
 
     #[test]
-    fn tail_lines_keeps_a_line_that_starts_exactly_at_the_cap() {
+    fn tail_lines_keeps_a_line_that_starts_exactly_at_the_cap() -> anyhow::Result<()> {
         // 16-byte lines; the cap cut lands exactly on the start of line 10,
         // which must be shown whole rather than skipped.
-        let dir = scratch("tail-boundary");
+        let dir = scratch("tail-boundary")?;
         let path = dir.join("big.jsonl");
         let width = 16u64;
         let count = TAIL_READ_CAP / width + 10;
         let text: String = (0..count).map(|i| format!("{i:015}\n")).collect();
-        std::fs::write(&path, text).unwrap();
-        let lines = tail_lines(&path, usize::MAX).unwrap();
+        std::fs::write(&path, text)?;
+        let lines = tail_lines(&path, usize::MAX)?;
         assert_eq!(
             lines.first().map(String::as_str),
             Some(format!("{:015}", 10).as_str())
@@ -1549,18 +1737,20 @@ mod tests {
             lines.last().map(String::as_str),
             Some(format!("{:015}", count - 1).as_str())
         );
-        assert_eq!(u64::try_from(lines.len()).unwrap(), TAIL_READ_CAP / width);
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(u64::try_from(lines.len())?, TAIL_READ_CAP / width);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn tail_lines_caps_and_takes_the_last_n() {
-        let dir = scratch("tail");
+    fn tail_lines_caps_and_takes_the_last_n() -> anyhow::Result<()> {
+        let dir = scratch("tail")?;
         let path = dir.join("l.jsonl");
         let text: String = (0..50).map(|i| format!("line {i}\n")).collect();
-        std::fs::write(&path, text).unwrap();
-        let lines = tail_lines(&path, 3).unwrap();
+        std::fs::write(&path, text)?;
+        let lines = tail_lines(&path, 3)?;
         assert_eq!(lines, ["line 47", "line 48", "line 49"]);
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }

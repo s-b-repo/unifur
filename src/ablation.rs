@@ -374,25 +374,6 @@ pub fn residual_projection<B: Backend<FloatElem = f32>, M: Module<B>>(
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use burn::tensor::Distribution;
@@ -416,14 +397,14 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_finds_the_separating_axis() {
+    fn test_extract_finds_the_separating_axis() -> anyhow::Result<()> {
         let target: Vec<Vec<f32>> = (0..8)
             .map(|i| vec![2.0 + 0.01 * i as f32, 0.5, 0.0])
             .collect();
         let baseline: Vec<Vec<f32>> = (0..8)
             .map(|i| vec![-2.0 - 0.01 * i as f32, 0.5, 0.0])
             .collect();
-        let d = extract(3, &target, &baseline).unwrap();
+        let d = extract(3, &target, &baseline).context("expected extract")?;
         assert_eq!(d.layer, 3);
         assert!((d.vector[0] - 1.0).abs() < 1e-6 && d.vector[1].abs() < 1e-6);
         assert!(d.separation > 10.0, "{}", d.separation);
@@ -439,17 +420,22 @@ mod tests {
                 ..d.clone()
             },
         ];
-        assert_eq!(best(&candidates).unwrap().separation, d.separation);
+        assert_eq!(
+            best(&candidates).context("expected best")?.separation,
+            d.separation
+        );
+        Ok(())
     }
 
     #[test]
-    fn test_gated_direction_and_path_dispatch() {
+    fn test_gated_direction_and_path_dispatch() -> anyhow::Result<()> {
         let d = vec![0.0f32, 1.0, 0.0, 0.0];
         assert!(
             gated_direction(&d, &[1.0, 0.0, 1.0, 1.0]).is_none(),
             "a zero gate silences the writer"
         );
-        let scaled = gated_direction(&d, &[1.0, 2.0, 1.0, 1.0]).unwrap();
+        let scaled =
+            gated_direction(&d, &[1.0, 2.0, 1.0, 1.0]).context("expected gated direction")?;
         assert_eq!(scaled, vec![0.0, 1.0, 0.0, 0.0]);
         let gates = vec![LayerGates {
             attention: vec![1.0, 0.5, 1.0, 1.0],
@@ -462,7 +448,7 @@ mod tests {
                 &d,
                 Some(&gates)
             )
-            .unwrap(),
+            .context("expected a value")?,
             vec![0.0, 1.0, 0.0, 0.0]
         );
         assert!(
@@ -470,13 +456,16 @@ mod tests {
                 .is_none()
         );
         assert_eq!(
-            direction_for_path(&path(&["token_embedding"]), &d, Some(&gates)).unwrap(),
+            direction_for_path(&path(&["token_embedding"]), &d, Some(&gates))
+                .context("expected a value")?,
             d
         );
         assert_eq!(
-            direction_for_path(&path(&["layers", "0", "attention", "dense"]), &d, None).unwrap(),
+            direction_for_path(&path(&["layers", "0", "attention", "dense"]), &d, None)
+                .context("expected a value")?,
             d
         );
+        Ok(())
     }
 
     #[test]

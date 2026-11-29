@@ -30,14 +30,25 @@
 //! network calls. It does not make training cheaper. A training step still
 //! pushes every token through the network forwards and backwards, so the cost
 //! is `FLOPs ≈ 6 · N · D` (`N` parameters, `D` training tokens). The unified
-//! concept-field generator re-runs its block once per thinking step, which
-//! multiplies that by `(1 + thinking_steps)`. The tokenizer (0 encoder + 1
+//! concept-field generator runs its block `T = thinking_steps` times per level
+//! call (`T = 1` is one pass, plain NCM's cost), which multiplies that by `T`.
+//! At the smoke settings (prompt prefix, self-conditioning on) the analytic
+//! count is about 2.2 times `6 · N · D · T`. The tokenizer (0 encoder + 1
 //! decoder block) is cheap by comparison and is trained once for every field.
 //!
-//! Release-build NdArray samples on the dev laptop measured 2.7–15.3 GFLOP/s
-//! on generator widths 64–512. Use the Training Guide's worker qualification
-//! procedure to measure the intended batch, sequence length, device and
-//! latent depth before budgeting a full fit.
+//! On the CPU-only dev laptop (`NdArray`, release build) the measured
+//! throughput is 2.7e9 FLOP/s at width 64, 7.5e9 at width 256 and 1.5e10 at
+//! width 512 (2026-11-20, on a machine other agents were loading, so a lower
+//! bound). At `T = 1` that works out to roughly:
+//!
+//! - 5M parameters on 100M tokens: about 4.6 days;
+//! - 10M parameters on 200M tokens: 9 to 19 days;
+//! - 25M parameters on 500M tokens: about 58 days.
+//!
+//! So only the smallest fused specialists (a few million parameters) can be
+//! trained there; 10M is borderline, and 25M and up belong on the GPU.
+//! `AGENTS.md` § "Training feasibility on the dev laptop" holds the
+//! measurements, the decision rule and the table.
 
 use anyhow::{bail, ensure, Result};
 use burn::tensor::{backend::Backend, Int, Tensor};
@@ -60,8 +71,15 @@ fn check_stop_step(steps: usize, stop_at: Option<usize>, can_checkpoint: bool) -
 pub mod cli;
 pub mod decode;
 pub mod generator;
+pub(crate) mod grounding;
+pub mod instruction;
+pub(crate) mod projection;
+pub mod prompts;
+pub mod quality;
 pub mod released;
+pub mod schedule_probe;
 pub mod tokenizer;
+pub mod workflow;
 
 /// The level lengths `ℓ_1 < … < ℓ_K = L`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,6 +220,18 @@ pub trait ConceptCodec<B: Backend> {
     fn latent_dim(&self) -> usize;
     /// Token vocabulary size of the decoder head.
     fn vocab_size(&self) -> usize;
+    /// If present, the finest code IDs are lossless vocabulary IDs.
+    fn lexical_tokens(&self) -> Option<instruction::SpecialTokens> {
+        None
+    }
+    /// Matrix FLOPs to encode one window when the implementation accounts for them.
+    fn encoding_matmul_flops(&self) -> Option<f64> {
+        None
+    }
+    /// Matrix FLOPs to reconstruct one window from this many levels.
+    fn reconstruction_matmul_flops(&self, _levels: usize) -> Option<f64> {
+        None
+    }
     /// Encode token ids `[batch, L]` into codes for all `K` levels.
     fn encode(&self, tokens: Tensor<B, 2, Int>) -> Result<LevelCodes<B>>;
     /// The cumulative reconstruction `ẑ^(k)` `[batch, L, d]` from the codes of
@@ -221,6 +251,11 @@ pub trait ConceptCodec<B: Backend> {
 pub trait SoftConceptCodec<B: Backend>: ConceptCodec<B> {
     /// The frozen codebook of 0-based `level`, `[codebook_size, code_dim]`.
     fn level_codebook(&self, level: usize) -> Result<Tensor<B, 2>>;
+
+    /// Lift continuous code vectors using the same operator as reconstruction.
+    fn lift_level_vectors(&self, _level: usize, _vectors: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
+        anyhow::bail!("this codec does not expose a differentiable code lift")
+    }
 }
 
 /// A level-wise generator as the decoding strategies see it (early exit,
@@ -267,43 +302,23 @@ pub trait LevelModel<B: Backend> {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
 
     #[test]
-    fn ordered_batches_cover_each_record_and_resume_at_wrap() {
-        let offsets = |batch| {
-            ordered_record_offsets(20, 4, 3, batch)
-                .unwrap()
-                .collect::<Vec<_>>()
+    fn ordered_batches_cover_each_record_and_resume_at_wrap() -> anyhow::Result<()> {
+        let offsets = |batch| -> Result<Vec<usize>> {
+            Ok(ordered_record_offsets(20, 4, 3, batch)?.collect())
         };
-        assert_eq!(offsets(0), [0, 4, 8]);
-        assert_eq!(offsets(1), [12, 16, 0]);
-        assert_eq!(offsets(2), [4, 8, 12]);
+        assert_eq!(offsets(0)?, [0, 4, 8]);
+        assert_eq!(offsets(1)?, [12, 16, 0]);
+        assert_eq!(offsets(2)?, [4, 8, 12]);
         assert!(ordered_record_offsets(22, 4, 3, 0).is_err());
+        Ok(())
     }
 
     #[test]
-    fn test_geometric_schedule_is_strictly_increasing_and_ends_at_l() {
+    fn test_geometric_schedule_is_strictly_increasing_and_ends_at_l() -> anyhow::Result<()> {
         for (l, k) in [
             (1024, 32),
             (128, 12),
@@ -313,7 +328,7 @@ mod tests {
             (8, 8),
             (5, 1),
         ] {
-            let s = LevelSchedule::geometric(l, k).unwrap();
+            let s = LevelSchedule::geometric(l, k)?;
             assert_eq!(s.levels(), k);
             assert_eq!(s.seq_len(), l);
             assert!(
@@ -323,6 +338,7 @@ mod tests {
             );
             assert!(s.lengths()[0] >= 1);
         }
+        Ok(())
     }
 
     #[test]
@@ -335,10 +351,10 @@ mod tests {
     }
 
     #[test]
-    fn test_loss_weights_match_the_paper_formula_at_both_ends() {
-        let s = LevelSchedule::new(vec![1, 4, 16]).unwrap();
+    fn test_loss_weights_match_the_paper_formula_at_both_ends() -> anyhow::Result<()> {
+        let s = LevelSchedule::new(vec![1, 4, 16])?;
         // α = 0: every code weighs the same, 1 / Σ ℓ_j.
-        let w0 = s.loss_weights(0.0).unwrap();
+        let w0 = s.loss_weights(0.0)?;
         for w in &w0 {
             assert!((w - 1.0 / 21.0).abs() < 1e-15);
         }
@@ -346,11 +362,12 @@ mod tests {
         let total: f64 = w0.iter().zip(s.lengths()).map(|(w, &l)| w * l as f64).sum();
         assert!((total - 1.0).abs() < 1e-12);
         // α = 1: every level weighs the same in total, w_k ℓ_k = 1/K.
-        let w1 = s.loss_weights(1.0).unwrap();
+        let w1 = s.loss_weights(1.0)?;
         for (w, &l) in w1.iter().zip(s.lengths()) {
             assert!((w * l as f64 - 1.0 / 3.0).abs() < 1e-12);
         }
         assert!(s.loss_weights(1.5).is_err());
         assert!(s.loss_weights(f64::NAN).is_err());
+        Ok(())
     }
 }

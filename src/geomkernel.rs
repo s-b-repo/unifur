@@ -3185,49 +3185,31 @@ pub fn saturate_rules(graph: &mut SceneGraph, max_rounds: usize) -> anyhow::Resu
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
 
-    fn q(num: i128, den: i128) -> Q {
-        Q::new(num, den).unwrap()
+    fn q(num: i128, den: i128) -> anyhow::Result<Q> {
+        Q::new(num, den)
     }
 
     #[test]
-    fn test_rationals_are_exact_where_floats_are_not() {
+    fn test_rationals_are_exact_where_floats_are_not() -> anyhow::Result<()> {
         // 1/10 + 2/10 = 3/10 exactly; in f32 the same expression is off
-        assert_eq!(q(1, 10).add(&q(2, 10)).unwrap(), q(3, 10));
+        assert_eq!(q(1, 10)?.add(&q(2, 10)?)?, q(3, 10)?);
         assert_ne!((0.1f64) + (0.2f64), 0.3f64);
         // normalization: 2/4 == 1/2, and the negation moves the sign up
-        assert_eq!(q(2, 4), q(1, 2));
-        assert_eq!(q(1, -2), q(-1, 2));
+        assert_eq!(q(2, 4)?, q(1, 2)?);
+        assert_eq!(q(1, -2)?, q(-1, 2)?);
         // ordering is exact
-        assert!(q(1, 3).less(&q(1, 2)));
-        assert!(!q(2, 6).less(&q(1, 3)));
+        assert!(q(1, 3)?.less(&q(1, 2)?));
+        assert!(!q(2, 6)?.less(&q(1, 3)?));
         // zero denominators refuse
         assert!(Q::new(1, 0).is_err());
+        Ok(())
     }
 
     #[test]
-    fn test_intersection_is_exact() {
+    fn test_intersection_is_exact() -> anyhow::Result<()> {
         // line y = x + 1/3 through (0, 1/3) and (1, 4/3); line x = 2/3
         // through (2/3, 0) and (2/3, 1): the intersection is exactly
         // (2/3, 1) -- a float kernel would return 0.9999999...
@@ -3267,16 +3249,16 @@ mod tests {
                 },
             },
             "E",
-        )
-        .unwrap();
+        )?;
         assert_eq!(point.x.num, 2);
         assert_eq!(point.x.den, 3);
         assert_eq!(point.y.num, 1);
         assert_eq!(point.y.den, 1);
+        Ok(())
     }
 
     #[test]
-    fn test_intersect_refuses_parallel_and_coincident() {
+    fn test_intersect_refuses_parallel_and_coincident() -> anyhow::Result<()> {
         let points = vec![
             KPoint {
                 name: "A".into(),
@@ -3320,7 +3302,10 @@ mod tests {
             "F",
         );
         assert!(matches!(
-            parallel.unwrap_err().downcast_ref::<GeometryError>(),
+            parallel
+                .err()
+                .context("expected the operation to fail")?
+                .downcast_ref::<GeometryError>(),
             Some(GeometryError::ParallelLines)
         ));
         let coincident = construct(
@@ -3338,13 +3323,17 @@ mod tests {
             "F",
         );
         assert!(matches!(
-            coincident.unwrap_err().downcast_ref::<GeometryError>(),
+            coincident
+                .err()
+                .context("expected the operation to fail")?
+                .downcast_ref::<GeometryError>(),
             Some(GeometryError::CoincidentLines)
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_rules_fire_with_certificates_and_stop() {
+    fn test_rules_fire_with_certificates_and_stop() -> anyhow::Result<()> {
         // D is the midpoint of BC: the kernel derives the collinearity and
         // the length equality, each naming the rule and its input
         let points = vec![
@@ -3372,7 +3361,7 @@ mod tests {
                 b: "C".into(),
             }],
         );
-        let added = Rule::saturate(&mut graph, 8).unwrap();
+        let added = Rule::saturate(&mut graph, 8)?;
         assert_eq!(added, 2);
         assert!(graph.has_fact(&Constraint::Collinear {
             a: "B".into(),
@@ -3390,7 +3379,7 @@ mod tests {
             },
         }));
         // saturation is a fixed point: a second run adds nothing
-        assert_eq!(Rule::saturate(&mut graph, 8).unwrap(), 0);
+        assert_eq!(Rule::saturate(&mut graph, 8)?, 0);
         // and every derived fact carries its certificate
         let derived = graph
             .facts
@@ -3398,10 +3387,11 @@ mod tests {
             .filter(|f| matches!(f.provenance, Provenance::Derived { .. }))
             .count();
         assert_eq!(derived, 2);
+        Ok(())
     }
 
     #[test]
-    fn test_parallelogram_rule_and_exact_constructions() {
+    fn test_parallelogram_rule_and_exact_constructions() -> anyhow::Result<()> {
         // a parallelogram abcd: a=(0,0), b=(4,0), d=(1,2), c=b+d=(5,2); the
         // diagonals ac and bd share the midpoint (5/2, 1)
         let points = vec![
@@ -3446,7 +3436,7 @@ mod tests {
                 },
             ],
         );
-        Rule::saturate(&mut graph, 8).unwrap();
+        Rule::saturate(&mut graph, 8)?;
         let ab = Segment {
             from: "A".into(),
             to: "B".into(),
@@ -3471,13 +3461,13 @@ mod tests {
                 b: "C".into(),
             },
             "M",
-        )
-        .unwrap();
+        )?;
         assert_eq!((mid.x.num, mid.x.den, mid.y.num, mid.y.den), (5, 2, 1, 1));
+        Ok(())
     }
 
     #[test]
-    fn test_falsify_rejects_a_false_claim() {
+    fn test_falsify_rejects_a_false_claim() -> anyhow::Result<()> {
         use rand::rngs::StdRng;
         use rand::SeedableRng;
         // claim: len(AB) = len(AC), with no premises forcing it
@@ -3492,7 +3482,7 @@ mod tests {
             },
         };
         let mut rng = StdRng::seed_from_u64(4);
-        let verdict = falsify(&mut rng, &[], &claim, 256, 6).unwrap();
+        let verdict = falsify(&mut rng, &[], &claim, 256, 6)?;
         assert!(
             matches!(verdict, Verdict::Counterexample { .. }),
             "an unconstrained length claim must be falsified"
@@ -3509,7 +3499,7 @@ mod tests {
             b: "A".into(),
             c: "C".into(),
         };
-        let verdict = falsify(&mut rng, &premises, &claim, 128, 6).unwrap();
+        let verdict = falsify(&mut rng, &premises, &claim, 128, 6)?;
         match verdict {
             Verdict::Unrefuted { satisfying, trials } => {
                 assert!(
@@ -3517,8 +3507,9 @@ mod tests {
                     "the sampler found no valid configurations of {trials}"
                 );
             }
-            other => panic!("the midpoint claim is a theorem; falsified anyway: {other:?}"),
+            other => anyhow::bail!("the midpoint claim is a theorem; falsified anyway: {other:?}"),
         }
+        Ok(())
     }
 
     fn pt(name: &str, x: i64, y: i64) -> KPoint {
@@ -3537,20 +3528,21 @@ mod tests {
     }
 
     #[test]
-    fn test_ordering_is_exact_past_i128_overflow() {
+    fn test_ordering_is_exact_past_i128_overflow() -> anyhow::Result<()> {
         // Both cross products overflow i128; the old `num * den` wrapped (or
         // panicked) and could invert the order.
         let m = i128::MAX;
-        let big = q(m - 1, m); // 1 - 1/m
-        let smaller = q(m - 2, m - 1); // 1 - 1/(m-1)
+        let big = q(m - 1, m)?; // 1 - 1/m
+        let smaller = q(m - 2, m - 1)?; // 1 - 1/(m-1)
         assert!(smaller.less(&big));
         assert!(!big.less(&smaller));
         assert!(!big.less(&big));
-        assert!(q(-(m - 1), m).less(&q(-(m - 2), m - 1)));
+        assert!(q(-(m - 1), m)?.less(&q(-(m - 2), m - 1)?));
+        Ok(())
     }
 
     #[test]
-    fn test_parallel_perpendicular_derives_the_other_side() {
+    fn test_parallel_perpendicular_derives_the_other_side() -> anyhow::Result<()> {
         // AB || CD and CD _|_ CE: the rule must conclude AB _|_ CE, and
         // nothing false (the old pairing proposed CD _|_ AB).
         let mut graph = graph_from_points(
@@ -3572,7 +3564,7 @@ mod tests {
                 },
             ],
         );
-        Rule::saturate(&mut graph, 8).unwrap();
+        Rule::saturate(&mut graph, 8)?;
         assert!(graph.has_fact(&Constraint::Perpendicular {
             first: sg("A", "B"),
             second: sg("C", "E"),
@@ -3585,10 +3577,11 @@ mod tests {
             "the rule proposed a false conclusion: {:?}",
             graph.not_established
         );
+        Ok(())
     }
 
     #[test]
-    fn test_saturation_counts_only_admitted_facts() {
+    fn test_saturation_counts_only_admitted_facts() -> anyhow::Result<()> {
         // An (unchecked) given midpoint that is false of the figure: the rule
         // proposes two conclusions, the exact predicate refuses both, and
         // nothing was derived -- not 2 per round for every round.
@@ -3600,12 +3593,13 @@ mod tests {
                 b: "C".into(),
             }],
         );
-        assert_eq!(Rule::saturate(&mut graph, 8).unwrap(), 0);
+        assert_eq!(Rule::saturate(&mut graph, 8)?, 0);
         assert_eq!(graph.derived().len(), 0);
+        Ok(())
     }
 
     #[test]
-    fn test_parallelogram_rule_gives_both_pairs_of_sides() {
+    fn test_parallelogram_rule_gives_both_pairs_of_sides() -> anyhow::Result<()> {
         let mut graph = graph_from_points(
             vec![
                 pt("A", 0, 0),
@@ -3631,15 +3625,16 @@ mod tests {
                 },
             ],
         );
-        Rule::saturate(&mut graph, 8).unwrap();
+        Rule::saturate(&mut graph, 8)?;
         assert!(graph.has_fact(&Constraint::Parallel {
             first: sg("B", "C"),
             second: sg("A", "D"),
         }));
+        Ok(())
     }
 
     #[test]
-    fn test_inscribed_angle_conclusion_carries_every_incidence() {
+    fn test_inscribed_angle_conclusion_carries_every_incidence() -> anyhow::Result<()> {
         // A graded incidence of a chord endpoint must bound the confidence of
         // the inscribed-angle conclusion; the rule used to name only b and d.
         let mut graph = graph_from_points(
@@ -3652,13 +3647,11 @@ mod tests {
             ],
             vec![],
         );
-        graph
-            .add_circle(KCircle {
-                name: "w".into(),
-                center: "O".into(),
-                radius_sq: Frac::from_int(25),
-            })
-            .unwrap();
+        graph.add_circle(KCircle {
+            name: "w".into(),
+            center: "O".into(),
+            radius_sq: Frac::from_int(25),
+        })?;
         assert!(graph.add_fact(
             Constraint::OnCircle {
                 p: "A".into(),
@@ -3677,18 +3670,19 @@ mod tests {
                 Provenance::Given
             ));
         }
-        Rule::saturate(&mut graph, 4).unwrap();
+        Rule::saturate(&mut graph, 4)?;
         let target = Constraint::AngleEqual {
             first: Angle3::new("B", "A", "C"),
             second: Angle3::new("D", "A", "C"),
         };
         assert!(graph.has_fact(&target));
-        let worth = graph.confidence_in(&target).unwrap();
+        let worth = graph.confidence_in(&target)?;
         assert!(worth <= 0.5 + 1e-12, "worth {worth}");
+        Ok(())
     }
 
     #[test]
-    fn test_falsifier_samples_circle_premises() {
+    fn test_falsifier_samples_circle_premises() -> anyhow::Result<()> {
         use rand::rngs::StdRng;
         use rand::SeedableRng;
         let circles = vec![KCircle {
@@ -3706,9 +3700,9 @@ mod tests {
             seg: sg("O", "P"),
             square: Frac::from_int(25),
         };
-        match falsify_with_circles(&mut rng, &premises, &circles, &truth, 64, 6).unwrap() {
+        match falsify_with_circles(&mut rng, &premises, &circles, &truth, 64, 6)? {
             Verdict::Unrefuted { satisfying, .. } => assert!(satisfying > 0),
-            other => panic!("a true circle claim was refuted: {other:?}"),
+            other => anyhow::bail!("a true circle claim was refuted: {other:?}"),
         }
         // false: the radius is not 4
         let wrong = Constraint::LengthIs {
@@ -3716,22 +3710,21 @@ mod tests {
             square: Frac::from_int(16),
         };
         assert!(matches!(
-            falsify_with_circles(&mut rng, &premises, &circles, &wrong, 64, 6).unwrap(),
+            falsify_with_circles(&mut rng, &premises, &circles, &wrong, 64, 6)?,
             Verdict::Counterexample { .. }
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_unnormalized_fractions_compare_as_values() {
+    fn test_unnormalized_fractions_compare_as_values() -> anyhow::Result<()> {
         // one location written two ways is still one location
         let mut graph = graph_from_points(vec![], vec![]);
-        graph
-            .add_point(KPoint {
-                name: "A".into(),
-                x: Frac { num: 1, den: 2 },
-                y: Frac::from_int(0),
-            })
-            .unwrap();
+        graph.add_point(KPoint {
+            name: "A".into(),
+            x: Frac { num: 1, den: 2 },
+            y: Frac::from_int(0),
+        })?;
         assert!(graph
             .add_point(KPoint {
                 name: "B".into(),
@@ -3749,18 +3742,16 @@ mod tests {
                 d: 8,
             },
         };
-        assert!(
-            tri.holds(&wrong_form).unwrap(),
-            "1/4 sqrt(8) == 1/2 sqrt(2)"
-        );
+        assert!(tri.holds(&wrong_form)?, "1/4 sqrt(8) == 1/2 sqrt(2)");
         assert_eq!(
             rational_sqrt(&Frac { num: 8, den: 2 }),
             Some(Q::from_int(2))
         );
+        Ok(())
     }
 
     #[test]
-    fn test_projection_and_reflection_are_exact() {
+    fn test_projection_and_reflection_are_exact() -> anyhow::Result<()> {
         // project (1, 3) onto the x-axis (through (0,0),(4,0)): (1, 0);
         // reflect: (1, -3) -- exact integers, no drift
         let points = vec![
@@ -3789,8 +3780,7 @@ mod tests {
                 b: "B".into(),
             },
             "F",
-        )
-        .unwrap();
+        )?;
         assert_eq!((foot.x.num, foot.y.num), (1, 0));
         let mirror = construct(
             &graph,
@@ -3800,8 +3790,8 @@ mod tests {
                 b: "B".into(),
             },
             "R",
-        )
-        .unwrap();
+        )?;
         assert_eq!((mirror.x.num, mirror.y.num), (1, -3));
+        Ok(())
     }
 }

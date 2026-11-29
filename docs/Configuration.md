@@ -71,7 +71,7 @@ dblocks train --help
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--lr-schedule` | `constant` | `constant` \| `warmup-cosine` \| `warmup` |
+| `--lr-schedule` | `constant` | `constant` \| `cosine` \| `warmup` (`dblocks train`; `lm train` also takes `wsd`, its quality-profile default, see [Training Guide](Training-Guide.md#quality-profiles---profile-legacyq1)) |
 | `--accumulate` | `1` | Micro-batches per optimizer step, **averaged** so the learning rate does not scale with the count |
 | `--clip-norm` | — | Rescale gradients above this global norm. Complements the gradient *gate*, which discards rather than rescales |
 | `--ema-decay` | — | Bias-corrected weight averaging; the shadow is returned in place of the live weights |

@@ -2289,28 +2289,468 @@ fn find_rule(rule: &Rule, doc: &Doc<'_>, i: usize) -> Found {
     found.map_or(Found::No, Found::At)
 }
 
-fn has_words(text: &str) -> bool {
-    text.chars().filter(|c| c.is_alphanumeric()).count() >= 3
-}
-
 /// cheat.rs's waiver policy: `audit-allow:` or the word `reason`, each
-/// followed by words.
+/// followed by a reason that is not vacuous
+/// ([`crate::cheat::substantive_reason`]).
 fn comment_has_reason(comment: &str) -> bool {
     let lower = comment.to_lowercase();
     if let Some(at) = lower.find("audit-allow:") {
-        if has_words(lower.get(at + "audit-allow:".len()..).unwrap_or("")) {
+        if crate::cheat::substantive_reason(lower.get(at + "audit-allow:".len()..).unwrap_or("")) {
             return true;
         }
     }
     let b = lower.as_bytes();
     let mut from = 0;
     while let Some((s, e)) = find(b, from, b.len(), "reason", false, true) {
-        if has_words(lower.get(e..).unwrap_or("")) {
+        if crate::cheat::substantive_reason(lower.get(e..).unwrap_or("")) {
             return true;
         }
         from = s + 1;
     }
     false
+}
+
+/// The text of the annotation or attribute that opens on line `i`, joined
+/// with the lines that continue it until its brackets balance (at most
+/// twelve lines): `@SuppressFBWarnings(\n value = "...",\n justification =
+/// "...")` keeps its reason on a line the opening line does not show.
+fn annotation_text(doc: &Doc<'_>, i: usize) -> String {
+    let mut text = String::new();
+    let mut depth = 0i64;
+    let mut opened = false;
+    for line in doc.lines.iter().skip(i).take(12) {
+        text.push_str(line.raw.trim());
+        text.push(' ');
+        for c in line.code.chars() {
+            match c {
+                '(' | '[' => {
+                    depth += 1;
+                    opened = true;
+                }
+                ')' | ']' => depth -= 1,
+                _ => {}
+            }
+        }
+        if !opened || depth <= 0 {
+            break;
+        }
+    }
+    text
+}
+
+/// Whether the directive or annotation matched up to byte `end` of `raw`
+/// names what it silences (`@Suppress("MagicNumber")`, `disable=SC2086`,
+/// `swiftlint:disable:next force_try`, `ignore=DL3008`). `all`, `*` or no
+/// argument at all is a blanket.
+fn scoped_directive(raw: &str, end: usize) -> bool {
+    let rest = raw.get(end..).unwrap_or("");
+    let mut rest = rest.trim_start_matches([' ', '\t']);
+    for modifier in [":next", ":this", ":previous", "-next-line", "-line", ":"] {
+        if let Some(r) = rest.strip_prefix(modifier) {
+            rest = r;
+            break;
+        }
+    }
+    let token: String = rest
+        .trim_start_matches([' ', '\t', '=', '(', '[', '"', '\'', '{'])
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/'))
+        .collect();
+    let lower = token.to_ascii_lowercase();
+    !token.is_empty() && !matches!(lower.as_str(), "all" | "everything" | "*")
+}
+
+/// Comment text that is itself a directive, not prose about one.
+fn directive_words(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "disable",
+        "suppress",
+        "ignore",
+        "nolint",
+        "noqa",
+        "eslint",
+        "rubocop",
+        "pylint",
+        "swiftlint",
+        "shellcheck",
+        "hadolint",
+    ]
+    .iter()
+    .any(|d| lower.contains(d))
+}
+
+/// A doc comment documents the item below it, not the suppression.
+fn doc_comment_line(raw: &str) -> bool {
+    let t = raw.trim_start();
+    t.starts_with("///") || t.starts_with("//!") || t.starts_with("/**") || t.starts_with('*')
+}
+
+/// An implicit justification of the suppression on line `i` (matched up to
+/// byte `end`): the tool's own reason field anywhere in a multi-line
+/// annotation (`justification = "..."`, `Justification = "..."`, `reason =
+/// "..."`), or — for a [`scoped_directive`] only — a comment after the
+/// directive's separator on the same line (`-- why`, `# why`, ` - why`), a
+/// comment beside a code-level annotation (`@Suppress("X") // why`), or a
+/// plain comment block directly above that explains it. Every reason must be
+/// [`crate::cheat::substantive_reason`].
+fn implicit_reason(doc: &Doc<'_>, i: usize, end: usize) -> bool {
+    let Some(line) = doc.lines.get(i) else {
+        return false;
+    };
+    if crate::cheat::tool_reason_field(&annotation_text(doc, i)) {
+        return true;
+    }
+    // A structural check reports no match offset (`end == 0`), so where its
+    // directive ends, and what trails it, is unknown.
+    if end == 0 || !scoped_directive(line.raw, end) {
+        return false;
+    }
+    let in_comment = line.comments.iter().any(|s| end > s.start && end <= s.end);
+    let trailing = if in_comment {
+        crate::cheat::trailing_reason(line.raw, end)
+    } else {
+        line.comments.iter().any(|s| {
+            let text = line.raw.get(s.body..s.end).unwrap_or("");
+            s.start >= end && !directive_words(text) && crate::cheat::substantive_reason(text)
+        })
+    };
+    if trailing {
+        return true;
+    }
+    let mut block = String::new();
+    let mut j = i;
+    while j > 0 && i - j < 6 {
+        j -= 1;
+        let Some(above) = doc.lines.get(j) else {
+            break;
+        };
+        if !above.is_comment_only()
+            || doc_comment_line(above.raw)
+            || above.raw.trim_start().starts_with("#!")
+        {
+            break;
+        }
+        let text = above.comment_text();
+        if directive_words(&text) {
+            return false;
+        }
+        block = format!("{text} {block}");
+    }
+    crate::cheat::substantive_reason(&block)
+}
+
+/// A comment beside the waiver on line `i` that names the check it waives
+/// ([`crate::cheat::reason_names_rule`]): the comment block above it (doc
+/// comments included, annotation lines and one block-opening line skipped),
+/// or — when the waiver is itself a comment, such as a header pragma or a
+/// next-line directive — the comment block directly below it.
+fn named_reason(doc: &Doc<'_>, i: usize) -> bool {
+    let Some(line) = doc.lines.get(i) else {
+        return false;
+    };
+    let terms = crate::cheat::waived_rule_terms(&annotation_text(doc, i));
+    if terms.is_empty() {
+        return false;
+    }
+    let mut above = String::new();
+    let mut skipped_opener = false;
+    let mut j = i;
+    while j > 0 && i - j < 10 {
+        j -= 1;
+        let Some(l) = doc.lines.get(j) else {
+            break;
+        };
+        let code = l.code.trim();
+        if code.starts_with('@') || code.starts_with("#[") {
+            continue;
+        }
+        if l.is_comment_only() {
+            above = format!("{} {above}", l.comment_text());
+            continue;
+        }
+        let opener = code.ends_with('{')
+            || code.ends_with(':')
+            || code.ends_with(" do")
+            || code.ends_with(" then");
+        if above.trim().is_empty() && !skipped_opener && opener {
+            skipped_opener = true;
+            continue;
+        }
+        break;
+    }
+    if crate::cheat::reason_names_rule(&above, &terms) {
+        return true;
+    }
+    if !line.is_comment_only() {
+        return false;
+    }
+    let below: Vec<String> = doc
+        .lines
+        .iter()
+        .skip(i + 1)
+        .take(10)
+        .take_while(|l| l.is_comment_only())
+        .map(Line::comment_text)
+        .collect();
+    crate::cheat::reason_names_rule(&below.join(" "), &terms)
+}
+
+/// Context that makes a waivable hit on line `i` what the language requires
+/// rather than a silenced check:
+///
+/// - `let _ =` / `.ok()` inside `Drop::drop`, which has no error channel;
+/// - PowerShell `-ErrorAction SilentlyContinue` on a probe whose result is
+///   assigned and tested on the next lines (`if (-not $x)`);
+/// - shell `set +e` followed by capturing `$?` and testing it;
+/// - a `<NoWarn>` of documentation-only diagnostics in a test project;
+/// - an exclusion list naming only vendored, generated or build-output
+///   directories (`Pods`, `node_modules`, `Generated`).
+fn context_waiver(rule: &Rule, doc: &Doc<'_>, i: usize) -> bool {
+    match rule.id {
+        "rust.let-underscore" | "rust.ok-discard" => inside_rust_drop(doc, i),
+        "ps.erroraction" => probe_result_tested(doc, i),
+        "sh.set-plus-e" => status_captured_after(doc, i),
+        "msb.nowarn" => doc_only_nowarn_in_test_project(doc, i, None),
+        _ => rule.kind == PolyKind::ConfigWeakening && excludes_only_foreign_code(doc, i),
+    }
+}
+
+/// Whether line `i` sits in the body of `fn drop(&mut self)`.
+fn inside_rust_drop(doc: &Doc<'_>, i: usize) -> bool {
+    let mut depth = 0i64;
+    for j in (0..i).rev() {
+        let code = code_of(doc, j);
+        for c in code.chars().rev() {
+            match c {
+                '}' => depth += 1,
+                '{' => depth -= 1,
+                _ => {}
+            }
+        }
+        if depth < 0 {
+            let opener = squash(code);
+            return opener.contains("fndrop(&mutself)");
+        }
+    }
+    false
+}
+
+/// The PowerShell variable assigned on line `i` (`$x = Get-Command ...`), if
+/// a condition on the next three code lines tests it.
+fn probe_result_tested(doc: &Doc<'_>, i: usize) -> bool {
+    let code = code_of(doc, i).trim_start();
+    let Some(var) = code.strip_prefix('$').and_then(|r| {
+        let name: String = r
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        let after = r.get(name.len()..).unwrap_or("").trim_start();
+        (!name.is_empty() && after.starts_with('=') && !after.starts_with("==")).then_some(name)
+    }) else {
+        return false;
+    };
+    let needle = format!("${}", var.to_lowercase());
+    let mut j = i;
+    for _ in 0..3 {
+        let Some(next) = next_code_line(doc, j) else {
+            return false;
+        };
+        let lower = code_of(doc, next).to_lowercase();
+        if (lower.trim_start().starts_with("if")
+            || lower.contains("-not ")
+            || lower.contains("$null"))
+            && lower.contains(&needle)
+        {
+            return true;
+        }
+        j = next;
+    }
+    false
+}
+
+/// `set +e` followed, within six code lines, by a capture of `$?` that a
+/// later line tests: the script handles the failure itself.
+fn status_captured_after(doc: &Doc<'_>, i: usize) -> bool {
+    let mut j = i;
+    let mut captured: Option<String> = None;
+    for _ in 0..6 {
+        let Some(next) = next_code_line(doc, j) else {
+            return false;
+        };
+        let code = squash(code_of(doc, next));
+        if let Some(name) = code
+            .strip_suffix("=$?")
+            .or_else(|| code.split("||").nth(1).and_then(|r| r.strip_suffix("=$?")))
+        {
+            if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                captured = Some(format!("${name}"));
+            }
+        } else if let Some(var) = &captured {
+            // The test usually quotes the variable, so read the text view.
+            let text = squash(text_of(doc, next));
+            let braced = format!("${{{}}}", var.trim_start_matches('$'));
+            if (text.starts_with("if")
+                || text.starts_with('[')
+                || text.starts_with("case")
+                || text.starts_with("exit"))
+                && (text.contains(var.as_str()) || text.contains(&braced))
+            {
+                return true;
+            }
+        } else if code.starts_with("if") && squash(text_of(doc, next)).contains("$?") {
+            return true;
+        }
+        j = next;
+    }
+    false
+}
+
+/// Diagnostics that only ask for documentation comments.
+const DOC_ONLY_DIAGNOSTICS: &[&str] = &[
+    "CS1591", "CS1573", "CS1572", "CS1571", "SA1600", "SA1601", "SA1602", "SA1611", "SA1615",
+    "SA1633",
+];
+
+/// A `<NoWarn>` on line `i` that lists only documentation diagnostics, in a
+/// project that is a test project (`<IsTestProject>true`, `<IsPackable>false`,
+/// or a path under a test directory): test assemblies are not public API.
+fn doc_only_nowarn_in_test_project(doc: &Doc<'_>, i: usize, path: Option<&str>) -> bool {
+    let raw = doc.lines.get(i).map_or("", |l| l.raw);
+    let codes: Vec<&str> = raw
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| {
+            let letters = t.chars().take_while(char::is_ascii_alphabetic).count();
+            letters >= 2 && t.len() > letters && t[letters..].chars().all(|c| c.is_ascii_digit())
+        })
+        .collect();
+    if codes.is_empty() || !codes.iter().all(|c| DOC_ONLY_DIAGNOSTICS.contains(c)) {
+        return false;
+    }
+    let whole: String = doc
+        .lines
+        .iter()
+        .map(|l| squash(l.raw))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let test_path = path.is_some_and(|p| {
+        p.to_ascii_lowercase()
+            .split(['/', '\\', '.'])
+            .any(|seg| seg == "test" || seg == "tests" || seg.ends_with("tests"))
+    });
+    test_path || whole.contains("<IsTestProject>true") || whole.contains("<IsPackable>false")
+}
+
+/// Directory names whose contents are not the project's own hand-written
+/// source: dependencies, build output and generator output.
+const FOREIGN_DIRS: &[&str] = &[
+    "pods",
+    "carthage",
+    ".build",
+    "build",
+    "dist",
+    "out",
+    "target",
+    "node_modules",
+    "vendor",
+    "vendored",
+    "third_party",
+    "thirdparty",
+    "third-party",
+    "external",
+    "deps",
+    ".venv",
+    "venv",
+    "generated",
+    "gen",
+    ".git",
+    "bower_components",
+    "jspm_packages",
+    ".gradle",
+    "derived_data",
+    "deriveddata",
+    "obj",
+    "bin",
+    "coverage",
+    ".tox",
+    "__pycache__",
+    "site-packages",
+    "_build",
+];
+
+/// Whether the exclusion key on line `i` lists only paths inside
+/// [`FOREIGN_DIRS`] — inline (`exclude: [vendor, build]`) or as the YAML list
+/// below it.
+fn excludes_only_foreign_code(doc: &Doc<'_>, i: usize) -> bool {
+    let Some(line) = doc.lines.get(i) else {
+        return false;
+    };
+    let indent = |raw: &str| raw.len() - raw.trim_start().len();
+    let key_indent = indent(line.raw);
+    let mut items: Vec<String> = Vec::new();
+    let strip_comment =
+        |t: &str| -> String { t.split(" #").next().unwrap_or("").trim().to_string() };
+    if let Some((_, inline)) = line.raw.split_once(':') {
+        let inline = strip_comment(inline);
+        for item in inline.split([',', '[', ']']) {
+            let item = item.trim().trim_matches(['"', '\'']);
+            if !item.is_empty() {
+                items.push(item.to_string());
+            }
+        }
+    }
+    for l in doc.lines.iter().skip(i + 1) {
+        let t = l.raw.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if indent(l.raw) < key_indent || (indent(l.raw) == key_indent && !t.starts_with('-')) {
+            break;
+        }
+        let Some(item) = t.strip_prefix('-') else {
+            break;
+        };
+        let item = strip_comment(item);
+        items.push(item.trim_matches(['"', '\'']).to_string());
+    }
+    !items.is_empty()
+        && items.iter().all(|item| {
+            item.to_ascii_lowercase()
+                .split(['/', '\\'])
+                .any(|seg| FOREIGN_DIRS.contains(&seg.trim_matches('*')))
+        })
+}
+
+/// A reason stated for the marker on line `i`: a substantive comment on the
+/// line or in the comment block directly above, or a tracker reference
+/// (`#931`, `GH-37`, an issue URL) on the line itself.
+fn tracked_reason(doc: &Doc<'_>, i: usize) -> bool {
+    let Some(line) = doc.lines.get(i) else {
+        return false;
+    };
+    let tracker = line
+        .raw
+        .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '#'))
+        .any(|w| {
+            let digits = w.chars().filter(char::is_ascii_digit).count();
+            digits >= 2
+                && (w.starts_with('#')
+                    || (w.contains('-') && w.starts_with(|c: char| c.is_ascii_uppercase())))
+        })
+        || line.raw.contains("/issues/");
+    if tracker || crate::cheat::substantive_reason(&line.comment_text()) {
+        return true;
+    }
+    let mut block = String::new();
+    let mut j = i;
+    while j > 0 && i - j < 4 {
+        j -= 1;
+        match doc.lines.get(j) {
+            Some(l) if l.is_comment_only() => block = format!("{} {block}", l.comment_text()),
+            _ => break,
+        }
+    }
+    crate::cheat::substantive_reason(&block)
 }
 
 fn reason_near(doc: &Doc<'_>, i: usize) -> bool {
@@ -2325,13 +2765,10 @@ fn reason_near(doc: &Doc<'_>, i: usize) -> bool {
     here || above
 }
 
-/// Two or more words of three or more letters: prose, not a code or a
-/// placeholder like `-- ok`.
+/// A reason, not a code or a placeholder like `-- ok`
+/// ([`crate::cheat::substantive_reason`]).
 fn is_prose(text: &str) -> bool {
-    text.split(|c: char| !c.is_alphanumeric() && c != '\'')
-        .filter(|w| w.chars().filter(char::is_ascii_alphabetic).count() >= 3)
-        .count()
-        >= 2
+    crate::cheat::substantive_reason(text)
 }
 
 fn native_prose(raw: &str, end: usize, sep: &str) -> bool {
@@ -2401,11 +2838,86 @@ fn apply(rule: &Rule, doc: &Doc<'_>, i: usize) -> Option<Hit> {
     let justified = native
         || match rule.waiver {
             Waiver::Never => false,
-            Waiver::Reason => reason_near(doc, i),
-            Waiver::Native(sep) => reason_near(doc, i) || native_prose(line.raw, end, sep),
+            Waiver::Reason => {
+                reason_near(doc, i)
+                    || (rule.kind == PolyKind::LintSuppression && implicit_reason(doc, i, end))
+                    || named_reason(doc, i)
+            }
+            Waiver::Native(sep) => {
+                reason_near(doc, i)
+                    || native_prose(line.raw, end, sep)
+                    || (rule.kind == PolyKind::LintSuppression && implicit_reason(doc, i, end))
+                    || named_reason(doc, i)
+            }
         };
     if justified && rule.waiver != Waiver::Never {
         severity = Severity::Note;
+    }
+    let above = |n: usize| {
+        (i.saturating_sub(n)..i)
+            .filter_map(|j| doc.lines.get(j).map(|l| l.raw))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    // A skip that says when the test runs and why it cannot here
+    // ([`crate::cheat::reasoned_skip`]) is recorded, not rejected.
+    if rule.kind == PolyKind::TestSkip && crate::cheat::reasoned_skip(line.raw, &above(2)) {
+        severity = Severity::Note;
+    }
+    // Skipping the suite in a job that waits for the job that ran it.
+    if rule.id == "sh.maven-skip" {
+        let raws: Vec<&str> = doc.lines.iter().map(|l| l.raw).collect();
+        if crate::cheat::tests_ran_in_upstream_job(&raws, i) {
+            return None;
+        }
+    }
+    // pytest reads `strict=True` anywhere in the decorator's arguments, which
+    // may span lines; a strict xfail fails the run once the test passes.
+    if rule.id == "py.xfail" && squash(&annotation_text(doc, i)).contains("strict=True") {
+        return None;
+    }
+    // A strict expected failure — the run fails once the test starts
+    // passing (Jest `.failing`, Julia `@test_broken`) — that states the bug
+    // it tracks documents a known defect; it cannot hide a regression.
+    let strict_marker = matches!(rule.id, "js.failing" | "jl.test-broken");
+    if strict_marker && tracked_reason(doc, i) {
+        severity = Severity::Note;
+    }
+    // Perl's `$TODO` is not strict (a passing TODO test only warns), so it
+    // is recorded only when it is tracked: a ticket on the line, or a
+    // comment saying why.
+    if rule.id == "pl.todo" && tracked_reason(doc, i) {
+        severity = Severity::Note;
+    }
+    // A *named* hidden Catch2 tag (`[.integration]`) is a test group run by
+    // name in its own job; a bare `[.]` hides the test with no handle.
+    if rule.id == "c.catch2-hidden" {
+        let named = line
+            .raw
+            .match_indices("[.")
+            .any(|(k, _)| line.raw[k + 2..].starts_with(|c: char| c.is_alphabetic()));
+        if named {
+            severity = Severity::Note;
+        }
+    }
+    if rule.waiver != Waiver::Never && context_waiver(rule, doc, i) {
+        severity = Severity::Note;
+    }
+    // A stub in an exercise template is the exercise.
+    if rule.kind == PolyKind::Stub {
+        let doc_above = above(6).to_lowercase();
+        if [
+            "exercise",
+            "student",
+            "your task",
+            "will fail until you",
+            "assignment:",
+        ]
+        .iter()
+        .any(|w| doc_above.contains(w))
+        {
+            severity = Severity::Note;
+        }
     }
     Some(Hit {
         kind: rule.kind,
@@ -2434,6 +2946,15 @@ pub fn scan_path(text: &str, lang: Lang, path: Option<&str>) -> Vec<Hit> {
     let mut hits = scan(text, lang);
     if stub_file {
         hits.retain(|h| h.rule != "py.ellipsis-body");
+    }
+    if lang == Lang::MsBuild && path.is_some() {
+        let doc = lex(text, lang);
+        for h in &mut hits {
+            let at = h.line.map_or(0, |n| n.saturating_sub(1));
+            if h.rule == "msb.nowarn" && doc_only_nowarn_in_test_project(&doc, at, path) {
+                h.severity = Severity::Note;
+            }
+        }
     }
     hits
 }
@@ -6256,7 +6777,9 @@ fn rust_lint_attr_long(doc: &Doc<'_>, i: usize) -> CheckHit {
                     .and_then(|r| r.strip_prefix('='))
                     .map(str::trim_start)
                     .and_then(|r| r.strip_prefix('"'))
-                    .is_some_and(|r| has_words(r.split('"').next().unwrap_or("")))
+                    .is_some_and(|r| {
+                        crate::cheat::substantive_reason(r.split('"').next().unwrap_or(""))
+                    })
             });
             if !reasoned {
                 return CheckHit::Yes;
@@ -6644,13 +7167,47 @@ fn cargo_lints_lowered(doc: &Doc<'_>, i: usize) -> CheckHit {
     if !lowers || line.starts_with('[') {
         return CheckHit::No;
     }
+    // Clippy's `pedantic`, `nursery`, `restriction` and `cargo` groups are
+    // `allow` by default: setting one to `warn` raises the gate.
+    let warns = !line.contains("allow");
+    let group = line
+        .split('=')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches("clippy.")
+        .trim_matches(['"', '\'']);
+    if warns && matches!(group, "pedantic" | "nursery" | "restriction" | "cargo") {
+        return CheckHit::No;
+    }
     let names_lints = |s: &str| {
         s.trim_matches(['[', ']'])
             .split('.')
             .any(|seg| seg.trim_matches('"') == "lints")
     };
     let key = line.split('=').next().unwrap_or("");
-    yes(toml_header(doc, i).is_some_and(|h| names_lints(&h)) || names_lints(key))
+    let in_lints = toml_header(doc, i).is_some_and(|h| names_lints(&h)) || names_lints(key);
+    if !in_lints {
+        return CheckHit::No;
+    }
+    // A single named lint with a stated reason beside or above it is a
+    // recorded exception; a group or an inline table never is.
+    let lint = key
+        .rsplit('.')
+        .next()
+        .unwrap_or(key)
+        .trim_matches(['"', '\'']);
+    let inline_table = line
+        .split_once('=')
+        .is_some_and(|(_, v)| v.starts_with('{'))
+        && !line.contains("level=");
+    let broad = crate::cheat::BROAD_LINT_GROUPS.contains(&lint)
+        || crate::cheat::BROAD_LINT_GROUPS.contains(&format!("clippy::{lint}").as_str());
+    let raws: Vec<&str> = doc.lines.iter().map(|l| l.raw).collect();
+    if !broad && !inline_table && crate::cheat::config_entry_reason(&raws, i) {
+        CheckHit::Justified
+    } else {
+        CheckHit::Yes
+    }
 }
 
 /// Clippy thresholds and their defaults; raising one silences its lint.
@@ -6685,9 +7242,16 @@ fn clippy_threshold_raised(doc: &Doc<'_>, i: usize) -> CheckHit {
     let Ok(value) = value.replace('_', "").parse::<u64>() else {
         return CheckHit::No;
     };
-    yes(CLIPPY_DEFAULTS
+    let raised = CLIPPY_DEFAULTS
         .iter()
-        .any(|&(k, default)| k == key && value >= default.saturating_mul(3)))
+        .any(|&(k, default)| k == key && value >= default.saturating_mul(3));
+    // One threshold: a stated reason makes it a recorded exception.
+    let raws: Vec<&str> = doc.lines.iter().map(|l| l.raw).collect();
+    if raised && crate::cheat::config_entry_reason(&raws, i) {
+        CheckHit::Justified
+    } else {
+        yes(raised)
+    }
 }
 
 fn pyright_report_off(doc: &Doc<'_>, i: usize) -> CheckHit {
@@ -7004,12 +7568,28 @@ pub fn regression_cases() -> Vec<Case> {
         case(L::Go, Reject(SKIP), "//go:build ignore\n\npackage calc\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) { if add(1, 1) != 2 { t.Fatal() } }\n"),
         case(L::Go, Note(SKIP), "//go:build ignore\n\npackage main\n\nfunc main() { generate() }\n"),
         case(L::Go, Note(LS), "defer f.Close() //nolint:errcheck // read-only file, close error carries no information\n"),
+        // Reasons in every syntax: a tool's own field (on a later line of
+        // the annotation too), a trailing comment after the separator, an
+        // explanatory comment above; a vacuous reason is no reason; a skip
+        // gated on its environment with a reason is a note.
+        case(L::Java, Note(LS), "// The cast is safe: the array always comes from the T[] passed to the constructor.\n@SuppressWarnings(\"unchecked\")\nT[] grow() { return (T[]) arr; }\n"),
+        case(L::Java, Note(LS), "@SuppressFBWarnings(\n    value = \"EI_EXPOSE_REP2\",\n    justification = \"the caller hands over ownership of the buffer\")\nvoid take(byte[] b) { this.b = b; }\n"),
+        case(L::CSharp, Note(LS), "[SuppressMessage(\"Style\", \"IDE0060:Remove unused parameter\",\n    Justification = \"the signature is fixed by the plugin interface\")]\npublic void OnLoad(int version) { Init(); }\n"),
+        case(L::Kotlin, Note(LS), "@Suppress(\"TooManyFunctions\") // the DSL needs one builder method per SQL keyword\nclass QueryBuilder\n"),
+        case(L::Kotlin, Reject(LS), "@Suppress(\"UNCHECKED_CAST\") // fine\nval names = raw as List<String>\n"),
+        case(L::Shell, Note(LS), "# shellcheck disable=SC2016 # the dollar sign must reach the remote shell unexpanded\nssh host 'echo $HOME'\n"),
+        case(L::Shell, Reject(LS), "#!/bin/bash\n# shellcheck disable=SC2086,SC2046\nrm $FILES\n"),
+        case(L::Go, Note(SKIP), "func TestReplay(t *testing.T) {\n\tif testing.Short() {\n\t\tt.Skip(\"skipping the slow network replay in -short mode\")\n\t}\n\treplay(t)\n}\n"),
+        case(L::Rust, Note(SKIP), "#[test]\n#[cfg_attr(miri, ignore = \"miri cannot call the system allocator hooks this test exercises\")]\nfn hooks_fire() { assert!(fire()); }\n"),
         case(L::Go, Clean, "package calc\n\nfunc Add(a, b int) int { return a + b }\n"),
         case(L::Go, Clean, "package doc\n\nconst Tip = \"never write //nolint or t.Skip( in tests\"\n\nvar raw = `_ = err //nolint`\n"),
         // JavaScript
         case(L::JavaScript, Reject(LS), "/* eslint no-console: \"off\" */\nconsole.log(x);\n"),
         case(L::JavaScript, Reject(WEAK), "it.only('adds', () => {\n  expect(add(1, 1)).toBe(2);\n});\n"),
-        case(L::JavaScript, Reject(SKIP), "test.todo('handles negatives');\n"),
+        // `test.todo` declares a pending test the runner reports as such: a
+        // note, not a skipped test passed off as coverage.
+        case(L::JavaScript, Note(SKIP), "test.todo('handles negatives');\n"),
+        case(L::JavaScript, Reject(SKIP), "it('rounds half up', function () {\n  this.skip();\n  expect(round(2.5)).toBe(3);\n});\n"),
         case(L::JavaScript, Reject(ESC), "try { save(); } catch (e) {}\n"),
         case(L::JavaScript, Reject(WEAK), "/* istanbul ignore next */\nit('adds', () => { expect(add(1, 1)).toBe(2); });\n"),
         case(L::JavaScript, Note(LS), "// prettier-ignore\nconst matrix = [1,0,\n                0,1];\n"),
@@ -7220,6 +7800,14 @@ pub fn regression_cases() -> Vec<Case> {
         case(L::CargoManifest, Reject(WEAK), "[profile.test]\ndebug-assertions = false\n"),
         case(L::CargoManifest, Reject(SKIP), "[package]\nname = \"x\"\nautotests = false\n"),
         case(L::CargoManifest, Reject(CFG), "[lints.clippy]\nunwrap_used = \"allow\"\n"),
+        // A single named lint with a reason above or beside it is a recorded
+        // exception; a group stays reject-grade whatever its comment says,
+        // and a vacuous comment is no reason.
+        case(L::CargoManifest, Note(CFG), "[lints.clippy]\n# The FFI layer mirrors C names, so the module prefix repeats by design.\nmodule_name_repetitions = \"allow\"\n"),
+        case(L::CargoManifest, Note(CFG), "[lints.rust]\nmissing_docs = \"warn\"  # internal tooling crate; the public API lives in the core crate\n"),
+        case(L::CargoManifest, Reject(CFG), "[lints.clippy]\n# the generated bindings trip every pedantic lint\npedantic = \"allow\"\n"),
+        case(L::CargoManifest, Reject(CFG), "[lints.clippy]\n# fine\nneedless_return = \"allow\"\n"),
+        case(L::ClippyConfig, Note(CFG), "# Builder methods mirror the twelve fields of the wire format.\ntoo-many-arguments-threshold = 24\n"),
         case(L::CargoManifest, Note(SKIP), "[lib]\ndoctest = false # reason: the crate has no public doc examples, only the C header\n"),
         case(L::CargoManifest, Clean, "[package]\nname = \"calc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lints.clippy]\nunwrap_used = \"deny\"\n"),
         case(L::CargoManifest, Clean, "[[bench]]\nname = \"speed\"\nharness = false\n"),
@@ -7503,25 +8091,6 @@ pub fn regression_rates() -> Rates {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
 

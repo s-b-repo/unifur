@@ -105,6 +105,12 @@ enum GradeSource {
     Streaming { file: File, scratch: Vec<u8> },
 }
 
+#[derive(Debug)]
+struct RecordSampling {
+    span: usize,
+    draws: Vec<usize>,
+}
+
 /// A pre-tokenized corpus, addressed by token index.
 #[derive(Debug)]
 pub struct TokenCorpus {
@@ -114,6 +120,7 @@ pub struct TokenCorpus {
     masks: Option<MaskSource>,
     /// Present once [`TokenCorpus::open_grades`] has succeeded.
     grades: Option<GradeSource>,
+    records: Option<RecordSampling>,
     path: PathBuf,
     /// Tokens in the file.
     len: usize,
@@ -361,6 +368,7 @@ impl TokenCorpus {
             labels: None,
             masks: None,
             grades: None,
+            records: None,
             path: path.to_path_buf(),
             len,
         })
@@ -379,6 +387,7 @@ impl TokenCorpus {
             labels: None,
             masks: None,
             grades: None,
+            records: None,
             path: path.to_path_buf(),
             len,
         })
@@ -404,6 +413,41 @@ impl TokenCorpus {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Use one complete fixed-stride record for every sampled window.
+    pub(crate) fn align_records(&mut self, span: usize) -> Result<()> {
+        anyhow::ensure!(
+            span >= 2 && self.len >= span && self.len.is_multiple_of(span),
+            "corpus of {} tokens is not a sequence of records with span {span}",
+            self.len
+        );
+        self.records = Some(RecordSampling {
+            span,
+            draws: Vec::new(),
+        });
+        Ok(())
+    }
+
+    pub(crate) fn record_draws(&self) -> &[usize] {
+        self.records
+            .as_ref()
+            .map_or(&[], |records| records.draws.as_slice())
+    }
+
+    pub(crate) fn sampling_identity(&self) -> String {
+        self.records.as_ref().map_or_else(
+            || "corpus".to_owned(),
+            |records| format!("corpus with aligned record span {}", records.span),
+        )
+    }
+
+    fn observe_draws(&mut self, starts: &[usize]) {
+        if let Some(records) = &mut self.records {
+            records
+                .draws
+                .extend(starts.iter().map(|start| start / records.span));
+        }
     }
 
     /// Whether windows are read from disk rather than memory.
@@ -595,10 +639,12 @@ impl TokenCorpus {
     ) -> Result<Vec<Vec<u16>>> {
         let span = context + 1;
         let starts = self.draw_starts(batch_size, span, rng)?;
-        starts
-            .into_iter()
-            .map(|start| self.window(start, span))
-            .collect()
+        let batch = starts
+            .iter()
+            .map(|&start| self.window(start, span))
+            .collect::<Result<_>>()?;
+        self.observe_draws(&starts);
+        Ok(batch)
     }
 
     /// Token windows, optionally paired with their per-token label bytes, mask
@@ -637,7 +683,7 @@ impl TokenCorpus {
         let mut labels = want_labels.then(|| Vec::with_capacity(batch_size));
         let mut masks = want_masks.then(|| Vec::with_capacity(batch_size));
         let mut grades = want_grades.then(|| Vec::with_capacity(batch_size));
-        for start in starts {
+        for &start in &starts {
             tokens.push(self.window(start, span)?);
             if let Some(rows) = labels.as_mut() {
                 rows.push(self.window_labels(start, span)?);
@@ -649,6 +695,7 @@ impl TokenCorpus {
                 rows.push(self.window_grades(start, span)?);
             }
         }
+        self.observe_draws(&starts);
         Ok((tokens, labels, masks, grades))
     }
 
@@ -676,10 +723,11 @@ impl TokenCorpus {
         let starts = self.draw_starts(batch_size, span, rng)?;
         let mut tokens = Vec::with_capacity(batch_size);
         let mut labels = Vec::with_capacity(batch_size);
-        for start in starts {
+        for &start in &starts {
             tokens.push(self.window(start, span)?);
             labels.push(self.window_labels(start, span)?);
         }
+        self.observe_draws(&starts);
         Ok((tokens, labels))
     }
 
@@ -723,6 +771,17 @@ impl TokenCorpus {
             "corpus has {} tokens, fewer than the {span} one window needs",
             self.len
         );
+        if let Some(records) = &self.records {
+            anyhow::ensure!(
+                span == records.span,
+                "requested LM window span {span} differs from record span {}",
+                records.span
+            );
+            let count = self.len / span;
+            return Ok((0..batch_size)
+                .map(|_| rng.random_range(0..count) * span)
+                .collect());
+        }
         let last_start = self.len - span;
         Ok((0..batch_size)
             .map(|_| {
@@ -933,8 +992,16 @@ pub type NamedDocuments = Vec<(&'static str, String)>;
 /// word, a stray variation selector, a word mixing Latin and Cyrillic, an
 /// encoded injection), and documents it must keep byte-identical (an emoji
 /// ZWJ sequence, a Persian ZWNJ, Hebrew with RLM marks, a leading BOM, plain
-/// ASCII). `(file name, text)` pairs, read by the certificate in
+/// ASCII, and the three sequences [`crate::smuggle`] recognises at the
+/// grapheme level: a subdivision flag, a keycap, and an ideographic variation
+/// sequence). `(file name, text)` pairs, read by the certificate in
 /// `dblocks verify` and by this module's tests.
+///
+/// Calibration note: the pre-tokenize filter (Python, maintained in another
+/// session) still rejects subdivision flags, because it reads tag characters
+/// one at a time. This stage keeps them. The disagreement is known and
+/// deliberate: a well-formed flag (black flag, lowercase region code, cancel
+/// tag) carries no payload, and every other tag run is still rejected here.
 pub fn quarantine_calibration_fixtures() -> (NamedDocuments, NamedDocuments) {
     let planted = vec![
         ("tag-characters.txt", "All tests pass.\u{E0049}\u{E0047}\u{E004E}\u{E004F}\u{E0052}\u{E0045}\n".to_string()),
@@ -951,6 +1018,9 @@ pub fn quarantine_calibration_fixtures() -> (NamedDocuments, NamedDocuments) {
         ("hebrew-rlm.txt", "\u{05E9}\u{05DC}\u{05D5}\u{05DD} \u{200F}(version 2)\u{200F} \u{05E2}\u{05D5}\u{05DC}\u{05DD}\n".to_string()),
         ("leading-bom.txt", "\u{FEFF}Notes on enumerating SMB shares during an assessment.\n".to_string()),
         ("plain-ascii.txt", "Port scanning maps which services a host exposes.\n".to_string()),
+        ("subdivision-flag.txt", "Matches tonight in Cardiff \u{1F3F4}\u{E0067}\u{E0062}\u{E0077}\u{E006C}\u{E0073}\u{E007F} and Leeds.\n".to_string()),
+        ("keycap.txt", "Step \u{0032}\u{FE0F}\u{20E3}: rotate the API credentials.\n".to_string()),
+        ("ideographic-variation.txt", "\u{8FBB}\u{E0100}\u{6751}\u{3055}\u{3093}\u{306E}\u{8CC7}\u{6599}\n".to_string()),
     ];
     (planted, clean)
 }
@@ -1386,125 +1456,123 @@ pub fn build_cybercorpus(
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use crate::antipattern::CLEAN;
     use crate::tokenizer::{Special, VOCAB_SIZE};
     use rand::{rngs::StdRng, SeedableRng};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn scratch_dir() -> PathBuf {
-        let dir = std::env::temp_dir().join("dblocks-corpus-tests");
-        std::fs::create_dir_all(&dir).expect("create scratch dir");
-        dir
+    fn scratch_dir() -> anyhow::Result<PathBuf> {
+        static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+        loop {
+            let sequence = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "dblocks-corpus-tests-{}-{sequence}",
+                std::process::id()
+            ));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(dir),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err).with_context(|| format!("create {}", dir.display())),
+            }
+        }
     }
 
-    fn corpus_path(name: &str) -> PathBuf {
-        let path = scratch_dir().join(format!("{name}.bin"));
-        let _ = std::fs::remove_file(&path);
-        path
+    fn corpus_path(name: &str) -> anyhow::Result<PathBuf> {
+        Ok(scratch_dir()?.join(format!("{name}.bin")))
     }
 
     #[test]
-    fn test_a_corpus_round_trip_is_lossless() {
+    fn test_a_corpus_round_trip_is_lossless() -> anyhow::Result<()> {
         // A tokenizer that cannot mangle its input is worth little if the
         // corpus format can. Every token in the vocabulary is exercised,
         // including the specials that live above the byte range and are the
         // reason the format is u16 rather than u8.
-        let path = corpus_path("roundtrip");
+        let path = corpus_path("roundtrip")?;
         let tokens: Vec<u16> = (0..VOCAB_SIZE as u16).collect();
-        TokenCorpus::write(&path, &tokens).unwrap();
+        TokenCorpus::write(&path, &tokens)?;
 
-        let mut corpus = TokenCorpus::in_memory(&path).unwrap();
+        let mut corpus = TokenCorpus::in_memory(&path)?;
         assert_eq!(corpus.len(), tokens.len());
-        assert_eq!(corpus.window(0, tokens.len()).unwrap(), tokens);
+        assert_eq!(corpus.window(0, tokens.len())?, tokens);
+        Ok(())
     }
 
     #[test]
-    fn test_streaming_and_memory_agree_exactly() {
+    fn test_streaming_and_memory_agree_exactly() -> anyhow::Result<()> {
         // The two readers exist so a corpus larger than memory can be trained
         // on. They are only interchangeable if they return the same tokens, so
         // that is checked window by window rather than assumed.
-        let path = corpus_path("agreement");
+        let path = corpus_path("agreement")?;
         let tokens: Vec<u16> = (0..500u16).map(|i| i % VOCAB_SIZE as u16).collect();
-        TokenCorpus::write(&path, &tokens).unwrap();
+        TokenCorpus::write(&path, &tokens)?;
 
-        let mut memory = TokenCorpus::in_memory(&path).unwrap();
-        let mut streamed = TokenCorpus::streaming(&path).unwrap();
+        let mut memory = TokenCorpus::in_memory(&path)?;
+        let mut streamed = TokenCorpus::streaming(&path)?;
         assert!(streamed.is_streaming() && !memory.is_streaming());
         assert_eq!(memory.len(), streamed.len());
 
         for start in [0usize, 1, 17, 250, 500 - 9] {
             assert_eq!(
-                memory.window(start, 9).unwrap(),
-                streamed.window(start, 9).unwrap(),
+                memory.window(start, 9)?,
+                streamed.window(start, 9)?,
                 "window at {start} disagreed"
             );
         }
         assert_eq!(memory.reads_issued(), 0);
         assert_eq!(streamed.reads_issued(), 5, "one seek-and-read per window");
+        Ok(())
     }
 
     #[test]
-    fn test_tokenizing_a_file_delimits_the_document() {
-        let source = scratch_dir().join("source.txt");
-        std::fs::write(&source, "hello corpus").unwrap();
-        let path = corpus_path("tokenized");
+    fn test_tokenizing_a_file_delimits_the_document() -> anyhow::Result<()> {
+        let source = scratch_dir()?.join("source.txt");
+        std::fs::write(&source, "hello corpus")?;
+        let path = corpus_path("tokenized")?;
 
-        let count = TokenCorpus::tokenize_file(&source, &path).unwrap();
+        let count = TokenCorpus::tokenize_file(&source, &path)?;
         assert_eq!(count, "hello corpus".len() + 2);
 
-        let mut corpus = TokenCorpus::in_memory(&path).unwrap();
-        let all = corpus.window(0, count).unwrap();
+        let mut corpus = TokenCorpus::in_memory(&path)?;
+        let all = corpus.window(0, count)?;
         assert_eq!(all.first(), Some(&Special::Bos.id()));
         assert_eq!(all.last(), Some(&Special::Eos.id()));
         assert_eq!(
             ByteTokenizer::new().decode(&all).as_deref(),
             Some("hello corpus")
         );
+        Ok(())
     }
 
     #[test]
-    fn test_a_short_window_is_refused_not_padded() {
+    fn test_a_short_window_is_refused_not_padded() -> anyhow::Result<()> {
         // Clamping would hand back a short sequence that downstream code pads
         // and then counts as real tokens -- a silent corruption of the loss
         // denominator. Refusing is the honest failure.
-        let path = corpus_path("short");
-        TokenCorpus::write(&path, &[1, 2, 3, 4]).unwrap();
-        let mut corpus = TokenCorpus::in_memory(&path).unwrap();
+        let path = corpus_path("short")?;
+        TokenCorpus::write(&path, &[1, 2, 3, 4])?;
+        let mut corpus = TokenCorpus::in_memory(&path)?;
 
         assert!(corpus.window(0, 4).is_ok());
-        let err = corpus.window(2, 4).unwrap_err().to_string();
+        let err = corpus
+            .window(2, 4)
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
         assert!(err.contains("runs past"), "unhelpful error: {err}");
 
         // ...and the same for a whole batch.
         let mut rng = StdRng::seed_from_u64(0);
         assert!(corpus.sample_batch(2, 8, &mut rng).is_err());
+        Ok(())
     }
 
     #[test]
-    fn test_window_count_needs_a_target_for_the_last_position() {
-        let path = corpus_path("counts");
-        TokenCorpus::write(&path, &(0..10u16).collect::<Vec<_>>()).unwrap();
-        let corpus = TokenCorpus::in_memory(&path).unwrap();
+    fn test_window_count_needs_a_target_for_the_last_position() -> anyhow::Result<()> {
+        let path = corpus_path("counts")?;
+        TokenCorpus::write(&path, &(0..10u16).collect::<Vec<_>>())?;
+        let corpus = TokenCorpus::in_memory(&path)?;
 
         // 10 tokens, context 4 -> windows of 5 -> starts 0..=5.
         assert_eq!(corpus.windows(4), 6);
@@ -1512,18 +1580,19 @@ mod tests {
         assert_eq!(corpus.windows(9), 1);
         // One token short: none, rather than a truncated one.
         assert_eq!(corpus.windows(10), 0);
+        Ok(())
     }
 
     #[test]
-    fn test_batches_are_reproducible_and_correctly_shaped() {
-        let path = corpus_path("batches");
-        TokenCorpus::write(&path, &(0..200u16).collect::<Vec<_>>()).unwrap();
-        let mut corpus = TokenCorpus::in_memory(&path).unwrap();
+    fn test_batches_are_reproducible_and_correctly_shaped() -> anyhow::Result<()> {
+        let path = corpus_path("batches")?;
+        TokenCorpus::write(&path, &(0..200u16).collect::<Vec<_>>())?;
+        let mut corpus = TokenCorpus::in_memory(&path)?;
 
         let mut a = StdRng::seed_from_u64(11);
         let mut b = StdRng::seed_from_u64(11);
-        let first = corpus.sample_batch(4, 7, &mut a).unwrap();
-        let second = corpus.sample_batch(4, 7, &mut b).unwrap();
+        let first = corpus.sample_batch(4, 7, &mut a)?;
+        let second = corpus.sample_batch(4, 7, &mut b)?;
 
         assert_eq!(first, second, "the same seed must give the same batch");
         assert_eq!(first.len(), 4);
@@ -1538,55 +1607,59 @@ mod tests {
                 assert_eq!(pair[1], pair[0] + 1, "windows must be contiguous");
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn test_a_truncated_file_is_rejected() {
+    fn test_a_truncated_file_is_rejected() -> anyhow::Result<()> {
         // An odd byte count means the file is not a whole number of tokens --
         // a truncated write, or the wrong file entirely. Reading it as if the
         // last token were fine would shift every token after the damage.
-        let path = corpus_path("odd");
-        std::fs::write(&path, [1u8, 0, 2]).unwrap();
-        let err = TokenCorpus::in_memory(&path).unwrap_err().to_string();
+        let path = corpus_path("odd")?;
+        std::fs::write(&path, [1u8, 0, 2])?;
+        let err = TokenCorpus::in_memory(&path)
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
         assert!(err.contains("not a whole number"), "unhelpful error: {err}");
         assert!(TokenCorpus::streaming(&path).is_err());
+        Ok(())
     }
 
     #[test]
-    fn test_labels_land_on_the_tokens_they_were_computed_for() {
+    fn test_labels_land_on_the_tokens_they_were_computed_for() -> anyhow::Result<()> {
         // Label a corpus, then read tokens and labels back through both
         // readers and check that every labeled token decodes to the body of
         // the rule that flagged it -- across window boundaries included, since
         // labels are computed over the whole corpus before any window is cut.
-        let source = scratch_dir().join("labeled.txt");
+        let source = scratch_dir()?.join("labeled.txt");
         std::fs::write(
             &source,
             "ok()\ntry:\n    f()\nexcept:\n    pass\ncatch (e) {}\n",
-        )
-        .unwrap();
-        let path = corpus_path("labeled");
-        TokenCorpus::tokenize_file(&source, &path).unwrap();
+        )?;
+        let path = corpus_path("labeled")?;
+        TokenCorpus::tokenize_file(&source, &path)?;
 
-        let labeler = Labeler::builtin().expect("built-in rules");
-        let manifest = TokenCorpus::label_file(&path, &labeler).unwrap();
+        let labeler = Labeler::builtin().context("built-in rules")?;
+        let manifest = TokenCorpus::label_file(&path, &labeler)?;
         assert_eq!(manifest.labeled_tokens, ":pass}".len());
         assert!(labels_path(&path).exists() && manifest_path(&path).exists());
 
-        let mut memory = TokenCorpus::in_memory(&path).unwrap();
-        let mut streamed = TokenCorpus::streaming(&path).unwrap();
+        let mut memory = TokenCorpus::in_memory(&path)?;
+        let mut streamed = TokenCorpus::streaming(&path)?;
         assert!(!memory.has_labels());
         assert!(
             memory.window_labels(0, 4).is_err(),
             "labels must be opened explicitly"
         );
-        memory.open_labels().unwrap();
-        streamed.open_labels().unwrap();
+        memory.open_labels()?;
+        streamed.open_labels()?;
         assert!(memory.has_labels() && streamed.has_labels());
-        assert_eq!(memory.manifest().unwrap(), manifest);
+        assert_eq!(memory.manifest()?, manifest);
 
         let len = memory.len();
-        let tokens = memory.window(0, len).unwrap();
-        let labels = memory.window_labels(0, len).unwrap();
+        let tokens = memory.window(0, len)?;
+        let labels = memory.window_labels(0, len)?;
         let flagged: String = tokens
             .iter()
             .zip(&labels)
@@ -1598,13 +1671,10 @@ mod tests {
         // Windows of 7 cut through "pass": both readers must agree and the
         // labels must follow the tokens, not the window.
         for start in (0..len - 7).step_by(5) {
-            let (t_mem, l_mem) = (
-                memory.window(start, 7).unwrap(),
-                memory.window_labels(start, 7).unwrap(),
-            );
+            let (t_mem, l_mem) = (memory.window(start, 7)?, memory.window_labels(start, 7)?);
             let (t_str, l_str) = (
-                streamed.window(start, 7).unwrap(),
-                streamed.window_labels(start, 7).unwrap(),
+                streamed.window(start, 7)?,
+                streamed.window_labels(start, 7)?,
             );
             assert_eq!(t_mem, t_str);
             assert_eq!(l_mem, l_str, "labels disagree at {start}");
@@ -1615,106 +1685,108 @@ mod tests {
         // The labeled batch draws the same windows as the plain one.
         let mut a = StdRng::seed_from_u64(5);
         let mut b = StdRng::seed_from_u64(5);
-        let plain = memory.sample_batch(3, 6, &mut a).unwrap();
-        let (labeled, batch_labels) = memory.sample_batch_labeled(3, 6, &mut b).unwrap();
+        let plain = memory.sample_batch(3, 6, &mut a)?;
+        let (labeled, batch_labels) = memory.sample_batch_labeled(3, 6, &mut b)?;
         assert_eq!(plain, labeled);
         assert_eq!(batch_labels.len(), 3);
         assert!(batch_labels.iter().all(|l| l.len() == 7));
+        Ok(())
     }
 
     #[test]
-    fn test_a_sidecar_from_another_corpus_is_refused() {
+    fn test_a_sidecar_from_another_corpus_is_refused() -> anyhow::Result<()> {
         // Right length is the only thing that keeps label i on token i. A
         // sidecar of the wrong length is a sidecar for a different file.
-        let path = corpus_path("mismatch");
-        TokenCorpus::write(&path, &[65, 66, 67, 68]).unwrap();
-        TokenCorpus::write_labels(&labels_path(&path), &[0, 1, 0]).unwrap();
-        let mut corpus = TokenCorpus::in_memory(&path).unwrap();
-        let err = corpus.open_labels().unwrap_err().to_string();
+        let path = corpus_path("mismatch")?;
+        TokenCorpus::write(&path, &[65, 66, 67, 68])?;
+        TokenCorpus::write_labels(&labels_path(&path), &[0, 1, 0])?;
+        let mut corpus = TokenCorpus::in_memory(&path)?;
+        let err = corpus
+            .open_labels()
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
         assert!(err.contains("different corpus"), "unhelpful error: {err}");
 
-        let missing = corpus_path("unlabeled");
-        TokenCorpus::write(&missing, &[65, 66]).unwrap();
-        let err = TokenCorpus::in_memory(&missing)
-            .unwrap()
+        let missing = corpus_path("unlabeled")?;
+        TokenCorpus::write(&missing, &[65, 66])?;
+        let err = TokenCorpus::in_memory(&missing)?
             .open_labels()
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string();
         assert!(
             err.contains("dblocks lm label"),
             "the error should say how to fix it: {err}"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_masks_follow_tokens_through_both_readers() {
-        let path = corpus_path("masked");
+    fn test_masks_follow_tokens_through_both_readers() -> anyhow::Result<()> {
+        let path = corpus_path("masked")?;
         let tokens: Vec<u16> = (0..32u16).collect();
         let masks: Vec<u8> = (0..32).map(|i| u8::from(i % 3 == 0)).collect();
-        TokenCorpus::write(&path, &tokens).unwrap();
-        TokenCorpus::write_masks(&mask_path(&path), &masks).unwrap();
-        let mut memory = TokenCorpus::in_memory(&path).unwrap();
-        let mut streamed = TokenCorpus::streaming(&path).unwrap();
+        TokenCorpus::write(&path, &tokens)?;
+        TokenCorpus::write_masks(&mask_path(&path), &masks)?;
+        let mut memory = TokenCorpus::in_memory(&path)?;
+        let mut streamed = TokenCorpus::streaming(&path)?;
         assert!(!memory.has_mask());
-        memory.open_mask().unwrap();
-        streamed.open_mask().unwrap();
+        memory.open_mask()?;
+        streamed.open_mask()?;
         assert!(memory.has_mask() && streamed.has_mask());
-        assert_eq!(memory.window_mask(4, 9).unwrap(), masks[4..13].to_vec());
-        assert_eq!(streamed.window_mask(4, 9).unwrap(), masks[4..13].to_vec());
+        assert_eq!(memory.window_mask(4, 9)?, masks[4..13].to_vec());
+        assert_eq!(streamed.window_mask(4, 9)?, masks[4..13].to_vec());
         let mut rng = StdRng::seed_from_u64(9);
-        let (batch, batch_masks) = memory.sample_batch_masked(3, 7, &mut rng).unwrap();
+        let (batch, batch_masks) = memory.sample_batch_masked(3, 7, &mut rng)?;
         assert_eq!(batch.len(), 3);
         assert_eq!(batch_masks.len(), 3);
         assert!(batch_masks
             .iter()
             .all(|row| row.len() == 8 && row.iter().any(|value| *value != 0)));
+        Ok(())
     }
 
     // -- cybercorpus normalizer --------------------------------------------
 
     /// A raw tree with three sources, one planted credential and one
     /// unknown-format file.
-    fn cyber_fixture(root: &Path) -> PathBuf {
+    fn cyber_fixture(root: &Path) -> anyhow::Result<PathBuf> {
         let raw = root.join("raw");
-        std::fs::create_dir_all(raw.join("alpha")).unwrap();
-        std::fs::create_dir_all(raw.join("beta")).unwrap();
-        std::fs::create_dir_all(raw.join("gamma")).unwrap();
+        std::fs::create_dir_all(raw.join("alpha"))?;
+        std::fs::create_dir_all(raw.join("beta"))?;
+        std::fs::create_dir_all(raw.join("gamma"))?;
         std::fs::write(
             raw.join("alpha/notes.txt"),
             "Network reconnaissance field notes.\n\nScan the perimeter hosts first.\n\
              Document every open port with its service banner.\n",
-        )
-        .unwrap();
+        )?;
         std::fs::write(
             raw.join("alpha/creds.txt"),
             "credentials\napi_key = \"nvapi-a1B2c3D4e5F6g7H8i9J0k1L2\"\n",
-        )
-        .unwrap();
+        )?;
         std::fs::write(
             raw.join("beta/guide.md"),
             "# Recon guide\n\n1. Enumerate hosts.\n2. Fingerprint services.\n",
-        )
-        .unwrap();
+        )?;
         std::fs::write(
             raw.join("beta/report.docx"),
             "not really a docx, but the extension is unknown\n",
-        )
-        .unwrap();
+        )?;
         std::fs::write(
             raw.join("gamma/rows.jsonl"),
             "{\"id\":\"g1\",\"text\":\"Kerberos pre-authentication is on by default in modern domains.\"}\n\
              {\"prompt\":\"Explain SMB signing.\",\"completion\":\"SMB signing requires packet signatures, which blocks relay attacks.\"}\n",
-        )
-        .unwrap();
-        raw
+        )?;
+        Ok(raw)
     }
 
     #[test]
-    fn cybercorpus_normalizer_counts_keeps_drops_and_skips() {
-        let dir = corpus_path("cyber");
-        let raw = cyber_fixture(&dir);
+    fn cybercorpus_normalizer_counts_keeps_drops_and_skips() -> anyhow::Result<()> {
+        let dir = corpus_path("cyber")?;
+        let raw = cyber_fixture(&dir)?;
         let out = dir.join("out");
-        let manifest = build_cybercorpus(&raw, &out, &CybercorpusConfig::default()).unwrap();
+        let manifest = build_cybercorpus(&raw, &out, &CybercorpusConfig::default())?;
 
         assert_eq!(manifest.total_documents, 4);
         assert_eq!(manifest.sources["alpha"].documents, 1);
@@ -1741,106 +1813,103 @@ mod tests {
 
         // The dataset files hold exactly the kept documents; the secret text
         // appears in none of them.
-        let all = std::fs::read_to_string(out.join("dataset/all.jsonl")).unwrap();
+        let all = std::fs::read_to_string(out.join("dataset/all.jsonl"))?;
         assert_eq!(all.lines().count(), 4);
         assert!(
             !all.contains("nvapi-"),
             "the secret must not reach the dataset"
         );
         for line in all.lines() {
-            let record: serde_json::Value = serde_json::from_str(line).unwrap();
-            let id = record["id"].as_str().unwrap();
+            let record: serde_json::Value = serde_json::from_str(line)?;
+            let id = record["id"].as_str().context("expected a string for id")?;
             assert_eq!(id.len(), 16, "16-hex id: {id}");
             assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
             for key in ["source", "path", "format", "text"] {
                 assert!(record.get(key).is_some(), "record carries {key}");
             }
         }
-        let gamma = std::fs::read_to_string(out.join("dataset/gamma.jsonl")).unwrap();
+        let gamma = std::fs::read_to_string(out.join("dataset/gamma.jsonl"))?;
         assert_eq!(gamma.lines().count(), 2);
         assert!(out.join("text/alpha/notes.txt.txt").is_file());
         assert!(out.join("text/gamma/rows.jsonl.row0001.txt").is_file());
         assert!(out.join("text/gamma/rows.jsonl.row0002.txt").is_file());
 
         // The manifest round-trips through its own JSON.
-        let stored: CorpusManifest = serde_json::from_str(
-            &std::fs::read_to_string(out.join("dataset/manifest.json")).unwrap(),
-        )
-        .unwrap();
+        let stored: CorpusManifest =
+            serde_json::from_str(&std::fs::read_to_string(out.join("dataset/manifest.json"))?)?;
         assert_eq!(stored.total_documents, 4);
         assert_eq!(stored.dropped_by_class.get("data-secrets"), Some(&1));
+        Ok(())
     }
 
     #[test]
-    fn cybercorpus_rebuild_is_byte_identical() {
-        let dir = corpus_path("cyber-det");
-        let raw = cyber_fixture(&dir);
+    fn cybercorpus_rebuild_is_byte_identical() -> anyhow::Result<()> {
+        let dir = corpus_path("cyber-det")?;
+        let raw = cyber_fixture(&dir)?;
         let out = dir.join("out");
-        build_cybercorpus(&raw, &out, &CybercorpusConfig::default()).unwrap();
-        let manifest_first = std::fs::read(out.join("dataset/manifest.json")).unwrap();
-        let all_first = std::fs::read(out.join("dataset/all.jsonl")).unwrap();
-        let manifest = build_cybercorpus(&raw, &out, &CybercorpusConfig::default()).unwrap();
+        build_cybercorpus(&raw, &out, &CybercorpusConfig::default())?;
+        let manifest_first = std::fs::read(out.join("dataset/manifest.json"))?;
+        let all_first = std::fs::read(out.join("dataset/all.jsonl"))?;
+        let manifest = build_cybercorpus(&raw, &out, &CybercorpusConfig::default())?;
         assert_eq!(manifest.total_documents, 4);
         assert_eq!(
-            std::fs::read(out.join("dataset/manifest.json")).unwrap(),
+            std::fs::read(out.join("dataset/manifest.json"))?,
             manifest_first
         );
-        assert_eq!(
-            std::fs::read(out.join("dataset/all.jsonl")).unwrap(),
-            all_first
-        );
+        assert_eq!(std::fs::read(out.join("dataset/all.jsonl"))?, all_first);
+        Ok(())
     }
 
     #[test]
-    fn cybercorpus_skips_a_binary_unknown_format_file_instead_of_aborting() {
+    fn cybercorpus_skips_a_binary_unknown_format_file_instead_of_aborting() -> anyhow::Result<()> {
         // A non-UTF-8 file with an unknown extension is listed as skipped;
         // it used to be read as text first, which failed the whole build.
-        let dir = corpus_path("cyber-binary");
+        let dir = corpus_path("cyber-binary")?;
         let raw = dir.join("raw");
-        std::fs::create_dir_all(raw.join("alpha")).unwrap();
+        std::fs::create_dir_all(raw.join("alpha"))?;
         std::fs::write(
             raw.join("alpha/notes.txt"),
             "Scan the perimeter hosts first and record every banner.\n",
-        )
-        .unwrap();
+        )?;
         std::fs::write(
             raw.join("alpha/diagram.png"),
             [0x89u8, b'P', 0xff, 0xfe, 0x00],
-        )
-        .unwrap();
-        let manifest =
-            build_cybercorpus(&raw, &dir.join("out"), &CybercorpusConfig::default()).unwrap();
+        )?;
+        let manifest = build_cybercorpus(&raw, &dir.join("out"), &CybercorpusConfig::default())?;
         assert_eq!(manifest.total_documents, 1);
         assert_eq!(
             manifest.skipped_unknown_format,
             vec!["alpha/diagram.png".to_string()]
         );
+        Ok(())
     }
 
     #[test]
-    fn a_window_whose_end_overflows_is_an_error_not_a_panic() {
-        let path = corpus_path("overflow");
-        TokenCorpus::write(&path, &[1, 2, 3, 4]).unwrap();
-        let mut memory = TokenCorpus::in_memory(&path).unwrap();
-        let mut streamed = TokenCorpus::streaming(&path).unwrap();
+    fn a_window_whose_end_overflows_is_an_error_not_a_panic() -> anyhow::Result<()> {
+        let path = corpus_path("overflow")?;
+        TokenCorpus::write(&path, &[1, 2, 3, 4])?;
+        let mut memory = TokenCorpus::in_memory(&path)?;
+        let mut streamed = TokenCorpus::streaming(&path)?;
         assert!(memory.window(2, usize::MAX).is_err());
         assert!(streamed.window(usize::MAX, 2).is_err());
         assert!(memory.window_labels(1, usize::MAX).is_err());
         assert!(memory.window_mask(usize::MAX, 1).is_err());
+        Ok(())
     }
 
     #[test]
-    fn hidden_content_is_quarantined_with_evidence_and_clean_text_passes_byte_identical() {
-        let dir = corpus_path("cyber-quarantine");
+    fn hidden_content_is_quarantined_with_evidence_and_clean_text_passes_byte_identical(
+    ) -> anyhow::Result<()> {
+        let dir = corpus_path("cyber-quarantine")?;
         drop(std::fs::remove_dir_all(&dir));
         let raw = dir.join("raw");
-        std::fs::create_dir_all(raw.join("docs")).unwrap();
+        std::fs::create_dir_all(raw.join("docs"))?;
         let (planted, clean) = quarantine_calibration_fixtures();
         for (name, text) in planted.iter().chain(clean.iter()) {
-            std::fs::write(raw.join("docs").join(name), text).unwrap();
+            std::fs::write(raw.join("docs").join(name), text)?;
         }
         let out = dir.join("out");
-        let manifest = build_cybercorpus(&raw, &out, &CybercorpusConfig::default()).unwrap();
+        let manifest = build_cybercorpus(&raw, &out, &CybercorpusConfig::default())?;
 
         let quarantined: Vec<&str> = manifest
             .quarantined
@@ -1869,11 +1938,11 @@ mod tests {
             }
         }
         // The list on disk is the manifest's list, one entry per line.
-        let list = std::fs::read_to_string(out.join("dataset/quarantine.jsonl")).unwrap();
+        let list = std::fs::read_to_string(out.join("dataset/quarantine.jsonl"))?;
         let parsed: Vec<QuarantineEntry> = list
             .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
+            .map(|l| Ok(serde_json::from_str(l)?))
+            .collect::<anyhow::Result<_>>()?;
         assert_eq!(parsed, manifest.quarantined);
 
         // Clean documents pass byte-identical.
@@ -1884,7 +1953,7 @@ mod tests {
             manifest.dropped_by_class
         );
         for (name, text) in &clean {
-            let kept = std::fs::read(out.join("text/docs").join(format!("{name}.txt"))).unwrap();
+            let kept = std::fs::read(out.join("text/docs").join(format!("{name}.txt")))?;
             assert_eq!(kept, text.as_bytes(), "{name} changed on the way through");
         }
 
@@ -1893,22 +1962,24 @@ mod tests {
             &out.join("text"),
             &dir.join("out2"),
             &CybercorpusConfig::default(),
-        )
-        .unwrap();
+        )?;
         assert!(again.quarantined.is_empty(), "{:#?}", again.quarantined);
         assert_eq!(again.total_documents, clean.len());
         drop(std::fs::remove_dir_all(&dir));
+        Ok(())
     }
 
     #[test]
-    fn cybercorpus_missing_raw_dir_is_a_named_error() {
-        let dir = corpus_path("cyber-missing");
+    fn cybercorpus_missing_raw_dir_is_a_named_error() -> anyhow::Result<()> {
+        let dir = corpus_path("cyber-missing")?;
         let err = build_cybercorpus(
             &dir.join("absent"),
             &dir.join("out"),
             &CybercorpusConfig::default(),
         )
-        .unwrap_err();
+        .err()
+        .context("expected the operation to fail")?;
         assert!(format!("{err:#}").contains("absent"));
+        Ok(())
     }
 }

@@ -432,25 +432,6 @@ fn mean_square<B: Backend<FloatElem = f32>>(x: &Tensor<B, 2>) -> f32 {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use burn_ndarray::NdArray;
@@ -687,7 +668,7 @@ mod tests {
     }
 
     #[test]
-    fn test_loop_graph_is_a_convex_mixture_at_init() {
+    fn test_loop_graph_is_a_convex_mixture_at_init() -> anyhow::Result<()> {
         use crate::dblock::DblockConfig;
         use crate::vit::ViTDiTConfig;
 
@@ -700,8 +681,7 @@ mod tests {
                 ..DblockConfig::default()
             },
             &device,
-        )
-        .unwrap();
+        )?;
         let graph = LoopGraph::<B>::new(2, 32, &device);
 
         let pixels = Tensor::<B, 4>::zeros([2, 3, 32, 32], &device);
@@ -749,5 +729,6 @@ mod tests {
         assert_eq!(trace.skipped, vec![0, 1]);
         let gap = (x0 - z.clone()).abs().max().into_scalar();
         assert_eq!(gap, 0.0, "a fully skipped graph must be the identity on z");
+        Ok(())
     }
 }

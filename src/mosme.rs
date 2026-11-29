@@ -304,6 +304,15 @@ pub struct HierarchicalRouter<B: Backend> {
     /// Per box `[1, E_i]`: `0.0` for an enabled expert, `-inf` for a disabled
     /// one. Non-trainable, but a real tensor so it persists.
     masks: Vec<Param<Tensor<B, 2>>>,
+    /// `[1, K]`: `0.0` for an enabled box, `-inf` for a disabled one, added to
+    /// the box-router logits exactly as `masks` is added to an expert
+    /// router's. Non-trainable. `None` -- every checkpoint written before box
+    /// masking existed, and every router whose boxes are all enabled -- adds
+    /// nothing, so those routers compute exactly what they always did. It is
+    /// how an expert module absent from a composition is switched off
+    /// (`crate::modules`): `exp(-inf - max) == 0`, so the box's gate is exactly
+    /// zero and every other box's gate is untouched.
+    box_mask: Option<Param<Tensor<B, 2>>>,
     top_box: usize,
     top_expert: usize,
     route_on_tokens: bool,
@@ -325,10 +334,16 @@ impl<B: Backend> HierarchicalRouter<B> {
             .map(|i| mask_param(&layout, i, device))
             .collect();
 
+        let box_enabled = config.spec.box_enabled();
+        let box_mask = box_enabled
+            .iter()
+            .any(|enabled| !enabled)
+            .then(|| box_mask_param(&box_enabled, device));
         let mut router = Self {
             box_router: TopKRouter::new(input, num_boxes, device),
             expert_routers,
             masks,
+            box_mask,
             top_box: config.spec.top_box.max(1),
             top_expert: config.spec.top_expert.max(1),
             route_on_tokens: config.route_on_tokens,
@@ -491,6 +506,12 @@ impl<B: Backend> HierarchicalRouter<B> {
         let num_boxes = self.num_boxes();
 
         let box_logits = self.box_router.logits(input.clone()); // [T, K]
+                                                                // A router without a box mask takes exactly its historical path: no
+                                                                // add, not even of zeros.
+        let box_logits = match &self.box_mask {
+            Some(mask) => box_logits + mask.val(),
+            None => box_logits,
+        };
         let box_probs = softmax(box_logits.clone(), 1);
         let kb = self.top_box.clamp(1, num_boxes);
         let (box_vals, box_idx) = self.box_router.select(&box_logits, &box_probs, kb);
@@ -562,6 +583,48 @@ impl<B: Backend> HierarchicalRouter<B> {
         Ok(())
     }
 
+    /// Per-box enabled flags read back from the box mask; all `true` when the
+    /// router has none.
+    pub fn box_enabled(&self) -> Vec<bool> {
+        match &self.box_mask {
+            None => vec![true; self.num_boxes()],
+            Some(mask) => mask
+                .val()
+                .into_data()
+                .convert::<f32>()
+                .iter::<f32>()
+                .map(|v| v == 0.0)
+                .collect(),
+        }
+    }
+
+    /// Whether the router carries a box mask at all.
+    pub fn has_box_mask(&self) -> bool {
+        self.box_mask.is_some()
+    }
+
+    /// Set every box's enabled flag. All `true` on a router without a box
+    /// mask leaves it without one (the historical path); anything else
+    /// installs or rewrites the mask. Refuses a flag count that is not the box
+    /// count and a set with no enabled box, whose softmax would be NaN.
+    pub fn set_box_enabled(&mut self, flags: &[bool], device: &B::Device) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            flags.len() == self.num_boxes(),
+            "{} box flags for a router with {} boxes",
+            flags.len(),
+            self.num_boxes()
+        );
+        anyhow::ensure!(
+            flags.iter().any(|enabled| *enabled),
+            "disabling every box would leave the box router softmax NaN"
+        );
+        if self.box_mask.is_none() && flags.iter().all(|enabled| *enabled) {
+            return Ok(());
+        }
+        self.box_mask = Some(box_mask_param(flags, device));
+        Ok(())
+    }
+
     /// Widen to a superset layout: new expert columns are zero-initialized and
     /// masked off, existing columns are preserved bit-exactly.
     ///
@@ -590,15 +653,34 @@ impl<B: Backend> HierarchicalRouter<B> {
         // Whole new boxes widen the box router too.
         if layout.num_boxes() > self.num_boxes() {
             let input = self.box_router.weight_dims()?[0];
+            let mut flags = self.box_enabled();
             self.box_router = grow_router(&self.box_router, layout.num_boxes(), device)?;
             for i in self.expert_routers.len()..layout.num_boxes() {
                 self.expert_routers
                     .push(TopKRouter::new(input, layout.experts_in(i), device));
                 self.masks.push(mask_param(layout, i, device));
             }
+            // An existing box mask widens with enabled entries, the historical
+            // meaning of a grown box; a router without one stays without one.
+            if self.box_mask.is_some() {
+                flags.resize(layout.num_boxes(), true);
+                self.box_mask = Some(box_mask_param(&flags, device));
+            }
         }
         Ok(self)
     }
+}
+
+/// `[1, K]` of `0.0` / `-inf` from per-box enabled flags, non-trainable.
+fn box_mask_param<B: Backend>(flags: &[bool], device: &B::Device) -> Param<Tensor<B, 2>> {
+    let values: Vec<f32> = flags
+        .iter()
+        .map(|enabled| if *enabled { 0.0 } else { f32::NEG_INFINITY })
+        .collect();
+    let tensor = Tensor::<B, 1>::from_floats(values.as_slice(), device)
+        .reshape([1, flags.len()])
+        .detach();
+    Param::from_tensor(tensor).set_require_grad(false)
 }
 
 /// `[1, E_i]` of `0.0` / `-inf`, non-trainable.
@@ -794,6 +876,15 @@ impl<B: Backend> MosmeFeedForward<B> {
         anyhow::ensure!(
             self.router.layout() == config.spec.layout(),
             "MoSME enabled layout mismatch"
+        );
+        anyhow::ensure!(
+            self.router.box_enabled() == config.spec.box_enabled()
+                && self
+                    .router
+                    .box_mask
+                    .as_ref()
+                    .is_none_or(|mask| mask.dims() == [1, widths.len()]),
+            "MoSME box mask mismatch"
         );
         anyhow::ensure!(
             self.router.top_box == config.spec.top_box
@@ -998,6 +1089,14 @@ impl<B: Backend> MosmeFeedForward<B> {
             }
         }
         self.router = self.router.grown(&layout, device)?;
+        // Box-level flags come from the spec: a box the spec disables lands
+        // with a `-inf` box logit, so growing by a disabled box is an exact
+        // identity until it is switched on. A spec with every box enabled
+        // leaves a router without a box mask exactly as it was.
+        let flags = spec.box_enabled();
+        if self.router.has_box_mask() || flags.iter().any(|enabled| !enabled) {
+            self.router.set_box_enabled(&flags, device)?;
+        }
         Ok(self)
     }
 }
@@ -1826,28 +1925,10 @@ impl<B: Backend> MosmeFeedForward<B> {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use crate::expert_index::{BoxSpec, ExpertSpec};
+    use anyhow::Context as _;
     use burn::tensor::Distribution;
     use burn_ndarray::NdArray;
 
@@ -1982,13 +2063,13 @@ mod tests {
     }
 
     #[test]
-    fn test_single_box_matches_flat_moe_exactly() {
+    fn test_single_box_matches_flat_moe_exactly() -> anyhow::Result<()> {
         // The reduction certificate's unit-level form: with one box the
         // hierarchical path must BE the flat path, not merely approximate it.
         let device = Default::default();
         let cfg = config(MosmeSpec::flat(4));
         let layer = MosmeFeedForward::<B>::new(&cfg, &device);
-        let flat = layer.as_flat().expect("one box");
+        let flat = layer.as_flat().context("one box")?;
 
         let (x, cond) = inputs(&device);
         let hierarchical = layer.forward(x.clone(), cond.clone());
@@ -2021,6 +2102,7 @@ mod tests {
             .max()
             .into_scalar();
         assert_eq!(z_diff, 0.0, "single-box z-loss must be bit-identical too");
+        Ok(())
     }
 
     #[test]
@@ -2101,7 +2183,7 @@ mod tests {
     }
 
     #[test]
-    fn test_growing_preserves_outputs_bitwise() {
+    fn test_growing_preserves_outputs_bitwise() -> anyhow::Result<()> {
         // The hot-swap guarantee. Adding an expert must change nothing at all
         // until it is enabled, or "add a specialist without retraining the
         // others" is not a real claim.
@@ -2118,10 +2200,8 @@ mod tests {
         let (x, cond) = inputs(&device);
         let before = layer.forward(x.clone(), cond.clone()).output;
 
-        let grown_spec = spec
-            .extended_with("coding", ExpertSpec::new("coding/go", "Go"))
-            .unwrap();
-        let grown = layer.grown(&grown_spec, &cfg, &device).unwrap();
+        let grown_spec = spec.extended_with("coding", ExpertSpec::new("coding/go", "Go"))?;
+        let grown = layer.grown(&grown_spec, &cfg, &device)?;
         assert_eq!(grown.total_experts(), 6);
         assert_eq!(grown.router().experts_per_box(), vec![4, 2]);
 
@@ -2149,7 +2229,7 @@ mod tests {
         // depends on random weights drawn from a backend RNG that is global and
         // shared across parallel tests.
         let mut enabled = grown;
-        enabled.router_mut().set_enabled(0, 3, true).unwrap();
+        enabled.router_mut().set_enabled(0, 3, true)?;
         // Checked on the *expert-level* gate, not the composed one. With
         // top_box = 1 only one box is selected per token, so the composed gate
         // is legitimately zero for every token that routed to the other box —
@@ -2179,10 +2259,11 @@ mod tests {
                 .into_scalar();
             assert!(moved > 0.0, "a positive gate must change the output");
         }
+        Ok(())
     }
 
     #[test]
-    fn test_set_enabled_refuses_to_empty_a_box() {
+    fn test_set_enabled_refuses_to_empty_a_box() -> anyhow::Result<()> {
         let device = Default::default();
         let mut spec = ragged_spec();
         spec.boxes[1].experts[0].enabled = false;
@@ -2190,7 +2271,11 @@ mod tests {
         let mut router = HierarchicalRouter::<B>::new(&cfg, &device);
 
         // Disabling the last enabled expert in box 1 would make its softmax NaN.
-        let err = router.set_enabled(1, 1, false).unwrap_err().to_string();
+        let err = router
+            .set_enabled(1, 1, false)
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
         assert!(err.contains("NaN"), "{err}");
         assert!(
             router.set_enabled(9, 0, false).is_err(),
@@ -2198,12 +2283,13 @@ mod tests {
         );
 
         // Re-enabling is always fine.
-        router.set_enabled(1, 0, true).unwrap();
+        router.set_enabled(1, 0, true)?;
         assert!(router.layout().is_enabled(1, 0));
+        Ok(())
     }
 
     #[test]
-    fn test_index_describes_the_live_module() {
+    fn test_index_describes_the_live_module() -> anyhow::Result<()> {
         // The index must make only claims it can substantiate: shapes and
         // hashes come from the module, names come from the spec, and the
         // enabled flags come from the *mask* rather than the spec -- the
@@ -2212,24 +2298,40 @@ mod tests {
         let spec = ragged_spec();
         let cfg = config(spec.clone());
         let mut layer = MosmeFeedForward::<B>::new(&cfg, &device);
-        layer.router_mut().set_enabled(0, 1, false).unwrap();
+        layer.router_mut().set_enabled(0, 1, false)?;
 
-        let index = layer.index(&spec, "abc123", "vit.layers.1.mlp", 4).unwrap();
+        let index = layer.index(&spec, "abc123", "vit.layers.1.mlp", 4)?;
         assert_eq!(index.num_boxes(), 2);
         assert_eq!(index.num_experts(), 5);
         assert_eq!(index.experts_per_box(), vec![3, 2]);
         assert_eq!(index.site, crate::expert_index::SiteKind::Mlp);
 
-        let (bx, expert) = index.expert("coding/python").unwrap();
+        let (bx, expert) = index.expert("coding/python").context("expected expert")?;
         assert_eq!(bx.id, "coding");
         assert!(!expert.enabled, "the mask, not the spec, decides");
         assert_eq!(expert.weights.param_path, "vit.layers.1.mlp.boxes.0.1");
-        assert!(index.expert("coding/rust").unwrap().1.enabled);
+        assert!(
+            index
+                .expert("coding/rust")
+                .context("expected expert")?
+                .1
+                .enabled
+        );
 
         // Distinct experts must hash differently, or the index cannot tell an
         // engine whether it holds the right weights.
-        let a = &index.expert("coding/rust").unwrap().1.weights.sha256;
-        let b = &index.expert("coding/secure").unwrap().1.weights.sha256;
+        let a = &index
+            .expert("coding/rust")
+            .context("expected expert")?
+            .1
+            .weights
+            .sha256;
+        let b = &index
+            .expert("coding/secure")
+            .context("expected expert")?
+            .1
+            .weights
+            .sha256;
         assert_ne!(
             a, b,
             "independently initialized experts must hash differently"
@@ -2237,24 +2339,29 @@ mod tests {
 
         // And it survives the wire format an engine would read it through.
         assert_eq!(
-            crate::expert_index::ExpertIndex::from_json(&index.to_json().unwrap()).unwrap(),
+            crate::expert_index::ExpertIndex::from_json(&index.to_json()?)?,
             index
         );
+        Ok(())
     }
 
     #[test]
-    fn test_index_rejects_a_spec_that_does_not_match() {
+    fn test_index_rejects_a_spec_that_does_not_match() -> anyhow::Result<()> {
         let device = Default::default();
         let spec = ragged_spec();
         let layer = MosmeFeedForward::<B>::new(&config(spec.clone()), &device);
-        let wrong = spec
-            .extended_with("coding", ExpertSpec::new("coding/go", "Go"))
-            .unwrap();
-        let err = layer.index(&wrong, "abc", "p", 4).unwrap_err().to_string();
+        let wrong = spec.extended_with("coding", ExpertSpec::new("coding/go", "Go"))?;
+        let err = layer
+            .index(&wrong, "abc", "p", 4)
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
         assert!(err.contains("disagree on expert counts"), "{err}");
+        Ok(())
     }
 
-    fn ensemble_fixture() -> (MosmeEnsemble<B>, MosmeSpec, crate::vit::ViTDiTConfig) {
+    fn ensemble_fixture() -> anyhow::Result<(MosmeEnsemble<B>, MosmeSpec, crate::vit::ViTDiTConfig)>
+    {
         use crate::dblock::DblockConfig;
         use crate::vit::ViTDiTConfig;
         let device = Default::default();
@@ -2264,16 +2371,16 @@ mod tests {
             num_blocks: 2,
             ..DblockConfig::default()
         };
-        let ensemble = MosmeEnsemble::<B>::fresh(&spec, &vit, &dblock, 4, &device).unwrap();
-        (ensemble, spec, vit)
+        let ensemble = MosmeEnsemble::<B>::fresh(&spec, &vit, &dblock, 4, &device)?;
+        Ok((ensemble, spec, vit))
     }
 
     #[test]
-    fn test_ensemble_output_is_a_distribution() {
+    fn test_ensemble_output_is_a_distribution() -> anyhow::Result<()> {
         // Mixing in probability space keeps the two `model` certificates valid:
         // a convex combination of distributions is a distribution.
         let device = Default::default();
-        let (ensemble, _, _) = ensemble_fixture();
+        let (ensemble, _, _) = ensemble_fixture()?;
         let pixels =
             Tensor::<B, 4>::random([3, 3, 32, 32], Distribution::Uniform(-1.0, 1.0), &device);
         let zt = Tensor::<B, 2>::random([3, 32], Distribution::Normal(0.0, 1.0), &device);
@@ -2305,16 +2412,17 @@ mod tests {
             5,
             "the dense path runs every specialist"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_ensemble_sparse_matches_dense_exactly() {
+    fn test_ensemble_sparse_matches_dense_exactly() -> anyhow::Result<()> {
         // The whole justification for skipping: an unselected specialist
         // contributes `0.0 * y`, and `x + 0.0` is exact. So sparsity here is
         // free rather than approximate -- unlike the intra-layer sites, where
         // each expert is cheap and dense evaluation is simpler.
         let device = Default::default();
-        let (ensemble, _, _) = ensemble_fixture();
+        let (ensemble, _, _) = ensemble_fixture()?;
         let pixels =
             Tensor::<B, 4>::random([2, 3, 32, 32], Distribution::Uniform(-1.0, 1.0), &device);
         let zt = Tensor::<B, 2>::random([2, 32], Distribution::Normal(0.0, 1.0), &device);
@@ -2333,16 +2441,17 @@ mod tests {
             sparse.evaluated.len(),
             dense.evaluated.len()
         );
+        Ok(())
     }
 
     #[test]
-    fn test_ensemble_index_records_per_model_checkpoints() {
-        let (ensemble, spec, vit) = ensemble_fixture();
-        let index = ensemble.index(&spec, &vit, "ens1", 4).unwrap();
+    fn test_ensemble_index_records_per_model_checkpoints() -> anyhow::Result<()> {
+        let (ensemble, spec, vit) = ensemble_fixture()?;
+        let index = ensemble.index(&spec, &vit, "ens1", 4)?;
         assert_eq!(index.site, SiteKind::Model);
         assert_eq!(index.num_experts(), 5);
 
-        let (_, expert) = index.expert("cyber/netsec").unwrap();
+        let (_, expert) = index.expert("cyber/netsec").context("expected expert")?;
         assert!(matches!(
             expert.kind,
             ExpertKind::Model {
@@ -2360,13 +2469,24 @@ mod tests {
         assert!(!expert.weights.sha256.is_empty());
 
         // Independently initialized models must hash differently.
-        let a = &index.expert("coding/rust").unwrap().1.weights.sha256;
-        let b = &index.expert("coding/python").unwrap().1.weights.sha256;
+        let a = &index
+            .expert("coding/rust")
+            .context("expected expert")?
+            .1
+            .weights
+            .sha256;
+        let b = &index
+            .expert("coding/python")
+            .context("expected expert")?
+            .1
+            .weights
+            .sha256;
         assert_ne!(a, b);
+        Ok(())
     }
 
     #[test]
-    fn test_ensemble_rejects_mismatched_router() {
+    fn test_ensemble_rejects_mismatched_router() -> anyhow::Result<()> {
         use crate::dblock::DblockConfig;
         use crate::vit::ViTDiTConfig;
         let device = Default::default();
@@ -2378,13 +2498,13 @@ mod tests {
 
         // A router built for a different layout must not be silently accepted.
         let wrong = HierarchicalRouter::<B>::new(&config(MosmeSpec::flat(2)), &device);
-        let specialists = vec![vec![
-            DblockClassifier::<B>::new(&vit, &dblock, &device).unwrap()
-        ]];
+        let specialists = vec![vec![DblockClassifier::<B>::new(&vit, &dblock, &device)?]];
         let err = MosmeEnsemble::new(wrong, specialists, Default::default())
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string();
         assert!(err.contains("disagree"), "{err}");
+        Ok(())
     }
 
     #[test]
@@ -2413,7 +2533,7 @@ mod tests {
     }
 
     #[test]
-    fn test_adapter_bank_matches_its_merged_weight() {
+    fn test_adapter_bank_matches_its_merged_weight() -> anyhow::Result<()> {
         // The linearity that makes merging legal:
         //   sum_e g_e (x A_e B_e s_e) == x (sum_e g_e dW_e).
         // Checked with non-trivial adapters, so it is not 0 == 0.
@@ -2467,7 +2587,7 @@ mod tests {
             .convert::<f32>()
             .iter::<f32>()
             .collect();
-        let merged = bank.merged_for(&gates).unwrap();
+        let merged = bank.merged_for(&gates)?;
 
         let diff = (out.output - merged.forward(x)).abs().max().into_scalar();
         assert!(diff < 1e-5, "factored and merged forms disagree: {diff}");
@@ -2476,19 +2596,20 @@ mod tests {
             bank.merged_for(&[1.0]).is_err(),
             "wrong gate count must error"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_adapter_bank_index_records_rank_and_site() {
+    fn test_adapter_bank_index_records_rank_and_site() -> anyhow::Result<()> {
         use burn_nn::LinearConfig;
         let device = Default::default();
         let base: burn_nn::Linear<B> = LinearConfig::new(256, 128).init(&device);
         let spec = ragged_spec();
         let bank = MosmeAdapterBank::<B>::from_linear(base, &spec, 4, 8, 16.0, &device);
 
-        let index = bank.index(&spec, "m1", "head.classifier", 4).unwrap();
+        let index = bank.index(&spec, "m1", "head.classifier", 4)?;
         assert_eq!(index.site, SiteKind::Adapter);
-        let (_, expert) = index.expert("coding/rust").unwrap();
+        let (_, expert) = index.expert("coding/rust").context("expected expert")?;
         assert!(matches!(
             expert.kind,
             ExpertKind::Adapter {
@@ -2507,6 +2628,7 @@ mod tests {
             expert.num_parameters,
             256 * 128
         );
+        Ok(())
     }
 
     #[test]
@@ -2535,7 +2657,7 @@ mod tests {
     }
 
     #[test]
-    fn test_adapter_bank_training_modes() {
+    fn test_adapter_bank_training_modes() -> anyhow::Result<()> {
         use crate::train::DefaultTrainBackend as A;
         use burn::module::list_param_ids;
         use burn_nn::LinearConfig;
@@ -2545,22 +2667,21 @@ mod tests {
         let spec = ragged_spec();
         let bank = MosmeAdapterBank::<A>::from_linear(base, &spec, 4, 4, 4.0, &device);
 
-        let one = bank
-            .trainable(
-                &TrainingMode::Specialist {
-                    expert_id: "cyber/malware".into(),
-                },
-                &spec,
-            )
-            .unwrap();
-        let expected = list_param_ids::<_, A>(bank.adapter(1, 1).unwrap());
-        assert_eq!(one.ids().unwrap(), expected.as_slice());
+        let one = bank.trainable(
+            &TrainingMode::Specialist {
+                expert_id: "cyber/malware".into(),
+            },
+            &spec,
+        )?;
+        let expected = list_param_ids::<_, A>(bank.adapter(1, 1).context("expected adapter")?);
+        assert_eq!(one.ids().context("expected ids")?, expected.as_slice());
         // A rank-4 adapter over 8x6 has two factors, so a handful of params.
         assert_eq!(one.len(), Some(2));
+        Ok(())
     }
 
     #[test]
-    fn test_training_modes_select_the_right_parameters() {
+    fn test_training_modes_select_the_right_parameters() -> anyhow::Result<()> {
         use crate::train::DefaultTrainBackend as A;
         use burn::module::list_param_ids;
 
@@ -2569,36 +2690,34 @@ mod tests {
         let cfg = MosmeConfig::new(8, 4, spec.clone()).with_intermediate_size(16);
         let layer = MosmeFeedForward::<A>::new(&cfg, &device);
 
-        let joint = layer.trainable(&TrainingMode::Joint, &spec).unwrap();
+        let joint = layer.trainable(&TrainingMode::Joint, &spec)?;
         assert!(joint.len().is_none(), "joint mode is unfiltered");
 
         // One specialist: exactly that expert's parameters, nothing else.
-        let one = layer
-            .trainable(
-                &TrainingMode::Specialist {
-                    expert_id: "coding/python".into(),
-                },
-                &spec,
-            )
-            .unwrap();
-        let expected = list_param_ids::<_, A>(layer.expert(0, 1).unwrap());
+        let one = layer.trainable(
+            &TrainingMode::Specialist {
+                expert_id: "coding/python".into(),
+            },
+            &spec,
+        )?;
+        let expected = list_param_ids::<_, A>(layer.expert(0, 1).context("expected expert")?);
         assert_eq!(one.len(), Some(expected.len()));
-        assert_eq!(one.ids().unwrap(), expected.as_slice());
+        assert_eq!(one.ids().context("expected ids")?, expected.as_slice());
 
         // ...and it is a strict subset of the experts mode, which is itself a
         // strict subset of everything.
-        let all_experts = layer.trainable(&TrainingMode::Experts, &spec).unwrap();
-        assert!(all_experts.len().unwrap() > one.len().unwrap());
-        for id in one.ids().unwrap() {
-            assert!(all_experts.ids().unwrap().contains(id));
+        let all_experts = layer.trainable(&TrainingMode::Experts, &spec)?;
+        assert!(all_experts.len().context("expected len")? > one.len().context("expected len")?);
+        for id in one.ids().context("expected ids")? {
+            assert!(all_experts.ids().context("expected ids")?.contains(id));
         }
 
         // Router mode must not overlap the experts at all.
-        let router = layer.trainable(&TrainingMode::Router, &spec).unwrap();
-        assert!(router.len().unwrap() > 0);
-        for id in router.ids().unwrap() {
+        let router = layer.trainable(&TrainingMode::Router, &spec)?;
+        assert!(router.len().context("expected len")? > 0);
+        for id in router.ids().context("expected ids")? {
             assert!(
-                !all_experts.ids().unwrap().contains(id),
+                !all_experts.ids().context("expected ids")?.contains(id),
                 "router and expert parameter sets must be disjoint"
             );
         }
@@ -2611,10 +2730,11 @@ mod tests {
                 &spec
             )
             .is_err());
+        Ok(())
     }
 
     #[test]
-    fn test_specialist_training_moves_only_its_own_expert() {
+    fn test_specialist_training_moves_only_its_own_expert() -> anyhow::Result<()> {
         // The operational claim behind "add a specialist without retraining the
         // others", checked by actually taking an optimizer step.
         use crate::train::DefaultTrainBackend as A;
@@ -2626,28 +2746,27 @@ mod tests {
         let layer = MosmeFeedForward::<A>::new(&cfg, &device);
         crate::tensor_ext::force_initialization(&layer);
 
-        let snapshot = |l: &MosmeFeedForward<A>, bi: usize, ei: usize| -> Vec<f32> {
-            l.expert(bi, ei)
-                .unwrap()
-                .clone()
-                .fc_in_weight()
-                .into_data()
-                .convert::<f32>()
-                .iter::<f32>()
-                .collect()
-        };
-        let target_before = snapshot(&layer, 0, 1);
-        let other_before = snapshot(&layer, 0, 0);
-        let cyber_before = snapshot(&layer, 1, 0);
+        let snapshot =
+            |l: &MosmeFeedForward<A>, bi: usize, ei: usize| -> anyhow::Result<Vec<f32>> {
+                Ok(l.expert(bi, ei)
+                    .context("expected expert")?
+                    .clone()
+                    .fc_in_weight()
+                    .into_data()
+                    .convert::<f32>()
+                    .iter::<f32>()
+                    .collect())
+            };
+        let target_before = snapshot(&layer, 0, 1)?;
+        let other_before = snapshot(&layer, 0, 0)?;
+        let cyber_before = snapshot(&layer, 1, 0)?;
 
-        let trainable = layer
-            .trainable(
-                &TrainingMode::Specialist {
-                    expert_id: "coding/python".into(),
-                },
-                &spec,
-            )
-            .unwrap();
+        let trainable = layer.trainable(
+            &TrainingMode::Specialist {
+                expert_id: "coding/python".into(),
+            },
+            &spec,
+        )?;
 
         let x = Tensor::<A, 3>::random([2, 3, 8], Distribution::Uniform(-1.0, 1.0), &device);
         let cond = Tensor::<A, 2>::random([2, 4], Distribution::Uniform(-1.0, 1.0), &device);
@@ -2662,38 +2781,38 @@ mod tests {
         let updated = optim.step(1e-2, layer, params);
 
         assert_ne!(
-            snapshot(&updated, 0, 1),
+            snapshot(&updated, 0, 1)?,
             target_before,
             "the trained specialist must move"
         );
         assert_eq!(
-            snapshot(&updated, 0, 0),
+            snapshot(&updated, 0, 0)?,
             other_before,
             "a sibling expert must be untouched"
         );
         assert_eq!(
-            snapshot(&updated, 1, 0),
+            snapshot(&updated, 1, 0)?,
             cyber_before,
             "an expert in another box must be untouched"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_resident_specialist_skips_poisoned_siblings_and_preserves_input_gradients() {
+    fn test_resident_specialist_skips_poisoned_siblings_and_preserves_input_gradients(
+    ) -> anyhow::Result<()> {
         use crate::train::DefaultTrainBackend as A;
         use burn::module::{ModuleMapper, ParamId};
         let device = Default::default();
         let spec = ragged_spec();
         let layer = MosmeFeedForward::<A>::new(&MosmeConfig::new(8, 4, spec.clone()), &device);
         crate::tensor_ext::force_initialization(&layer);
-        let selected = layer
-            .trainable(
-                &TrainingMode::Specialist {
-                    expert_id: "coding/python".into(),
-                },
-                &spec,
-            )
-            .unwrap();
+        let selected = layer.trainable(
+            &TrainingMode::Specialist {
+                expert_id: "coding/python".into(),
+            },
+            &spec,
+        )?;
         struct Poison<'a>(&'a [ParamId]);
         impl ModuleMapper<A> for Poison<'_> {
             fn map_float<const D: usize>(&mut self, p: Param<Tensor<A, D>>) -> Param<Tensor<A, D>> {
@@ -2708,35 +2827,38 @@ mod tests {
             .require_grad();
         let expected = layer
             .expert(0, 1)
-            .unwrap()
+            .context("expected expert")?
             .forward(x.clone().reshape([6, 8]))
             .reshape([2, 3, 8]);
-        let layer = selected.freeze(layer.map(&mut Poison(selected.ids().unwrap())));
+        let layer =
+            selected.freeze(layer.map(&mut Poison(selected.ids().context("expected ids")?)));
         let out = layer.forward_specialist(x.clone(), 0, 1);
         assert_eq!((out.clone() - expected).abs().max().into_scalar(), 0.0);
         let mut grads = out.powf_scalar(2.0).mean().backward();
-        assert!(x.grad(&grads).unwrap().abs().sum().into_scalar() > 0.0);
+        assert!(
+            x.grad(&grads)
+                .context("expected grad")?
+                .abs()
+                .sum()
+                .into_scalar()
+                > 0.0
+        );
         assert!(layer
             .expert(0, 0)
-            .unwrap()
+            .context("expected expert")?
             .fc_in_weight()
             .grad(&grads)
             .is_none());
         assert!(!selected.gradients::<A, _>(&mut grads, &layer).is_empty());
+        Ok(())
     }
 
     #[test]
-    fn test_training_mode_parsing() {
+    fn test_training_mode_parsing() -> anyhow::Result<()> {
+        assert_eq!(TrainingMode::parse("joint", None)?, TrainingMode::Joint);
+        assert_eq!(TrainingMode::parse("router", None)?.name(), "router");
         assert_eq!(
-            TrainingMode::parse("joint", None).unwrap(),
-            TrainingMode::Joint
-        );
-        assert_eq!(
-            TrainingMode::parse("router", None).unwrap().name(),
-            "router"
-        );
-        assert_eq!(
-            TrainingMode::parse("specialist", Some("coding/rust")).unwrap(),
+            TrainingMode::parse("specialist", Some("coding/rust"))?,
             TrainingMode::Specialist {
                 expert_id: "coding/rust".into()
             }
@@ -2745,10 +2867,11 @@ mod tests {
         // silent fall-back to training everything.
         assert!(TrainingMode::parse("specialist", None).is_err());
         assert!(TrainingMode::parse("nonsense", None).is_err());
+        Ok(())
     }
 
     #[test]
-    fn test_forward_specialist_bounds_the_index_by_its_own_box() {
+    fn test_forward_specialist_bounds_the_index_by_its_own_box() -> anyhow::Result<()> {
         // Box 0 holds three experts, box 1 only two. Index 2 is valid in box
         // 0 and must be rejected by the layout check for box 1 -- not slip past
         // a check against box 0's width and die on a bare slice index.
@@ -2763,11 +2886,12 @@ mod tests {
         let message = caught
             .err()
             .and_then(|e| e.downcast::<String>().ok().map(|s| *s))
-            .expect("an index past box 1 must panic with a message");
+            .context("an index past box 1 must panic with a message")?;
         assert!(
             message.contains("box 1 holds 2 experts"),
             "the layout check must name the box it checked: {message}"
         );
+        Ok(())
     }
 
     #[test]
@@ -2782,5 +2906,85 @@ mod tests {
         assert!(layout.is_enabled(0, 0));
         assert!(!layout.is_enabled(0, 2));
         assert_eq!(layout, spec.layout());
+    }
+
+    /// The router as it was before box masking existed: every field of
+    /// [`HierarchicalRouter`] but `box_mask`.
+    #[derive(Module, Debug)]
+    struct LegacyRouter<B: Backend> {
+        box_router: TopKRouter<B>,
+        expert_routers: Vec<TopKRouter<B>>,
+        masks: Vec<Param<Tensor<B, 2>>>,
+        top_box: usize,
+        top_expert: usize,
+        route_on_tokens: bool,
+        state_size: usize,
+    }
+
+    #[test]
+    fn test_a_router_saved_before_box_masks_loads_unchanged() -> anyhow::Result<()> {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let device = Default::default();
+        let cfg = config(ragged_spec());
+        let router = HierarchicalRouter::<B>::new(&cfg, &device);
+        crate::tensor_ext::force_initialization(&router);
+        let legacy = LegacyRouter {
+            box_router: router.box_router.clone(),
+            expert_routers: router.expert_routers.clone(),
+            masks: router.masks.clone(),
+            top_box: router.top_box,
+            top_expert: router.top_expert,
+            route_on_tokens: router.route_on_tokens,
+            state_size: router.state_size,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "mosme-legacy-router-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        crate::checkpoint::save_record::<B, _>(legacy.into_record(), &dir, "router")?;
+        let loaded = crate::checkpoint::load(
+            HierarchicalRouter::<B>::new(&cfg, &device),
+            &dir.join("router.mpk"),
+            &device,
+        )?;
+        assert!(!loaded.has_box_mask(), "an old record has no box mask");
+        let (x, cond) = inputs(&device);
+        let a = router.route(router.router_input(&x, &cond));
+        let b = loaded.route(loaded.router_input(&x, &cond));
+        assert_eq!(max_abs(a.composed_flat() - b.composed_flat()), 0.0);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_box_mask_switches_a_box_off_exactly() -> anyhow::Result<()> {
+        let device = Default::default();
+        let mut spec = ragged_spec();
+        let cfg = config(spec.clone());
+        let mut router = HierarchicalRouter::<B>::new(&cfg, &device);
+        crate::tensor_ext::force_initialization(&router);
+        assert!(!router.has_box_mask());
+        // All enabled on an unmasked router leaves it unmasked.
+        router.set_box_enabled(&[true, true], &device)?;
+        assert!(!router.has_box_mask());
+        assert!(router.set_box_enabled(&[false, false], &device).is_err());
+        assert!(router.set_box_enabled(&[true], &device).is_err());
+        router.set_box_enabled(&[true, false], &device)?;
+        assert_eq!(router.box_enabled(), [true, false]);
+        let (x, cond) = inputs(&device);
+        let gates = router.route(router.router_input(&x, &cond));
+        assert_eq!(max_abs(gates.box_gates.clone().narrow(1, 1, 1)), 0.0);
+        assert_eq!(max_abs(gates.box_probs.clone().narrow(1, 1, 1)), 0.0);
+        // A spec-disabled box builds the same mask.
+        spec.boxes[1].enabled = false;
+        let built = HierarchicalRouter::<B>::new(&config(spec.clone()), &device);
+        assert_eq!(built.box_enabled(), [true, false]);
+        // The box flag stays out of the serialized box unless it is false.
+        let enabled_box = serde_json::to_value(&ragged_spec().boxes[0])?;
+        assert!(enabled_box.get("enabled").is_none(), "{enabled_box}");
+        let disabled_box = serde_json::to_value(&spec.boxes[1])?;
+        assert_eq!(disabled_box["enabled"], serde_json::json!(false));
+        Ok(())
     }
 }

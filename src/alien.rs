@@ -3186,25 +3186,6 @@ pub fn certificate_checks() -> Result<Vec<Certificate>> {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use serde_json::Value;
@@ -3213,37 +3194,42 @@ mod tests {
 
     const FIXTURE: &str = include_str!("../tests/fixtures/alien_parity.json");
 
-    fn scratch(tag: &str) -> PathBuf {
+    fn scratch(tag: &str) -> anyhow::Result<PathBuf> {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("alien-test-{tag}-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 
-    fn floats(v: &Value) -> Vec<f64> {
+    fn floats(v: &Value) -> anyhow::Result<Vec<f64>> {
         v.as_array()
-            .unwrap()
+            .context("expected a JSON array")?
             .iter()
-            .map(|x| x.as_f64().unwrap())
-            .collect()
+            .map(|x| x.as_f64().context("expected a number"))
+            .collect::<anyhow::Result<_>>()
     }
 
-    fn fixture() -> (Value, Vec<Vec<f64>>) {
-        let fx: Value = serde_json::from_str(FIXTURE).unwrap();
-        let v: Vec<Vec<f64>> = fx["V"].as_array().unwrap().iter().map(floats).collect();
-        (fx, v)
+    fn fixture() -> anyhow::Result<(Value, Vec<Vec<f64>>)> {
+        let fx: Value = serde_json::from_str(FIXTURE)?;
+        let v = fx["V"]
+            .as_array()
+            .context("expected a JSON array for V")?
+            .iter()
+            .map(floats)
+            .collect::<anyhow::Result<_>>()?;
+        Ok((fx, v))
     }
 
-    fn fixture_specialists() -> Vec<SpecialistVector> {
-        let (fx, v) = fixture();
+    fn fixture_specialists() -> anyhow::Result<Vec<SpecialistVector>> {
+        let (fx, v) = fixture()?;
         let labels: Vec<String> = fx["labels"]
             .as_array()
-            .unwrap()
+            .context("expected a JSON array for labels")?
             .iter()
-            .map(|l| l.as_str().unwrap().to_string())
-            .collect();
-        v.into_iter()
+            .map(|l| Ok(l.as_str().context("expected a string")?.to_string()))
+            .collect::<anyhow::Result<_>>()?;
+        Ok(v.into_iter()
             .zip(&labels)
             .enumerate()
             .map(|(i, (vector, label))| SpecialistVector {
@@ -3253,7 +3239,7 @@ mod tests {
                 window_var: None,
                 source: None,
             })
-            .collect()
+            .collect())
     }
 
     fn close(a: f64, b: f64, rel: f64) -> bool {
@@ -3267,39 +3253,62 @@ mod tests {
     /// different factorizations (numpy SVD `lstsq` vs pivoted Householder),
     /// so they agree to rounding, not bit for bit.
     #[test]
-    fn prototype_parity_on_the_frozen_fixture() {
-        let (fx, v) = fixture();
-        let s = scales(&v, 1.5).unwrap();
-        for (mine, theirs) in s.nearest.iter().zip(floats(&fx["nn"])) {
+    fn prototype_parity_on_the_frozen_fixture() -> anyhow::Result<()> {
+        let (fx, v) = fixture()?;
+        let s = scales(&v, 1.5)?;
+        for (mine, theirs) in s.nearest.iter().zip(floats(&fx["nn"])?) {
             assert!(close(*mine, theirs, 1e-12), "nn {mine} vs {theirs}");
         }
-        assert!(close(s.scale, fx["scale"].as_f64().unwrap(), 1e-12));
-        assert!(close(s.bandwidth, fx["bandwidth"].as_f64().unwrap(), 1e-12));
-        let hull = AffineHull::fit(&v).unwrap();
-        assert_eq!(hull.rank() as u64, fx["affine_rank"].as_u64().unwrap());
+        assert!(close(
+            s.scale,
+            fx["scale"]
+                .as_f64()
+                .context("expected a number for scale")?,
+            1e-12
+        ));
+        assert!(close(
+            s.bandwidth,
+            fx["bandwidth"]
+                .as_f64()
+                .context("expected a number for bandwidth")?,
+            1e-12
+        ));
+        let hull = AffineHull::fit(&v)?;
+        assert_eq!(
+            hull.rank() as u64,
+            fx["affine_rank"]
+                .as_u64()
+                .context("expected an unsigned integer for affine_rank")?
+        );
 
         let mut points = Vec::new();
-        for spec in fx["candidates"].as_array().unwrap() {
-            match spec["kind"].as_str().unwrap() {
+        for spec in fx["candidates"]
+            .as_array()
+            .context("expected a JSON array for candidates")?
+        {
+            match spec["kind"]
+                .as_str()
+                .context("expected a string for kind")?
+            {
                 "weights" => {
                     let weights: Vec<(usize, f64)> = spec["weights"]
                         .as_object()
-                        .unwrap()
+                        .context("expected a JSON object for weights")?
                         .iter()
-                        .map(|(k, w)| (k.parse().unwrap(), w.as_f64().unwrap()))
-                        .collect();
-                    points.push(combination(&v, &weights).unwrap());
+                        .map(|(k, w)| Ok((k.parse()?, w.as_f64().context("expected a number")?)))
+                        .collect::<anyhow::Result<_>>()?;
+                    points.push(combination(&v, &weights)?);
                 }
-                "point" => points.push(floats(&spec["point"])),
-                other => panic!("unknown candidate kind {other}"),
+                "point" => points.push(floats(&spec["point"])?),
+                other => anyhow::bail!("unknown candidate kind {other}"),
             }
         }
-        let scores = score_points(&points, &v, &hull, &s).unwrap();
-        let residual = floats(&fx["residual"]);
-        let coherence = floats(&fx["coherence"]);
-        let kde = floats(&fx["kde"]);
-        let lik = floats(&fx["likelihood_norm"]);
-        let gap = floats(&fx["gap"]);
+        let scores = score_points(&points, &v, &hull, &s)?;
+        let residual = floats(&fx["residual"])?;
+        let coherence = floats(&fx["coherence"])?;
+        let kde = floats(&fx["kde"])?;
+        let lik = floats(&fx["likelihood_norm"])?;
+        let gap = floats(&fx["gap"])?;
         assert_eq!(scores.len(), residual.len());
         for (k, sc) in scores.iter().enumerate() {
             // On-hull residuals are rounding (~1e-14) on both sides.
@@ -3327,18 +3336,18 @@ mod tests {
         }
 
         // Farthest-interior selection over the midpoints is deterministic.
-        let picked = farthest_interior(&v, midpoints(&v).unwrap(), 12);
+        let picked = farthest_interior(&v, midpoints(&v)?, 12);
         let theirs: Vec<(usize, usize)> = fx["farthest_midpoint_pairs_k12"]
             .as_array()
-            .unwrap()
+            .context("expected a JSON array for farthest_midpoint_pairs_k12")?
             .iter()
             .map(|p| {
-                (
-                    p[0].as_u64().unwrap() as usize,
-                    p[1].as_u64().unwrap() as usize,
-                )
+                Ok((
+                    p[0].as_u64().context("expected an unsigned integer")? as usize,
+                    p[1].as_u64().context("expected an unsigned integer")? as usize,
+                ))
             })
-            .collect();
+            .collect::<anyhow::Result<_>>()?;
         let mine: Vec<(usize, usize)> = picked
             .iter()
             .map(|c| (c.weights[0].0, c.weights[1].0))
@@ -3348,25 +3357,26 @@ mod tests {
         // slerp, and the prototype's Poincare composition through mobius_add.
         let (a, b) = (&v[0], &v[17]);
         for t in ["0.25", "0.5"] {
-            let mine = slerp(a, b, t.parse().unwrap()).unwrap();
-            let theirs = floats(&fx["slerp_v0_v17"][t]);
+            let mine = slerp(a, b, t.parse()?)?;
+            let theirs = floats(&fx["slerp_v0_v17"][t])?;
             assert!(dist(&mine, &theirs) <= 1e-12, "slerp t={t}");
         }
         let pp = &fx["poincare_prototype_point"];
-        let (pa, pb) = (floats(&pp["a"]), floats(&pp["b"]));
+        let (pa, pb) = (floats(&pp["a"])?, floats(&pp["b"])?);
         let neg: Vec<f64> = pa.iter().map(|x| -x).collect();
-        let diff = mobius_add(&neg, &pb).unwrap();
-        let mine = mobius_add(&pa, &scaled(&diff, 0.5)).unwrap();
-        assert!(dist(&mine, &floats(&pp["out"])) <= 1e-12);
+        let diff = mobius_add(&neg, &pb)?;
+        let mine = mobius_add(&pa, &scaled(&diff, 0.5))?;
+        assert!(dist(&mine, &floats(&pp["out"])?) <= 1e-12);
+        Ok(())
     }
 
     /// The prototype's verified qualitative result, on its exact V: the top
     /// candidates are cross-field betweens at coherence ~1 / likelihood ~0,
     /// and both controls score ~0.
     #[test]
-    fn prototype_demo_result_reproduces_on_its_own_vectors() {
-        let specs = fixture_specialists();
-        let report = find_in_scope("all", &specs, &FinderConfig::default(), false, None).unwrap();
+    fn prototype_demo_result_reproduces_on_its_own_vectors() -> anyhow::Result<()> {
+        let specs = fixture_specialists()?;
+        let report = find_in_scope("all", &specs, &FinderConfig::default(), false, None)?;
         assert!(report.discriminates());
         assert!(
             report.self_checks.iter().all(|c| c.passed),
@@ -3392,21 +3402,22 @@ mod tests {
         );
         assert_eq!(report.manifold.affine_rank, 17);
         assert_eq!(report.manifold.codimension, 47);
+        Ok(())
     }
 
     /// The same, re-drawn with this crate's RNG (the prototype's
     /// distribution, not its numbers).
     #[test]
-    fn prototype_demo_result_reproduces_with_this_rng() {
+    fn prototype_demo_result_reproduces_with_this_rng() -> anyhow::Result<()> {
         let mut rng = StdRng::seed_from_u64(7);
-        let (known, labels, betweens) = demo_configuration(&mut rng).unwrap();
+        let (known, labels, betweens) = demo_configuration(&mut rng)?;
         let mut points = betweens.clone();
         points.extend(known.iter().take(3).cloned());
-        let hull = AffineHull::fit(&known).unwrap();
-        let nulls = nullspace_controls(&known, &hull, 3, &mut rng).unwrap();
+        let hull = AffineHull::fit(&known)?;
+        let nulls = nullspace_controls(&known, &hull, 3, &mut rng)?;
         assert_eq!(nulls.len(), 3);
         points.extend(nulls);
-        let scores = hull_scorer(&known, &points).unwrap();
+        let scores = hull_scorer(&known, &points)?;
         let mut order: Vec<usize> = (0..scores.len()).collect();
         order.sort_by(|a, b| scores[*b].gap.total_cmp(&scores[*a].gap));
         assert!(
@@ -3423,14 +3434,15 @@ mod tests {
             assert!(s.coherence < 1e-3, "null-space {s:?}");
         }
         assert_eq!(labels.len(), 18);
+        Ok(())
     }
 
     #[test]
-    fn certificates_all_pass() {
-        let certs = certificate_checks().unwrap();
+    fn certificates_all_pass() -> anyhow::Result<()> {
+        let certs = certificate_checks()?;
         assert_eq!(certs.len(), 6);
         for c in &certs {
-            println!(
+            eprintln!(
                 "alien::{:<58} residual {:.3e}  tolerance {:.1e}",
                 c.name, c.residual, c.tolerance
             );
@@ -3442,26 +3454,29 @@ mod tests {
                 c.tolerance
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn hull_certificate_fails_for_an_identity_or_base_reconstruction() {
+    fn hull_certificate_fails_for_an_identity_or_base_reconstruction() -> anyhow::Result<()> {
         let identity = |_: &[Vec<f64>], p: &[f64]| -> Result<Vec<f64>> { Ok(p.to_vec()) };
-        assert!(hull_exactness_residual(&identity).unwrap() > 1e-3);
+        assert!(hull_exactness_residual(&identity)? > 1e-3);
         let base = |known: &[Vec<f64>], _: &[f64]| -> Result<Vec<f64>> { Ok(known[0].clone()) };
-        assert!(hull_exactness_residual(&base).unwrap() > 1e-3);
+        assert!(hull_exactness_residual(&base)? > 1e-3);
+        Ok(())
     }
 
     #[test]
-    fn complement_certificate_fails_for_constant_coherence() {
+    fn complement_certificate_fails_for_constant_coherence() -> anyhow::Result<()> {
         let one = |_: &[Vec<f64>], _: &[f64]| -> Result<f64> { Ok(1.0) };
         let zero = |_: &[Vec<f64>], _: &[f64]| -> Result<f64> { Ok(0.0) };
-        assert!(complement_coherence_residual(&one).unwrap() >= 1.0);
-        assert!(complement_coherence_residual(&zero).unwrap() >= 1.0);
+        assert!(complement_coherence_residual(&one)? >= 1.0);
+        assert!(complement_coherence_residual(&zero)? >= 1.0);
+        Ok(())
     }
 
     #[test]
-    fn obvious_and_outrank_certificates_fail_for_a_coherence_only_scorer() {
+    fn obvious_and_outrank_certificates_fail_for_a_coherence_only_scorer() -> anyhow::Result<()> {
         let coherence_only = |known: &[Vec<f64>], points: &[Vec<f64>]| -> Result<Vec<PointScore>> {
             let mut s = hull_scorer(known, points)?;
             for x in &mut s {
@@ -3469,8 +3484,8 @@ mod tests {
             }
             Ok(s)
         };
-        assert!(known_obvious_residual(&coherence_only).unwrap() > 0.5);
-        assert!(between_within_residual(&coherence_only).unwrap() > 0.4);
+        assert!(known_obvious_residual(&coherence_only)? > 0.5);
+        assert!(between_within_residual(&coherence_only)? > 0.4);
         let inverted = |known: &[Vec<f64>], points: &[Vec<f64>]| -> Result<Vec<PointScore>> {
             let mut s = hull_scorer(known, points)?;
             for x in &mut s {
@@ -3478,46 +3493,50 @@ mod tests {
             }
             Ok(s)
         };
-        assert!(between_within_residual(&inverted).unwrap() > 1.0);
+        assert!(between_within_residual(&inverted)? > 1.0);
+        Ok(())
     }
 
     #[test]
-    fn geodesic_certificate_fails_for_a_chord_and_for_the_prototype_midpoint() {
+    fn geodesic_certificate_fails_for_a_chord_and_for_the_prototype_midpoint() -> anyhow::Result<()>
+    {
         let chord = |a: &[f64], b: &[f64], t: f64| -> Result<Vec<f64>> {
             Ok(a.iter()
                 .zip(b)
                 .map(|(x, y)| (1.0 - t) * x + t * y)
                 .collect())
         };
-        assert!(geodesic_residual(&chord).unwrap() > 1e-3);
+        assert!(geodesic_residual(&chord)? > 1e-3);
         // The prototype's composition: Euclidean scaling of the Mobius
         // difference. On the geodesic, but not at parameter t.
         let prototype = |a: &[f64], b: &[f64], t: f64| -> Result<Vec<f64>> {
             let neg: Vec<f64> = a.iter().map(|x| -x).collect();
             mobius_add(a, &scaled(&mobius_add(&neg, b)?, t))
         };
-        assert!(geodesic_residual(&prototype).unwrap() > 1e-3);
+        assert!(geodesic_residual(&prototype)? > 1e-3);
+        Ok(())
     }
 
     #[test]
-    fn survival_certificate_fails_without_the_minimums() {
+    fn survival_certificate_fails_without_the_minimums() -> anyhow::Result<()> {
         let reckless = SurvivalConfig {
             min_fit: 0,
             min_per_class: 0,
             min_report: 0,
             ..SurvivalConfig::default()
         };
-        assert!(survival_refusal_residual(&reckless).unwrap() >= 1.0);
+        assert!(survival_refusal_residual(&reckless)? >= 1.0);
+        Ok(())
     }
 
     #[test]
-    fn a_hull_that_fills_the_space_is_refused_with_its_numbers() {
+    fn a_hull_that_fills_the_space_is_refused_with_its_numbers() -> anyhow::Result<()> {
         let mut rng = StdRng::seed_from_u64(1);
         let full: Vec<Vec<f64>> = (0..10).map(|_| gaussian_vector(&mut rng, 5)).collect();
-        let err = AffineHull::fit(&full)
-            .unwrap()
+        let err = AffineHull::fit(&full)?
             .require_discriminating()
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string();
         assert!(err.contains("rank 5 in a 5-dimensional space"), "{err}");
         let specs: Vec<SpecialistVector> = full
@@ -3532,86 +3551,86 @@ mod tests {
             })
             .collect();
         assert!(rank(&specs, &RankOptions::default(), None).is_err());
+        Ok(())
     }
 
     #[test]
-    fn duplicates_and_degenerate_inputs_are_refused_or_handled() {
+    fn duplicates_and_degenerate_inputs_are_refused_or_handled() -> anyhow::Result<()> {
         // All knowns identical: rank 0, no scale.
         let same = vec![vec![1.0, 2.0, 3.0]; 4];
-        assert_eq!(AffineHull::fit(&same).unwrap().rank(), 0);
+        assert_eq!(AffineHull::fit(&same)?.rank(), 0);
         assert!(scales(&same, 1.5).is_err());
         // Collinear knowns: rank 1, a point on the line reconstructs.
         let line: Vec<Vec<f64>> = (0..5)
             .map(|i| vec![i as f64, 2.0 * i as f64, 1.0])
             .collect();
-        let hull = AffineHull::fit(&line).unwrap();
+        let hull = AffineHull::fit(&line)?;
         assert_eq!(hull.rank(), 1);
-        assert!(hull.residual(&[10.0, 20.0, 1.0]).unwrap() < 1e-12);
-        assert!((hull.residual(&[0.0, 0.0, 4.0]).unwrap() - 3.0).abs() < 1e-12);
+        assert!(hull.residual(&[10.0, 20.0, 1.0])? < 1e-12);
+        assert!((hull.residual(&[0.0, 0.0, 4.0])? - 3.0).abs() < 1e-12);
         // Dimension mismatch is an error, not a truncated dot product.
         assert!(hull.residual(&[1.0, 2.0]).is_err());
         assert!(AffineHull::fit(&[vec![1.0, f64::NAN]]).is_err());
+        Ok(())
     }
 
     #[test]
-    fn poincare_points_stay_inside_and_refuse_the_outside() {
+    fn poincare_points_stay_inside_and_refuse_the_outside() -> anyhow::Result<()> {
         // Past the clamp radius: moved onto it, and the geodesic between the
         // clamped ends still returns them.
         let a = vec![0.999_999_999_9, 0.0];
         let b = vec![-0.999_999_999_9, 0.0];
         for t in [0.0, 0.5, 1.0] {
-            let g = poincare_geodesic(&a, &b, t).unwrap();
+            let g = poincare_geodesic(&a, &b, t)?;
             assert!(norm(&g) <= 1.0 - BALL_EPS);
         }
         // At the clamp radius Mobius addition of near-antipodal points
         // cancels to ~1e-6 relative (the reason for the clamp); the
         // certificate checks 1e-8 up to norm 0.999.
-        let end = poincare_geodesic(&a, &b, 1.0).unwrap();
+        let end = poincare_geodesic(&a, &b, 1.0)?;
         assert!((end[0] + (1.0 - BALL_EPS)).abs() < 1e-4, "{end:?}");
         assert!(poincare_geodesic(&[1.0, 0.0], &[0.0, 0.0], 0.5).is_err());
         assert!(poincare_geodesic(&[f64::NAN, 0.0], &[0.0, 0.0], 0.5).is_err());
         // The true midpoint is equidistant; the prototype's point is not.
         let (a, b) = (vec![0.6, 0.1], vec![-0.2, 0.7]);
-        let m = poincare_geodesic(&a, &b, 0.5).unwrap();
-        let (da, db) = (
-            poincare_distance(&a, &m).unwrap(),
-            poincare_distance(&m, &b).unwrap(),
-        );
+        let m = poincare_geodesic(&a, &b, 0.5)?;
+        let (da, db) = (poincare_distance(&a, &m)?, poincare_distance(&m, &b)?);
         assert!((da - db).abs() < 1e-12);
         let neg: Vec<f64> = a.iter().map(|x| -x).collect();
-        let proto = mobius_add(&a, &scaled(&mobius_add(&neg, &b).unwrap(), 0.5)).unwrap();
+        let proto = mobius_add(&a, &scaled(&mobius_add(&neg, &b)?, 0.5))?;
         let (pa, pb) = (
-            poincare_distance(&a, &proto).unwrap(),
-            poincare_distance(&proto, &b).unwrap(),
+            poincare_distance(&a, &proto)?,
+            poincare_distance(&proto, &b)?,
         );
         assert!((pa - pb).abs() > 1e-2, "{pa} {pb}");
+        Ok(())
     }
 
     #[test]
-    fn curved_betweens_lie_on_the_hull() {
-        let specs = fixture_specialists();
+    fn curved_betweens_lie_on_the_hull() -> anyhow::Result<()> {
+        let specs = fixture_specialists()?;
         let known: Vec<Vec<f64>> = specs.iter().map(|s| s.vector.clone()).collect();
-        let hull = AffineHull::fit(&known).unwrap();
-        for c in slerp_midpoints(&known)
-            .unwrap()
+        let hull = AffineHull::fit(&known)?;
+        for c in slerp_midpoints(&known)?
             .iter()
-            .chain(poincare_midpoints(&known).unwrap().iter())
+            .chain(poincare_midpoints(&known)?.iter())
         {
-            let r = hull.residual(&c.point).unwrap();
+            let r = hull.residual(&c.point)?;
             assert!(
                 r < 1e-9 * (1.0 + norm(&c.point)),
                 "{:?} residual {r}",
                 c.generator
             );
         }
-        let s = slerp(&[1.0, 0.0, 0.0], &[0.0, 1.0, 0.0], 0.5).unwrap();
+        let s = slerp(&[1.0, 0.0, 0.0], &[0.0, 1.0, 0.0], 0.5)?;
         assert!((norm(&s) - 1.0).abs() < 1e-15);
         assert!(slerp(&[1.0, 0.0], &[-1.0, 0.0], 0.5).is_err());
+        Ok(())
     }
 
     #[test]
-    fn per_category_rank_runs_each_category_and_the_top_level() {
-        let mut specs = fixture_specialists();
+    fn per_category_rank_runs_each_category_and_the_top_level() -> anyhow::Result<()> {
+        let mut specs = fixture_specialists()?;
         specs.push(SpecialistVector {
             name: "lonely".into(),
             category: Some("solo".into()),
@@ -3623,7 +3642,7 @@ mod tests {
             per_category: true,
             ..RankOptions::default()
         };
-        let report = rank(&specs, &options, None).unwrap();
+        let report = rank(&specs, &options, None)?;
         let scopes: Vec<&str> = report.scopes.iter().map(|s| s.scope.as_str()).collect();
         assert_eq!(
             scopes,
@@ -3636,7 +3655,7 @@ mod tests {
         );
         assert_eq!(report.skipped.len(), 1);
         assert_eq!(report.skipped[0].scope, "category:solo");
-        let top = report.scopes.last().unwrap();
+        let top = report.scopes.last().context("expected a last item")?;
         assert_eq!(top.knowns, ["crypto", "ml", "networking", "solo"]);
         assert!(top.proposals.iter().all(|p| p.category_cross));
         // Likelihood over the 19 member specialists, not the 4 centroids:
@@ -3658,34 +3677,37 @@ mod tests {
         assert!(rendered.contains("alien-gap alone"), "{rendered}");
         assert!(rendered.contains("skipped category:solo"), "{rendered}");
         // Untagged vectors cannot be ranked per category.
-        let mut untagged = fixture_specialists();
+        let mut untagged = fixture_specialists()?;
         untagged[3].category = None;
         assert!(rank(&untagged, &options, None).is_err());
+        Ok(())
     }
 
     #[test]
-    fn ranking_is_deterministic_and_ids_are_unique() {
-        let specs = fixture_specialists();
-        let a = rank(&specs, &RankOptions::default(), None).unwrap();
-        let b = rank(&specs, &RankOptions::default(), None).unwrap();
+    fn ranking_is_deterministic_and_ids_are_unique() -> anyhow::Result<()> {
+        let specs = fixture_specialists()?;
+        let a = rank(&specs, &RankOptions::default(), None)?;
+        let b = rank(&specs, &RankOptions::default(), None)?;
         let ids_a: Vec<&str> = a.proposals().map(|p| p.id.as_str()).collect();
         let ids_b: Vec<&str> = b.proposals().map(|p| p.id.as_str()).collect();
         assert_eq!(ids_a, ids_b);
         let unique: HashSet<&str> = ids_a.iter().copied().collect();
         assert_eq!(unique.len(), ids_a.len());
         assert!(a.proposals().all(|p| p.id.starts_with("alien-")));
+        Ok(())
     }
 
     #[test]
-    fn survival_predictor_reports_honestly_and_ranks_with_it() {
+    fn survival_predictor_reports_honestly_and_ranks_with_it() -> anyhow::Result<()> {
         let (p, o) = synthetic_outcomes(12, 1);
         let err = train_survival(&p, &o, &SurvivalConfig::default())
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string();
         assert!(err.contains("refusing to fit"), "{err}");
 
         let (p, o) = synthetic_outcomes(60, 2);
-        let model = train_survival(&p, &o, &SurvivalConfig::default()).unwrap();
+        let model = train_survival(&p, &o, &SurvivalConfig::default())?;
         assert!(model.report.holdout_accuracy.is_none());
         assert!(
             model.render().contains("not reported"),
@@ -3699,36 +3721,40 @@ mod tests {
             survived: true,
             notes: String::new(),
         });
-        let model = train_survival(&p, &o, &SurvivalConfig::default()).unwrap();
+        let model = train_survival(&p, &o, &SurvivalConfig::default())?;
         let r = &model.report;
         assert_eq!(r.unmatched, 1);
         assert_eq!(r.train + r.holdout, 400);
-        let acc = r.holdout_accuracy.unwrap();
+        let acc = r.holdout_accuracy.context("expected holdout accuracy")?;
         assert!(
-            acc >= 0.9 && acc > r.majority_baseline_accuracy.unwrap(),
+            acc >= 0.9
+                && acc
+                    > r.majority_baseline_accuracy
+                        .context("expected majority baseline accuracy")?,
             "{r:?}"
         );
-        let (lo, hi) = r.holdout_accuracy_interval.unwrap();
+        let (lo, hi) = r
+            .holdout_accuracy_interval
+            .context("expected holdout accuracy interval")?;
         assert!(lo <= acc && acc <= hi);
         // The planted rule: coherence raises survival.
         let coherence_weight = model.weights[1];
         assert!(coherence_weight > 0.0);
 
         // Save, load, and rank with it.
-        let dir = scratch("survival");
+        let dir = scratch("survival")?;
         let path = dir.join("model.json");
-        model.save(&path).unwrap();
-        let loaded = SurvivalModel::load(&path).unwrap();
+        model.save(&path)?;
+        let loaded = SurvivalModel::load(&path)?;
         assert_eq!(loaded, model);
         let report = rank(
-            &fixture_specialists(),
+            &fixture_specialists()?,
             &RankOptions::default(),
             Some(&loaded),
-        )
-        .unwrap();
+        )?;
         assert!(report.render(3).contains("predicted survival"));
         for prop in report.proposals() {
-            let s = prop.survival.unwrap();
+            let s = prop.survival.context("expected survival")?;
             assert!((prop.rank_score - prop.gap * s).abs() < 1e-15);
         }
         // A duplicated id with different scores is refused.
@@ -3737,11 +3763,12 @@ mod tests {
             ..p[0].clone()
         });
         assert!(train_survival(&p, &o, &SurvivalConfig::default()).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn plans_must_be_complete_and_name_a_proposal() {
+    fn plans_must_be_complete_and_name_a_proposal() -> anyhow::Result<()> {
         let (p, _) = synthetic_outcomes(3, 4);
         let plan = Plan {
             proposal_id: p[0].id.clone(),
@@ -3751,23 +3778,28 @@ mod tests {
             failure_mode: "f".into(),
             falsification_test: "t".into(),
         };
-        check_plans(std::slice::from_ref(&plan), &p).unwrap();
+        check_plans(std::slice::from_ref(&plan), &p)?;
         let blank = Plan {
             falsification_test: "  ".into(),
             ..plan.clone()
         };
-        let err = blank.validate().unwrap_err().to_string();
+        let err = blank
+            .validate()
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
         assert!(err.contains("falsification_test"), "{err}");
         let orphan = Plan {
             proposal_id: "alien-000000000000".into(),
             ..plan
         };
         assert!(check_plans(&[orphan], &p).is_err());
+        Ok(())
     }
 
     #[test]
-    fn vector_files_round_trip_and_upsert() {
-        let dir = scratch("vectors");
+    fn vector_files_round_trip_and_upsert() -> anyhow::Result<()> {
+        let dir = scratch("vectors")?;
         let path = dir.join("v.json");
         let a = SpecialistVector {
             name: "a".into(),
@@ -3776,46 +3808,45 @@ mod tests {
             window_var: Some(vec![0.5, 0.25]),
             source: None,
         };
-        assert!(!upsert_vector(&path, a.clone()).unwrap());
+        assert!(!upsert_vector(&path, a.clone())?);
         let b = SpecialistVector {
             name: "b".into(),
             vector: vec![3.0, 4.0],
             ..a.clone()
         };
-        assert!(!upsert_vector(&path, b.clone()).unwrap());
+        assert!(!upsert_vector(&path, b.clone())?);
         let a2 = SpecialistVector {
             vector: vec![0.0, 1.0],
             ..a.clone()
         };
-        assert!(upsert_vector(&path, a2.clone()).unwrap());
-        assert_eq!(read_vectors(&path).unwrap(), vec![a2, b.clone()]);
+        assert!(upsert_vector(&path, a2.clone())?);
+        assert_eq!(read_vectors(&path)?, vec![a2, b.clone()]);
         // A bare array reads too; a dimension mismatch does not.
         let bare = dir.join("bare.json");
         std::fs::write(
             &bare,
             r#"[{"name":"x","vector":[1,2]},{"name":"y","vector":[3,4]}]"#,
-        )
-        .unwrap();
-        assert_eq!(read_vectors(&bare).unwrap().len(), 2);
+        )?;
+        assert_eq!(read_vectors(&bare)?.len(), 2);
         std::fs::write(
             &bare,
             r#"[{"name":"x","vector":[1,2]},{"name":"y","vector":[3]}]"#,
-        )
-        .unwrap();
+        )?;
         assert!(read_vectors(&bare).is_err());
         // JSONL round trip.
         let (props, outcomes) = synthetic_outcomes(5, 9);
         let pj = dir.join("p.jsonl");
-        write_jsonl(&pj, &props).unwrap();
-        assert_eq!(read_jsonl::<Proposal>(&pj).unwrap(), props);
+        write_jsonl(&pj, &props)?;
+        assert_eq!(read_jsonl::<Proposal>(&pj)?, props);
         let oj = dir.join("o.jsonl");
-        write_jsonl(&oj, &outcomes).unwrap();
-        assert_eq!(read_jsonl::<PilotOutcome>(&oj).unwrap(), outcomes);
-        std::fs::remove_dir_all(&dir).unwrap();
+        write_jsonl(&oj, &outcomes)?;
+        assert_eq!(read_jsonl::<PilotOutcome>(&oj)?, outcomes);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn whitening_pools_window_variance() {
+    fn whitening_pools_window_variance() -> anyhow::Result<()> {
         let mk = |name: &str, vector: Vec<f64>, var: Option<Vec<f64>>| SpecialistVector {
             name: name.into(),
             category: None,
@@ -3827,16 +3858,17 @@ mod tests {
             mk("a", vec![2.0, 10.0], Some(vec![4.0, 100.0])),
             mk("b", vec![4.0, 30.0], Some(vec![4.0, 100.0])),
         ];
-        let w = whiten_diagonal(&v).unwrap();
+        let w = whiten_diagonal(&v)?;
         // shrink = 1e-3 * mean(4, 100) = 0.052
         assert!((w[0].vector[0] - 2.0 / (4.052f64).sqrt()).abs() < 1e-12);
         assert!((w[1].vector[1] - 30.0 / (100.052f64).sqrt()).abs() < 1e-12);
         let missing = vec![v[0].clone(), mk("c", vec![1.0, 1.0], None)];
         assert!(whiten_diagonal(&missing).is_err());
+        Ok(())
     }
 
-    fn tiny_student_config() -> crate::student::StudentConfig {
-        serde_json::from_value(serde_json::json!({
+    fn tiny_student_config() -> anyhow::Result<crate::student::StudentConfig> {
+        Ok(serde_json::from_value(serde_json::json!({
             "hidden_size": 32,
             "num_layers": 2,
             "num_heads": 2,
@@ -3852,59 +3884,59 @@ mod tests {
             "geom_refine_steps": 1,
             "geom_cond_hidden": 8,
             "geom_frequency": 4,
-        }))
-        .unwrap()
+        }))?)
     }
 
     #[test]
-    fn embedding_a_student_checkpoint_is_deterministic_and_corpus_dependent() {
+    fn embedding_a_student_checkpoint_is_deterministic_and_corpus_dependent() -> anyhow::Result<()>
+    {
         type Eval = burn_ndarray::NdArray<f32>;
-        let dir = scratch("embed");
-        let config = tiny_student_config();
+        let dir = scratch("embed")?;
+        let config = tiny_student_config()?;
         let device = Default::default();
         <Eval as burn::tensor::backend::Backend>::seed(&device, 3);
-        let model = crate::student::GeometricStudent::<Eval>::new(&config, &device).unwrap();
+        let model = crate::student::GeometricStudent::<Eval>::new(&config, &device)?;
         crate::tensor_ext::force_initialization(&model);
-        let ckpt =
-            crate::checkpoint::save_content_addressed::<Eval, _>(model, &dir, "student").unwrap();
+        let ckpt = crate::checkpoint::save_content_addressed::<Eval, _>(model, &dir, "student")?;
         std::fs::write(
             dir.join("config.json"),
-            serde_json::to_vec(&serde_json::json!({ "student_config": config })).unwrap(),
-        )
-        .unwrap();
+            serde_json::to_vec(&serde_json::json!({ "student_config": config }))?,
+        )?;
         let tok = crate::tokenizer::ByteTokenizer::new();
         let rust = dir.join("rust.bin");
         let prose = dir.join("prose.bin");
         crate::corpus::TokenCorpus::write(
             &rust,
             &tok.encode_document(&"fn main() { let x = 1 + 2; println!(\"{x}\"); }\n".repeat(4)),
-        )
-        .unwrap();
+        )?;
         crate::corpus::TokenCorpus::write(
             &prose,
             &tok.encode_document(&"The quick brown fox jumps over the lazy dog. ".repeat(4)),
-        )
-        .unwrap();
+        )?;
         let options = EmbedOptions {
             windows: 3,
             window_len: Some(16),
         };
-        let a = embed_student(&ckpt, &rust, "rust", Some("coding"), &options).unwrap();
-        let again = embed_student(&ckpt, &rust, "rust", Some("coding"), &options).unwrap();
-        let b = embed_student(&ckpt, &prose, "prose", Some("text"), &options).unwrap();
+        let a = embed_student(&ckpt, &rust, "rust", Some("coding"), &options)?;
+        let again = embed_student(&ckpt, &rust, "rust", Some("coding"), &options)?;
+        let b = embed_student(&ckpt, &prose, "prose", Some("text"), &options)?;
         assert_eq!(a.vector.len(), 32);
         assert_eq!(a.vector, again.vector);
         assert!(dist(&a.vector, &b.vector) > 1e-6);
-        assert_eq!(a.window_var.as_ref().unwrap().len(), 32);
+        assert_eq!(
+            a.window_var.as_ref().context("expected window var")?.len(),
+            32
+        );
         assert!(a
             .source
             .as_ref()
-            .unwrap()
+            .context("expected source")?
             .contains("3 windows of 16 tokens"));
         // A token outside the vocabulary is refused.
         let bad = dir.join("bad.bin");
-        crate::corpus::TokenCorpus::write(&bad, &[1, 2, 60000, 4]).unwrap();
+        crate::corpus::TokenCorpus::write(&bad, &[1, 2, 60000, 4])?;
         assert!(embed_student(&ckpt, &bad, "bad", None, &options).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }

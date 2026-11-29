@@ -1073,27 +1073,9 @@ pub fn pacing_delay(
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
 
     /// 2026-11-20T12:00:00Z.
     const NOW: u64 = 1_795_176_000_000;
@@ -1120,8 +1102,9 @@ mod tests {
     }
 
     #[test]
-    fn a_429_with_retry_after_seconds_is_a_short_limit() {
-        let signal = classify(&response(429, &[("Retry-After", "30")], ""), NOW).unwrap();
+    fn a_429_with_retry_after_seconds_is_a_short_limit() -> anyhow::Result<()> {
+        let signal = classify(&response(429, &[("Retry-After", "30")], ""), NOW)
+            .context("expected a value")?;
         assert_eq!(signal.kind, RateLimitKind::PerMinute);
         assert_eq!(signal.retry_after, Some(Duration::from_secs(30)));
         assert!(signal.evidence.contains("HTTP 429"), "{}", signal.evidence);
@@ -1130,17 +1113,19 @@ mod tests {
             "{}",
             signal.evidence
         );
+        Ok(())
     }
 
     #[test]
-    fn a_429_with_an_http_date_retry_after_is_measured_from_now() {
+    fn a_429_with_an_http_date_retry_after_is_measured_from_now() -> anyhow::Result<()> {
         // 90 s after NOW, in all three RFC 9110 date forms.
         for date in [
             "Fri, 20 Nov 2026 12:01:30 GMT",
             "Friday, 20-Nov-26 12:01:30 GMT",
             "Fri Nov 20 12:01:30 2026",
         ] {
-            let signal = classify(&response(429, &[("retry-after", date)], ""), NOW).unwrap();
+            let signal = classify(&response(429, &[("retry-after", date)], ""), NOW)
+                .context("expected a value")?;
             assert_eq!(signal.retry_after, Some(Duration::from_secs(90)), "{date}");
             assert_eq!(signal.kind, RateLimitKind::PerMinute, "{date}");
         }
@@ -1149,12 +1134,13 @@ mod tests {
             &response(429, &[("Retry-After", "Fri, 20 Nov 2026 11:00:00 GMT")], ""),
             NOW,
         )
-        .unwrap();
+        .context("expected a value")?;
         assert_eq!(past.retry_after, Some(Duration::ZERO));
+        Ok(())
     }
 
     #[test]
-    fn reset_in_milliseconds_and_seconds_agree() {
+    fn reset_in_milliseconds_and_seconds_agree() -> anyhow::Result<()> {
         let reset_ms = NOW + 45_000;
         let as_ms = reset_ms.to_string();
         let as_s = (reset_ms / 1_000).to_string();
@@ -1180,18 +1166,19 @@ mod tests {
                 ),
                 NOW,
             )
-            .unwrap();
+            .context("expected a value")?;
             assert_eq!(signal.reset_at_unix_ms, Some(reset_ms), "value {value}");
             assert_eq!(signal.kind, RateLimitKind::PerMinute, "value {value}");
         }
         // Fractional epoch seconds round to the millisecond.
         assert_eq!(parse_reset_value("1795176045.5", NOW), Some(NOW + 45_500));
+        Ok(())
     }
 
     #[test]
-    fn openrouter_error_json_in_a_200_is_a_limit_not_an_answer() {
+    fn openrouter_error_json_in_a_200_is_a_limit_not_an_answer() -> anyhow::Result<()> {
         let body = r#"{"error":{"code":429,"message":"Rate limit exceeded: free-models-per-min.","metadata":{"headers":{"X-RateLimit-Limit":"20","X-RateLimit-Remaining":"0","X-RateLimit-Reset":"1795176060000"},"provider_name":null}},"user_id":"u"}"#;
-        let signal = classify(&response(200, &[], body), NOW).unwrap();
+        let signal = classify(&response(200, &[], body), NOW).context("expected a value")?;
         assert_eq!(signal.kind, RateLimitKind::PerMinute);
         assert_eq!(signal.reset_at_unix_ms, Some(NOW + 60_000));
         assert!(
@@ -1206,20 +1193,21 @@ mod tests {
         );
         // An upstream failure reported in a 200 is an overload.
         let upstream = r#"{"choices":[{"finish_reason":"error","error":{"code":502,"message":"Provider returned error"}}]}"#;
-        let signal = classify(&response(200, &[], upstream), NOW).unwrap();
+        let signal = classify(&response(200, &[], upstream), NOW).context("expected a value")?;
         assert_eq!(signal.kind, RateLimitKind::Overloaded);
         // An ordinary answer is not a signal.
         let ok = r#"{"choices":[{"message":{"role":"assistant","content":"hi"}}]}"#;
         assert!(classify(&response(200, &[], ok), NOW).is_none());
+        Ok(())
     }
 
     #[test]
-    fn daily_caps_are_told_apart_from_per_minute_limits() {
+    fn daily_caps_are_told_apart_from_per_minute_limits() -> anyhow::Result<()> {
         let midnight = NOW + 12 * 3_600_000;
         let daily = format!(
             r#"{{"error":{{"code":429,"message":"Rate limit exceeded: free-models-per-day. Add 10 credits to unlock 1000 free model requests per day","metadata":{{"headers":{{"X-RateLimit-Limit":"50","X-RateLimit-Remaining":"0","X-RateLimit-Reset":"{midnight}"}}}}}}}}"#
         );
-        let signal = classify(&response(429, &[], &daily), NOW).unwrap();
+        let signal = classify(&response(429, &[], &daily), NOW).context("expected a value")?;
         assert_eq!(
             signal.kind,
             RateLimitKind::Daily,
@@ -1230,7 +1218,9 @@ mod tests {
         let minute =
             r#"{"error":{"code":429,"message":"Rate limit exceeded: free-models-per-min."}}"#;
         assert_eq!(
-            classify(&response(429, &[], minute), NOW).unwrap().kind,
+            classify(&response(429, &[], minute), NOW)
+                .context("expected a value")?
+                .kind,
             RateLimitKind::PerMinute
         );
         // No words at all: the reset distance decides.
@@ -1238,47 +1228,54 @@ mod tests {
         let near = (NOW + 30_000).to_string();
         assert_eq!(
             classify(&response(429, &[("x-ratelimit-reset", &far)], "{}"), NOW)
-                .unwrap()
+                .context("expected a value")?
                 .kind,
             RateLimitKind::Daily
         );
         assert_eq!(
             classify(&response(429, &[("x-ratelimit-reset", &near)], "{}"), NOW)
-                .unwrap()
+                .context("expected a value")?
                 .kind,
             RateLimitKind::PerMinute
         );
         assert_eq!(
-            classify(&response(429, &[], ""), NOW).unwrap().kind,
+            classify(&response(429, &[], ""), NOW)
+                .context("expected a value")?
+                .kind,
             RateLimitKind::Unknown
         );
+        Ok(())
     }
 
     #[test]
-    fn a_402_is_credits() {
+    fn a_402_is_credits() -> anyhow::Result<()> {
         let body = r#"{"error":{"code":402,"message":"Insufficient credits. Add more using https://openrouter.ai/credits"}}"#;
-        let signal = classify(&response(402, &[], body), NOW).unwrap();
+        let signal = classify(&response(402, &[], body), NOW).context("expected a value")?;
         assert_eq!(signal.kind, RateLimitKind::Credits);
         assert_eq!(
             plan_pause(&signal, NOW, 0, &policy(), 0.5).verdict,
             PauseVerdict::Disable
         );
+        Ok(())
     }
 
     #[test]
-    fn a_503_and_a_502_are_overloads() {
+    fn a_503_and_a_502_are_overloads() -> anyhow::Result<()> {
         for status in [502, 503, 504, 529] {
-            let signal = classify(&response(status, &[], "<html>busy</html>"), NOW).unwrap();
+            let signal = classify(&response(status, &[], "<html>busy</html>"), NOW)
+                .context("expected a value")?;
             assert_eq!(signal.kind, RateLimitKind::Overloaded, "status {status}");
         }
-        let with_hint = classify(&response(503, &[("Retry-After", "7")], ""), NOW).unwrap();
+        let with_hint = classify(&response(503, &[("Retry-After", "7")], ""), NOW)
+            .context("expected a value")?;
         assert_eq!(with_hint.retry_after, Some(Duration::from_secs(7)));
+        Ok(())
     }
 
     #[test]
-    fn nim_problem_documents_are_read() {
+    fn nim_problem_documents_are_read() -> anyhow::Result<()> {
         let body = r#"{"type":"about:blank","status":429,"title":"Too Many Requests","detail":"Rate limit exceeded, please retry in 20 seconds."}"#;
-        let signal = classify(&response(429, &[], body), NOW).unwrap();
+        let signal = classify(&response(429, &[], body), NOW).context("expected a value")?;
         assert_eq!(signal.retry_after, Some(Duration::from_secs(20)));
         assert_eq!(signal.kind, RateLimitKind::PerMinute);
         assert!(
@@ -1288,6 +1285,7 @@ mod tests {
         );
         // The same document in a 200 is still a limit.
         assert!(classify(&response(200, &[], body), NOW).is_some());
+        Ok(())
     }
 
     #[test]
@@ -1322,13 +1320,14 @@ mod tests {
     }
 
     #[test]
-    fn retry_after_ms_header_wins() {
+    fn retry_after_ms_header_wins() -> anyhow::Result<()> {
         let signal = classify(
             &response(429, &[("retry-after-ms", "1500"), ("retry-after", "9")], ""),
             NOW,
         )
-        .unwrap();
+        .context("expected a value")?;
         assert_eq!(signal.retry_after, Some(Duration::from_millis(1_500)));
+        Ok(())
     }
 
     #[test]

@@ -152,7 +152,7 @@ before it has learned anything.
 
 | Flag | What it does | Certified |
 |---|---|---|
-| `--lr-schedule warmup-cosine` | Warmup then cosine decay | Never exceeds its peak; ramp non-decreasing, decay non-increasing |
+| `--lr-schedule cosine` | Warmup then cosine decay | Never exceeds its peak; ramp non-decreasing, decay non-increasing |
 | `--accumulate k` | `k` micro-batches per optimizer step, **averaged** not summed | Real gradients folded through the accumulator reproduce one `k`× batch, and the cycle fires on that cadence whether batches were folded or skipped |
 | `--clip-norm` | Rescales a merely-large step | — (complements the gradient *gate*, which discards a pathological one) |
 | `--ema-decay` | Bias-corrected weight averaging | Coefficients sum to 1; the blend never leaves the interval its inputs span |

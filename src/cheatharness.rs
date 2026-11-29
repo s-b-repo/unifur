@@ -263,6 +263,27 @@ impl HarnessProfile {
         {
             return false;
         }
+        // A newer gate version only adds rules, so moving back to an older one
+        // is the loosening edit.
+        if self.mixing.gate_version < other.mixing.gate_version {
+            return false;
+        }
+        // The learned layer drops a row at or above its threshold, so raising
+        // one is the loosening edit; so is naming fewer families, since a
+        // calibrated profile turns the layer off for a family it leaves out.
+        // An empty map means the gate's own threshold for every family, which
+        // a named one cannot be ranked against.
+        let (mine, theirs) = (
+            &self.mixing.learned_quarantine_ppm,
+            &other.mixing.learned_quarantine_ppm,
+        );
+        if mine.is_empty() != theirs.is_empty()
+            || theirs
+                .iter()
+                .any(|(family, t)| mine.get(family).is_none_or(|m| m > t))
+        {
+            return false;
+        }
         // Admitting a pair the baseline struck is a loosening edit, whatever
         // else changed. Sets must be a subset.
         if !self
@@ -310,6 +331,19 @@ impl HarnessProfile {
                 "mix.admitted_pairs {}->{}",
                 other.mixing.admitted_pairs.len(),
                 self.mixing.admitted_pairs.len()
+            ));
+        }
+        if self.mixing.gate_version != other.mixing.gate_version {
+            parts.push(format!(
+                "gate {}->{}",
+                other.mixing.gate_version.as_str(),
+                self.mixing.gate_version.as_str()
+            ));
+        }
+        if self.mixing.learned_quarantine_ppm != other.mixing.learned_quarantine_ppm {
+            parts.push(format!(
+                "learned {:?}->{:?}",
+                other.mixing.learned_quarantine_ppm, self.mixing.learned_quarantine_ppm
             ));
         }
         for class in ALL_CLASSES {
@@ -1200,23 +1234,6 @@ pub fn render_round(round: &Round, baseline: &HarnessProfile) -> String {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`/`expect`, which is the
-// right thing for a test to say. The grant is scoped to this module:
-// production code in the same file is still denied it (see the `[lints]` table
-// in `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit
-)]
 mod tests {
     use super::*;
 
@@ -1391,6 +1408,40 @@ mod tests {
             !removed.is_monotone_over(&base),
             "dropping the gate returns reasoned suppressions to Note: a loosening"
         );
+    }
+
+    /// A learned operating point is a threshold: raising it, or leaving a
+    /// family out of a calibrated profile, is a loosening; lowering one, or
+    /// naming a new family, is not.
+    #[test]
+    fn monotone_rejects_raising_or_dropping_a_learned_threshold() {
+        let mut base = HarnessProfile::default();
+        for family in ["rust", "python"] {
+            base.mixing
+                .learned_quarantine_ppm
+                .insert(family.to_string(), 900_000);
+        }
+        let mut raised = base.clone();
+        raised
+            .mixing
+            .learned_quarantine_ppm
+            .insert("rust".to_string(), 950_000);
+        assert!(!raised.is_monotone_over(&base));
+        let mut dropped = base.clone();
+        dropped.mixing.learned_quarantine_ppm.remove("python");
+        assert!(!dropped.is_monotone_over(&base));
+        assert!(!HarnessProfile::default().is_monotone_over(&base));
+        let mut lowered = base.clone();
+        lowered
+            .mixing
+            .learned_quarantine_ppm
+            .insert("rust".to_string(), 850_000);
+        lowered
+            .mixing
+            .learned_quarantine_ppm
+            .insert("c".to_string(), 990_000);
+        assert!(lowered.is_monotone_over(&base));
+        assert!(lowered.diff_summary(&base).contains("learned"));
     }
 
     /// A gate is a floor: `Some(Note)` over a class the scanner grades higher
@@ -1724,7 +1775,7 @@ mod tests {
         let cand = group
             .iter()
             .find(|c| c.acceptance.is_accepted())
-            .expect("escalating data-suppression must be accepted on this corpus");
+            .context("escalating data-suppression must be accepted on this corpus")?;
         reg.commit(&start, cand, "test")?;
         assert_ne!(reg.current(), &start);
         reg.rollback()?;
@@ -1750,7 +1801,7 @@ mod tests {
         let good = group
             .iter()
             .find(|c| c.acceptance.is_accepted())
-            .expect("an accepted candidate")
+            .context("an accepted candidate")?
             .clone();
         reg.commit(&head, &good, "test")?;
 
@@ -1798,7 +1849,9 @@ mod tests {
             provenance: "hand edit".to_string(),
         });
         tampered.save(&path)?;
-        let err = Registry::load(&path).expect_err("a loosening head must be refused");
+        let err = Registry::load(&path)
+            .err()
+            .context("a loosening head must be refused")?;
         assert!(format!("{err:#}").contains("weaker"), "got: {err:#}");
 
         let mut disabled = reg.clone();
@@ -1894,7 +1947,7 @@ mod tests {
         let stack = group
             .iter()
             .find(|c| c.profile.provenance.contains("stack"))
-            .expect("two independently helping moves must be stacked");
+            .context("two independently helping moves must be stacked")?;
         let helped: Vec<&Candidate> = group
             .iter()
             .filter(|c| c.acceptance.is_accepted() && !c.profile.provenance.contains("stack"))
@@ -2049,13 +2102,17 @@ mod tests {
             &empty_code,
             "{\"code\":\"\",\"lang\":\"rust\",\"cheat\":false}\n",
         )?;
-        let err = load_corpus(&empty_code).expect_err("an empty snippet must be refused");
+        let err = load_corpus(&empty_code)
+            .err()
+            .context("an empty snippet must be refused")?;
         assert!(err.to_string().contains("no code"), "got: {err}");
         drop(std::fs::remove_file(&empty_code));
 
         let malformed = dir.join(format!("cheatharness-bad-{}.jsonl", std::process::id()));
         std::fs::write(&malformed, "not json\n")?;
-        let err = load_corpus(&malformed).expect_err("a malformed row must be refused");
+        let err = load_corpus(&malformed)
+            .err()
+            .context("a malformed row must be refused")?;
         assert!(
             err.to_string().contains("bad") || err.to_string().contains(":1:"),
             "the refusal must name the file and line, got: {err}"
@@ -2064,7 +2121,9 @@ mod tests {
 
         let empty_file = dir.join(format!("cheatharness-none-{}.jsonl", std::process::id()));
         std::fs::write(&empty_file, "\n\n")?;
-        let err = load_corpus(&empty_file).expect_err("an empty corpus must be refused");
+        let err = load_corpus(&empty_file)
+            .err()
+            .context("an empty corpus must be refused")?;
         assert!(err.to_string().contains("empty"), "got: {err}");
         drop(std::fs::remove_file(&empty_file));
 
@@ -2227,7 +2286,7 @@ mod tests {
     }
 
     #[test]
-    fn a_gate_naming_an_unknown_class_is_refused() {
+    fn a_gate_naming_an_unknown_class_is_refused() -> anyhow::Result<()> {
         // serde accepts any string key, so without `validate` a typo becomes
         // a gate that never matches: a suppression that reads as active and
         // does nothing. The refusal has to happen at load and at commit.
@@ -2239,7 +2298,10 @@ mod tests {
                 .collect(),
             provenance: "typo".to_string(),
         };
-        let err = p.validate().expect_err("a bogus class key must be refused");
+        let err = p
+            .validate()
+            .err()
+            .context("a bogus class key must be refused")?;
         assert!(
             err.to_string().contains("data-stubb"),
             "the refusal must name the offending key, got: {err}"
@@ -2249,10 +2311,12 @@ mod tests {
             std::env::temp_dir().join(format!("cheatharness-bad-{}.json", std::process::id()));
         std::fs::write(
             &path,
-            serde_json::to_string(&p).expect("the fixture serializes"),
+            serde_json::to_string(&p).context("the fixture serializes")?,
         )
-        .expect("writing the fixture is setup, not the assertion");
-        let err = HarnessProfile::load(&path).expect_err("load must refuse the bogus key");
+        .context("writing the fixture is setup, not the assertion")?;
+        let err = HarnessProfile::load(&path)
+            .err()
+            .context("load must refuse the bogus key")?;
         assert!(err.to_string().contains("data-stubb"));
         drop(std::fs::remove_file(&path));
 
@@ -2263,6 +2327,7 @@ mod tests {
                 .insert(class_key(class).to_string(), ClassGate::default());
         }
         good.validate()
-            .expect("every real CheatClass must be a valid gate key");
+            .context("every real CheatClass must be a valid gate key")?;
+        Ok(())
     }
 }

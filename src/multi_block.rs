@@ -31,7 +31,7 @@ use crate::{
     sigma::{P_MEAN, P_STD, SIGMA_MAX, SIGMA_MIN},
     solver::{SolverKind, SolverState},
 };
-use burn::tensor::{backend::Backend, Tensor};
+use burn::tensor::{backend::Backend, Bool, Tensor, TensorData};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use std::collections::HashMap;
 
@@ -197,6 +197,7 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
             ..SamplingStats::default()
         };
         let mut ever_gated = vec![false; b];
+        let mut has_previous = vec![false; b];
         let mut prev_x0: Option<Tensor<B, 2>> = None;
         let mut current_k: usize = 1;
         let mut solver = SolverState::new(config.solver);
@@ -297,21 +298,42 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
             };
             let new_z = solver.step(sigma, s_next, z.clone(), &x0, &mut predictor, rng);
 
-            match &prev_x0 {
-                None => z = new_z,
-                Some(prev) => {
-                    let gate = config.strategy.gate.for_block(base_block);
-                    let report = quality::evaluate(gate, prev, &x0, probs.as_ref());
-                    stats.ledger.record(base_block, &report);
-                    for (i, ok) in report.passed.iter().enumerate() {
-                        if !ok {
-                            ever_gated[i] = true;
-                        }
-                    }
-                    z = merge_kept(&new_z, &z, &report.passed);
+            let valid: Vec<bool> = new_z
+                .clone()
+                .is_finite()
+                .all_dim(1)
+                .bool_and(x0.clone().is_finite().all_dim(1))
+                .into_data()
+                .iter::<bool>()
+                .collect();
+            let mut passed = valid;
+            if let Some(prev) = &prev_x0 {
+                let gate = config.strategy.gate.for_block(base_block);
+                let mut report = quality::evaluate(gate, prev, &x0, probs.as_ref());
+                for ((ok, &valid), &previous) in
+                    report.passed.iter_mut().zip(&passed).zip(&has_previous)
+                {
+                    *ok = valid && (*ok || !previous);
                 }
+                stats.ledger.record(base_block, &report);
+                passed = report.passed;
             }
-            prev_x0 = Some(x0);
+            for ((gated, previous), &ok) in
+                ever_gated.iter_mut().zip(&mut has_previous).zip(&passed)
+            {
+                *gated |= !ok;
+                *previous |= ok;
+            }
+            if passed.iter().all(|&ok| ok) {
+                z = new_z;
+                prev_x0 = Some(x0);
+            } else {
+                let mask = row_mask(&passed, &new_z.device());
+                solver.reject_history_rows(mask);
+                let previous = prev_x0.as_ref().unwrap_or(&z);
+                prev_x0 = Some(merge_kept(&x0, previous, &passed));
+                z = merge_kept(&new_z, &z, &passed);
+            }
         }
 
         stats.gated_samples = ever_gated.iter().filter(|&&g| g).count();
@@ -771,32 +793,15 @@ pub(crate) fn euler_step<B: Backend>(
 
 /// Keep old latent rows where `keep[i] == false`.
 fn merge_kept<B: Backend>(new: &Tensor<B, 2>, old: &Tensor<B, 2>, keep: &[bool]) -> Tensor<B, 2> {
-    let device = new.device();
-    let mask_f: Vec<f32> = keep.iter().map(|&k| if k { 1.0 } else { 0.0 }).collect();
-    let mask = Tensor::<B, 1>::from_floats(mask_f.as_slice(), &device).unsqueeze_dim::<2>(1);
-    new.clone() * mask.clone() + old.clone() * (mask.neg() + 1.0)
+    let mask = row_mask(keep, &new.device()).expand(new.dims());
+    old.clone().mask_where(mask, new.clone())
+}
+
+fn row_mask<B: Backend>(keep: &[bool], device: &B::Device) -> Tensor<B, 2, Bool> {
+    Tensor::from_bool(TensorData::new(keep.to_vec(), [keep.len(), 1]), device)
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use burn_ndarray::NdArray;
@@ -806,7 +811,10 @@ mod tests {
     #[test]
     fn test_merge_kept_selects_rows() {
         let device = Default::default();
-        let new = Tensor::<B, 2>::ones([3, 2], &device);
+        let new = Tensor::<B, 2>::from_floats(
+            [[1.0, 1.0], [f32::NAN, f32::INFINITY], [1.0, 1.0]],
+            &device,
+        );
         let old = Tensor::<B, 2>::zeros([3, 2], &device);
         let merged = merge_kept(&new, &old, &[true, false, true]);
         let got: Vec<f32> = merged.into_data().convert::<f32>().iter::<f32>().collect();

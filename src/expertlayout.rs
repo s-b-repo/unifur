@@ -544,25 +544,6 @@ pub fn coalesced_regions(
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use crate::routing::RouterKind;
@@ -582,30 +563,34 @@ mod tests {
 
     /// `blocks` groups of `size` experts under a seeded shuffle of ids; every
     /// pair inside a block co-fires, nothing crosses blocks.
-    fn planted(blocks: usize, size: usize, seed: u64) -> (CoActivation, Vec<Vec<usize>>) {
+    fn planted(
+        blocks: usize,
+        size: usize,
+        seed: u64,
+    ) -> anyhow::Result<(CoActivation, Vec<Vec<usize>>)> {
         let e = blocks * size;
         let mut ids: Vec<usize> = (0..e).collect();
         let mut rng = StdRng::seed_from_u64(seed);
         ids.shuffle(&mut rng);
         let groups: Vec<Vec<usize>> = ids.chunks(size).map(<[usize]>::to_vec).collect();
-        let mut co = CoActivation::new(e).unwrap();
+        let mut co = CoActivation::new(e)?;
         for g in &groups {
-            co.observe(g).unwrap();
+            co.observe(g)?;
             for _ in 0..20 {
                 let a = g[rng.random_range(0..size)];
                 let b = g[rng.random_range(0..size)];
-                co.observe(&[a, b]).unwrap();
+                co.observe(&[a, b])?;
             }
         }
-        (co, groups)
+        Ok((co, groups))
     }
 
     #[test]
-    fn co_activation_counts_symmetrically_and_rejects_bad_ids() {
-        let mut co = CoActivation::new(4).unwrap();
-        co.observe(&[2, 0, 2]).unwrap();
-        co.observe(&[0, 2, 3]).unwrap();
-        co.observe(&[]).unwrap();
+    fn co_activation_counts_symmetrically_and_rejects_bad_ids() -> anyhow::Result<()> {
+        let mut co = CoActivation::new(4)?;
+        co.observe(&[2, 0, 2])?;
+        co.observe(&[0, 2, 3])?;
+        co.observe(&[])?;
         assert_eq!(co.count(0, 2), 2);
         assert_eq!(co.count(2, 0), 2);
         assert_eq!(co.count(2, 3), 1);
@@ -617,39 +602,41 @@ mod tests {
         assert!(co.observe(&[4]).is_err());
         assert!(CoActivation::new(0).is_err());
 
-        let mut windowed = CoActivation::new(3).unwrap();
+        let mut windowed = CoActivation::new(3)?;
         let l = layer("trunk.sparse[0]", 3, vec![vec![0], vec![1], vec![2]]);
-        windowed.observe_window(&l, 2).unwrap();
+        windowed.observe_window(&l, 2)?;
         assert_eq!(windowed.count(0, 1), 1);
         assert_eq!(windowed.count(1, 2), 1);
         assert_eq!(windowed.count(0, 2), 0);
-        let mut single = CoActivation::new(3).unwrap();
-        single.observe_layer(&l).unwrap();
+        let mut single = CoActivation::new(3)?;
+        single.observe_layer(&l)?;
         assert_eq!(single.total_mass(), 0, "top-1 sets carry no pairs");
         assert!(single.observe_layer(&layer("x", 4, vec![])).is_err());
+        Ok(())
     }
 
     #[test]
-    fn box_observation_counts_only_where_the_box_fired() {
+    fn box_observation_counts_only_where_the_box_fired() -> anyhow::Result<()> {
         let boxes = layer("probe.box", 2, vec![vec![0], vec![1], vec![0]]);
         let experts = layer(
             "probe.box[0].expert",
             3,
             vec![vec![0, 1], vec![1, 2], vec![0, 2]],
         );
-        let mut co = CoActivation::new(3).unwrap();
-        co.observe_box(&boxes, 0, &experts).unwrap();
+        let mut co = CoActivation::new(3)?;
+        co.observe_box(&boxes, 0, &experts)?;
         assert_eq!(co.count(0, 1), 1);
         assert_eq!(co.count(0, 2), 1);
         assert_eq!(co.count(1, 2), 0, "box 0 was not selected at position 1");
         assert!(co.observe_box(&boxes, 2, &experts).is_err());
+        Ok(())
     }
 
     #[test]
-    fn a_planted_structure_is_recovered_contiguously() {
-        let (co, groups) = planted(4, 3, 11);
-        let plan = plan_layout(&co, 2).unwrap();
-        println!(
+    fn a_planted_structure_is_recovered_contiguously() -> anyhow::Result<()> {
+        let (co, groups) = planted(4, 3, 11)?;
+        let plan = plan_layout(&co, 2)?;
+        eprintln!(
             "planted 4x3: locality {:.3} -> {:.3}, expected runs {:.3} -> {:.3}, order {:?}",
             plan.locality_before,
             plan.locality_after,
@@ -666,46 +653,51 @@ mod tests {
         assert_eq!(plan.locality_after, 1.0);
         for g in &groups {
             let slots: Vec<usize> = g.iter().map(|&e| plan.inverse[e]).collect();
-            let (lo, hi) = (slots.iter().min().unwrap(), slots.iter().max().unwrap());
+            let (lo, hi) = (
+                slots.iter().min().context("expected min")?,
+                slots.iter().max().context("expected max")?,
+            );
             assert_eq!(hi - lo + 1, g.len(), "block {g:?} sits in slots {slots:?}");
-            assert_eq!(contiguous_runs(g, &plan.inverse).unwrap(), 1);
+            assert_eq!(contiguous_runs(g, &plan.inverse)?, 1);
         }
         // Not 1.0: a block of three in slots s..s+2 is one run, but an
         // observed pair of its two ends is still two.
         assert!(plan.runs_before > plan.runs_after);
         // Deterministic: the same counts plan the same order.
-        assert_eq!(plan_layout(&co, 2).unwrap(), plan);
+        assert_eq!(plan_layout(&co, 2)?, plan);
+        Ok(())
     }
 
     #[test]
-    fn an_already_good_order_is_kept_rather_than_lowered() {
+    fn an_already_good_order_is_kept_rather_than_lowered() -> anyhow::Result<()> {
         // A chain 0-1-2-3 in identity order is perfectly local at window 1.
         // Greedy starts at the most-used expert (1), goes to 2 (more used than
         // 0), then 3, then 0: two of three links local. The plan keeps the
         // identity instead.
-        let mut co = CoActivation::new(4).unwrap();
+        let mut co = CoActivation::new(4)?;
         for _ in 0..10 {
-            co.observe(&[0, 1]).unwrap();
-            co.observe(&[1, 2]).unwrap();
-            co.observe(&[2, 3]).unwrap();
+            co.observe(&[0, 1])?;
+            co.observe(&[1, 2])?;
+            co.observe(&[2, 3])?;
         }
         for _ in 0..5 {
-            co.observe(&[1]).unwrap();
-            co.observe(&[2]).unwrap();
+            co.observe(&[1])?;
+            co.observe(&[2])?;
         }
-        co.observe(&[1]).unwrap();
-        let plan = plan_layout(&co, 1).unwrap();
+        co.observe(&[1])?;
+        let plan = plan_layout(&co, 1)?;
         assert!(plan.kept_identity, "{plan:?}");
         assert_eq!(plan.order, vec![0, 1, 2, 3]);
         assert_eq!(plan.locality_before, 1.0);
         assert_eq!(plan.locality_after, 1.0);
         assert!(plan_layout(&co, 0).is_err());
+        Ok(())
     }
 
     #[test]
-    fn laid_out_reads_are_byte_identical_and_coalesce() {
-        let (co, _) = planted(3, 2, 5);
-        let plan = plan_layout(&co, 1).unwrap();
+    fn laid_out_reads_are_byte_identical_and_coalesce() -> anyhow::Result<()> {
+        let (co, _) = planted(3, 2, 5)?;
+        let plan = plan_layout(&co, 1)?;
         let mut rng = StdRng::seed_from_u64(9);
         let blobs: Vec<Vec<u8>> = (0..plan.experts)
             .map(|i| {
@@ -717,13 +709,10 @@ mod tests {
                 (0..len).map(|_| rng.random()).collect()
             })
             .collect();
-        let (bytes, extents) = apply_layout(&blobs, &plan).unwrap();
+        let (bytes, extents) = apply_layout(&blobs, &plan)?;
         assert_eq!(bytes.len(), blobs.iter().map(Vec::len).sum::<usize>());
         for (e, blob) in blobs.iter().enumerate() {
-            assert_eq!(
-                read_expert(&bytes, &extents, &plan, e).unwrap(),
-                blob.as_slice()
-            );
+            assert_eq!(read_expert(&bytes, &extents, &plan, e)?, blob.as_slice());
         }
         assert!(read_expert(&bytes, &extents, &plan, plan.experts).is_err());
         assert!(read_expert(&bytes[..bytes.len() / 2], &extents, &plan, plan.order[5]).is_err());
@@ -731,11 +720,11 @@ mod tests {
 
         // A whole slot range reads as one region; a gap splits it.
         let all: Vec<usize> = plan.order.clone();
-        let one = coalesced_regions(&extents, &plan, &all, 100).unwrap();
+        let one = coalesced_regions(&extents, &plan, &all, 100)?;
         assert_eq!(one.len(), 1);
         assert_eq!(one[0], Region::new(100, bytes.len()));
         let gapped = [plan.order[1], plan.order[4]];
-        let regions = coalesced_regions(&extents, &plan, &gapped, 0).unwrap();
+        let regions = coalesced_regions(&extents, &plan, &gapped, 0)?;
         let nonempty = gapped.iter().filter(|&&e| !blobs[e].is_empty()).count();
         assert!(regions.len() <= nonempty);
         assert_eq!(
@@ -744,18 +733,19 @@ mod tests {
             "the regions cover exactly the requested experts' bytes"
         );
         for r in &regions {
-            let start = usize::try_from(r.offset).unwrap();
+            let start = usize::try_from(r.offset)?;
             assert!(start + r.len <= bytes.len());
         }
+        Ok(())
     }
 
     #[test]
-    fn validate_rejects_every_malformed_plan() {
-        let (co, _) = planted(2, 2, 3);
-        let good = plan_layout(&co, 1).unwrap();
-        good.validate().unwrap();
-        let json = good.to_json().unwrap();
-        assert_eq!(LayoutPlan::from_json(&json).unwrap(), good);
+    fn validate_rejects_every_malformed_plan() -> anyhow::Result<()> {
+        let (co, _) = planted(2, 2, 3)?;
+        let good = plan_layout(&co, 1)?;
+        good.validate()?;
+        let json = good.to_json()?;
+        assert_eq!(LayoutPlan::from_json(&json)?, good);
 
         let mut dup = good.clone();
         dup.order[1] = dup.order[0];
@@ -779,36 +769,32 @@ mod tests {
         let tampered = json.replacen("\"window\": 1", "\"window\": 0", 1);
         assert_ne!(tampered, json);
         assert!(LayoutPlan::from_json(&tampered).is_err());
+        Ok(())
     }
 
     #[test]
-    fn a_traced_routing_plans_a_valid_layout() {
+    fn a_traced_routing_plans_a_valid_layout() -> anyhow::Result<()> {
         // End to end through the probe's own control router: trace, observe
         // with a decode window, plan, lay out, read back.
         use crate::routeprobe::{marker_tokens, PooledControlRouter, Pooling, RoutingTracer};
         let router =
-            PooledControlRouter::seeded(crate::tokenizer::VOCAB_SIZE, 8, 8, 2, Pooling::Prefix, 4)
-                .unwrap();
-        let trace = router
-            .routing_trace(&marker_tokens("fn route(x: u8) -> u8 { x }"))
-            .unwrap();
-        let mut co = CoActivation::new(8).unwrap();
+            PooledControlRouter::seeded(crate::tokenizer::VOCAB_SIZE, 8, 8, 2, Pooling::Prefix, 4)?;
+        let trace = router.routing_trace(&marker_tokens("fn route(x: u8) -> u8 { x }"))?;
+        let mut co = CoActivation::new(8)?;
         for l in &trace.layers {
-            co.observe_window(l, 2).unwrap();
+            co.observe_window(l, 2)?;
         }
-        let plan = plan_layout(&co, 2).unwrap();
-        println!(
+        let plan = plan_layout(&co, 2)?;
+        eprintln!(
             "control router: locality {:.3} -> {:.3}, runs {:.3} -> {:.3}",
             plan.locality_before, plan.locality_after, plan.runs_before, plan.runs_after
         );
         assert!(plan.locality_after >= plan.locality_before);
         let blobs: Vec<Vec<u8>> = (0..8u8).map(|i| vec![i; usize::from(i)]).collect();
-        let (bytes, extents) = apply_layout(&blobs, &plan).unwrap();
+        let (bytes, extents) = apply_layout(&blobs, &plan)?;
         for (e, blob) in blobs.iter().enumerate() {
-            assert_eq!(
-                read_expert(&bytes, &extents, &plan, e).unwrap(),
-                blob.as_slice()
-            );
+            assert_eq!(read_expert(&bytes, &extents, &plan, e)?, blob.as_slice());
         }
+        Ok(())
     }
 }

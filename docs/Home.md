@@ -92,8 +92,9 @@ counts passing tests — so a training signal built on test outcomes alone rewar
 exactly the wrong behaviour.
 
 > **In this repository.** `src/cheat.rs` (`CheatReport`, `Finding`, `Severity`,
-> `CheatClass`, `GateReport`, `scan`, `load_from_dir`, `gate`), wired as
-> `dblocks cheat`. Certificates: the `cheat` group (51). Tests: 201 in-module.
+> `CheatClass`, `GateReport`, `scan`, `load_from_dir`, `gate`, `CheatGate`,
+> `GateVersion`), wired as `dblocks cheat`. Certificates: the `cheat` group
+> (60 on 2026-11-29). Tests: 332 `#[test]` functions in the module.
 > The paired half is `src/codegen_eval.rs` (`CorpusIndex`, `decontaminate`,
 > `admit`, `split`, `TaskOutcome`, `Scorecard`), certificates in the
 > `codegen_eval` group (19), and the task generator
@@ -135,6 +136,34 @@ assembled from concatenated string literals will pass. This raises the cost of
 cheating; it is a gate on reward, not a sandbox. Two mitigations sit outside it:
 keep the gate script and `src/verify.rs` out of the model's writable tree, and
 re-hash them after every evaluation.
+
+**The training gate (gate V2).** The same module screens training data before
+a trainer or packer uses it (`CheatGate`): rows that game tests, carry grader
+notes, smuggle hidden content or hold secrets are dropped. A red-team audit
+found that the V1 gate dropped only 248 of 618 synthetic cheats and rejected a
+lot of ordinary code. `GateVersion::V2` drops 606 of 618 and none of 75 clean
+controls, deterministically. It no longer reads a language's own grammar
+(C++ `->` and `::`, PHP `$this->`, Rust match arms) as language mixing,
+routes each row to its language's rules by label or by detected content, and
+caps a row at 256 KB. The red-team corpus, `tests/fixtures/cheat_redteam`
+(known misses listed with reasons), runs as a regression test and as
+certificates. The version is recorded: a record without one reads as V1, so
+old runs keep their data, and `LanguageBatch::load`'s default gate stays V1.
+New admission data is screened with V2 (`dblocks cheat screen`, `dblocks
+cheat admit`, and `lm tokenize` and `tblock train` under the `q1` profile;
+see [Quality profiles](Training-Guide.md#quality-profiles---profile-legacyq1)).
+
+In unprompted source rows (a chunk or a whole file from a repository), hidden
+content that is how the file was written is graded as a note, not a drop: IE
+conditional comments, commented-out script includes, server-side includes,
+email-layout styling, BOMs and zero-width characters left by generators, and
+similar artefacts. Shapes that can carry smuggled bytes (zero-width inside a
+Latin word, mixed Latin-Cyrillic words, bidi embeddings, concealing escapes)
+stay reject-grade, and answers are graded as before. The learned second
+opinion (`src/mlcheat.rs`) is opt-in and not part of the training gate, which
+runs the patterns only. AntiCheat AC-13 adds per-family calibration of its
+threshold (`calibrate_learned_quarantine`); a family without enough clean
+calibration rows gets no operating point, so the layer is off there.
 
 ## Cheat: rewards integrity
 

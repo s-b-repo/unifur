@@ -24,7 +24,7 @@ use crate::{
     rawdata::RawImageDataset,
     reweight::{LogVarianceHead, SigmaImportanceSampler, UncertaintyWeighting},
     schedule::BalanceSchedule,
-    schedule::{BalanceScope, Ema, GlobalLoad, GradientAccumulator, LossScales, LrSchedule},
+    schedule::{BalanceScope, Cycle, Ema, GlobalLoad, GradientAccumulator, LossScales, LrSchedule},
     vit::ViTDiTConfig,
 };
 use crate::{
@@ -32,7 +32,7 @@ use crate::{
     lm::{LanguageModel, Unlikelihood},
 };
 use burn::{
-    module::Module,
+    module::{AutodiffModule, Module},
     tensor::{backend::AutodiffBackend, Distribution, Tensor},
 };
 use burn_autodiff::checkpoint::strategy::{
@@ -469,9 +469,6 @@ where
     let config_json = serde_json::to_value(config).context("serialize training config")?;
     let mut restored: Option<TrainState> = None;
     if let Some(path) = &config.resume {
-        model = model
-            .load_file(path, &Recorder::new(), &device)
-            .map_err(|err| anyhow::anyhow!("resume from {}: {err}", path.display()))?;
         match TrainState::for_model(path)? {
             Some(state) => {
                 let dir = TrainState::dir_for(path);
@@ -512,6 +509,9 @@ where
                 path.display()
             ),
         }
+        model = model
+            .load_file(path, &Recorder::new(), &device)
+            .map_err(|err| anyhow::anyhow!("resume from {}: {err}", path.display()))?;
     }
     // These are wired only into the `dblock` step (see `Reweighting::dblock_step`
     // and `compute_loss`, which returns no routing for the other objectives).
@@ -575,6 +575,16 @@ where
     }
     let mut global_load =
         (config.balance_scope == BalanceScope::Global).then(|| GlobalLoad::new(config.accumulate));
+    let restored_extras: Option<DblockExtras> = restored
+        .as_ref()
+        .map(|state| serde_json::from_value(state.extras.clone()))
+        .transpose()
+        .context("parse dblock training state")?;
+    let continuing_distillation = restored
+        .as_ref()
+        .and_then(|state| state.config.get("objective"))
+        .and_then(|objective| objective.get("Distill"))
+        .is_some();
 
     // The teachers are frozen: separate checkpoints, or a snapshot of the
     // starting model when none is given. Several distil at once (29.2).
@@ -592,7 +602,21 @@ where
                 };
             let mut list = vec![match &config.teacher {
                 Some(path) => load(path)?,
-                None => model.clone(),
+                None => {
+                    match (&restored_extras, &config.resume) {
+                        (Some(extras), Some(resume)) if continuing_distillation => {
+                            let file = extras.self_teacher.as_ref().context(
+                            "this checkpoint has no frozen teacher; supply the original teacher with --teacher",
+                        )?;
+                            let dir = TrainState::dir_for(resume);
+                            file.verify(&dir, "frozen self-distillation teacher")?;
+                            model.clone().load_record(
+                                checkpoint::load_record::<TrainBackend<C>, _>(&dir, file, &device)?,
+                            )
+                        }
+                        _ => model.clone(),
+                    }
+                }
             }];
             for path in &config.extra_teachers {
                 list.push(load(path)?);
@@ -620,6 +644,9 @@ where
         _ => Vec::new(),
     };
     let teacher_refs: TeacherRefs<'_, C> = teachers.iter().map(|(t, w)| (t, *w)).collect();
+    if matches!(config.objective, Objective::Distill(_)) {
+        crate::distill::teacher_weight_total(&teacher_refs)?;
+    }
 
     // --- Phase: preflight -------------------------------------------------
     //
@@ -717,7 +744,7 @@ where
     let mut nonfinite_losses = 0usize;
     let mut elapsed_before = 0.0f64;
     let mut start_step = 0usize;
-    if let Some(state) = &restored {
+    if let (Some(state), Some(extras)) = (&restored, restored_extras) {
         let resume = config
             .resume
             .as_ref()
@@ -749,8 +776,6 @@ where
             }
             (_, head) => logvar_head = head,
         }
-        let extras: DblockExtras =
-            serde_json::from_value(state.extras.clone()).context("parse dblock training state")?;
         // `take()` only once the shadow file is known present: inside the tuple
         // pattern it ran first, so enabling `--ema-decay` on a resume whose
         // state had no shadow dropped the EMA for the whole run.
@@ -770,6 +795,14 @@ where
             }
         }
         scales = extras.scales;
+        if let Some(current) = &global_load {
+            if let Some(saved) = extras
+                .global_load
+                .filter(|saved| saved.window() == current.window())
+            {
+                global_load = Some(saved);
+            }
+        }
         if importance.is_some() {
             importance = extras.importance.or(importance);
         }
@@ -803,65 +836,68 @@ where
         let Some(dir) = &config.out_dir else {
             return Ok(None);
         };
-        let model_path = checkpoint::save_content_addressed(model.clone(), dir, "dblocks")?;
-        let state_dir = TrainState::dir_for(&model_path);
-        // Rewritten from scratch: a directory left by an earlier save of the
-        // same weights (a dedupe hit) must not keep stale companions.
-        if state_dir.exists() {
-            std::fs::remove_dir_all(&state_dir)
-                .with_context(|| format!("clear {}", state_dir.display()))?;
-        }
-        let optimizer = Some(checkpoint::save_record::<TrainBackend<C>, _>(
-            optim.to_record(),
-            &state_dir,
-            "optimizer",
-        )?);
-        let head_file = head
-            .map(|h| {
-                checkpoint::save_record::<TrainBackend<C>, _>(
-                    h.clone().into_record(),
-                    &state_dir,
-                    "head",
-                )
+        checkpoint::save_training_checkpoint(model, dir, "dblocks", |model_file, state_dir| {
+            let mut extras = extras.clone();
+            if config.teacher.is_none() {
+                if let Some((teacher, _)) = teachers.first() {
+                    extras.self_teacher = Some(checkpoint::save_record::<TrainBackend<C>, _>(
+                        teacher.clone().into_record(),
+                        state_dir,
+                        "self-teacher",
+                    )?);
+                }
+            }
+            let optimizer = Some(checkpoint::save_record::<TrainBackend<C>, _>(
+                optim.to_record(),
+                state_dir,
+                "optimizer",
+            )?);
+            let head_file = head
+                .map(|h| {
+                    checkpoint::save_record::<TrainBackend<C>, _>(
+                        h.clone().into_record(),
+                        state_dir,
+                        "head",
+                    )
+                })
+                .transpose()?;
+            let head_optimizer = head_optim
+                .map(|o| {
+                    checkpoint::save_record::<TrainBackend<C>, _>(
+                        o.to_record(),
+                        state_dir,
+                        "head-optimizer",
+                    )
+                })
+                .transpose()?;
+            let ema_file = ema
+                .map(|e| {
+                    checkpoint::save_record::<TrainBackend<C>, _>(
+                        e.shadow().clone().into_record(),
+                        state_dir,
+                        "ema",
+                    )
+                })
+                .transpose()?;
+            Ok(TrainState {
+                format_version: checkpoint::STATE_FORMAT_VERSION,
+                kind: "dblock".into(),
+                step,
+                seed: config.seed,
+                host_rng: serde_json::to_value(rng).context("serialize host RNG")?,
+                config: config_json.clone(),
+                build: checkpoint::BuildInfo::current(),
+                datasets: dataset_identity.clone(),
+                model: model_file,
+                optimizer,
+                ema: ema_file,
+                head: head_file,
+                head_optimizer,
+                extras: serde_json::to_value(extras).context("serialize training extras")?,
+                saved_unix_secs: checkpoint::unix_now(),
             })
-            .transpose()?;
-        let head_optimizer = head_optim
-            .map(|o| {
-                checkpoint::save_record::<TrainBackend<C>, _>(
-                    o.to_record(),
-                    &state_dir,
-                    "head-optimizer",
-                )
-            })
-            .transpose()?;
-        let ema_file = ema
-            .map(|e| {
-                checkpoint::save_record::<TrainBackend<C>, _>(
-                    e.shadow().clone().into_record(),
-                    &state_dir,
-                    "ema",
-                )
-            })
-            .transpose()?;
-        let state = TrainState {
-            format_version: checkpoint::STATE_FORMAT_VERSION,
-            kind: "dblock".into(),
-            step,
-            seed: config.seed,
-            host_rng: serde_json::to_value(rng).context("serialize host RNG")?,
-            config: config_json.clone(),
-            build: checkpoint::BuildInfo::current(),
-            datasets: dataset_identity.clone(),
-            model: checkpoint::model_entry(&model_path)?,
-            optimizer,
-            ema: ema_file,
-            head: head_file,
-            head_optimizer,
-            extras: serde_json::to_value(extras).context("serialize training extras")?,
-            saved_unix_secs: checkpoint::unix_now(),
-        };
-        state.write(&state_dir)?;
-        Ok(Some(model_path))
+        })
+        .map(Some)
     };
     let extras_now = |scales: &LossScales,
                       importance: &Option<SigmaImportanceSampler>,
@@ -872,7 +908,8 @@ where
                       nonfinite_losses: usize,
                       elapsed: f64,
                       ema: &Option<Ema<DblockClassifier<TrainBackend<C>>>>,
-                      sources: &SourceStats| DblockExtras {
+                      sources: &SourceStats,
+                      global_load: &Option<GlobalLoad>| DblockExtras {
         scales: scales.clone(),
         importance: importance.clone(),
         health: health.clone(),
@@ -888,6 +925,8 @@ where
         elapsed_secs: elapsed,
         ema_updates: ema.as_ref().map(Ema::updates),
         sources: sources.clone(),
+        global_load: global_load.clone(),
+        self_teacher: None,
     };
     if config.accumulate > 1 {
         println!(
@@ -897,7 +936,28 @@ where
     }
 
     let mut checkpoint_pending = false;
+    let mut completed_steps = start_step;
+    let mut cycle_start = None;
     for step in start_step..config.steps {
+        if config.out_dir.is_some() && accumulator.every() > 1 && !accumulator.has_pending() {
+            cycle_start = Some((
+                step,
+                rng.clone(),
+                extras_now(
+                    &scales,
+                    &importance,
+                    &health,
+                    &running,
+                    &summary,
+                    loss_sum,
+                    nonfinite_losses,
+                    elapsed_before + start.elapsed().as_secs_f64(),
+                    &ema,
+                    &source_stats,
+                    &global_load,
+                ),
+            ));
+        }
         // The device stream is a pure function of (seed, step): see `step_seed`.
         <TrainBackend<C> as burn::tensor::backend::Backend>::seed(
             &device,
@@ -1113,6 +1173,7 @@ where
             }
         }
 
+        completed_steps = step + 1;
         if health.should_abort(&config.checks) {
             let detail = format!(
                 "{} consecutive steps rejected; last reason: {}",
@@ -1172,6 +1233,7 @@ where
                 elapsed_before + start.elapsed().as_secs_f64(),
                 &ema,
                 &source_stats,
+                &global_load,
             );
             if let Some(path) = save_state(
                 step + 1,
@@ -1201,28 +1263,40 @@ where
     };
     summary.elapsed_secs = elapsed_before + start.elapsed().as_secs_f64();
 
-    // The final checkpoint carries the state as of `config.steps`, so a later
-    // `--resume --steps N+M` continues rather than restarts.
-    let extras = extras_now(
-        &scales,
-        &importance,
-        &health,
-        &running,
-        &summary,
-        loss_sum,
-        nonfinite_losses,
-        summary.elapsed_secs,
-        &ema,
-        &source_stats,
-    );
+    // Pending gradients have not changed the weights. Checkpoint their cycle's
+    // starting state so the next run can replay those batches.
+    let (checkpoint_step, checkpoint_rng, extras) = if let Some((step, rng_at_start, extras)) =
+        cycle_start.filter(|_| accumulator.has_pending())
+    {
+        println!("checkpoint at step {step}; resume will replay the unfinished cycle");
+        (step, rng_at_start, extras)
+    } else {
+        (
+            completed_steps,
+            rng,
+            extras_now(
+                &scales,
+                &importance,
+                &health,
+                &running,
+                &summary,
+                loss_sum,
+                nonfinite_losses,
+                summary.elapsed_secs,
+                &ema,
+                &source_stats,
+                &global_load,
+            ),
+        )
+    };
     summary.checkpoint = save_state(
-        config.steps,
+        checkpoint_step,
         &model,
         &optim,
         logvar_head.as_ref(),
         logvar_optim.as_ref(),
         ema.as_ref(),
-        &rng,
+        &checkpoint_rng,
         &extras,
     )?;
 
@@ -1271,6 +1345,10 @@ struct DblockExtras {
     ema_updates: Option<usize>,
     #[serde(default)]
     sources: SourceStats,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    global_load: Option<GlobalLoad>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    self_teacher: Option<checkpoint::StateFile>,
 }
 
 /// What a run's data is, for the training state (roadmap Phase 28), one
@@ -1587,6 +1665,7 @@ impl<B: AutodiffBackend<FloatElem = f32>> Reweighting<'_, B> {
             Some(window) if !parts.routing.is_empty() => {
                 let device = batch.pixel_values.device();
                 let mut total: Option<Tensor<B, 1>> = None;
+                let block_start = model.layer_range(block_idx).start;
                 for (layer, routing) in parts.routing.iter().enumerate() {
                     let load: Vec<f32> = routing
                         .load
@@ -1596,7 +1675,7 @@ impl<B: AutodiffBackend<FloatElem = f32>> Reweighting<'_, B> {
                         .convert::<f32>()
                         .iter::<f32>()
                         .collect();
-                    let global = window.observe(layer, &load);
+                    let global = window.observe(block_start + layer, &load);
                     let e = routing.experts;
                     let f = Tensor::<B, 1>::from_floats(global.as_slice(), &device).reshape([1, e]);
                     let p = routing.prob_mass.clone().reshape([1, e]);
@@ -1606,7 +1685,7 @@ impl<B: AutodiffBackend<FloatElem = f32>> Reweighting<'_, B> {
                         Some(acc) => acc + term,
                     });
                 }
-                extra.push(("balance_window", format!("{}", window.filled(0))));
+                extra.push(("balance_window", format!("{}", window.filled(block_start))));
                 // The model folded its micro-batch term into `parts.loss`, so
                 // the aggregate path below must run even without a schedule.
                 if scheduled_balance.is_none() {
@@ -1862,6 +1941,20 @@ fn default_accumulate() -> usize {
     1
 }
 
+/// How a language-model optimizer step combines its microbatches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LmAccumulationWeighting {
+    /// Pool targets when accumulating supported masked and graded SFT.
+    /// Resumes use the checkpoint's weighting, including legacy sidecars.
+    #[default]
+    Auto,
+    /// Pool the masked loss numerator and total supervised target weight.
+    Tokens,
+    /// Give every scheduled microbatch the same weight.
+    Microbatches,
+}
+
 /// Configuration for [`train_lm`] (roadmap Phase 24).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LmTrainConfig {
@@ -1872,10 +1965,15 @@ pub struct LmTrainConfig {
     /// image loop). `Constant` at the peak reproduces the old fixed-lr loop.
     #[serde(default = "default_lm_lr_schedule")]
     pub lr_schedule: LrSchedule,
-    /// Micro-batches per optimizer step, averaged not summed (roadmap 20.2).
-    /// `1` steps on every micro-batch, exactly as before.
+    /// Microbatches per optimizer step. `1` steps on every microbatch.
     #[serde(default = "default_accumulate")]
     pub accumulate: usize,
+    /// Denominator used to pool microbatch losses and gradients.
+    #[serde(default)]
+    pub accumulation_weighting: LmAccumulationWeighting,
+    /// Skip trailing pad positions beyond every row's supervised prefix.
+    #[serde(default)]
+    pub trim_right_padding: bool,
     /// Rescale the accumulated gradient above this global norm (roadmap
     /// 20.3). `0.0` disables clipping exactly.
     #[serde(default)]
@@ -1921,6 +2019,53 @@ pub struct LmTrainConfig {
     /// Decensor the trained model afterwards (roadmap 31.6): the final
     /// checkpoint is the best Heretic trial rather than the raw weights.
     pub heretic: Option<crate::heretic::HereticConfig>,
+    /// Warmup-stable-decay (alien set as-01). `None` trains on
+    /// `lr_schedule` exactly as before; `Some` replaces it. Skipped when
+    /// `None`, so a run without it records the same configuration as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wsd: Option<crate::schedule::Wsd>,
+    /// Count-sketch every step's gradient and report its signal-to-noise
+    /// ratio (as-01). It only reads the gradients: a run with it takes the
+    /// same steps as a run without.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grad_sketch: Option<crate::schedule::GradSketchConfig>,
+    /// Start the WSD decay when the sketched ratio falls below a threshold
+    /// (as-01). Needs `wsd` and `grad_sketch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decay_sensor: Option<crate::schedule::DecaySensor>,
+    /// Held-out next-token NLL during the run. Evaluation only: the weights
+    /// and every random stream are untouched by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heldout: Option<HeldOutEval>,
+    /// Decay-phase spectral truncation (alien set as-03): from `at_step` on,
+    /// every trunk linear map is projected after each optimizer step onto
+    /// the rank whose factors hold `keep` of its parameters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spectral_truncation: Option<crate::lowrank::SpectralTruncation>,
+    /// The quality profile the run's CLI defaults came from
+    /// ([`crate::defaults`]). Left out of the record when legacy, so a
+    /// legacy run records what a pre-profile build did, and a record
+    /// without it reads as legacy. Training itself never reads it: every
+    /// default it chose is already explicit in the fields above.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::defaults::QualityProfile::is_legacy"
+    )]
+    pub quality_profile: crate::defaults::QualityProfile,
+    /// The run trained on corpora without admission records although its
+    /// profile requires them (`--unadmitted-corpus`, AntiCheat AC-04).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unadmitted_corpus: bool,
+}
+
+/// Held-out evaluation inside an LM run: the first `windows` sequential
+/// windows of `corpus` (all of them for `0`, see [`sequential_windows`]),
+/// after every `every` steps (`0`: only after the last).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldOutEval {
+    pub corpus: PathBuf,
+    pub every: usize,
+    pub windows: usize,
 }
 
 impl Default for LmTrainConfig {
@@ -1931,6 +2076,8 @@ impl Default for LmTrainConfig {
             lr: 3e-4,
             lr_schedule: default_lm_lr_schedule(),
             accumulate: default_accumulate(),
+            accumulation_weighting: LmAccumulationWeighting::default(),
+            trim_right_padding: false,
             clip_norm: 0.0,
             ema_decay: None,
             weight_decay: 0.01,
@@ -1950,6 +2097,13 @@ impl Default for LmTrainConfig {
             direction: None,
             direction_weight: 0.0,
             heretic: None,
+            wsd: None,
+            grad_sketch: None,
+            decay_sensor: None,
+            heldout: None,
+            spectral_truncation: None,
+            quality_profile: crate::defaults::QualityProfile::Legacy,
+            unadmitted_corpus: false,
         }
     }
 }
@@ -1987,9 +2141,13 @@ pub struct LmTrainReport {
     /// Labeled targets seen over the whole run.
     pub penalized_tokens: usize,
     pub tokens_seen: usize,
+    /// Positions submitted to training across all sampled windows.
+    pub training_positions: usize,
     pub elapsed_secs: f64,
     /// The final checkpoint, when `out_dir` was set.
     pub checkpoint: Option<PathBuf>,
+    /// Exported EMA or post-processed weights for inference.
+    pub evaluation_checkpoint: Option<PathBuf>,
     /// The step a resumed run continued from; 0 for a fresh run.
     pub resumed_from_step: usize,
     /// Every periodic checkpoint written, as `(steps completed, model path)`.
@@ -2022,6 +2180,23 @@ pub struct LmTrainReport {
     /// Largest causally-valid attention score over the trunk at the last
     /// logged step (Kimi K2 early-warning metric); 0 when never probed.
     pub last_max_logit: f32,
+    /// The WSD decay start the run ended with; `None` without WSD.
+    pub decay_start: Option<usize>,
+    /// Whether the decay sensor moved the decay start.
+    pub decay_triggered: bool,
+    /// The sketched gradient signal-to-noise ratio at the last step; NaN
+    /// without a sketch.
+    pub last_rho: f64,
+    /// `(steps completed, mean held-out NLL in nats per target)` for every
+    /// held-out evaluation; empty without one.
+    pub heldout: Vec<(usize, f64)>,
+    /// Matrices under spectral truncation (0 when off or not yet reached),
+    /// their dense and factored parameter counts, and the Frobenius norm the
+    /// first truncation cut.
+    pub truncated_matrices: usize,
+    pub truncated_dense_params: usize,
+    pub truncated_factored_params: usize,
+    pub first_truncation_cut: f64,
 }
 
 /// Train a causal language model on `corpus`, charging labeled anti-patterns
@@ -2112,6 +2287,398 @@ fn validate_lm_resume_scope(
     Ok(())
 }
 
+fn resolve_lm_accumulation_weighting(
+    requested: LmAccumulationWeighting,
+    prefer_tokens: bool,
+    supports_tokens: bool,
+    restored: Option<&TrainState>,
+) -> anyhow::Result<LmAccumulationWeighting> {
+    use LmAccumulationWeighting::{Auto, Microbatches, Tokens};
+    let saved = restored
+        .map(|state| {
+            let saved = state
+                .config
+                .get("accumulation_weighting")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .context("parse LM checkpoint accumulation weighting")?
+                .unwrap_or(Microbatches);
+            anyhow::ensure!(
+                saved != Auto,
+                "LM checkpoint has unresolved accumulation weighting"
+            );
+            Ok::<_, anyhow::Error>(saved)
+        })
+        .transpose()?;
+    let resolved = match (requested, saved) {
+        (Auto, Some(saved)) => saved,
+        (Auto, None) if prefer_tokens && supports_tokens => Tokens,
+        (Auto, None) => Microbatches,
+        (requested, Some(saved)) => {
+            anyhow::ensure!(
+                requested == saved,
+                "checkpoint accumulation weighting is {saved:?}; use it for resume or use base weights for a new optimizer"
+            );
+            saved
+        }
+        (requested, None) => requested,
+    };
+    anyhow::ensure!(
+        resolved != Tokens || supports_tokens,
+        "token-weighted accumulation requires a dense LM with dropout off, plain next-token loss and live final weights"
+    );
+    Ok(resolved)
+}
+
+/// One LM optimizer window. Numerical weighting and reporting use the same
+/// numerator and denominator, then clipping is applied to the pooled gradient.
+struct LmCycle {
+    gradients: GradientAccumulator,
+    pool_targets: bool,
+    denominator: f64,
+    loss: f64,
+    nll: f64,
+    last: Option<(crate::lm::LmMetrics, Vec<crate::moe::RoutingStats>)>,
+}
+
+struct LmUpdate {
+    gradients: GradientsParams,
+    metrics: crate::lm::LmMetrics,
+    routing: Vec<crate::moe::RoutingStats>,
+}
+
+impl LmCycle {
+    fn new(every: usize, weighting: LmAccumulationWeighting) -> Self {
+        Self {
+            gradients: GradientAccumulator::new(every),
+            pool_targets: weighting == LmAccumulationWeighting::Tokens && every > 1,
+            denominator: 0.0,
+            loss: 0.0,
+            nll: 0.0,
+            last: None,
+        }
+    }
+
+    fn fold<B: AutodiffBackend<FloatElem = f32>>(
+        &mut self,
+        step: crate::lm::LmStep<B>,
+        model: &LanguageModel<B>,
+        trainable: &crate::mosme::TrainableSet,
+    ) -> anyhow::Result<Option<LmUpdate>> {
+        let (weight, numerator_scale, loss) = if self.pool_targets {
+            let weight = f64::from(step.target_weight.into_scalar());
+            anyhow::ensure!(
+                weight.is_finite() && weight > 0.0,
+                "invalid LM target weight {weight}"
+            );
+            // Each step's local mean divided by max(weight, 1). Undo that
+            // divisor before adding its contribution to the pool.
+            let local_divisor = weight.max(1.0);
+            (weight, local_divisor, step.cross_entropy_sum)
+        } else {
+            let loss = if self.gradients.every() > 1 {
+                step.loss.mul_scalar(self.gradients.loss_scale() as f32)
+            } else {
+                step.loss
+            };
+            (1.0, 1.0, loss)
+        };
+        self.denominator += weight;
+        self.loss += f64::from(step.metrics.loss) * numerator_scale;
+        self.nll += f64::from(step.metrics.perplexity.ln()) * numerator_scale;
+        self.last = Some((step.metrics, step.routing));
+        let grads = trainable.gradients(&mut loss.backward(), model);
+        let cycle = self.gradients.fold(grads, model);
+        self.finish(cycle, model)
+    }
+
+    /// Whether the window has folded or skipped microbatches it has not
+    /// stepped with yet.
+    fn has_pending(&self) -> bool {
+        self.gradients.has_pending()
+    }
+
+    fn skip<B: AutodiffBackend<FloatElem = f32>>(
+        &mut self,
+        model: &LanguageModel<B>,
+    ) -> anyhow::Result<Option<LmUpdate>> {
+        let cycle = self.gradients.skip();
+        self.finish(cycle, model)
+    }
+
+    fn finish<B: AutodiffBackend<FloatElem = f32>>(
+        &mut self,
+        cycle: Cycle,
+        model: &LanguageModel<B>,
+    ) -> anyhow::Result<Option<LmUpdate>> {
+        let Cycle::Ready(gradients) = cycle else {
+            return Ok(None);
+        };
+        let last = self.last.take();
+        let denominator = std::mem::take(&mut self.denominator).max(1.0);
+        let loss = std::mem::take(&mut self.loss);
+        let nll = std::mem::take(&mut self.nll);
+        let Some(mut gradients) = gradients else {
+            return Ok(None);
+        };
+        let (mut metrics, routing) = last.context("LM cycle completed without its loss metrics")?;
+        if self.pool_targets {
+            crate::schedule::scale_gradients(&mut gradients, model, denominator.recip() as f32);
+        }
+        metrics.loss = (loss / denominator) as f32;
+        metrics.perplexity = (nll / denominator).exp() as f32;
+        Ok(Some(LmUpdate {
+            gradients,
+            metrics,
+            routing,
+        }))
+    }
+}
+
+/// Residuals against a fused loss and a same-shape summed gradient on fixed
+/// six- and ten-target windows. The legacy reduction is a negative control.
+pub(crate) fn lm_masked_accumulation_residuals() -> anyhow::Result<[f64; 5]> {
+    use burn::module::{ModuleVisitor, Param};
+    use burn::tensor::{backend::Backend, Int};
+    type B = DefaultTrainBackend;
+
+    let device = Default::default();
+    let config = crate::lm::LmConfig {
+        context: 16,
+        hidden_size: 32,
+        num_layers: 2,
+        num_blocks: 1,
+        num_heads: 4,
+        intermediate_size: 64,
+        positions: crate::hybrid::PositionKind::Rotary,
+        ..crate::lm::LmConfig::tiny()
+    };
+    B::seed(&device, 42);
+    let initial = LanguageModel::<B>::new(&config, &device)?;
+    crate::tensor_ext::force_initialization(&initial);
+    let windows = Tensor::<B, 2, Int>::from_ints(
+        [*b"Answer is 17.   ", *b"Value is -42.   "].map(|row| row.map(i64::from)),
+        &device,
+    );
+    let mask_rows = [
+        [
+            0., 0., 0., 0., 0., 0., 0., 1., 1., 1., 1., 1., 1., 0., 0., 0.,
+        ],
+        [
+            0., 0., 0., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 0., 0., 0.,
+        ],
+    ];
+    let masks = Tensor::<B, 2>::from_floats(mask_rows, &device);
+    let span = 0..initial.num_layers();
+    let trainable = crate::mosme::TrainableSet::all();
+    let objective = |model: &LanguageModel<B>, row: Option<usize>| {
+        let (tokens, mask) = row.map_or_else(
+            || (windows.clone(), masks.clone()),
+            |row| {
+                (
+                    windows.clone().narrow(0, row, 1),
+                    masks.clone().narrow(0, row, 1),
+                )
+            },
+        );
+        model.next_token_step_masked(tokens, mask, crate::lm::LmExtras::plain(), span.clone())
+    };
+    let pooled_model = initial.clone();
+    let pooled = LmCycle::new(1, LmAccumulationWeighting::Tokens)
+        .fold(objective(&pooled_model, None), &pooled_model, &trainable)?
+        .context("pooled checkpoint fixture did not produce an optimizer update")?;
+    let accumulated = |weighting, steps: usize| -> anyhow::Result<LmUpdate> {
+        let model = initial.clone();
+        let mut cycle = LmCycle::new(steps, weighting);
+        let first = objective(&model, Some(0));
+        anyhow::ensure!(
+            first.metrics.tokens_counted == 6,
+            "accumulation fixture changed its first target count"
+        );
+        anyhow::ensure!(cycle.fold(first, &model, &trainable)?.is_none());
+        if steps == 3 {
+            anyhow::ensure!(cycle.skip(&model)?.is_none());
+        }
+        let second = objective(&model, Some(1));
+        anyhow::ensure!(
+            second.metrics.tokens_counted == 10,
+            "accumulation fixture changed its second target count"
+        );
+        cycle
+            .fold(second, &model, &trainable)?
+            .context("missing accumulation fixture update")
+    };
+    let corrected = accumulated(LmAccumulationWeighting::Tokens, 3)?;
+    let legacy = accumulated(LmAccumulationWeighting::Microbatches, 2)?;
+    let loss = f64::from((pooled.metrics.loss - corrected.metrics.loss).abs());
+    anyhow::ensure!(
+        (pooled.metrics.loss - legacy.metrics.loss).abs() > 1e-4,
+        "legacy accumulation negative control did not change masked loss"
+    );
+
+    // Different matrix shapes can select different backend reductions.
+    // Compare to one backward pass through the pooled objective at the
+    // same per-window tensor shapes to isolate accumulation and AdamW.
+    let same_shape = initial.clone();
+    let first = objective(&same_shape, Some(0));
+    let second = objective(&same_shape, Some(1));
+    let joint = (first.cross_entropy_sum + second.cross_entropy_sum).div_scalar(16.0);
+    let joint_gradients = GradientsParams::from_grads(joint.backward(), &same_shape);
+
+    struct GradDiff<'a> {
+        reference: &'a GradientsParams,
+        candidate: &'a GradientsParams,
+        max: f32,
+        compared: usize,
+    }
+    impl ModuleVisitor<B> for GradDiff<'_> {
+        fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
+            let reference = self.reference.get::<NdArray<f32>, D>(param.id);
+            let candidate = self.candidate.get::<NdArray<f32>, D>(param.id);
+            match (reference, candidate) {
+                (Some(a), Some(b)) => {
+                    self.compared += 1;
+                    let diff = (a - b).abs().max().into_scalar();
+                    self.max = if diff.is_finite() {
+                        self.max.max(diff)
+                    } else {
+                        f32::INFINITY
+                    };
+                }
+                (None, None) => {}
+                _ => self.max = f32::INFINITY,
+            }
+        }
+    }
+    let gradient_error = |reference, candidate| {
+        let mut diff = GradDiff {
+            reference,
+            candidate,
+            max: 0.0,
+            compared: 0,
+        };
+        initial.visit(&mut diff);
+        if diff.compared == 0 {
+            f32::INFINITY
+        } else {
+            diff.max
+        }
+    };
+    let gradient = f64::from(gradient_error(&joint_gradients, &corrected.gradients));
+    let legacy_gradient = gradient_error(&joint_gradients, &legacy.gradients);
+    anyhow::ensure!(
+        legacy_gradient.is_finite() && legacy_gradient > 1e-4,
+        "legacy gradients must distinguish the fixture"
+    );
+    let padded_rows = [*b"Answer is 17.   ", *b"Value is -42.   "].map(|row| {
+        let mut tokens = row.map(u16::from);
+        tokens[13..].fill(crate::tokenizer::Special::Pad.id());
+        tokens
+    });
+    let raw_masks = mask_rows.map(Vec::from);
+    let width = lm_padded_width(&padded_rows.map(Vec::from), &raw_masks);
+    anyhow::ensure!(
+        width == 13,
+        "right-padding fixture did not keep the last target"
+    );
+    let padded = Tensor::<B, 2, Int>::from_ints(padded_rows.map(|row| row.map(i64::from)), &device);
+    let gradient_at_width = |width| -> anyhow::Result<(f32, GradientsParams)> {
+        let model = initial.clone();
+        let step = model.next_token_step_masked(
+            padded.clone().narrow(1, 0, width),
+            masks.clone().narrow(1, 0, width),
+            crate::lm::LmExtras::plain(),
+            span.clone(),
+        );
+        anyhow::ensure!(
+            step.metrics.tokens_counted == 16,
+            "padding fixture changed target exposure"
+        );
+        let gradients = GradientsParams::from_grads(step.loss.backward(), &model);
+        Ok((step.metrics.loss, gradients))
+    };
+    let (full_loss, full_grad) = gradient_at_width(config.context)?;
+    let (trimmed_loss, trimmed_grad) = gradient_at_width(width)?;
+    let trim_loss = f64::from((full_loss - trimmed_loss).abs());
+    let trim_gradient = f64::from(gradient_error(&full_grad, &trimmed_grad));
+
+    #[derive(Default)]
+    struct Parameters(Vec<f32>);
+    impl ModuleVisitor<B> for Parameters {
+        fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
+            self.0.extend(param.val().into_data().iter::<f32>());
+        }
+    }
+    let compare_update = |gradients| {
+        let mut adam = AdamWConfig::new().with_weight_decay(0.01).init();
+        let changed = adam.step(0.002, initial.clone(), gradients);
+        let mut params = Parameters::default();
+        changed.visit(&mut params);
+        params.0
+    };
+    let pooled = compare_update(joint_gradients);
+    let corrected = compare_update(corrected.gradients);
+    anyhow::ensure!(
+        !pooled.is_empty() && pooled.len() == corrected.len(),
+        "optimizer fixture parameter shape mismatch"
+    );
+    let parameters = pooled.iter().zip(corrected).fold(0.0f64, |max, (a, b)| {
+        let diff = f64::from((a - b).abs());
+        if diff.is_finite() {
+            max.max(diff)
+        } else {
+            f64::INFINITY
+        }
+    });
+    Ok([loss, gradient, parameters, trim_loss, trim_gradient])
+}
+
+fn lm_padded_width(windows: &[Vec<u16>], masks: &[Vec<f32>]) -> usize {
+    let pad = crate::tokenizer::Special::Pad.id();
+    windows
+        .iter()
+        .zip(masks)
+        .map(|(tokens, mask)| {
+            tokens
+                .iter()
+                .zip(mask)
+                .rposition(|(&token, &weight)| token != pad || weight != 0.0)
+                .map_or(2, |position| (position + 1).max(2))
+        })
+        .max()
+        .unwrap_or(2)
+}
+
+pub(crate) const LM_PADDING_LOSS_TOLERANCE: f64 = 2e-6;
+const LM_PADDING_GRADIENT_TOLERANCE: f64 = 2e-5;
+
+pub(crate) fn lm_padding_qualified(loss: f64, gradient: f64) -> bool {
+    (0.0..=LM_PADDING_LOSS_TOLERANCE).contains(&loss)
+        && (0.0..=LM_PADDING_GRADIENT_TOLERANCE).contains(&gradient)
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct PaddingQualification {
+    pub loss_residual: f64,
+    pub gradient_residual: f64,
+    pub loss_tolerance: f64,
+    pub gradient_tolerance: f64,
+    pub qualified: bool,
+}
+
+/// Check CPU parity for the fixed padding fixture before using variable widths.
+pub fn lm_padding_qualification() -> anyhow::Result<PaddingQualification> {
+    let [_, _, _, loss, gradient] = lm_masked_accumulation_residuals()?;
+    Ok(PaddingQualification {
+        loss_residual: loss,
+        gradient_residual: gradient,
+        loss_tolerance: LM_PADDING_LOSS_TOLERANCE,
+        gradient_tolerance: LM_PADDING_GRADIENT_TOLERANCE,
+        qualified: lm_padding_qualified(loss, gradient),
+    })
+}
+
 pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
     mut model: LanguageModel<B>,
     mix: &mut CorpusMix<'_>,
@@ -2160,18 +2727,21 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
         );
     }
     anyhow::ensure!(
-        !mix.any_masks() || matches!(resident.scope, LmTrainingScope::Joint),
-        "masked SFT corpora are not supported for resident specialist training"
+        !(mix.any_masks() || mix.any_grades()) || matches!(resident.scope, LmTrainingScope::Joint),
+        "masked SFT or graded corpora are not supported for resident specialist training"
     );
 
-    let labeled = mix.any_labels();
+    let labeled = mix.any_weights();
     anyhow::ensure!(
         labeled || config.penalty.is_off(),
-        "a penalty of {} needs labels: label a corpus and open them first",
+        "a penalty of {} needs labels or grades",
         config.penalty.alpha
     );
     let teacher_refs: Vec<(&LanguageModel<B>, f64)> =
         inputs.teachers.iter().map(|(t, w)| (t, *w)).collect();
+    if !teacher_refs.is_empty() {
+        crate::distill::teacher_weight_total(&teacher_refs)?;
+    }
     for (teacher, _) in &teacher_refs {
         anyhow::ensure!(
             teacher.vocab_size() == model.vocab_size() && teacher.context() >= context,
@@ -2203,26 +2773,77 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
         .with_weight_decay(config.weight_decay as f32)
         .init();
     let mut rng = ChaCha12Rng::seed_from_u64(config.seed);
-    let mut logger = config
-        .log_path
-        .as_ref()
-        .map(|path| crate::logging::MetricsLogger::open(path))
-        .transpose()?;
     let span = 0..model.num_layers();
 
     // Training state (roadmap Phase 28): identity of the data, the config as
     // JSON, and whatever an earlier run left beside the model being resumed.
     let dataset_identity = mix.identities()?;
+    let resume_state = config
+        .resume
+        .as_deref()
+        .map(TrainState::for_model)
+        .transpose()?
+        .flatten();
+    let supports_tokens = model.supports_token_weighted_accumulation()
+        && matches!(resident.scope, LmTrainingScope::Joint)
+        && config.penalty.is_off()
+        && (config.direction.is_none() || config.direction_weight == 0.0)
+        && (teacher_refs.is_empty() || config.distill_weight == 0.0)
+        && (inputs.negative_teacher.is_none() || config.negative_penalty == 0.0)
+        && config.bias_balance_rate == 0.0
+        && config.ema_decay.is_none()
+        && config.heretic.is_none();
+    anyhow::ensure!(
+        !config.trim_right_padding || (supports_tokens && mix.any_masks() && !mix.any_weights()),
+        "trimming right padding requires a dense masked next-token LM with dropout and auxiliary losses disabled"
+    );
+    if config.trim_right_padding {
+        anyhow::ensure!(
+            std::any::TypeId::of::<B>() == std::any::TypeId::of::<DefaultTrainBackend>(),
+            "padding qualification currently covers the dense CPU backend"
+        );
+        let qualification = lm_padding_qualification()?;
+        anyhow::ensure!(
+            qualification.qualified,
+            "padding qualification failed: loss {:.3e} (limit {:.3e}), gradient {:.3e} (limit {:.3e})",
+            qualification.loss_residual,
+            qualification.loss_tolerance,
+            qualification.gradient_residual,
+            qualification.gradient_tolerance,
+        );
+        <B as burn::tensor::backend::Backend>::seed(device, config.seed);
+    }
+    let every = config.accumulate.max(1);
+    let weighting = resolve_lm_accumulation_weighting(
+        config.accumulation_weighting,
+        every > 1 && (mix.any_masks() || mix.any_grades()),
+        supports_tokens,
+        resume_state.as_ref(),
+    )?;
+    if weighting == LmAccumulationWeighting::Tokens {
+        anyhow::ensure!(
+            config.steps.is_multiple_of(every),
+            "token-weighted LM steps ({}) must end on an accumulation boundary of {every} microbatches",
+            config.steps
+        );
+    }
     let mut config_json = serde_json::to_value(config).context("serialize LM training config")?;
+    let weighting_json = serde_json::to_value(weighting)?;
+    config_json["accumulation_weighting"] = weighting_json.clone();
     config_json["training_scope"] = serde_json::to_value(&resident.scope)?;
-    if matches!(resident.scope, LmTrainingScope::Specialist { .. }) {
+    if matches!(resident.scope, LmTrainingScope::Specialist { .. })
+        || weighting == LmAccumulationWeighting::Tokens
+    {
         config_json["mix_mode"] = serde_json::to_value(mix.mode())?;
         config_json["mix_weights"] = serde_json::to_value(mix.weights())?;
     }
     let mut restored: Option<TrainState> = None;
     if let Some(path) = &resident.base_weights {
         if let Some(state) = TrainState::for_model(path)? {
-            anyhow::ensure!(state.kind == "lm", "base weights must be an LM checkpoint");
+            anyhow::ensure!(
+                matches!(state.kind.as_str(), "lm" | "lm-eval"),
+                "base weights must be an LM checkpoint"
+            );
             anyhow::ensure!(
                 state.config.get("model_config") == config_json.get("model_config"),
                 "base model_config mismatch"
@@ -2235,8 +2856,8 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
         model = checkpoint::load::<B, _>(model, path, device)?;
     }
     if let Some(path) = &config.resume {
-        match TrainState::for_model(path)? {
-            Some(state) => {
+        match resume_state {
+            Some(mut state) => {
                 let dir = TrainState::dir_for(path);
                 anyhow::ensure!(
                     state.kind == "lm",
@@ -2244,6 +2865,26 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
                     dir.display(),
                     state.kind
                 );
+                anyhow::ensure!(
+                    state.config.is_object(),
+                    "LM checkpoint config is not an object"
+                );
+                // A sidecar written before weighting was stored used the legacy
+                // objective. Compare the resolved modes, independent of CLI spelling.
+                state.config["accumulation_weighting"] = weighting_json;
+                let saved_trim = state
+                    .config
+                    .get("trim_right_padding")
+                    .cloned()
+                    .map(serde_json::from_value::<bool>)
+                    .transpose()
+                    .context("parse LM checkpoint right-padding policy")?
+                    .unwrap_or_default();
+                anyhow::ensure!(
+                    saved_trim == config.trim_right_padding,
+                    "resume must preserve the saved right-padding policy"
+                );
+                state.config["trim_right_padding"] = serde_json::Value::Bool(saved_trim);
                 validate_lm_resume_scope(&state, &resident.scope, &config_json)?;
                 state.verify_files(&dir)?;
                 anyhow::ensure!(
@@ -2253,6 +2894,22 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
                     checkpoint::describe_datasets(&dataset_identity)
                 );
                 let differences = state.config_differences(&config_json);
+                if weighting == LmAccumulationWeighting::Tokens {
+                    anyhow::ensure!(
+                        state.optimizer.is_some() && state.step.is_multiple_of(every) && state.step < config.steps,
+                        "token-weighted LM resume requires optimizer state at a completed accumulation boundary before the requested endpoint"
+                    );
+                    anyhow::ensure!(
+                        differences.iter().all(|key| key == "log_every"),
+                        "incompatible token-weighted LM resume configuration: {}",
+                        differences.join(", ")
+                    );
+                    anyhow::ensure!(
+                        !matches!(config.lr_schedule, LrSchedule::WarmupCosine { .. })
+                            || state.config.get("steps") == config_json.get("steps"),
+                        "token-weighted LM resume must preserve the cosine schedule horizon"
+                    );
+                }
                 if !differences.is_empty() {
                     println!(
                         "warning: resuming with a different configuration in {}",
@@ -2267,6 +2924,11 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
                 restored = Some(state);
             }
             None => {
+                anyhow::ensure!(
+                    !TrainState::dir_for(path).exists(),
+                    "LM training state beside {} is incomplete; use base weights to start fresh",
+                    path.display()
+                );
                 anyhow::ensure!(
                     resident.scope == LmTrainingScope::Joint,
                     "specialist resume requires training state; use base_weights to start fresh"
@@ -2301,8 +2963,10 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
         last_penalized_prob: 0.0,
         penalized_tokens: 0,
         tokens_seen: 0,
+        training_positions: 0,
         elapsed_secs: 0.0,
         checkpoint: None,
+        evaluation_checkpoint: None,
         resumed_from_step: 0,
         periodic_checkpoints: Vec::new(),
         sources: SourceStats::default(),
@@ -2318,6 +2982,14 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
         last_lr: config.lr,
         last_mtp_loss: 0.0,
         last_max_logit: 0.0,
+        decay_start: None,
+        decay_triggered: false,
+        last_rho: f64::NAN,
+        heldout: Vec::new(),
+        truncated_matrices: 0,
+        truncated_dense_params: 0,
+        truncated_factored_params: 0,
+        first_truncation_cut: 0.0,
     };
     let mut loss_sum = 0.0f64;
     let mut elapsed_before = 0.0f64;
@@ -2345,10 +3017,7 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
             warmup_steps: *warmup_steps,
         },
     };
-    // Loss-reduction levers ported from the image loop (roadmap Phase 20):
-    // warmup-aware LR, mean-averaged accumulation, post-accumulation
-    // clipping, and the bias-corrected EMA shadow returned for evaluation.
-    let mut accumulator = GradientAccumulator::new(config.accumulate);
+    let mut cycle = LmCycle::new(every, weighting);
     let mut ema = config.ema_decay.map(|d| {
         // The shadow is a clone, and cloning a lazily initialized parameter
         // draws a second, *different* value under the same id: the "average"
@@ -2365,11 +3034,12 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
             e.decay()
         );
     }
-    if config.accumulate > 1 {
-        println!(
-            "gradient accumulation: {} micro-batches per optimizer step (averaged)",
-            accumulator.every()
-        );
+    if every > 1 {
+        let reduction = match weighting {
+            LmAccumulationWeighting::Tokens => "pooled supervised targets",
+            _ => "equal microbatch weights",
+        };
+        println!("gradient accumulation: {every} micro-batches per optimizer step ({reduction})");
     }
     if config.clip_norm > 0.0 {
         println!(
@@ -2377,13 +3047,66 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
             config.clip_norm
         );
     }
-    if !matches!(config.lr_schedule, LrSchedule::Constant { .. }) {
+    if !matches!(config.lr_schedule, LrSchedule::Constant { .. }) && config.wsd.is_none() {
         println!(
             "lr schedule: {} (peak {:.2e})",
             config.lr_schedule.name(),
             config.lr_schedule.peak()
         );
     }
+    // Alien set as-01: warmup-stable-decay, the gradient sketch and the
+    // sensor that may start the decay early. All three are off by default,
+    // and with them off nothing below differs from the run without them.
+    let mut wsd = config.wsd.map(|w| w.with_peak(config.lr));
+    anyhow::ensure!(
+        config.decay_sensor.is_none() || (wsd.is_some() && config.grad_sketch.is_some()),
+        "a decay sensor needs a WSD schedule and a gradient sketch"
+    );
+    anyhow::ensure!(
+        config.decay_sensor.is_none() || config.resume.is_none(),
+        "a sensor-triggered decay cannot be resumed: the sketch's averages are not part of the \
+         training state"
+    );
+    let mut sketch = config
+        .grad_sketch
+        .map(crate::schedule::GradSketch::new)
+        .transpose()?;
+    if let Some(w) = &wsd {
+        println!(
+            "lr schedule: wsd (peak {:.2e}, warmup {} steps, decay over {} steps from step {} to {:.2e}){}",
+            w.peak,
+            w.warmup_steps,
+            w.decay_steps,
+            w.decay_start,
+            w.min_lr,
+            config.decay_sensor.map_or(String::new(), |s| format!(
+                "; the decay starts earlier at the first step >= {} whose sketched gradient SNR is below {:.4e}",
+                s.min_step, s.threshold
+            ))
+        );
+    }
+    let mut projector: Option<crate::lowrank::Projector> = None;
+    let heldout = config
+        .heldout
+        .as_ref()
+        .map(|h| -> anyhow::Result<(usize, Vec<Vec<u16>>)> {
+            let windows = heldout_windows(&h.corpus, context, h.windows)?;
+            anyhow::ensure!(
+                !windows.is_empty(),
+                "{} holds no window of {} tokens to evaluate on",
+                h.corpus.display(),
+                context + 1
+            );
+            println!(
+                "held-out: {} windows of {} from {}, every {} steps",
+                windows.len(),
+                context + 1,
+                h.corpus.display(),
+                h.every
+            );
+            Ok((h.every, windows))
+        })
+        .transpose()?;
     if let Some(state) = &restored {
         let resume = config
             .resume
@@ -2411,6 +3134,12 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
         report.first_penalized_prob = extras.first_penalized_prob;
         report.penalized_tokens = extras.penalized_tokens;
         report.tokens_seen = extras.tokens_seen;
+        report.training_positions = extras.training_positions.unwrap_or_else(|| {
+            state
+                .step
+                .saturating_mul(config.batch_size)
+                .saturating_mul(context)
+        });
         loss_sum = extras.loss_sum;
         elapsed_before = extras.elapsed_secs;
         // `take()` only once the shadow file is known present (see the image
@@ -2436,87 +3165,94 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
         start_step = state.step;
         report.resumed_from_step = start_step;
     }
-    let save_state = |step: usize,
-                      model: &LanguageModel<B>,
-                      optim: &burn_optim::adaptor::OptimizerAdaptor<
-        burn_optim::AdamW,
-        LanguageModel<B>,
-        B,
-    >,
-                      ema: Option<&Ema<LanguageModel<B>>>,
-                      rng: &ChaCha12Rng,
-                      report: &LmTrainReport,
-                      loss_sum: f64,
-                      elapsed: f64|
-     -> anyhow::Result<Option<PathBuf>> {
-        let Some(dir) = &config.out_dir else {
-            return Ok(None);
-        };
-        let model_path = checkpoint::save_content_addressed(model.clone(), dir, "lm")?;
-        let state_dir = TrainState::dir_for(&model_path);
-        if state_dir.exists() {
-            std::fs::remove_dir_all(&state_dir)
-                .with_context(|| format!("clear {}", state_dir.display()))?;
-        }
-        let optimizer = Some(checkpoint::save_record::<B, _>(
-            optim.to_record(),
-            &state_dir,
-            "optimizer",
-        )?);
-        let ema_file = ema
-            .map(|e| {
-                checkpoint::save_record::<B, _>(e.shadow().clone().into_record(), &state_dir, "ema")
+    let mut logger = config
+        .log_path
+        .as_ref()
+        .map(|path| crate::logging::MetricsLogger::open(path))
+        .transpose()?;
+    let save_state =
+        |step: usize,
+         model: &LanguageModel<B>,
+         optim: &burn_optim::adaptor::OptimizerAdaptor<burn_optim::AdamW, LanguageModel<B>, B>,
+         ema: Option<&Ema<LanguageModel<B>>>,
+         rng: &ChaCha12Rng,
+         report: &LmTrainReport,
+         loss_sum: f64,
+         elapsed: f64|
+         -> anyhow::Result<Option<PathBuf>> {
+            let Some(dir) = &config.out_dir else {
+                return Ok(None);
+            };
+            checkpoint::save_training_checkpoint(model, dir, "lm", |model_file, state_dir| {
+                let optimizer = Some(checkpoint::save_record::<B, _>(
+                    optim.to_record(),
+                    state_dir,
+                    "optimizer",
+                )?);
+                let ema_file = ema
+                    .map(|e| {
+                        checkpoint::save_record::<B, _>(
+                            e.shadow().clone().into_record(),
+                            state_dir,
+                            "ema",
+                        )
+                    })
+                    .transpose()?;
+                let extras = LmExtras {
+                    steps_taken: report.steps_taken,
+                    steps_skipped: report.steps_skipped,
+                    steps_accumulated: report.steps_accumulated,
+                    steps_clipped: report.steps_clipped,
+                    first_loss: report.first_loss,
+                    first_penalized_prob: report.first_penalized_prob,
+                    penalized_tokens: report.penalized_tokens,
+                    tokens_seen: report.tokens_seen,
+                    training_positions: Some(report.training_positions),
+                    loss_sum,
+                    elapsed_secs: elapsed,
+                    ema_updates: ema.map(Ema::updates),
+                };
+                Ok(TrainState {
+                    format_version: checkpoint::STATE_FORMAT_VERSION,
+                    kind: "lm".into(),
+                    step,
+                    seed: config.seed,
+                    host_rng: serde_json::to_value(rng).context("serialize host RNG")?,
+                    config: config_json.clone(),
+                    build: checkpoint::BuildInfo::current(),
+                    datasets: dataset_identity.clone(),
+                    model: model_file,
+                    optimizer,
+                    ema: ema_file,
+                    head: None,
+                    head_optimizer: None,
+                    extras: serde_json::to_value(&extras)
+                        .context("serialize lm training extras")?,
+                    saved_unix_secs: checkpoint::unix_now(),
+                })
             })
-            .transpose()?;
-        let extras = LmExtras {
-            steps_taken: report.steps_taken,
-            steps_skipped: report.steps_skipped,
-            steps_accumulated: report.steps_accumulated,
-            steps_clipped: report.steps_clipped,
-            first_loss: report.first_loss,
-            first_penalized_prob: report.first_penalized_prob,
-            penalized_tokens: report.penalized_tokens,
-            tokens_seen: report.tokens_seen,
-            loss_sum,
-            elapsed_secs: elapsed,
-            ema_updates: ema.map(Ema::updates),
+            .map(Some)
         };
-        let state = TrainState {
-            format_version: checkpoint::STATE_FORMAT_VERSION,
-            kind: "lm".into(),
-            step,
-            seed: config.seed,
-            host_rng: serde_json::to_value(rng).context("serialize host RNG")?,
-            config: config_json.clone(),
-            build: checkpoint::BuildInfo::current(),
-            datasets: dataset_identity.clone(),
-            model: checkpoint::model_entry(&model_path)?,
-            optimizer,
-            ema: ema_file,
-            head: None,
-            head_optimizer: None,
-            extras: serde_json::to_value(&extras).context("serialize lm training extras")?,
-            saved_unix_secs: checkpoint::unix_now(),
-        };
-        state.write(&state_dir)?;
-        Ok(Some(model_path))
-    };
 
-    // Per-cycle bookkeeping. With `accumulate > 1` an optimizer step is made
-    // of several micro-batches, and the step's loss is their mean -- not the
-    // last one's, which is all the report used to see. Logging and periodic
-    // checkpoints fall due on micro-batch indices but can only happen once a
-    // step has been taken, so a due one waits for the next completed cycle
-    // instead of being dropped (with `accumulate = 4, log_every = 10` no
-    // step index was ever both, and the run logged nothing).
-    let mut cycle_loss = 0.0f64;
-    let mut cycle_nll = 0.0f64;
-    let mut cycle_micro = 0usize;
-    let mut cycle_last: Option<crate::lm::LmMetrics> = None;
-    let mut cycle_routing: Vec<crate::moe::RoutingStats> = Vec::new();
+    // A due log or checkpoint waits for the next completed optimizer update.
     let mut log_pending = false;
     let mut checkpoint_pending = false;
+    let mut cycle_start = None;
     for step in start_step..config.steps {
+        if !cycle.has_pending() {
+            let remaining = config.steps - step;
+            // A run that ends inside an accumulation cycle checkpoints the
+            // cycle's start, so a resume replays the unfinished cycle.
+            if remaining < every && config.out_dir.is_some() {
+                cycle_start = Some((
+                    step,
+                    rng.clone(),
+                    report.clone(),
+                    loss_sum,
+                    elapsed_before + started.elapsed().as_secs_f64(),
+                ));
+            }
+        }
         <B as burn::tensor::backend::Backend>::seed(device, step_seed(config.seed, step));
         if config.log_every > 0 && (step % config.log_every == 0 || step + 1 == config.steps) {
             log_pending = true;
@@ -2524,7 +3260,7 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
         if config.checkpoint_every > 0 && (step + 1) % config.checkpoint_every == 0 {
             checkpoint_pending = true;
         }
-        let (windows, weight_rows, mask_rows, origin) = if mix.any_masks() || mix.any_grades() {
+        let (windows, weight_rows, mut mask_rows, origin) = if mix.any_masks() || mix.any_grades() {
             let (windows, weights, masks, origin) =
                 mix.sample_with_masks(config.batch_size, context - 1, &mut rng)?;
             (windows, weights, masks, origin)
@@ -2533,19 +3269,30 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
                 mix.sample(config.batch_size, context - 1, &mut rng)?;
             (windows, weights, None, origin)
         };
+        let width = if config.trim_right_padding {
+            let masks = mask_rows
+                .as_mut()
+                .context("trimming needs supervised masks")?;
+            let width = lm_padded_width(&windows, masks);
+            masks.iter_mut().for_each(|row| row.truncate(width));
+            width
+        } else {
+            context
+        };
+        report.training_positions += config.batch_size * width;
         let flat: Vec<i64> = windows
             .iter()
-            .flat_map(|w| w.iter().map(|t| i64::from(*t)))
+            .flat_map(|w| w[..width].iter().map(|t| i64::from(*t)))
             .collect();
         let tokens = Tensor::<B, 1, burn::tensor::Int>::from_ints(flat.as_slice(), device)
-            .reshape([config.batch_size, context]);
+            .reshape([config.batch_size, width]);
         // Kimi K2 lesson: the max attention logit is the early warning for
         // blowup, and loss/grad-norm miss it until it spikes the run. Probe
         // one truncated sample on log steps (linear layers report None); the
         // tokens are moved into the step below, so the probe input is cut now.
         let probing = log_pending;
         let probe_tokens = probing.then(|| {
-            let len = context.min(128);
+            let len = width.min(128);
             tokens.clone().narrow(0, 0, 1).narrow(1, 0, len)
         });
         let loss_mask = mask_rows
@@ -2590,11 +3337,7 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
             distill,
             direction: penalty,
         };
-        let crate::lm::LmStep {
-            loss,
-            metrics,
-            routing,
-        } = if let Some(mask) = loss_mask {
+        let current = if let Some(mask) = loss_mask {
             model.next_token_step_masked(tokens, mask, extras, span.clone())
         } else {
             match &resident.scope {
@@ -2610,6 +3353,7 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
             }
         };
 
+        let metrics = current.metrics;
         let rejection = if metrics.tokens_counted == 0 {
             Some("window has no supervised target".to_string())
         } else if !metrics.loss.is_finite() {
@@ -2620,7 +3364,7 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
             None
         };
         let accepted = rejection.is_none();
-        let cycle = match rejection {
+        let update = match rejection {
             Some(reason) => {
                 report.steps_skipped += 1;
                 println!("step {step}: {reason}, micro-batch discarded");
@@ -2628,7 +3372,7 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
                 // the one that completes it, the gradients the cycle already
                 // folded are stepped with below; ignoring this `Cycle` (as an
                 // earlier version did) silently threw them away.
-                accumulator.skip()
+                cycle.skip(&model)?
             }
             None => {
                 // Every accepted micro-batch counts toward the run's totals,
@@ -2637,51 +3381,36 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
                 report.penalized_tokens += metrics.penalized_tokens;
                 report.negative_teacher_tokens += metrics.negative_teacher_tokens;
                 source_stats.record(&origin, metrics.loss);
-                cycle_loss += f64::from(metrics.loss);
-                cycle_nll += f64::from(metrics.perplexity.ln());
-                cycle_micro += 1;
-                cycle_last = Some(metrics);
-                cycle_routing = routing;
-                // Scale so the accumulated total is the mean over the
-                // micro-batches: exactly what one `accumulate`-times-larger
-                // batch would produce.
-                let scaled = if accumulator.every() > 1 {
-                    loss.mul_scalar(accumulator.loss_scale() as f32)
-                } else {
-                    loss
-                };
-                let grads = trainable.gradients::<B, _>(&mut scaled.backward(), &model);
-                accumulator.fold(grads, &model)
+                cycle.fold(current, &model, &trainable)?
             }
         };
-        let cycle_done = cycle.is_ready();
-        let Some(mut summed) = cycle.into_gradients() else {
-            if cycle_done {
-                // Every micro-batch of the cycle was rejected: nothing to step
-                // with, and nothing carried into the next cycle.
-                cycle_loss = 0.0;
-                cycle_nll = 0.0;
-                cycle_micro = 0;
-                cycle_last = None;
-                cycle_routing.clear();
-            } else if accepted {
-                // Still filling the cycle: no step yet.
+        let Some(LmUpdate {
+            gradients: mut summed,
+            metrics,
+            routing,
+        }) = update
+        else {
+            if accepted {
                 report.steps_accumulated += 1;
             }
             continue;
         };
-        // What the step reports: the mean loss (and perplexity) over the
-        // cycle's accepted micro-batches, the last accepted one's diagnostics.
-        let micro = cycle_micro.max(1) as f64;
-        let metrics = crate::lm::LmMetrics {
-            loss: (cycle_loss / micro) as f32,
-            perplexity: (cycle_nll / micro).exp() as f32,
-            ..cycle_last.take().unwrap_or(metrics)
-        };
-        let routing = std::mem::take(&mut cycle_routing);
-        cycle_loss = 0.0;
-        cycle_nll = 0.0;
-        cycle_micro = 0;
+        // The sketch reads the step's gradient before clipping rescales it
+        // (as-01: clipping changes the gradient distribution the ratio is
+        // meant to measure).
+        if let Some(sketch) = sketch.as_mut() {
+            let rho = sketch.observe::<B, _>(&summed, &model);
+            report.last_rho = rho;
+            if let (Some(sensor), Some(w)) = (config.decay_sensor.as_ref(), wsd.as_mut()) {
+                if !report.decay_triggered && sensor.fires(step, rho) && w.start_decay_at(step) {
+                    report.decay_triggered = true;
+                    println!(
+                        "step {step}: sketched gradient SNR {rho:.4e} < {:.4e}, the decay starts here",
+                        sensor.threshold
+                    );
+                }
+            }
+        }
         // Clipping applies to the *accumulated* gradient, because that is the
         // step actually taken — bounding micro-batches separately says nothing
         // about the norm of their sum.
@@ -2692,9 +3421,44 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
                 report.steps_clipped += 1;
             }
         }
-        let lr = lr_schedule.at(step);
+        let lr = match &wsd {
+            Some(w) => w.at(step),
+            None => lr_schedule.at(step),
+        };
         report.last_lr = lr;
         model = optim.step(lr, model, summed);
+        // Alien set as-03: from the truncation step on, the trunk's linear
+        // maps live on their rank budget. The projection keeps parameter ids,
+        // so the optimizer's moments carry over.
+        if let Some(t) = &config.spectral_truncation {
+            if step + 1 >= t.at_step {
+                let first = projector.is_none();
+                if first {
+                    let shapes = model.trunk_linear_shapes();
+                    let p = crate::lowrank::Projector::new(&shapes, t.keep)?;
+                    report.truncated_matrices = p.len();
+                    report.truncated_dense_params = shapes.iter().map(|(_, [r, c])| r * c).sum();
+                    report.truncated_factored_params = p.factored_params(&shapes);
+                    projector = Some(p);
+                }
+                if let Some(p) = &projector {
+                    let (projected, cut2) = p.project::<B, _>(model)?;
+                    model = projected;
+                    if first {
+                        report.first_truncation_cut = cut2.sqrt();
+                        println!(
+                            "step {step}: spectral truncation of {} trunk matrices to keep {:.2} \
+                             ({} -> {} parameters), Frobenius cut {:.4e}",
+                            report.truncated_matrices,
+                            t.keep,
+                            report.truncated_dense_params,
+                            report.truncated_factored_params,
+                            report.first_truncation_cut
+                        );
+                    }
+                }
+            }
+        }
         if let Some(ema) = ema.as_mut() {
             ema.update::<B>(&model);
         }
@@ -2718,6 +3482,21 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
         report.last_mtp_loss = metrics.mtp_loss;
         report.steps_taken += 1;
         loss_sum += f64::from(metrics.loss);
+
+        if let Some((every, windows)) = &heldout {
+            let done = step + 1;
+            if (*every > 0 && done % every == 0) || done == config.steps {
+                let (nll, _) = windows_nll(&model.valid(), windows, config.batch_size, device)?;
+                report.heldout.push((done, nll));
+                println!(
+                    "step {step}: held-out nll {nll:.5} ({:.5} bits/token)",
+                    nll / std::f64::consts::LN_2
+                );
+                if let Some(logger) = logger.as_mut() {
+                    logger.log(step, &[("heldout_nll", format!("{nll:.8}"))])?;
+                }
+            }
+        }
 
         if log_pending {
             log_pending = false;
@@ -2755,6 +3534,9 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
             }
             if metrics.mtp_loss > 0.0 {
                 line.push_str(&format!(" | mtp {:.4}", metrics.mtp_loss));
+            }
+            if sketch.is_some() {
+                line.push_str(&format!(" | rho {:.4e}", report.last_rho));
             }
             if let Some(probe) = probe_tokens {
                 let mut max_logit = f32::NEG_INFINITY;
@@ -2806,6 +3588,9 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
                             .map_or("-1".to_string(), |s| s.to_string()),
                     ),
                 ];
+                if sketch.is_some() {
+                    fields.push(("rho", format!("{:.8e}", report.last_rho)));
+                }
                 if !routing.is_empty() {
                     let (load_h, token_h, min_load, max_load) =
                         crate::moe::RoutingStats::summarize(&routing);
@@ -2852,20 +3637,49 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
     anyhow::ensure!(
         report.steps_taken > 0,
         "no optimizer step was taken: every micro-batch was rejected, or the run \
-         ended before an accumulation cycle of {} completed",
-        accumulator.every()
+         ended before an accumulation cycle of {every} completed"
     );
     report.mean_loss = (loss_sum / report.steps_taken as f64) as f32;
     report.elapsed_secs = elapsed_before + started.elapsed().as_secs_f64();
+    report.decay_start = wsd.map(|w| w.decay_start);
+    if let Some(start) = report.decay_start {
+        println!(
+            "wsd: the decay started at step {start} ({})",
+            if report.decay_triggered {
+                "moved by the sensor"
+            } else {
+                "fixed"
+            }
+        );
+    }
     if source_stats.is_multi() {
         print!("per-corpus:\n{}", source_stats.render());
     }
     report.sources = source_stats;
-    // The averaged weights are usually the better evaluation model: with EMA
-    // on, everything below (Heretic, the final checkpoint, the return value)
-    // sees the shadow rather than whichever point the last step landed on.
-    // The shadow is cloned rather than moved so the average itself stays
-    // beside the checkpoint for a resumed run to continue.
+    let (checkpoint_step, checkpoint_rng, checkpoint_report, checkpoint_loss, checkpoint_elapsed) =
+        if let Some((step, rng, snapshot, loss, elapsed)) = cycle_start {
+            println!("checkpoint at step {step}; resume will replay the unfinished cycle");
+            (step, rng, snapshot, loss, elapsed)
+        } else {
+            (
+                config.steps.max(start_step),
+                rng,
+                report.clone(),
+                loss_sum,
+                report.elapsed_secs,
+            )
+        };
+    report.checkpoint = save_state(
+        checkpoint_step,
+        &model,
+        &optim,
+        ema.as_ref(),
+        &checkpoint_rng,
+        &checkpoint_report,
+        checkpoint_loss,
+        checkpoint_elapsed,
+    )?;
+
     if let Some(e) = &ema {
         println!("returning EMA weights ({} updates)", e.updates());
         model = e.shadow().clone();
@@ -2883,17 +3697,102 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
         model = decensored;
         report.heretic = Some(report_h);
     }
-    report.checkpoint = save_state(
-        config.steps,
-        &model,
-        &optim,
-        ema.as_ref(),
-        &rng,
-        &report,
-        loss_sum,
-        report.elapsed_secs,
-    )?;
+    if let (Some(dir), Some(parent)) = (&config.out_dir, &report.checkpoint) {
+        if ema.is_some() || report.heretic.as_ref().is_some_and(|h| h.best.is_some()) {
+            report.evaluation_checkpoint = Some(checkpoint::save_training_checkpoint(
+                &model,
+                &dir.join("eval"),
+                "lm-eval",
+                |model_file, _| {
+                    Ok(TrainState {
+                        format_version: checkpoint::STATE_FORMAT_VERSION,
+                        kind: "lm-eval".into(),
+                        step: checkpoint_step,
+                        seed: config.seed,
+                        host_rng: serde_json::Value::Null,
+                        config: config_json.clone(),
+                        build: checkpoint::BuildInfo::current(),
+                        datasets: dataset_identity.clone(),
+                        model: model_file,
+                        optimizer: None,
+                        ema: None,
+                        head: None,
+                        head_optimizer: None,
+                        extras: serde_json::json!({ "training_checkpoint": parent }),
+                        saved_unix_secs: checkpoint::unix_now(),
+                    })
+                },
+            )?);
+        }
+    }
     Ok((model, report))
+}
+
+/// Consecutive windows of `context + 1` tokens over `tokens` with stride
+/// `context`, so every token but the first is a target exactly once (a
+/// trailing remainder shorter than a window is dropped). At most `max`
+/// windows; `0` is all of them. Deterministic, so two models evaluated on
+/// the same file see the same targets.
+pub fn sequential_windows(tokens: &[u16], context: usize, max: usize) -> Vec<Vec<u16>> {
+    let span = context + 1;
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start + span <= tokens.len() && (max == 0 || out.len() < max) {
+        out.push(tokens[start..start + span].to_vec());
+        start += context.max(1);
+    }
+    out
+}
+
+/// [`sequential_windows`] of a token file.
+pub fn heldout_windows(
+    path: &std::path::Path,
+    context: usize,
+    max: usize,
+) -> anyhow::Result<Vec<Vec<u16>>> {
+    let mut corpus = TokenCorpus::in_memory(path)?;
+    let tokens = corpus.window(0, corpus.len())?;
+    Ok(sequential_windows(&tokens, context, max))
+}
+
+/// Mean next-token NLL in nats per counted target over `windows` (each one
+/// window of the model's context plus its target), in batches of `batch`,
+/// and the number of targets counted. Only the token logits enter this
+/// measurement.
+pub fn windows_nll<B: burn::tensor::backend::Backend<FloatElem = f32>>(
+    model: &LanguageModel<B>,
+    windows: &[Vec<u16>],
+    batch: usize,
+    device: &B::Device,
+) -> anyhow::Result<(f64, usize)> {
+    anyhow::ensure!(batch > 0, "the evaluation batch must be positive");
+    let mut total = 0.0f64;
+    let mut counted = 0usize;
+    for chunk in windows.chunks(batch) {
+        let span = chunk.first().map_or(0, Vec::len);
+        anyhow::ensure!(
+            span >= 2 && chunk.iter().all(|w| w.len() == span),
+            "evaluation windows must share a length of at least 2"
+        );
+        let flat: Vec<i64> = chunk
+            .iter()
+            .flat_map(|w| w.iter().map(|t| i64::from(*t)))
+            .collect();
+        let tokens = Tensor::<B, 1, burn::tensor::Int>::from_ints(flat.as_slice(), device)
+            .reshape([chunk.len(), span]);
+        let logits = model.forward(model.window_inputs(&tokens)?).logits;
+        let (nll, target_count) = crate::lm::window_nll_terms(logits, tokens);
+        let nll: f32 = nll.sum().into_scalar();
+        let target_count: f32 = target_count.sum().into_scalar();
+        anyhow::ensure!(
+            nll.is_finite(),
+            "evaluation produced a non-finite next-token NLL"
+        );
+        total += f64::from(nll);
+        counted += target_count as usize;
+    }
+    anyhow::ensure!(counted > 0, "no target was counted");
+    Ok((total / counted as f64, counted))
 }
 
 /// Host-side LM trainer state saved beside the model (roadmap Phase 28).
@@ -2909,6 +3808,8 @@ struct LmExtras {
     first_penalized_prob: f32,
     penalized_tokens: usize,
     tokens_seen: usize,
+    #[serde(default)]
+    training_positions: Option<usize>,
     loss_sum: f64,
     elapsed_secs: f64,
     #[serde(default)]
@@ -2916,27 +3817,15 @@ struct LmExtras {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_right_padding_gate_rejects_excess_gradient_drift() {
+        assert!(lm_padding_qualified(0.0, 0.0));
+        assert!(!lm_padding_qualified(0.0, 3e-5));
+        assert!(!lm_padding_qualified(0.0, f64::NAN));
+    }
 
     fn resident_parameters(
         model: &LanguageModel<DefaultTrainBackend>,
@@ -2957,30 +3846,33 @@ mod tests {
         snapshot.0
     }
 
-    fn assert_resident_optimizer(path: &std::path::Path, selected: &crate::mosme::TrainableSet) {
+    fn assert_resident_optimizer(
+        path: &std::path::Path,
+        selected: &crate::mosme::TrainableSet,
+    ) -> anyhow::Result<()> {
         type B = DefaultTrainBackend;
         type O = burn_optim::adaptor::OptimizerAdaptor<burn_optim::AdamW, LanguageModel<B>, B>;
-        let state = TrainState::for_model(path).unwrap().unwrap();
+        let state = TrainState::for_model(path)?.context("expected a value")?;
         let dir = TrainState::dir_for(path);
-        state.verify_files(&dir).unwrap();
-        let record: <O as Optimizer<LanguageModel<B>, B>>::Record =
-            checkpoint::load_record::<B, _>(
-                &dir,
-                state.optimizer.as_ref().unwrap(),
-                &Default::default(),
-            )
-            .unwrap();
-        assert_eq!(record.len(), selected.len().unwrap());
-        assert!(record.keys().all(|id| selected.ids().unwrap().contains(id)));
+        state.verify_files(&dir)?;
+        let record: <O as Optimizer<LanguageModel<B>, B>>::Record = checkpoint::load_record::<B, _>(
+            &dir,
+            state.optimizer.as_ref().context("expected optimizer")?,
+            &Default::default(),
+        )?;
+        assert_eq!(record.len(), selected.len().context("expected len")?);
+        let selected_ids = selected.ids().context("expected selected parameter IDs")?;
+        assert!(record.keys().all(|id| selected_ids.contains(id)));
+        Ok(())
     }
 
     #[test]
-    fn test_lm_resident_specialist_training_and_scope_checkpoints() {
+    fn test_lm_resident_specialist_training_and_scope_checkpoints() -> anyhow::Result<()> {
         type B = DefaultTrainBackend;
         let device = Default::default();
         let dir = std::env::temp_dir().join(format!("dblocks-resident-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        crate::ignore_missing_test_path(std::fs::remove_dir_all(&dir))?;
+        std::fs::create_dir_all(&dir)?;
         let model_config = crate::lm::LmConfig::tiny().with_mosme(
             crate::vit::MosmeTrunkConfig::new(crate::expert_index::MosmeSpec::flat(2))
                 .with_every_n_layers(2),
@@ -2989,10 +3881,9 @@ mod tests {
         TokenCorpus::write(
             &corpus_path,
             &(1..=8u16).cycle().take(64).collect::<Vec<_>>(),
-        )
-        .unwrap();
-        let mut corpus = TokenCorpus::in_memory(&corpus_path).unwrap();
-        let mut mix = CorpusMix::single(&mut corpus).unwrap();
+        )?;
+        let mut corpus = TokenCorpus::in_memory(&corpus_path)?;
+        let mut mix = CorpusMix::single(&mut corpus)?;
         let inputs = LmTrainInputs::<B>::default();
         let config = LmTrainConfig {
             steps: 4,
@@ -3004,10 +3895,10 @@ mod tests {
             model_config: Some(model_config.clone()),
             ..Default::default()
         };
-        let fresh = || LanguageModel::<B>::new(&model_config, &device).unwrap();
-        let model = fresh();
+        let fresh = || LanguageModel::<B>::new(&model_config, &device);
+        let model = fresh()?;
         let before = resident_parameters(&model);
-        let selected = model.specialist_trainable(&model_config, "flat/1").unwrap();
+        let selected = model.specialist_trainable(&model_config, "flat/1")?;
         let resident = LmResidentTraining {
             scope: LmTrainingScope::Specialist {
                 expert_id: "flat/1".into(),
@@ -3015,7 +3906,7 @@ mod tests {
             base_weights: None,
         };
         let (trained, report) =
-            train_lm_resident(model, &mut mix, &inputs, &config, &resident, &device).unwrap();
+            train_lm_resident(model, &mut mix, &inputs, &config, &resident, &device)?;
         assert_eq!(report.steps_taken, 4);
         assert_eq!(report.steps_skipped, 0);
         assert_eq!(report.resumed_from_step, 0);
@@ -3025,7 +3916,7 @@ mod tests {
         assert_eq!(before.len(), after.len());
         let mut changed = 0;
         for (id, values) in &before {
-            if selected.ids().unwrap().contains(id) {
+            if selected.ids().context("expected ids")?.contains(id) {
                 changed += usize::from(values != &after[id]);
             } else {
                 assert_eq!(
@@ -3034,15 +3925,15 @@ mod tests {
                 );
             }
         }
-        assert_eq!(changed, selected.len().unwrap());
-        let checkpoint = report.checkpoint.as_ref().unwrap();
-        let state = TrainState::for_model(checkpoint).unwrap().unwrap();
+        assert_eq!(changed, selected.len().context("expected len")?);
+        let checkpoint = report.checkpoint.as_ref().context("expected checkpoint")?;
+        let state = TrainState::for_model(checkpoint)?.context("expected a value")?;
         assert_eq!(state.step, 4);
         assert_eq!(
             state.config["training_scope"],
-            serde_json::to_value(&resident.scope).unwrap()
+            serde_json::to_value(&resident.scope)?
         );
-        assert_resident_optimizer(checkpoint, &selected);
+        assert_resident_optimizer(checkpoint, &selected)?;
         let (step, intermediate) = &report.periodic_checkpoints[0];
         assert_eq!(*step, 2);
         let resume_config = LmTrainConfig {
@@ -3051,21 +3942,26 @@ mod tests {
             ..config.clone()
         };
         let (resumed, resumed_report) = train_lm_resident(
-            fresh(),
+            fresh()?,
             &mut mix,
             &inputs,
             &resume_config,
             &resident,
             &device,
-        )
-        .unwrap();
+        )?;
         assert_eq!(resumed_report.resumed_from_step, 2);
         assert_eq!(resumed_report.steps_taken, report.steps_taken);
         assert_eq!(resumed_report.tokens_seen, report.tokens_seen);
         assert_eq!(resumed_report.mean_loss, report.mean_loss);
         assert_eq!(resumed_report.last_loss, report.last_loss);
         assert_eq!(resident_parameters(&resumed), after);
-        assert_resident_optimizer(resumed_report.checkpoint.as_ref().unwrap(), &selected);
+        assert_resident_optimizer(
+            resumed_report
+                .checkpoint
+                .as_ref()
+                .context("expected checkpoint")?,
+            &selected,
+        )?;
 
         for scope in [
             LmTrainingScope::Joint,
@@ -3074,7 +3970,7 @@ mod tests {
             },
         ] {
             let err = train_lm_resident(
-                fresh(),
+                fresh()?,
                 &mut mix,
                 &inputs,
                 &resume_config,
@@ -3084,12 +3980,13 @@ mod tests {
                 },
                 &device,
             )
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string();
             assert!(err.contains("incompatible LM training scope"), "{err}");
         }
         let err = train_lm_resident(
-            fresh(),
+            fresh()?,
             &mut mix,
             &inputs,
             &LmTrainConfig {
@@ -3099,7 +3996,8 @@ mod tests {
             &resident,
             &device,
         )
-        .unwrap_err()
+        .err()
+        .context("expected the operation to fail")?
         .to_string();
         assert!(
             err.contains("incompatible specialist resume configuration") && err.contains("lr"),
@@ -3107,7 +4005,7 @@ mod tests {
         );
         for steps in [1, 2] {
             let err = train_lm_resident(
-                fresh(),
+                fresh()?,
                 &mut mix,
                 &inputs,
                 &LmTrainConfig {
@@ -3117,26 +4015,27 @@ mod tests {
                 &resident,
                 &device,
             )
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string();
             assert!(err.contains("steps must exceed checkpoint step"), "{err}");
         }
-        let mut other_corpus = TokenCorpus::in_memory(&corpus_path).unwrap();
+        let mut other_corpus = TokenCorpus::in_memory(&corpus_path)?;
         let mut other_mix = CorpusMix::new(
             vec![&mut other_corpus],
             MixWeights::uniform(1),
             MixMode::Composite,
-        )
-        .unwrap();
+        )?;
         let err = train_lm_resident(
-            fresh(),
+            fresh()?,
             &mut other_mix,
             &inputs,
             &resume_config,
             &resident,
             &device,
         )
-        .unwrap_err()
+        .err()
+        .context("expected the operation to fail")?
         .to_string();
         assert!(err.contains("mix_mode"), "{err}");
 
@@ -3152,12 +4051,13 @@ mod tests {
             },
             base_weights: Some(checkpoint.clone()),
         };
-        let err = train_lm_resident(fresh(), &mut mix, &inputs, &resume_config, &base, &device)
-            .unwrap_err()
+        let err = train_lm_resident(fresh()?, &mut mix, &inputs, &resume_config, &base, &device)
+            .err()
+            .context("expected the operation to fail")?
             .to_string();
         assert!(err.contains("mutually exclusive"), "{err}");
         let (initialized, initialized_report) =
-            train_lm_resident(fresh(), &mut mix, &inputs, &base_config, &base, &device).unwrap();
+            train_lm_resident(fresh()?, &mut mix, &inputs, &base_config, &base, &device)?;
         let (expected, expected_report) = train_lm_resident(
             trained.clone(),
             &mut mix,
@@ -3171,8 +4071,7 @@ mod tests {
                 base_weights: None,
             },
             &device,
-        )
-        .unwrap();
+        )?;
         assert_eq!(initialized_report.resumed_from_step, 0);
         assert_eq!(initialized_report.steps_taken, 2);
         assert_eq!(
@@ -3184,24 +4083,25 @@ mod tests {
             resident_parameters(&initialized),
             resident_parameters(&expected)
         );
-        let selected_zero = initialized
-            .specialist_trainable(&model_config, "flat/0")
-            .unwrap();
+        let selected_zero = initialized.specialist_trainable(&model_config, "flat/0")?;
         assert_resident_optimizer(
-            initialized_report.checkpoint.as_ref().unwrap(),
+            initialized_report
+                .checkpoint
+                .as_ref()
+                .context("expected checkpoint")?,
             &selected_zero,
-        );
+        )?;
+        let selected_ids = selected.ids().context("expected selected parameter IDs")?;
         assert!(selected_zero
             .ids()
-            .unwrap()
+            .context("expected selected parameter IDs")?
             .iter()
-            .all(|id| !selected.ids().unwrap().contains(id)));
+            .all(|id| !selected_ids.contains(id)));
 
-        let raw =
-            checkpoint::save_content_addressed(trained.clone(), &dir.join("raw"), "lm").unwrap();
-        assert!(TrainState::for_model(&raw).unwrap().is_none());
+        let raw = checkpoint::save_content_addressed(trained.clone(), &dir.join("raw"), "lm")?;
+        assert!(TrainState::for_model(&raw)?.is_none());
         let err = train_lm_resident(
-            fresh(),
+            fresh()?,
             &mut mix,
             &inputs,
             &LmTrainConfig {
@@ -3211,14 +4111,15 @@ mod tests {
             &resident,
             &device,
         )
-        .unwrap_err()
+        .err()
+        .context("expected the operation to fail")?
         .to_string();
         assert!(
             err.contains("specialist resume requires training state"),
             "{err}"
         );
         let (raw_initialized, _) = train_lm_resident(
-            fresh(),
+            fresh()?,
             &mut mix,
             &inputs,
             &LmTrainConfig {
@@ -3230,27 +4131,27 @@ mod tests {
                 ..base.clone()
             },
             &device,
-        )
-        .unwrap();
+        )?;
         assert_eq!(
             resident_parameters(&raw_initialized),
             resident_parameters(&expected)
         );
 
         let state_dir = TrainState::dir_for(intermediate);
-        let original = TrainState::for_model(intermediate).unwrap().unwrap();
+        let original = TrainState::for_model(intermediate)?.context("expected a value")?;
         let mut altered = original.clone();
         altered.optimizer = None;
-        altered.write(&state_dir).unwrap();
+        altered.write(&state_dir)?;
         let err = train_lm_resident(
-            fresh(),
+            fresh()?,
             &mut mix,
             &inputs,
             &resume_config,
             &resident,
             &device,
         )
-        .unwrap_err()
+        .err()
+        .context("expected the operation to fail")?
         .to_string();
         assert!(
             err.contains("specialist resume requires optimizer state"),
@@ -3260,49 +4161,60 @@ mod tests {
         altered
             .config
             .as_object_mut()
-            .unwrap()
+            .context("expected as object mut")?
             .remove("training_scope");
-        altered.write(&state_dir).unwrap();
+        altered.write(&state_dir)?;
         let err = train_lm_resident(
-            fresh(),
+            fresh()?,
             &mut mix,
             &inputs,
             &resume_config,
             &resident,
             &device,
         )
-        .unwrap_err()
+        .err()
+        .context("expected the operation to fail")?
         .to_string();
         assert!(err.contains("incompatible LM training scope"), "{err}");
-        original.write(&state_dir).unwrap();
-        let other_state = TrainState::for_model(initialized_report.checkpoint.as_ref().unwrap())
-            .unwrap()
-            .unwrap();
-        let mut wrong_optimizer = other_state.optimizer.unwrap();
+        original.write(&state_dir)?;
+        let other_state = TrainState::for_model(
+            initialized_report
+                .checkpoint
+                .as_ref()
+                .context("expected checkpoint")?,
+        )?
+        .context("expected a value")?;
+        let mut wrong_optimizer = other_state.optimizer.context("expected optimizer")?;
         wrong_optimizer.path = checkpoint::resolve(
-            &TrainState::dir_for(initialized_report.checkpoint.as_ref().unwrap()),
+            &TrainState::dir_for(
+                initialized_report
+                    .checkpoint
+                    .as_ref()
+                    .context("expected checkpoint")?,
+            ),
             &wrong_optimizer.path,
         )
         .display()
         .to_string();
         altered = original.clone();
         altered.optimizer = Some(wrong_optimizer);
-        altered.write(&state_dir).unwrap();
+        altered.write(&state_dir)?;
         let err = train_lm_resident(
-            fresh(),
+            fresh()?,
             &mut mix,
             &inputs,
             &resume_config,
             &resident,
             &device,
         )
-        .unwrap_err()
+        .err()
+        .context("expected the operation to fail")?
         .to_string();
         assert!(err.contains("out-of-scope parameters"), "{err}");
-        original.write(&state_dir).unwrap();
+        original.write(&state_dir)?;
 
         let err = train_lm_resident(
-            fresh(),
+            fresh()?,
             &mut mix,
             &inputs,
             &LmTrainConfig {
@@ -3315,49 +4227,55 @@ mod tests {
             &base,
             &device,
         )
-        .unwrap_err()
+        .err()
+        .context("expected the operation to fail")?
         .to_string();
         assert!(err.contains("base model_config mismatch"), "{err}");
         altered = original.clone();
         altered.model.sha256 = "0".repeat(64);
-        altered.write(&state_dir).unwrap();
+        altered.write(&state_dir)?;
         let intermediate_base = LmResidentTraining {
             base_weights: Some(intermediate.clone()),
             ..base.clone()
         };
         let err = train_lm_resident(
-            fresh(),
+            fresh()?,
             &mut mix,
             &inputs,
             &base_config,
             &intermediate_base,
             &device,
         )
-        .unwrap_err()
+        .err()
+        .context("expected the operation to fail")?
         .to_string();
         assert!(err.contains("base model file is corrupted"), "{err}");
-        original.write(&state_dir).unwrap();
+        original.write(&state_dir)?;
         std::fs::remove_file(checkpoint::resolve(
             &state_dir,
-            &original.optimizer.as_ref().unwrap().path,
-        ))
-        .unwrap();
+            &original
+                .optimizer
+                .as_ref()
+                .context("expected optimizer")?
+                .path,
+        ))?;
         let err = train_lm_resident(
-            fresh(),
+            fresh()?,
             &mut mix,
             &inputs,
             &resume_config,
             &resident,
             &device,
         )
-        .unwrap_err()
+        .err()
+        .context("expected the operation to fail")?
         .to_string();
         assert!(
             err.contains("optimizer file") && err.contains("missing"),
             "{err}"
         );
         let (_, base_report) = train_lm_resident(
-            fresh(),
+            fresh()?,
             &mut mix,
             &inputs,
             &LmTrainConfig {
@@ -3366,11 +4284,11 @@ mod tests {
             },
             &intermediate_base,
             &device,
-        )
-        .unwrap();
+        )?;
         assert_eq!(base_report.resumed_from_step, 0);
         assert_eq!(base_report.steps_taken, base_config.steps);
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
@@ -3396,9 +4314,9 @@ mod tests {
     }
 
     #[test]
-    fn test_dataset_choice_parsing_and_shapes() {
+    fn test_dataset_choice_parsing_and_shapes() -> anyhow::Result<()> {
         assert!(matches!(
-            DatasetChoice::parse("synthetic", None, false).unwrap(),
+            DatasetChoice::parse("synthetic", None, false)?,
             DatasetChoice::Synthetic
         ));
         // The real datasets need a directory; failing early beats a confusing
@@ -3406,11 +4324,12 @@ mod tests {
         assert!(DatasetChoice::parse("cifar100", None, false).is_err());
         assert!(DatasetChoice::parse("nonsense", None, false).is_err());
 
-        let cifar = DatasetChoice::parse("cifar100", Some("/data".into()), true).unwrap();
+        let cifar = DatasetChoice::parse("cifar100", Some("/data".into()), true)?;
         assert_eq!(cifar.shape(), Some((32, 100)));
-        let tin = DatasetChoice::parse("tiny-imagenet", Some("/data".into()), false).unwrap();
+        let tin = DatasetChoice::parse("tiny-imagenet", Some("/data".into()), false)?;
         assert_eq!(tin.shape(), Some((64, 200)));
         assert_eq!(DatasetChoice::Synthetic.shape(), None);
+        Ok(())
     }
 
     #[test]
@@ -3440,15 +4359,16 @@ mod tests {
     }
 
     #[test]
-    fn test_objective_parsing_roundtrip() {
+    fn test_objective_parsing_roundtrip() -> anyhow::Result<()> {
         for name in ["dblock", "consistency", "flow", "distill"] {
-            assert_eq!(Objective::parse(name).unwrap().name(), name);
+            assert_eq!(Objective::parse(name)?.name(), name);
         }
         assert!(Objective::parse("elbo").is_err());
+        Ok(())
     }
 
     #[test]
-    fn test_dblock_only_features_are_refused_under_other_objectives() {
+    fn test_dblock_only_features_are_refused_under_other_objectives() -> anyhow::Result<()> {
         // They are wired into the dblock step alone; under flow they used to
         // be announced and then silently do nothing.
         for (name, config) in [
@@ -3471,12 +4391,16 @@ mod tests {
                 },
             ),
         ] {
-            let err = train(&config).unwrap_err().to_string();
+            let err = train(&config)
+                .err()
+                .context("expected the operation to fail")?
+                .to_string();
             assert!(
                 err.contains(name) && err.contains("only apply to the `dblock` objective"),
                 "{err}"
             );
         }
+        Ok(())
     }
 
     #[test]
@@ -3503,7 +4427,7 @@ mod tests {
     }
 
     #[test]
-    fn test_preflight_failure_stops_the_run_before_any_step() {
+    fn test_preflight_failure_stops_the_run_before_any_step() -> anyhow::Result<()> {
         // The preflight gate is only worth having if it actually blocks; the
         // certificates pass here, so assert the wiring instead: a run with
         // preflight on must still complete, and the summary must be populated.
@@ -3520,13 +4444,14 @@ mod tests {
             },
             ..TrainConfig::default()
         };
-        let (_model, summary) = train(&config).unwrap();
+        let (_model, summary) = train(&config)?;
         assert!(summary.aborted.is_none());
         assert_eq!(summary.health.total_steps, 2);
+        Ok(())
     }
 
     #[test]
-    fn test_health_is_recorded_for_every_step() {
+    fn test_health_is_recorded_for_every_step() -> anyhow::Result<()> {
         let config = TrainConfig {
             image_size: 32,
             num_labels: 10,
@@ -3540,7 +4465,7 @@ mod tests {
             },
             ..TrainConfig::default()
         };
-        let (_model, summary) = train(&config).unwrap();
+        let (_model, summary) = train(&config)?;
         assert_eq!(summary.health.total_steps, 4);
         assert_eq!(summary.health.num_blocks(), 2);
 
@@ -3554,10 +4479,11 @@ mod tests {
             summary.health.dead_blocks().is_empty(),
             "no block should be dead"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_gradient_accumulation_reduces_optimizer_steps() {
+    fn test_gradient_accumulation_reduces_optimizer_steps() -> anyhow::Result<()> {
         // Accumulating over k micro-batches must take k times fewer optimizer
         // steps while still consuming every batch.
         let base = TrainConfig {
@@ -3574,24 +4500,24 @@ mod tests {
             ..TrainConfig::default()
         };
 
-        let (_, plain) = train(&base).unwrap();
+        let (_, plain) = train(&base)?;
         assert_eq!(plain.steps_taken, 6);
 
         let (_, accumulated) = train(&TrainConfig {
             accumulate: 3,
             ..base.clone()
-        })
-        .unwrap();
+        })?;
         assert_eq!(
             accumulated.steps_taken, 2,
             "6 micro-batches at accumulate=3 is 2 optimizer steps"
         );
         // Every batch is still visited and recorded.
         assert_eq!(accumulated.health.total_steps, 6);
+        Ok(())
     }
 
     #[test]
-    fn test_lr_schedule_is_applied_and_reported() {
+    fn test_lr_schedule_is_applied_and_reported() -> anyhow::Result<()> {
         let config = TrainConfig {
             image_size: 32,
             num_labels: 10,
@@ -3607,7 +4533,7 @@ mod tests {
             },
             ..TrainConfig::default()
         };
-        let (_, summary) = train(&config).unwrap();
+        let (_, summary) = train(&config)?;
         assert!(summary.final_lr > 0.0);
         assert!(
             summary.final_lr <= 1e-3,
@@ -3622,10 +4548,12 @@ mod tests {
             summary.final_lr < 0.5e-3,
             "cosine must have decayed by step 3"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_a_checkpoint_inside_an_accumulation_cycle_is_deferred_not_dropped() {
+    fn test_a_checkpoint_inside_an_accumulation_cycle_is_deferred_not_dropped() -> anyhow::Result<()>
+    {
         // `checkpoint_every` documents that a checkpoint falling inside a
         // cycle defers to the next boundary. Due after micro-batch 3 (mid
         // cycle at accumulate=2), it must be written after micro-batch 4.
@@ -3633,7 +4561,7 @@ mod tests {
             "dblocks-train-deferred-ckpt-{}",
             std::process::id()
         ));
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::ignore_missing_test_path(std::fs::remove_dir_all(&dir))?;
         let (_, summary) = train(&TrainConfig {
             image_size: 32,
             num_labels: 10,
@@ -3649,19 +4577,20 @@ mod tests {
                 ..TrainingChecks::default()
             },
             ..TrainConfig::default()
-        })
-        .unwrap();
+        })?;
         let written: Vec<usize> = summary
             .periodic_checkpoints
             .iter()
             .map(|(s, _)| *s)
             .collect();
         assert_eq!(written, vec![4]);
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn test_lm_accumulation_counts_every_micro_batch_and_defers_checkpoints() {
+    fn test_lm_accumulation_counts_every_micro_batch_and_defers_checkpoints() -> anyhow::Result<()>
+    {
         // With accumulate=2 the report used to see only each cycle's last
         // micro-batch (half the tokens), and a checkpoint due on a filling
         // micro-batch was never written.
@@ -3670,16 +4599,16 @@ mod tests {
             "dblocks-train-lm-accumulate-{}",
             std::process::id()
         ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        crate::ignore_missing_test_path(std::fs::remove_dir_all(&dir))?;
+        std::fs::create_dir_all(&dir)?;
         let source = dir.join("plain.txt");
-        std::fs::write(&source, "abcabcabcabcabcabcabcabcabcabcabc".repeat(4)).unwrap();
+        std::fs::write(&source, "abcabcabcabcabcabcabcabcabcabcabc".repeat(4))?;
         let path = dir.join("plain.bin");
-        TokenCorpus::tokenize_file(&source, &path).unwrap();
-        let mut corpus = TokenCorpus::in_memory(&path).unwrap();
+        TokenCorpus::tokenize_file(&source, &path)?;
+        let mut corpus = TokenCorpus::in_memory(&path)?;
 
         let device = Default::default();
-        let model = LanguageModel::<DefaultTrainBackend>::new(&LmConfig::tiny(), &device).unwrap();
+        let model = LanguageModel::<DefaultTrainBackend>::new(&LmConfig::tiny(), &device)?;
         let config = LmTrainConfig {
             steps: 6,
             batch_size: 2,
@@ -3689,7 +4618,7 @@ mod tests {
             out_dir: Some(dir.join("out")),
             ..Default::default()
         };
-        let (_, report) = train_lm(model, &mut corpus, &config, &device).unwrap();
+        let (_, report) = train_lm(model, &mut corpus, &config, &device)?;
         assert_eq!(report.steps_taken, 3, "6 micro-batches at accumulate=2");
         assert_eq!(report.steps_accumulated, 3);
         assert_eq!(report.steps_skipped, 0);
@@ -3709,11 +4638,12 @@ mod tests {
             vec![4],
             "due after index 2, written at the boundary"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn test_clipping_is_counted() {
+    fn test_clipping_is_counted() -> anyhow::Result<()> {
         // A bound of zero cannot clip (it is treated as "disabled" by
         // clip_gradients), while a tiny positive bound clips every step.
         let base = TrainConfig {
@@ -3729,22 +4659,22 @@ mod tests {
             },
             ..TrainConfig::default()
         };
-        let (_, unclipped) = train(&base).unwrap();
+        let (_, unclipped) = train(&base)?;
         assert_eq!(unclipped.steps_clipped, 0);
 
         let (_, clipped) = train(&TrainConfig {
             clip_norm: Some(1e-4),
             ..base
-        })
-        .unwrap();
+        })?;
         assert_eq!(
             clipped.steps_clipped, 3,
             "every step should exceed a 1e-4 bound"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_ema_weights_are_returned_when_enabled() {
+    fn test_ema_weights_are_returned_when_enabled() -> anyhow::Result<()> {
         let base = TrainConfig {
             image_size: 32,
             num_labels: 10,
@@ -3759,12 +4689,11 @@ mod tests {
             },
             ..TrainConfig::default()
         };
-        let (live, _) = train(&base.clone()).unwrap();
+        let (live, _) = train(&base.clone())?;
         let (averaged, _) = train(&TrainConfig {
             ema_decay: Some(0.9),
             ..base
-        })
-        .unwrap();
+        })?;
 
         // The averaged weights lag the live ones, so they must differ.
         let diff = (live.model().label_embedding_weight()
@@ -3773,10 +4702,11 @@ mod tests {
         .max()
         .into_scalar();
         assert!(diff > 0.0, "EMA weights should differ from the live ones");
+        Ok(())
     }
 
     #[test]
-    fn test_disabling_checks_accepts_every_step() {
+    fn test_disabling_checks_accepts_every_step() -> anyhow::Result<()> {
         let config = TrainConfig {
             image_size: 32,
             num_labels: 10,
@@ -3787,13 +4717,14 @@ mod tests {
             checks: TrainingChecks::none(),
             ..TrainConfig::default()
         };
-        let (_model, summary) = train(&config).unwrap();
+        let (_model, summary) = train(&config)?;
         assert_eq!(summary.steps_taken, 3);
         assert_eq!(summary.steps_skipped, 0);
+        Ok(())
     }
 
     #[test]
-    fn test_grad_norm_matches_a_hand_computed_value() {
+    fn test_grad_norm_matches_a_hand_computed_value() -> anyhow::Result<()> {
         use burn::tensor::Distribution;
 
         // A one-parameter module whose gradient is known in closed form:
@@ -3807,8 +4738,7 @@ mod tests {
                 ..DblockConfig::default()
             },
             &device,
-        )
-        .unwrap();
+        )?;
 
         let pixels =
             Tensor::<A, 4>::random([2, 3, 32, 32], Distribution::Uniform(-0.5, 0.5), &device);
@@ -3832,10 +4762,11 @@ mod tests {
             GradNormGate::default().min_norm,
             GradNormGate::default().max_norm
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_short_run_updates_the_model() {
+    fn test_short_run_updates_the_model() -> anyhow::Result<()> {
         // End-to-end: a handful of steps must run, take optimizer steps, and
         // leave a finite loss.
         let config = TrainConfig {
@@ -3847,14 +4778,15 @@ mod tests {
             log_every: 10,
             ..TrainConfig::default()
         };
-        let (_model, summary) = train(&config).unwrap();
+        let (_model, summary) = train(&config)?;
         assert_eq!(summary.steps_taken + summary.steps_skipped, 3);
         assert!(summary.final_loss.is_finite());
         assert!(summary.mean_loss.is_finite());
+        Ok(())
     }
 
     #[test]
-    fn test_reweighting_runs_end_to_end_in_every_combination() {
+    fn test_reweighting_runs_end_to_end_in_every_combination() -> anyhow::Result<()> {
         // Both Phase-20 reweighting features must be switchable without
         // disturbing anything else about a run.
         //
@@ -3883,8 +4815,7 @@ mod tests {
                 uncertainty,
                 importance_bins: bins,
                 ..base.clone()
-            })
-            .unwrap();
+            })?;
             assert_eq!(
                 summary.steps_taken + summary.steps_skipped,
                 4,
@@ -3896,21 +4827,23 @@ mod tests {
             );
             assert!(summary.aborted.is_none(), "aborted: {:?}", summary.aborted);
         }
+        Ok(())
     }
 
     #[test]
-    fn test_train_lm_refuses_a_penalty_without_labels_and_runs_plainly_with_none() {
+    fn test_train_lm_refuses_a_penalty_without_labels_and_runs_plainly_with_none(
+    ) -> anyhow::Result<()> {
         use crate::lm::LmConfig;
         let dir = std::env::temp_dir().join("dblocks-train-lm-tests");
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir)?;
         let source = dir.join("plain.txt");
-        std::fs::write(&source, "abcabcabcabcabcabcabcabcabcabcabc".repeat(4)).unwrap();
+        std::fs::write(&source, "abcabcabcabcabcabcabcabcabcabcabc".repeat(4))?;
         let path = dir.join("plain.bin");
-        TokenCorpus::tokenize_file(&source, &path).unwrap();
-        let mut corpus = TokenCorpus::in_memory(&path).unwrap();
+        TokenCorpus::tokenize_file(&source, &path)?;
+        let mut corpus = TokenCorpus::in_memory(&path)?;
 
         let device = Default::default();
-        let model = LanguageModel::<DefaultTrainBackend>::new(&LmConfig::tiny(), &device).unwrap();
+        let model = LanguageModel::<DefaultTrainBackend>::new(&LmConfig::tiny(), &device)?;
 
         let charged = LmTrainConfig {
             steps: 2,
@@ -3919,7 +4852,8 @@ mod tests {
             ..Default::default()
         };
         let err = train_lm(model.clone(), &mut corpus, &charged, &device)
-            .unwrap_err()
+            .err()
+            .context("expected the operation to fail")?
             .to_string();
         assert!(err.contains("needs labels"), "unhelpful error: {err}");
 
@@ -3929,15 +4863,16 @@ mod tests {
             log_every: 0,
             ..Default::default()
         };
-        let (_, report) = train_lm(model, &mut corpus, &plain, &device).unwrap();
+        let (_, report) = train_lm(model, &mut corpus, &plain, &device)?;
         assert_eq!(report.steps_taken, 3);
         assert_eq!(report.penalized_tokens, 0);
         assert!(report.first_loss.is_finite() && report.last_loss.is_finite());
         assert_eq!(report.tokens_seen, 3 * 2 * (LmConfig::tiny().context - 1));
+        Ok(())
     }
 
     #[test]
-    fn test_penalized_training_fires_on_a_planted_cheat() {
+    fn test_penalized_training_fires_on_a_planted_cheat() -> anyhow::Result<()> {
         // The REPOMINE finding was that every logged run shows
         // `penalized_tokens: 0`: the machinery is wired end to end but only
         // fires when a corpus carries an open `.labels` sidecar *and* the
@@ -3946,33 +4881,31 @@ mod tests {
         use crate::lm::LmConfig;
         let dir =
             std::env::temp_dir().join(format!("dblocks-train-lm-penalty-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        crate::ignore_missing_test_path(std::fs::remove_dir_all(&dir))?;
+        std::fs::create_dir_all(&dir)?;
         let source = dir.join("planted.py");
         // "except:\n    pass\n" is 16 bytes, five of them labeled (the bare
         // colon and `pass`), and the longest all-clean run in it is 11 -- so
         // every 16-token window of the tiny model's context holds a labeled
         // target, and no sampled batch can miss the charge.
-        std::fs::write(&source, "except:\n    pass\n".repeat(32)).unwrap();
+        std::fs::write(&source, "except:\n    pass\n".repeat(32))?;
         let path = dir.join("planted.bin");
-        TokenCorpus::tokenize_file(&source, &path).unwrap();
-        let manifest =
-            TokenCorpus::label_file(&path, &crate::antipattern::Labeler::builtin().unwrap())
-                .unwrap();
+        TokenCorpus::tokenize_file(&source, &path)?;
+        let manifest = TokenCorpus::label_file(&path, &crate::antipattern::Labeler::builtin()?)?;
         assert!(
             manifest.labeled_tokens > 0,
             "the planted cheat was not labeled: the rule set or the labeling path is broken"
         );
 
         let device = Default::default();
-        let model = LanguageModel::<DefaultTrainBackend>::new(&LmConfig::tiny(), &device).unwrap();
+        let model = LanguageModel::<DefaultTrainBackend>::new(&LmConfig::tiny(), &device)?;
         // Forced before the clone, so both runs start from the same weights
         // rather than from two lazy draws that share a ParamId.
         crate::tensor_ext::force_initialization(&model);
 
         let run = |penalty: Unlikelihood| {
-            let mut corpus = TokenCorpus::in_memory(&path).unwrap();
-            corpus.open_labels().unwrap();
+            let mut corpus = TokenCorpus::in_memory(&path)?;
+            corpus.open_labels()?;
             train_lm(
                 model.clone(),
                 &mut corpus,
@@ -3985,10 +4918,9 @@ mod tests {
                 },
                 &device,
             )
-            .unwrap()
         };
-        let (charged_model, charged) = run(Unlikelihood::new(1.0));
-        let (measured_model, measured) = run(Unlikelihood::off());
+        let (charged_model, charged) = run(Unlikelihood::new(1.0))?;
+        let (measured_model, measured) = run(Unlikelihood::off())?;
 
         // The machinery fired: labeled targets were seen, counted, and their
         // probability measured, in both runs.
@@ -4027,6 +4959,189 @@ mod tests {
                 .any(|(id, values)| values != &measured_params[id]),
             "three steps of unlikelihood training left every weight untouched"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_sequential_windows_cover_every_target_once() {
+        let tokens: Vec<u16> = (0..10).collect();
+        let windows = sequential_windows(&tokens, 3, 0);
+        assert_eq!(
+            windows,
+            vec![vec![0, 1, 2, 3], vec![3, 4, 5, 6], vec![6, 7, 8, 9]]
+        );
+        assert_eq!(sequential_windows(&tokens, 3, 2).len(), 2);
+        assert!(sequential_windows(&tokens, 10, 0).is_empty());
+    }
+
+    #[test]
+    fn test_windows_nll_counts_full_context_targets() -> anyhow::Result<()> {
+        let mut config = crate::lm::LmConfig::tiny();
+        config.context = 4;
+        let device = Default::default();
+        let model = LanguageModel::<NdArray<f32>>::new(&config, &device)?;
+        let pad = crate::tokenizer::Special::Pad.id();
+        let windows = vec![vec![1, 2, 3, 4, 5], vec![5, pad, 6, 7, 8]];
+        let (nll, counted) = windows_nll(&model, &windows, 2, &device)?;
+        assert!(nll.is_finite() && nll > 0.0);
+        assert_eq!(counted, 7);
+        assert!(windows_nll(&model, &[vec![1, 2, 3, 4, 5, 6]], 1, &device).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_as01_flags_off_and_observers_leave_lm_training_bit_identical() -> anyhow::Result<()> {
+        // Alien set as-01. The new configuration is invisible when off (no
+        // key is recorded, so a state written before it exists still matches);
+        // the gradient sketch and the held-out evaluation only read; a WSD
+        // whose decay never starts is the warmup-constant schedule bit for
+        // bit; and the sensor can only bring the decay forward.
+        use crate::lm::LmConfig;
+        use crate::schedule::{DecaySensor, GradSketchConfig, Wsd};
+        let dir =
+            std::env::temp_dir().join(format!("dblocks-train-lm-as01-{}", std::process::id()));
+        crate::ignore_missing_test_path(std::fs::remove_dir_all(&dir))?;
+        std::fs::create_dir_all(&dir)?;
+        let source = dir.join("plain.txt");
+        std::fs::write(
+            &source,
+            "the quick brown fox jumps over the lazy dog. ".repeat(20),
+        )?;
+        let path = dir.join("plain.bin");
+        TokenCorpus::tokenize_file(&source, &path)?;
+        let device = Default::default();
+        let init = LanguageModel::<DefaultTrainBackend>::new(&LmConfig::tiny(), &device)?;
+        crate::tensor_ext::force_initialization(&init);
+        let steps = 8;
+        let base = LmTrainConfig {
+            steps,
+            batch_size: 2,
+            log_every: 0,
+            lr: 1e-3,
+            lr_schedule: LrSchedule::WarmupConstant {
+                peak: 1e-3,
+                warmup_steps: 2,
+            },
+            ..Default::default()
+        };
+        let run = |config: &LmTrainConfig| {
+            let mut corpus = TokenCorpus::in_memory(&path)?;
+            let (model, report) = train_lm(init.clone(), &mut corpus, config, &device)?;
+            let bits: Vec<u32> = crate::merge::flatten::<DefaultTrainBackend, _>(&model)
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            Ok::<_, anyhow::Error>((bits, report))
+        };
+        let json = serde_json::to_value(&base)?;
+        for key in [
+            "wsd",
+            "grad_sketch",
+            "decay_sensor",
+            "heldout",
+            "spectral_truncation",
+        ] {
+            assert!(
+                json.get(key).is_none(),
+                "an off `{key}` must not be recorded"
+            );
+        }
+        let (plain, plain_report) = run(&base)?;
+        assert!(plain_report.last_rho.is_nan() && plain_report.heldout.is_empty());
+        assert_eq!(plain_report.decay_start, None);
+
+        let observed = LmTrainConfig {
+            grad_sketch: Some(GradSketchConfig::default()),
+            heldout: Some(HeldOutEval {
+                corpus: path.clone(),
+                every: 3,
+                windows: 4,
+            }),
+            ..base.clone()
+        };
+        let (watched, watched_report) = run(&observed)?;
+        assert_eq!(plain, watched, "observing changed the weights");
+        assert_eq!(
+            plain_report.last_loss.to_bits(),
+            watched_report.last_loss.to_bits()
+        );
+        assert!(watched_report.last_rho.is_finite() && watched_report.last_rho > 0.0);
+        let at: Vec<usize> = watched_report.heldout.iter().map(|(s, _)| *s).collect();
+        assert_eq!(at, vec![3, 6, 8]);
+        assert!(watched_report
+            .heldout
+            .iter()
+            .all(|(_, nll)| nll.is_finite()));
+
+        let plateau = Wsd {
+            peak: 1e-3,
+            min_lr: 1e-4,
+            warmup_steps: 2,
+            decay_start: steps,
+            decay_steps: 2,
+        };
+        let (flat, flat_report) = run(&LmTrainConfig {
+            wsd: Some(plateau),
+            ..base.clone()
+        })?;
+        assert_eq!(plain, flat, "a WSD that never decays is warmup-constant");
+        assert_eq!(flat_report.decay_start, Some(steps));
+
+        let (decayed, decayed_report) = run(&LmTrainConfig {
+            wsd: Some(Wsd {
+                decay_start: 4,
+                ..plateau
+            }),
+            ..base.clone()
+        })?;
+        assert_ne!(plain, decayed, "a decay inside the run changes the weights");
+        assert_eq!(decayed_report.decay_start, Some(4));
+        assert!(!decayed_report.decay_triggered);
+
+        // A threshold every reading is below fires at the first allowed step.
+        let (_, sensed) = run(&LmTrainConfig {
+            wsd: Some(plateau),
+            grad_sketch: Some(GradSketchConfig::default()),
+            decay_sensor: Some(DecaySensor::new(1e300, 5)?),
+            ..base.clone()
+        })?;
+        assert!(sensed.decay_triggered);
+        assert_eq!(sensed.decay_start, Some(5));
+        let mut corpus = TokenCorpus::in_memory(&path)?;
+        let refused = train_lm(
+            init.clone(),
+            &mut corpus,
+            &LmTrainConfig {
+                decay_sensor: Some(DecaySensor::new(1.0, 0)?),
+                ..base.clone()
+            },
+            &device,
+        );
+        assert!(
+            refused.is_err(),
+            "a sensor without WSD and a sketch is refused"
+        );
+
+        // as-03: truncation from step 5 projects every trunk matrix and the
+        // final weights are low-rank; off, nothing is touched.
+        assert_eq!(plain_report.truncated_matrices, 0);
+        let (truncated, report) = run(&LmTrainConfig {
+            spectral_truncation: Some(crate::lowrank::SpectralTruncation {
+                at_step: 5,
+                keep: 0.5,
+            }),
+            ..base.clone()
+        })?;
+        assert_ne!(plain, truncated);
+        assert_eq!(
+            report.truncated_matrices,
+            4 * 6,
+            "q, k, v, out, fc_in, fc_out per layer"
+        );
+        assert!(report.truncated_factored_params * 2 <= report.truncated_dense_params);
+        assert!(report.first_truncation_cut > 0.0 && report.last_loss.is_finite());
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }

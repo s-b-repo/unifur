@@ -1134,25 +1134,6 @@ fn parse_byte_fallback(token: &str) -> Option<u8> {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
 
@@ -1182,65 +1163,59 @@ mod tests {
         "unk_token": null
     }"##;
 
-    fn fixture() -> BpeTokenizer {
-        BpeTokenizer::from_json(FIXTURE).expect("fixture must load")
+    fn fixture() -> anyhow::Result<BpeTokenizer> {
+        BpeTokenizer::from_json(FIXTURE).context("fixture must load")
     }
 
     #[test]
-    fn test_merge_loop_folds_by_rank() {
+    fn test_merge_loop_folds_by_rank() -> anyhow::Result<()> {
         // Ranks: h+e=1, l+l=2, he+ll=3, hell+o=4. "hello" must fold fully
         // regardless of scan order because lowest rank always wins.
-        let tok = fixture();
-        assert_eq!(
-            tok.encode_with("hello", Pretokenizer::Raw).unwrap(),
-            vec![8]
-        );
-        assert_eq!(tok.encode_with("hell", Pretokenizer::Raw).unwrap(), vec![7]);
+        let tok = fixture()?;
+        assert_eq!(tok.encode_with("hello", Pretokenizer::Raw)?, vec![8]);
+        assert_eq!(tok.encode_with("hell", Pretokenizer::Raw)?, vec![7]);
         // No applicable merge: stays split.
-        assert_eq!(
-            tok.encode_with("helo", Pretokenizer::Raw).unwrap(),
-            vec![5, 2, 3]
-        );
+        assert_eq!(tok.encode_with("helo", Pretokenizer::Raw)?, vec![5, 2, 3]);
+        Ok(())
     }
 
     #[test]
-    fn test_version_header_is_not_a_merge() {
-        let tok = fixture();
+    fn test_version_header_is_not_a_merge() -> anyhow::Result<()> {
+        let tok = fixture()?;
         // If "#version: 0.2" were parsed as a pair, ranks would shift and
         // "hello" would fold differently. Rank order pins the header out.
-        assert_eq!(
-            tok.encode_with("hello", Pretokenizer::Raw).unwrap(),
-            vec![8]
-        );
+        assert_eq!(tok.encode_with("hello", Pretokenizer::Raw)?, vec![8]);
+        Ok(())
     }
 
     #[test]
-    fn test_added_tokens_bypass_merging() {
-        let tok = fixture();
-        let ids = tok
-            .encode_with("<|im_start|>hello<|im_end|>", Pretokenizer::Raw)
-            .unwrap();
+    fn test_added_tokens_bypass_merging() -> anyhow::Result<()> {
+        let tok = fixture()?;
+        let ids = tok.encode_with("<|im_start|>hello<|im_end|>", Pretokenizer::Raw)?;
         assert_eq!(ids, vec![10, 8, 11]);
         assert_eq!(tok.eos(), Some(11));
+        Ok(())
     }
 
     #[test]
-    fn test_roundtrip_and_unknown_policy() {
-        let tok = fixture();
+    fn test_roundtrip_and_unknown_policy() -> anyhow::Result<()> {
+        let tok = fixture()?;
         // Fixture lacks most letters, so only the mergeable subset
         // round-trips; unknown characters must error, not guess.
-        let ids = tok.encode_with("hello", Pretokenizer::Raw).unwrap();
-        assert_eq!(tok.decode(&ids).unwrap(), "hello");
+        let ids = tok.encode_with("hello", Pretokenizer::Raw)?;
+        assert_eq!(tok.decode(&ids)?, "hello");
         assert!(tok.encode_with("xyz", Pretokenizer::Raw).is_err());
-        assert!(tok.encode_with("", Pretokenizer::Raw).unwrap().is_empty());
+        assert!(tok.encode_with("", Pretokenizer::Raw)?.is_empty());
+        Ok(())
     }
 
     #[test]
-    fn test_byte_fallback_decodes() {
-        let tok = fixture();
-        assert_eq!(tok.decode(&[9]).unwrap(), "A");
-        assert_eq!(tok.decode(&[8, 9]).unwrap(), "helloA");
+    fn test_byte_fallback_decodes() -> anyhow::Result<()> {
+        let tok = fixture()?;
+        assert_eq!(tok.decode(&[9])?, "A");
+        assert_eq!(tok.decode(&[8, 9])?, "helloA");
         assert!(tok.decode(&[999]).is_err());
+        Ok(())
     }
 
     #[test]
@@ -1288,7 +1263,7 @@ mod tests {
     /// with a note where no file exists; set `QWEN_TOKENIZER_JSON` to point
     /// at one.
     #[test]
-    fn qwen_tokenizer_parity_against_reference() {
+    fn qwen_tokenizer_parity_against_reference() -> anyhow::Result<()> {
         let candidates = [
             std::env::var("QWEN_TOKENIZER_JSON").unwrap_or_default(),
             "/srv/m-sdd/unifur/tokenizers/qwen38-source/tokenizer.json".to_string(),
@@ -1298,10 +1273,10 @@ mod tests {
             .find(|p| !p.is_empty() && std::path::Path::new(p.as_str()).exists());
         let Some(path) = path else {
             eprintln!("skip: no Qwen tokenizer.json (set QWEN_TOKENIZER_JSON)");
-            return;
+            return Ok(());
         };
-        let text = std::fs::read_to_string(path.as_str()).expect("read tokenizer.json");
-        let tok = BpeTokenizer::from_json(&text).expect("load real tokenizer.json");
+        let text = std::fs::read_to_string(path.as_str()).context("read tokenizer.json")?;
+        let tok = BpeTokenizer::from_json(&text).context("load real tokenizer.json")?;
         assert!(tok.vocab_size() > 100_000, "expected a Qwen-scale vocab");
         assert_eq!(tok.default_strategy, Pretokenizer::Gpt2);
         assert!(tok.byte_level, "expected a ByteLevel pipeline");
@@ -1315,12 +1290,13 @@ mod tests {
         ] {
             let ids = tok
                 .encode(sample)
-                .unwrap_or_else(|e| panic!("encode failed on {sample:?}: {e}"));
+                .map_err(|e| anyhow::anyhow!("encode failed on {sample:?}: {e}"))?;
             let back = tok
                 .decode(&ids)
-                .unwrap_or_else(|e| panic!("decode failed on {sample:?}: {e}"));
+                .map_err(|e| anyhow::anyhow!("decode failed on {sample:?}: {e}"))?;
             assert_eq!(back, sample, "round-trip broke on {sample:?}");
         }
+        Ok(())
     }
 
     #[test]
@@ -1362,185 +1338,182 @@ mod tests {
     }
 
     #[test]
-    fn test_qwen_dialect_marks_and_single_digits() {
+    fn test_qwen_dialect_marks_and_single_digits() -> anyhow::Result<()> {
         // e + COMBINING ACUTE (U+0301) + x, built from the scalar value
         // so no editor ever silently precomposes it: Qwen joins the mark
         // backward into the letter run; GLM (no marks class)
         // prefix-attaches it forward to the next letter instead.
-        let mark = char::from_u32(0x301).expect("U+0301 exists");
+        let mark = char::from_u32(0x301).context("U+0301 exists")?;
         let decomposed = format!("e{mark}x");
         assert_eq!(
-            split_gpt2(&decomposed, Gpt2Dialect::Qwen).unwrap(),
+            split_gpt2(&decomposed, Gpt2Dialect::Qwen)?,
             vec![decomposed.clone()]
         );
         assert_eq!(
-            split_gpt2(&decomposed, Gpt2Dialect::GlmFamily).unwrap(),
+            split_gpt2(&decomposed, Gpt2Dialect::GlmFamily)?,
             vec!["e".to_string(), format!("{mark}x")]
         );
         assert_eq!(
-            split_gpt2("x=1+22-333*4444", Gpt2Dialect::Qwen).unwrap(),
+            split_gpt2("x=1+22-333*4444", Gpt2Dialect::Qwen)?,
             vec!["x", "=", "1", "+", "2", "2", "-", "3", "3", "3", "*", "4", "4", "4", "4"]
         );
         assert_eq!(
-            split_gpt2("x=1+22-333*4444", Gpt2Dialect::GlmFamily).unwrap(),
+            split_gpt2("x=1+22-333*4444", Gpt2Dialect::GlmFamily)?,
             vec!["x", "=", "1", "+", "22", "-", "333", "*", "444", "4"]
         );
+        Ok(())
     }
 
     #[test]
-    fn test_nfc_normalizer() {
+    fn test_nfc_normalizer() -> anyhow::Result<()> {
         use serde_json::json;
-        let parse = |v: serde_json::Value| Normalizer::parse(&Some(v)).unwrap();
+        let parse = |v: serde_json::Value| Normalizer::parse(&Some(v));
         let acute = '\u{301}';
         let decomposed = format!("e{acute}");
         let composed = "é";
         // e + combining acute -> precomposed single char, and back.
-        assert_eq!(parse(json!({"type": "NFC"})).apply(&decomposed), composed);
+        assert_eq!(parse(json!({"type": "NFC"}))?.apply(&decomposed), composed);
         assert_eq!(
-            parse(json!({"type": "NFD"}))
+            parse(json!({"type": "NFD"}))?
                 .apply(composed)
                 .chars()
                 .count(),
             2
         );
-        assert_eq!(parse(json!({"type": "NFKC"})).apply(&decomposed), composed);
+        assert_eq!(parse(json!({"type": "NFKC"}))?.apply(&decomposed), composed);
+        Ok(())
     }
 
     #[test]
-    fn test_gpt2_splitter_both_dialects() {
+    fn test_gpt2_splitter_both_dialects() -> anyhow::Result<()> {
         // GLM dialect: the space qualifies as the optional prefix punct, so
         // it attaches to the following word (exactly what the regex says);
         // digits cap at three, contractions fold, newlines group.
         assert_eq!(
-            split_gpt2("Hello, world!", Gpt2Dialect::GlmFamily).unwrap(),
+            split_gpt2("Hello, world!", Gpt2Dialect::GlmFamily)?,
             vec!["Hello", ",", " world", "!"]
         );
         assert_eq!(
-            split_gpt2("don't", Gpt2Dialect::GlmFamily).unwrap(),
+            split_gpt2("don't", Gpt2Dialect::GlmFamily)?,
             vec!["don", "'t"]
         );
         assert_eq!(
-            split_gpt2("DON'T", Gpt2Dialect::GlmFamily).unwrap(),
+            split_gpt2("DON'T", Gpt2Dialect::GlmFamily)?,
             vec!["DON", "'T"]
         );
         assert_eq!(
-            split_gpt2("abc12345", Gpt2Dialect::GlmFamily).unwrap(),
+            split_gpt2("abc12345", Gpt2Dialect::GlmFamily)?,
             vec!["abc", "123", "45"]
         );
         assert_eq!(
-            split_gpt2("a\n\nb", Gpt2Dialect::GlmFamily).unwrap(),
+            split_gpt2("a\n\nb", Gpt2Dialect::GlmFamily)?,
             vec!["a", "\n\n", "b"]
         );
-        assert_eq!(
-            split_gpt2("a ", Gpt2Dialect::GlmFamily).unwrap(),
-            vec!["a", " "]
-        );
-        assert_eq!(
-            split_gpt2("!abc", Gpt2Dialect::GlmFamily).unwrap(),
-            vec!["!abc"]
-        );
+        assert_eq!(split_gpt2("a ", Gpt2Dialect::GlmFamily)?, vec!["a", " "]);
+        assert_eq!(split_gpt2("!abc", Gpt2Dialect::GlmFamily)?, vec!["!abc"]);
         // Original dialect: leading spaces attach, digits unbounded,
         // case-sensitive contractions.
         assert_eq!(
-            split_gpt2("Hello, world!", Gpt2Dialect::Original).unwrap(),
+            split_gpt2("Hello, world!", Gpt2Dialect::Original)?,
             vec!["Hello", ",", " world", "!"]
         );
         assert_eq!(
-            split_gpt2("abc12345", Gpt2Dialect::Original).unwrap(),
+            split_gpt2("abc12345", Gpt2Dialect::Original)?,
             vec!["abc", "12345"]
         );
         assert_eq!(
-            split_gpt2("DON'T", Gpt2Dialect::Original).unwrap(),
+            split_gpt2("DON'T", Gpt2Dialect::Original)?,
             vec!["DON", "'", "T"]
         );
         // Full consumption on adversarial input in both dialects.
         let nasty = "  a1! \t\nB-2.5x_9'end  \u{4e2d}\u{1f980}  ";
         for dialect in [Gpt2Dialect::Original, Gpt2Dialect::GlmFamily] {
-            let pieces = split_gpt2(nasty, dialect).unwrap();
+            let pieces = split_gpt2(nasty, dialect)?;
             assert_eq!(
                 pieces.concat(),
                 nasty,
                 "splitter dropped text ({dialect:?})"
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_splitter_whitespace_backtracking_matches_the_regex() {
+    fn test_splitter_whitespace_backtracking_matches_the_regex() -> anyhow::Result<()> {
         // `\s+(?!\S)` backtracks one character before a non-space, so the
         // last space of a run prefixes the next word; hand-derived from the
         // regex semantics (the regex engine HF uses backtracks this way).
         assert_eq!(
-            split_gpt2("hello   world", Gpt2Dialect::Original).unwrap(),
+            split_gpt2("hello   world", Gpt2Dialect::Original)?,
             vec!["hello", "  ", " world"]
         );
         assert_eq!(
-            split_gpt2("  spaced   out  ", Gpt2Dialect::GlmFamily).unwrap(),
+            split_gpt2("  spaced   out  ", Gpt2Dialect::GlmFamily)?,
             vec![" ", " spaced", "  ", " out", "  "]
         );
         // `\s*[\r\n]+` ends after the last newline of the run; the
         // indentation that follows belongs to the next line's tokens.
         assert_eq!(
-            split_gpt2("a\n  b", Gpt2Dialect::GlmFamily).unwrap(),
+            split_gpt2("a\n  b", Gpt2Dialect::GlmFamily)?,
             vec!["a", "\n", " ", " b"]
         );
         assert_eq!(
-            split_gpt2("def f():\n    return x", Gpt2Dialect::Qwen).unwrap(),
+            split_gpt2("def f():\n    return x", Gpt2Dialect::Qwen)?,
             vec!["def", " f", "():\n", "   ", " return", " x"]
         );
         assert_eq!(
-            split_gpt2("a\n \n b", Gpt2Dialect::GlmFamily).unwrap(),
+            split_gpt2("a\n \n b", Gpt2Dialect::GlmFamily)?,
             vec!["a", "\n \n", " b"]
         );
         // A single whitespace character before a non-space is `\s+` alone.
         assert_eq!(
-            split_gpt2("a \tb", Gpt2Dialect::Original).unwrap(),
+            split_gpt2("a \tb", Gpt2Dialect::Original)?,
             vec!["a", " ", "\t", "b"]
         );
+        Ok(())
     }
 
     #[test]
-    fn test_qwen_stray_mark_is_a_run_not_a_stall() {
+    fn test_qwen_stray_mark_is_a_run_not_a_stall() -> anyhow::Result<()> {
         // A mark after a digit: the optional prefix backtracks to empty and
         // `[\p{L}\p{M}]+` matches the mark itself. Before the backtrack the
         // splitter errored ("stalled") on this valid input.
-        let mark = char::from_u32(0x301).expect("U+0301 exists");
+        let mark = char::from_u32(0x301).context("U+0301 exists")?;
         let text = format!("1{mark}");
         assert_eq!(
-            split_gpt2(&text, Gpt2Dialect::Qwen).unwrap(),
+            split_gpt2(&text, Gpt2Dialect::Qwen)?,
             vec!["1".to_string(), mark.to_string()]
         );
         // GLM has no marks class: the mark is punctuation there.
         assert_eq!(
-            split_gpt2(&text, Gpt2Dialect::GlmFamily).unwrap(),
+            split_gpt2(&text, Gpt2Dialect::GlmFamily)?,
             vec!["1".to_string(), mark.to_string()]
         );
+        Ok(())
     }
 
     #[test]
-    fn test_byte_fallback_encodes_through_byte_tokens_only_when_declared() {
+    fn test_byte_fallback_encodes_through_byte_tokens_only_when_declared() -> anyhow::Result<()> {
         let with_fallback = FIXTURE.replace(
             "\"unk_token\": null,\n            \"vocab\"",
             "\"unk_token\": null, \"byte_fallback\": true,\n            \"vocab\"",
         );
         assert_ne!(with_fallback, FIXTURE, "fixture edit must apply");
-        let tok = BpeTokenizer::from_json(&with_fallback).unwrap();
+        let tok = BpeTokenizer::from_json(&with_fallback)?;
         // "A" is not in the vocab; its byte token `<0x41>` is id 9 (not 65,
         // the byte value the old encode path returned).
-        assert_eq!(
-            tok.encode_with("hA", Pretokenizer::Raw).unwrap(),
-            vec![0, 9]
-        );
-        assert_eq!(tok.decode(&[0, 9]).unwrap(), "hA");
+        assert_eq!(tok.encode_with("hA", Pretokenizer::Raw)?, vec![0, 9]);
+        assert_eq!(tok.decode(&[0, 9])?, "hA");
         // A byte with no `<0xHH>` entry: no partial fallback, and no unk.
         assert!(tok.encode_with("z", Pretokenizer::Raw).is_err());
         // Without the flag, an out-of-vocab character is an error.
-        assert!(fixture().encode_with("hA", Pretokenizer::Raw).is_err());
+        assert!(fixture()?.encode_with("hA", Pretokenizer::Raw).is_err());
+        Ok(())
     }
 
     /// Byte-level fixture the way GPT-2-family files look. U+0120 is built
     /// with an unambiguous Rust escape, never a lookalike literal.
-    fn mini_byte_fixture() -> BpeTokenizer {
+    fn mini_byte_fixture() -> anyhow::Result<BpeTokenizer> {
         let gdot = '\u{120}';
         let template = r##"{
             "normalizer": null,
@@ -1560,12 +1533,12 @@ mod tests {
         let file = template.replace("GDOTPLACE", &gdot.to_string());
         // Sanity: the placeholder scheme really produced U+0120 spellings.
         assert!(file.contains(gdot));
-        BpeTokenizer::from_json(&file).unwrap()
+        BpeTokenizer::from_json(&file)
     }
 
     #[test]
-    fn test_byte_level_mini_pipeline() {
-        let tok = mini_byte_fixture();
+    fn test_byte_level_mini_pipeline() -> anyhow::Result<()> {
+        let tok = mini_byte_fixture()?;
         assert_eq!(tok.default_strategy, Pretokenizer::Gpt2);
         assert!(tok.byte_level);
         // " hello" splits to [" hello"], maps to "U+0120 hello", and the
@@ -1574,27 +1547,29 @@ mod tests {
         // order matters: space-merges ranked *after* the plain ones would
         // starve and strand ["U+0120", "hello"] -- the engine follows ranks
         // faithfully either way.
-        let ids = tok.encode(" hello").unwrap();
+        let ids = tok.encode(" hello")?;
         assert_eq!(ids, vec![10]);
-        assert_eq!(tok.decode(&ids).unwrap(), " hello");
-        assert_eq!(tok.decode(&tok.encode("he").unwrap()).unwrap(), "he");
+        assert_eq!(tok.decode(&ids)?, " hello");
+        assert_eq!(tok.decode(&tok.encode("he")?)?, "he");
+        Ok(())
     }
 
     #[test]
-    fn test_normalizers() {
+    fn test_normalizers() -> anyhow::Result<()> {
         use serde_json::json;
-        let parse = |v: serde_json::Value| Normalizer::parse(&Some(v)).unwrap();
-        assert_eq!(parse(json!({"type": "Lowercase"})).apply("AbC"), "abc");
+        let parse = |v: serde_json::Value| Normalizer::parse(&Some(v));
+        assert_eq!(parse(json!({"type": "Lowercase"}))?.apply("AbC"), "abc");
         assert_eq!(
-            parse(json!({"type": "Strip", "strip_left": true, "strip_right": false})).apply("  x "),
+            parse(json!({"type": "Strip", "strip_left": true, "strip_right": false}))?
+                .apply("  x "),
             "x "
         );
         assert_eq!(
-            parse(json!({"type": "Prepend", "prepend": ">>"})).apply("x"),
+            parse(json!({"type": "Prepend", "prepend": ">>"}))?.apply("x"),
             ">>x"
         );
         assert_eq!(
-            parse(json!({"type": "Replace", "pattern": {"String": "a"}, "content": "b"}))
+            parse(json!({"type": "Replace", "pattern": {"String": "a"}, "content": "b"}))?
                 .apply("aaa"),
             "bbb"
         );
@@ -1602,7 +1577,7 @@ mod tests {
             parse(json!({"type": "Sequence", "normalizers": [
                 {"type": "Strip", "strip_left": true, "strip_right": true},
                 {"type": "Lowercase"}
-            ]}))
+            ]}))?
             .apply("  AbC "),
             "abc"
         );
@@ -1612,6 +1587,7 @@ mod tests {
             json!({"type": "Replace", "pattern": {"Regex": "a+"}, "content": "b"})
         ))
         .is_err());
+        Ok(())
     }
 
     /// Real on-disk GPT-2-family files (e.g. `/srv` model mirrors on this
@@ -1619,7 +1595,7 @@ mod tests {
     /// confirm merges fire and added tokens bypass. Skips with a note where
     /// no file exists so other machines stay green.
     #[test]
-    fn test_real_world_file_loads_and_roundtrips() {
+    fn test_real_world_file_loads_and_roundtrips() -> anyhow::Result<()> {
         let candidates = [
             std::env::var("GLM_TOKENIZER_JSON").unwrap_or_default(),
             "/srv/m-sdd/GLM-5.3-Flash-peregrine/tokenizer.json".to_string(),
@@ -1630,10 +1606,10 @@ mod tests {
             .find(|p| !p.is_empty() && std::path::Path::new(p.as_str()).exists());
         let Some(path) = path else {
             eprintln!("skip: no real tokenizer.json (set GLM_TOKENIZER_JSON)");
-            return;
+            return Ok(());
         };
-        let text = std::fs::read_to_string(path.as_str()).expect("read real tokenizer.json");
-        let tok = BpeTokenizer::from_json(&text).expect("load real tokenizer.json");
+        let text = std::fs::read_to_string(path.as_str()).context("read real tokenizer.json")?;
+        let tok = BpeTokenizer::from_json(&text).context("load real tokenizer.json")?;
         assert!(
             tok.vocab_size() > 100_000,
             "expected a large vocab, got {}",
@@ -1654,25 +1630,26 @@ mod tests {
         ] {
             let ids = tok
                 .encode(sample)
-                .unwrap_or_else(|e| panic!("encode failed on {sample:?}: {e}"));
+                .map_err(|e| anyhow::anyhow!("encode failed on {sample:?}: {e}"))?;
             assert!(!ids.is_empty() || sample.is_empty());
             let back = tok
                 .decode(&ids)
-                .unwrap_or_else(|e| panic!("decode failed on {sample:?}: {e}"));
+                .map_err(|e| anyhow::anyhow!("decode failed on {sample:?}: {e}"))?;
             assert_eq!(back, sample, "round-trip broke on {sample:?}");
         }
         // Merges must fire on ordinary prose: fewer ids than characters.
         let prose = "the quick brown fox jumps over the lazy dog";
-        let ids = tok.encode(prose).unwrap();
+        let ids = tok.encode(prose)?;
         assert!(ids.len() < prose.chars().count(), "no merge fired on prose");
         // Added tokens bypass merging, using the file's own first entry.
-        let (content, id) = tok.added.first().expect("added tokens").clone();
+        let (content, id) = tok.added.first().context("added tokens")?.clone();
         let wrapped = format!("hi{content}there");
-        let ids = tok.encode(&wrapped).unwrap();
+        let ids = tok.encode(&wrapped)?;
         assert!(
             ids.contains(&id),
             "added token {content:?} was merged through"
         );
-        assert_eq!(tok.decode(&ids).unwrap(), wrapped);
+        assert_eq!(tok.decode(&ids)?, wrapped);
+        Ok(())
     }
 }

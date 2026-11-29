@@ -2044,32 +2044,14 @@ fn presentation_signature(graph: &SceneGraph) -> anyhow::Result<String> {
 // ------------------------------------------------------------------ tests --
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use crate::geomkernel::{doubled_area, graph_from_points, Fact, KCircle, KPoint, QSqrt};
+    use anyhow::Context as _;
 
     /// An exact rational, for the values a test asserts against.
-    fn q(num: i128, den: i128) -> Q {
-        Q::new(num, den).unwrap()
+    fn q(num: i128, den: i128) -> anyhow::Result<Q> {
+        Q::new(num, den)
     }
 
     /// An exact rational as the kernel serializes it.
@@ -2105,11 +2087,11 @@ mod tests {
 
     /// A typed refusal. A refusal that is not a `GeometryError` is a test
     /// failure, not a shrug: this module's claim is that it refuses *by name*.
-    fn refusal<T>(result: anyhow::Result<T>) -> GeometryError {
+    fn refusal<T>(result: anyhow::Result<T>) -> anyhow::Result<GeometryError> {
         result
             .err()
             .and_then(|why| why.downcast::<GeometryError>().ok())
-            .expect("a typed GeometryError")
+            .context("a typed GeometryError")
     }
 
     /// The reference figure, with every fact true of it.
@@ -2386,54 +2368,54 @@ mod tests {
     // ------------------------------------------------------------- rotations --
 
     #[test]
-    fn test_quarter_turn_permutes_coordinates_exactly() {
+    fn test_quarter_turn_permutes_coordinates_exactly() -> anyhow::Result<()> {
         // `(x, y) -> (-y, x)`, in rationals. No float is consulted and none is
         // needed: `cos = 0`, `sin = 1`.
         let graph = triangle_scene();
-        let turned = Transform::quarter_turn().apply(&graph).unwrap();
-        let (ax, ay) = turned.coords("A").unwrap();
-        let (bx, by) = turned.coords("B").unwrap();
-        let (cx, cy) = turned.coords("C").unwrap();
-        let (fx, fy) = turned.coords("F").unwrap();
-        assert_eq!((ax, ay), (q(0, 1), q(0, 1)));
-        assert_eq!((bx, by), (q(0, 1), q(4, 1)));
-        assert_eq!((cx, cy), (q(-4, 1), q(0, 1)));
+        let turned = Transform::quarter_turn().apply(&graph)?;
+        let (ax, ay) = turned.coords("A")?;
+        let (bx, by) = turned.coords("B")?;
+        let (cx, cy) = turned.coords("C")?;
+        let (fx, fy) = turned.coords("F")?;
+        assert_eq!((ax, ay), (q(0, 1)?, q(0, 1)?));
+        assert_eq!((bx, by), (q(0, 1)?, q(4, 1)?));
+        assert_eq!((cx, cy), (q(-4, 1)?, q(0, 1)?));
         // `F(4,4)` is the one point that exercises the formula: it goes to
         // `(-4, 4)`, and a matrix that negated the wrong entry would send it
         // somewhere else entirely.
-        assert_eq!((fx, fy), (q(-4, 1), q(4, 1)));
+        assert_eq!((fx, fy), (q(-4, 1)?, q(4, 1)?));
         // A quarter turn is a similarity, so it must keep every fact -- and
         // `A(0,0)` sitting on the origin is not why: the far points moved too.
         assert_eq!(turned.facts.len(), graph.facts.len());
+        Ok(())
     }
 
     #[test]
-    fn test_three_four_five_turn_is_exact_where_a_float_would_round() {
+    fn test_three_four_five_turn_is_exact_where_a_float_would_round() -> anyhow::Result<()> {
         // cos = 3/5, sin = 4/5 applied to (4, 0) gives exactly (12/5, 16/5).
         // In f64 the same computation gives 2.4000000000000004 and every
         // downstream predicate is a tolerance test rather than a decision.
         let graph = triangle_scene();
-        let turned = Transform::three_four_five_turn().apply(&graph).unwrap();
-        let (bx, by) = turned.coords("B").unwrap();
-        assert_eq!((bx, by), (q(12, 5), q(16, 5)));
+        let turned = Transform::three_four_five_turn().apply(&graph)?;
+        let (bx, by) = turned.coords("B")?;
+        assert_eq!((bx, by), (q(12, 5)?, q(16, 5)?));
         // And `C(0,4)`, which exercises the `sin` entry of the matrix:
         // `(-4 * 4/5, 4 * 3/5) = (-16/5, 12/5)`, exact.
-        let (cx, cy) = turned.coords("C").unwrap();
-        assert_eq!((cx, cy), (q(-16, 5), q(12, 5)));
+        let (cx, cy) = turned.coords("C")?;
+        assert_eq!((cx, cy), (q(-16, 5)?, q(12, 5)?));
         // And the claim it exists to make: a rational 3-4-5 turn preserves
         // every derived fact of the figure.
-        let report = Transform::three_four_five_turn()
-            .apply_reported(&graph)
-            .unwrap();
+        let report = Transform::three_four_five_turn().apply_reported(&graph)?;
         assert!(report.kept_everything(), "{}", report.summary());
+        Ok(())
     }
 
     #[test]
-    fn test_a_rotation_off_the_unit_circle_is_refused() {
+    fn test_a_rotation_off_the_unit_circle_is_refused() -> anyhow::Result<()> {
         // cos = 3/5, sin = 3/5 gives 18/25, not 1. Applying it would shear the
         // figure while claiming to turn it, which is the specific dishonesty
         // the exactness discipline exists to prevent.
-        let refused = refusal(Transform::rotation(q(3, 5), q(3, 5)));
+        let refused = refusal(Transform::rotation(q(3, 5)?, q(3, 5)?))?;
         assert!(
             matches!(refused, GeometryError::NoRationalSolution(_)),
             "{refused}"
@@ -2441,167 +2423,150 @@ mod tests {
         // 1/2 and 1/2 (the 60-degree turn's cosine with its own sine) is the
         // same refusal: there is no exact rational sine to pair with it.
         assert!(matches!(
-            refusal(Transform::rotation(q(1, 2), q(1, 2))),
+            refusal(Transform::rotation(q(1, 2)?, q(1, 2)?))?,
             GeometryError::NoRationalSolution(_)
         ));
         // The zero pair is refused too, rather than collapsing the figure.
         assert!(matches!(
-            refusal(Transform::rotation(Q::ZERO, Q::ZERO)),
+            refusal(Transform::rotation(Q::ZERO, Q::ZERO))?,
             GeometryError::NoRationalSolution(_)
         ));
         // And the exact pairs are accepted.
         assert!(Transform::rotation(Q::ZERO, Q::ONE).is_ok());
-        assert!(Transform::rotation(q(3, 5), q(4, 5)).is_ok());
-        assert!(Transform::rotation(q(5, 13), q(12, 13)).is_ok());
+        assert!(Transform::rotation(q(3, 5)?, q(4, 5)?).is_ok());
+        assert!(Transform::rotation(q(5, 13)?, q(12, 13)?).is_ok());
+        Ok(())
     }
 
     // ----------------------------------------------------------- translation --
 
     #[test]
-    fn test_translation_preserves_every_fact_exactly() {
+    fn test_translation_preserves_every_fact_exactly() -> anyhow::Result<()> {
         // A translation is the strongest invariance claim in the library: it
         // moves every point and changes not one predicate, because every
         // predicate the kernel has is a statement about differences.
         let graph = triangle_scene();
-        let moved = Transform::translation(q(-7, 3), q(11, 5))
-            .apply(&graph)
-            .unwrap();
-        let report = Transform::translation(q(-7, 3), q(11, 5))
-            .apply_reported(&graph)
-            .unwrap();
+        let moved = Transform::translation(q(-7, 3)?, q(11, 5)?).apply(&graph)?;
+        let report = Transform::translation(q(-7, 3)?, q(11, 5)?).apply_reported(&graph)?;
         assert!(report.kept_everything(), "{}", report.summary());
         assert_eq!(moved.facts.len(), graph.facts.len());
-        let (ax, ay) = moved.coords("A").unwrap();
-        assert_eq!((ax, ay), (q(-7, 3), q(11, 5)));
-        let (bx, by) = moved.coords("B").unwrap();
+        let (ax, ay) = moved.coords("A")?;
+        assert_eq!((ax, ay), (q(-7, 3)?, q(11, 5)?));
+        let (bx, by) = moved.coords("B")?;
         assert_eq!(
             (bx, by),
-            (
-                q(-7, 3).add(&q(4, 1)).unwrap(),
-                q(11, 5).add(&q(0, 1)).unwrap()
-            )
+            (q(-7, 3)?.add(&q(4, 1)?)?, q(11, 5)?.add(&q(0, 1)?)?)
         );
-        let (fx, fy) = moved.coords("F").unwrap();
+        let (fx, fy) = moved.coords("F")?;
         assert_eq!(
             (fx, fy),
-            (
-                q(4, 1).add(&q(-7, 3)).unwrap(),
-                q(4, 1).add(&q(11, 5)).unwrap()
-            )
+            (q(4, 1)?.add(&q(-7, 3)?)?, q(4, 1)?.add(&q(11, 5)?)?)
         );
+        Ok(())
     }
 
     // ------------------------------------------------------------ reflection --
 
     #[test]
-    fn test_reflection_over_the_x_axis_flips_orientation_and_keeps_every_fact() {
+    fn test_reflection_over_the_x_axis_flips_orientation_and_keeps_every_fact() -> anyhow::Result<()>
+    {
         let graph = triangle_scene();
-        let report = Transform::reflection_over_x_axis()
-            .apply_reported(&graph)
-            .unwrap();
+        let report = Transform::reflection_over_x_axis().apply_reported(&graph)?;
         // A reflection is a similarity, so every fact survives...
         assert!(report.kept_everything(), "{}", report.summary());
         let flipped = report.graph;
-        let (bx, by) = flipped.coords("B").unwrap();
-        assert_eq!((bx, by), (q(4, 1), q(0, 1)));
-        let (_, cy) = flipped.coords("C").unwrap();
-        assert_eq!(cy, q(-4, 1));
+        let (bx, by) = flipped.coords("B")?;
+        assert_eq!((bx, by), (q(4, 1)?, q(0, 1)?));
+        let (_, cy) = flipped.coords("C")?;
+        assert_eq!(cy, q(-4, 1)?);
         // ...but the orientation is reversed, and that is a *sign* the kernel
         // keeps exactly: the doubled area of ABC is 16 before and -16 after,
         // and a reflection is the one family here that has determinant -1.
-        let before = doubled_area(&coord_table(&graph), &tri("A", "B", "C")).unwrap();
-        let after = doubled_area(&coord_table(&flipped), &tri("A", "B", "C")).unwrap();
-        assert_eq!(before, q(16, 1));
-        assert_eq!(after, q(-16, 1));
+        let before = doubled_area(&coord_table(&graph)?, &tri("A", "B", "C"))?;
+        let after = doubled_area(&coord_table(&flipped)?, &tri("A", "B", "C"))?;
+        assert_eq!(before, q(16, 1)?);
+        assert_eq!(after, q(-16, 1)?);
         assert!(before.less(&Q::ZERO) != after.less(&Q::ZERO));
+        Ok(())
     }
 
     #[test]
-    fn test_reflection_over_a_line_through_two_points_fixes_them_exactly() {
+    fn test_reflection_over_a_line_through_two_points_fixes_them_exactly() -> anyhow::Result<()> {
         // The line through `A(0,0)` and `B(4,0)` is the x axis, so this is the
         // same figure as the axis reflection -- reached through the general
         // code path, which is the point. The two axis points must come back to
         // themselves, exactly, because a reflection fixes its own axis.
         let graph = triangle_scene();
-        let report = Transform::reflection_over_points("A", "B")
-            .apply_reported(&graph)
-            .unwrap();
+        let report = Transform::reflection_over_points("A", "B").apply_reported(&graph)?;
         assert!(report.kept_everything(), "{}", report.summary());
-        let (ax, ay) = report.graph.coords("A").unwrap();
-        let (bx, by) = report.graph.coords("B").unwrap();
-        assert_eq!((ax, ay), (q(0, 1), q(0, 1)));
-        assert_eq!((bx, by), (q(4, 1), q(0, 1)));
-        let (cx, cy) = report.graph.coords("C").unwrap();
-        assert_eq!((cx, cy), (q(0, 1), q(-4, 1)));
+        let (ax, ay) = report.graph.coords("A")?;
+        let (bx, by) = report.graph.coords("B")?;
+        assert_eq!((ax, ay), (q(0, 1)?, q(0, 1)?));
+        assert_eq!((bx, by), (q(4, 1)?, q(0, 1)?));
+        let (cx, cy) = report.graph.coords("C")?;
+        assert_eq!((cx, cy), (q(0, 1)?, q(-4, 1)?));
         // The general path agrees with the axis one on the same line, which is
         // the check that the line-through-two-points form is not a different
         // transformation wearing a longer name.
         assert_eq!(
-            report.graph.coords("C").unwrap(),
+            report.graph.coords("C")?,
             Transform::reflection_over_x_axis()
-                .apply(&graph)
-                .unwrap()
-                .coords("C")
-                .unwrap()
+                .apply(&graph)?
+                .coords("C")?
         );
+        Ok(())
     }
 
     #[test]
-    fn test_reflection_over_a_line_off_the_origin_fixes_its_axis() {
+    fn test_reflection_over_a_line_off_the_origin_fixes_its_axis() -> anyhow::Result<()> {
         // The axis-through-the-origin test above cannot see the offset term:
         // with `A = (0, 0)` the projection of `A` is zero. Here the axis is
         // `y = x - 1` through `P(1, 0)` and `Q(3, 2)`, so both must stay put
         // and `O(0, 0)` must land on its mirror image `(1, -1)`.
         let graph = graph_from_points(vec![p("P", 1, 0), p("Q", 3, 2), p("O", 0, 0)], vec![]);
-        let mirrored = Transform::reflection_over_points("P", "Q")
-            .apply(&graph)
-            .unwrap();
-        assert_eq!(mirrored.coords("P").unwrap(), (q(1, 1), q(0, 1)));
-        assert_eq!(mirrored.coords("Q").unwrap(), (q(3, 1), q(2, 1)));
-        assert_eq!(mirrored.coords("O").unwrap(), (q(1, 1), q(-1, 1)));
+        let mirrored = Transform::reflection_over_points("P", "Q").apply(&graph)?;
+        assert_eq!(mirrored.coords("P")?, (q(1, 1)?, q(0, 1)?));
+        assert_eq!(mirrored.coords("Q")?, (q(3, 1)?, q(2, 1)?));
+        assert_eq!(mirrored.coords("O")?, (q(1, 1)?, q(-1, 1)?));
         // the horizontal axis through `(1, 0)` and `(2, 0)` is the x axis
         let graph = graph_from_points(vec![p("P", 1, 0), p("Q", 2, 0), p("C", 5, 3)], vec![]);
-        let mirrored = Transform::reflection_over_points("P", "Q")
-            .apply(&graph)
-            .unwrap();
+        let mirrored = Transform::reflection_over_points("P", "Q").apply(&graph)?;
         assert_eq!(
-            mirrored.coords("C").unwrap(),
+            mirrored.coords("C")?,
             Transform::reflection_over_x_axis()
-                .apply(&graph)
-                .unwrap()
-                .coords("C")
-                .unwrap()
+                .apply(&graph)?
+                .coords("C")?
         );
+        Ok(())
     }
 
     #[test]
-    fn test_a_reflection_axis_through_coincident_points_is_refused() {
+    fn test_a_reflection_axis_through_coincident_points_is_refused() -> anyhow::Result<()> {
         // Two names for one location have no direction, so they are not a line.
         // The kernel's `DegenerateSegment` is exactly the right refusal.
         let graph = graph_from_points(vec![p("A", 1, 1), p("B", 1, 1), p("C", 0, 0)], vec![]);
-        let refused = refusal(Transform::reflection_over_points("A", "B").apply(&graph));
+        let refused = refusal(Transform::reflection_over_points("A", "B").apply(&graph))?;
         assert!(
             matches!(refused, GeometryError::DegenerateSegment),
             "{refused}"
         );
+        Ok(())
     }
 
     // -------------------------------------------------------------- scaling --
 
     #[test]
-    fn test_rational_scaling_keeps_every_fact_and_rescales_the_stated_length() {
+    fn test_rational_scaling_keeps_every_fact_and_rescales_the_stated_length() -> anyhow::Result<()>
+    {
         let graph = triangle_scene();
-        let report = Transform::scaling(q(3, 2), Q::ONE)
-            .unwrap()
-            .apply_reported(&graph)
-            .unwrap();
+        let report = Transform::scaling(q(3, 2)?, Q::ONE)?.apply_reported(&graph)?;
         assert!(report.kept_everything(), "{}", report.summary());
         let scaled = report.graph;
         // Every point moved by exactly 3/2.
-        let (bx, by) = scaled.coords("B").unwrap();
-        assert_eq!((bx, by), (q(6, 1), q(0, 1)));
-        let (cx, cy) = scaled.coords("C").unwrap();
-        assert_eq!((cx, cy), (q(0, 1), q(6, 1)));
+        let (bx, by) = scaled.coords("B")?;
+        assert_eq!((bx, by), (q(6, 1)?, q(0, 1)?));
+        let (cx, cy) = scaled.coords("C")?;
+        assert_eq!((cx, cy), (q(0, 1)?, q(6, 1)?));
         // The stated squared length was rewritten, not merely re-checked: 16
         // became 36, because (3/2)^2 * 16 = 36 exactly.
         assert!(scaled.has_fact(&Constraint::LengthIs {
@@ -2613,12 +2578,10 @@ mod tests {
             square: f(36, 1)
         }));
         // And the kernel agrees: 6^2 + 0^2 = 36.
-        assert!(scaled
-            .holds(&Constraint::LengthIs {
-                seg: seg("A", "B"),
-                square: f(36, 1)
-            })
-            .unwrap());
+        assert!(scaled.holds(&Constraint::LengthIs {
+            seg: seg("A", "B"),
+            square: f(36, 1)
+        })?);
         // Incidence, parallelism, ratios and angles are scale-free and were
         // carried as they stood, never rescaled.
         assert!(scaled.has_fact(&Constraint::MidpointOf {
@@ -2631,46 +2594,46 @@ mod tests {
         }));
         // A shrink works the same way, which is what catches a radius rescaled
         // in only one direction.
-        let shrunk = Transform::scaling(q(1, 2), Q::ONE)
-            .unwrap()
-            .apply_reported(&graph)
-            .unwrap();
+        let shrunk = Transform::scaling(q(1, 2)?, Q::ONE)?.apply_reported(&graph)?;
         assert!(shrunk.kept_everything(), "{}", shrunk.summary());
         assert!(shrunk.graph.has_fact(&Constraint::LengthIs {
             seg: seg("A", "B"),
             square: f(4, 1)
         }));
+        Ok(())
     }
 
     #[test]
-    fn test_a_zero_or_negative_scale_is_refused() {
+    fn test_a_zero_or_negative_scale_is_refused() -> anyhow::Result<()> {
         // Zero collapses every point onto the origin: there is no figure left
         // to reason about, which is what `EmptyGeometry` says.
-        let refused = refusal(Transform::scaling(Q::ZERO, Q::ONE));
+        let refused = refusal(Transform::scaling(Q::ZERO, Q::ONE))?;
         assert!(
             matches!(refused, GeometryError::EmptyGeometry(_)),
             "{refused}"
         );
         // A negative factor is a half turn wearing a scale's name, and the
         // refusal says so rather than silently mirroring the figure.
-        let negative = refusal(Transform::scaling(q(-1, 2), Q::ONE));
+        let negative = refusal(Transform::scaling(q(-1, 2)?, Q::ONE))?;
         assert!(
             matches!(negative, GeometryError::NoRationalSolution(_)),
             "{negative}"
         );
         // A zero denominator is not a number at all.
         assert!(matches!(
-            refusal(Transform::scaling(Q::ONE, Q::ZERO)),
+            refusal(Transform::scaling(Q::ONE, Q::ZERO))?,
             GeometryError::NoRationalSolution(_)
         ));
         // Positive fractions are fine.
-        assert!(Transform::scaling(q(2, 3), Q::ONE).is_ok());
+        assert!(Transform::scaling(q(2, 3)?, Q::ONE).is_ok());
+        Ok(())
     }
 
     // ---------------------------------------------------------------- shear --
 
     #[test]
-    fn test_shear_breaks_a_length_and_a_right_angle_while_keeping_the_structure() {
+    fn test_shear_breaks_a_length_and_a_right_angle_while_keeping_the_structure(
+    ) -> anyhow::Result<()> {
         // This is the test the module exists for. The figure has a stated
         // length, a right angle, a midpoint, a ratio, a parallelism and a
         // collinearity. The shear must destroy the first two and keep the rest,
@@ -2681,11 +2644,11 @@ mod tests {
         // `k = 1/2` rather than `k = 1`, so the coordinates below are fractions
         // and a test that passes on integers is visibly passing on exact
         // rationals rather than on values that happened to divide.
-        let shear = Transform::shear(q(1, 2));
-        let report = shear.apply_reported(&graph).unwrap();
+        let shear = Transform::shear(q(1, 2)?);
+        let report = shear.apply_reported(&graph)?;
         // A quarter turn first, to show the contrast: it is a similarity, so it
         // loses nothing, and the two reports are the module's thesis in a pair.
-        let turned = Transform::quarter_turn().apply_reported(&graph).unwrap();
+        let turned = Transform::quarter_turn().apply_reported(&graph)?;
         assert!(turned.kept_everything(), "{}", turned.summary());
 
         // Kept: the affine facts. A shear is affine, and incidence,
@@ -2801,10 +2764,11 @@ mod tests {
             b: "B".into(),
             c: "C".into()
         }));
+        Ok(())
     }
 
     #[test]
-    fn test_shear_breaks_a_stated_squared_length_exactly() {
+    fn test_shear_breaks_a_stated_squared_length_exactly() -> anyhow::Result<()> {
         // The length claim has to go, and the reason it goes must be a
         // refutation by the exact predicate rather than a bookkeeping entry.
         let graph = graph_from_points(
@@ -2823,7 +2787,7 @@ mod tests {
         );
         // A vertical segment of squared length 16: shearing in x by k = 1 sends
         // B to (4, 4), so the squared length is 32 and 16 is now false.
-        let report = Transform::shear(Q::ONE).apply_reported(&graph).unwrap();
+        let report = Transform::shear(Q::ONE).apply_reported(&graph)?;
         let length_claim = Constraint::LengthIs {
             seg: seg("A", "B"),
             square: f(16, 1),
@@ -2832,7 +2796,7 @@ mod tests {
             .losses_of(PredicateClass::Length)
             .into_iter()
             .find(|loss| loss.constraint == length_claim)
-            .expect("the length claim to be dropped");
+            .context("the length claim to be dropped")?;
         assert_eq!(loss.reason, DropReason::Refuted);
         // The claim was carried *verbatim*, not restated by some global factor:
         // a shear has no single length scale, and inventing one is how a
@@ -2840,31 +2804,27 @@ mod tests {
         // a different measurement.
         assert_eq!(loss.constraint, length_claim);
         // The original figure really did have that length, exactly.
-        assert!(graph.holds(&length_claim).unwrap());
+        assert!(graph.holds(&length_claim)?);
         // And the transformed coordinates confirm it by hand: the new squared
         // length is exactly 32, not 16 and not "about 16".
-        let (bx, by) = report.graph.coords("B").unwrap();
-        assert_eq!((bx, by), (q(4, 1), q(4, 1)));
-        assert_eq!(
-            bx.mul(&bx).unwrap().add(&by.mul(&by).unwrap()).unwrap(),
-            q(32, 1)
-        );
+        let (bx, by) = report.graph.coords("B")?;
+        assert_eq!((bx, by), (q(4, 1)?, q(4, 1)?));
+        assert_eq!(bx.mul(&bx)?.add(&by.mul(&by)?)?, q(32, 1)?);
+        Ok(())
     }
 
     #[test]
-    fn test_a_sheared_circle_is_refused_as_an_ellipse_rather_than_carried() {
+    fn test_a_sheared_circle_is_refused_as_an_ellipse_rather_than_carried() -> anyhow::Result<()> {
         // A circle is a centre and a squared radius. A shear's image is an
         // ellipse, which this kernel has no word for, so the honest outcome is
         // a refusal with the reason attached -- not a circle with a radius the
         // figure no longer has.
         let mut graph = triangle_scene();
-        graph
-            .add_circle(KCircle {
-                name: "w".into(),
-                center: "A".into(),
-                radius_sq: f(16, 1),
-            })
-            .unwrap();
+        graph.add_circle(KCircle {
+            name: "w".into(),
+            center: "A".into(),
+            radius_sq: f(16, 1),
+        })?;
         // The claims that depend on the object, not just the object itself: a
         // circle nothing states anything about is not a fact to lose.
         assert!(graph.add_fact(
@@ -2897,7 +2857,7 @@ mod tests {
             },
             Provenance::Given
         ));
-        let report = Transform::shear(Q::ONE).apply_reported(&graph).unwrap();
+        let report = Transform::shear(Q::ONE).apply_reported(&graph)?;
         // All three circle claims go, and none of them is a *point* incidence
         // that happened to be re-decided: the ellipse refusal is a separate
         // reason, recorded as one.
@@ -2917,17 +2877,15 @@ mod tests {
             .dropped
             .iter()
             .find(|loss| loss.reason == DropReason::CircleBecomesEllipse)
-            .expect("the circle claim to be dropped as an ellipse");
+            .context("the circle claim to be dropped as an ellipse")?;
         assert_eq!(loss.class, PredicateClass::Length);
         // The kernel agrees the diameter was real before the shear: `B(4,0)`
         // and `G(-4,0)` are both 4 from `A(0,0)` and their midpoint is `A`.
-        assert!(graph
-            .holds(&Constraint::Diameter {
-                circle: "w".into(),
-                a: "B".into(),
-                b: "G".into()
-            })
-            .unwrap());
+        assert!(graph.holds(&Constraint::Diameter {
+            circle: "w".into(),
+            a: "B".into(),
+            b: "G".into()
+        })?);
         assert!(report
             .graph
             .not_established
@@ -2935,19 +2893,17 @@ mod tests {
             .any(|note| note.contains("ellipse")));
         // Under a *similarity* the same circle is carried, with its radius
         // rescaled by the square of the scale factor: 16 * (3/2)^2 = 36.
-        let scaled = Transform::scaling(q(3, 2), Q::ONE)
-            .unwrap()
-            .apply_reported(&graph)
-            .unwrap();
+        let scaled = Transform::scaling(q(3, 2)?, Q::ONE)?.apply_reported(&graph)?;
         assert_eq!(scaled.graph.circles.len(), 1);
         assert_eq!(scaled.graph.circles[0].radius_sq, f(36, 1));
         assert_eq!(scaled.graph.circles[0].center, "A");
+        Ok(())
     }
 
     // ---------------------------------------------------------- permutation --
 
     #[test]
-    fn test_permuting_vertex_names_yields_an_isomorphic_graph() {
+    fn test_permuting_vertex_names_yields_an_isomorphic_graph() -> anyhow::Result<()> {
         // `A -> B -> C -> A` on a three-point figure: same coordinates, same
         // coordinates under new names, same fact count. This is the family that
         // demonstrates the proof graph and not the drawing is the object -- and
@@ -2975,16 +2931,14 @@ mod tests {
             .iter()
             .map(|(from, to)| (from.to_string(), to.to_string()))
             .collect();
-        let report = Transform::permutation(rename)
-            .apply_reported(&graph)
-            .unwrap();
+        let report = Transform::permutation(rename).apply_reported(&graph)?;
         assert!(report.kept_everything(), "{}", report.summary());
         // Same number of facts, and every one of them still holds of the
         // renamed figure.
         assert_eq!(report.graph.facts.len(), graph.facts.len());
         for fact in &report.graph.facts {
             assert!(
-                constraint_holds_in(&[], &coord_table(&report.graph), &fact.constraint).unwrap(),
+                constraint_holds_in(&[], &coord_table(&report.graph)?, &fact.constraint)?,
                 "{} should hold of the permuted figure",
                 fact.constraint.describe()
             );
@@ -2992,22 +2946,14 @@ mod tests {
         // The coordinates did not move -- the names did. `A` now sits where `C`
         // was, and `B` where `A` was, which is the whole content of a
         // relabelling: the same figure, none of whose names stayed put.
-        assert_eq!(
-            report.graph.coords("A").unwrap(),
-            graph.coords("C").unwrap()
-        );
-        assert_eq!(
-            report.graph.coords("B").unwrap(),
-            graph.coords("A").unwrap()
-        );
-        assert_eq!(
-            report.graph.coords("C").unwrap(),
-            graph.coords("B").unwrap()
-        );
+        assert_eq!(report.graph.coords("A")?, graph.coords("C")?);
+        assert_eq!(report.graph.coords("B")?, graph.coords("A")?);
+        assert_eq!(report.graph.coords("C")?, graph.coords("B")?);
+        Ok(())
     }
 
     #[test]
-    fn test_a_permutation_that_is_not_a_bijection_is_refused() {
+    fn test_a_permutation_that_is_not_a_bijection_is_refused() -> anyhow::Result<()> {
         let graph = graph_from_points(vec![p("A", 0, 0), p("B", 1, 0), p("C", 0, 1)], vec![]);
         // Two sources reaching one target: `A` and `B` both rename to `B`, so
         // the figure would come to have two points called B.
@@ -3015,7 +2961,7 @@ mod tests {
             .iter()
             .map(|(x, y)| (x.to_string(), y.to_string()))
             .collect();
-        let refused = refusal(Transform::permutation(squashed).apply(&graph));
+        let refused = refusal(Transform::permutation(squashed).apply(&graph))?;
         assert!(
             matches!(refused, GeometryError::RepeatedPoint { .. }),
             "{refused}"
@@ -3033,7 +2979,7 @@ mod tests {
             .iter()
             .map(|(x, y)| (x.to_string(), y.to_string()))
             .collect();
-        let missing = refusal(Transform::permutation(unknown).apply(&graph));
+        let missing = refusal(Transform::permutation(unknown).apply(&graph))?;
         assert!(
             matches!(missing, GeometryError::EmptyGeometry(ref detail) if detail.contains('Q')),
             "{missing}"
@@ -3051,22 +2997,23 @@ mod tests {
             .iter()
             .map(|(x, y)| (x.to_string(), y.to_string()))
             .collect();
-        let clobbered = refusal(Transform::permutation(onto).apply(&graph));
+        let clobbered = refusal(Transform::permutation(onto).apply(&graph))?;
         assert!(
             matches!(clobbered, GeometryError::RepeatedPoint { .. }),
             "{clobbered}"
         );
+        Ok(())
     }
 
     // ------------------------------------------------------------ the report --
 
     #[test]
-    fn test_the_confusion_matrix_adds_up() {
+    fn test_the_confusion_matrix_adds_up() -> anyhow::Result<()> {
         // `kept + lost == examined * trials` is the identity that makes the
         // matrix checkable rather than decorative. A tally that quietly loses a
         // fact would still *look* like a report.
         let graph = triangle_scene();
-        let report = invariance_report(&graph, 3).unwrap();
+        let report = invariance_report(&graph, 3)?;
         assert!(report.is_consistent());
         for cell in &report.cells {
             assert!(
@@ -3081,15 +3028,16 @@ mod tests {
             let trials = report.row(family).first().map_or(0, |cell| cell.trials);
             assert!(trials > 0, "{family} ran no trials at all");
         }
+        Ok(())
     }
 
     #[test]
-    fn test_the_exact_families_preserve_everything_and_the_shear_does_not() {
+    fn test_the_exact_families_preserve_everything_and_the_shear_does_not() -> anyhow::Result<()> {
         // The verdict, read as a test. Every similarity family keeps every
         // class; the shear destroys the metric classes and touches nothing
         // else. This is the claim the module doc makes, checked.
         let graph = triangle_scene();
-        let report = invariance_report(&graph, 3).unwrap();
+        let report = invariance_report(&graph, 3)?;
         for family in TransformFamily::ALL.iter().filter(|f| f.is_exact()) {
             for cell in report.row(*family) {
                 if cell.is_vacuous() {
@@ -3130,10 +3078,11 @@ mod tests {
         let verdict = report.verdict();
         assert!(!verdict.contains("NOT as claimed"), "{verdict}");
         assert!(verdict.contains("as claimed"), "{verdict}");
+        Ok(())
     }
 
     #[test]
-    fn test_the_shear_actually_teaches_the_lesson_it_claims_to() {
+    fn test_the_shear_actually_teaches_the_lesson_it_claims_to() -> anyhow::Result<()> {
         // A scene whose only metric fact is a length: the shear must catch a
         // model that answers the sheared figure from a memorized template. The
         // discrimination sentence is the report's way of saying that, and it
@@ -3145,7 +3094,7 @@ mod tests {
                 square: f(16, 1),
             }],
         );
-        let report = invariance_report(&graph, 2).unwrap();
+        let report = invariance_report(&graph, 2)?;
         let verdict = report.verdict();
         assert!(
             verdict.contains("a model answering a sheared figure with the unstretched answer"),
@@ -3163,16 +3112,17 @@ mod tests {
                 c: "B".into(),
             }],
         );
-        let report = invariance_report(&plain, 2).unwrap();
+        let report = invariance_report(&plain, 2)?;
         assert!(
             !report.verdict().contains("memorized template"),
             "{}",
             report.verdict()
         );
+        Ok(())
     }
 
     #[test]
-    fn test_confidence_is_carried_and_never_rounded_up() {
+    fn test_confidence_is_carried_and_never_rounded_up() -> anyhow::Result<()> {
         // Audit fix 10: a grade below 1.0 is carried through an augmentation, not
         // promoted because the transform happened to keep the fact.
         let mut graph = triangle_scene();
@@ -3190,7 +3140,7 @@ mod tests {
             0.83,
         ));
         assert!((scene_confidence(&graph) - 0.83).abs() < 1e-12);
-        let report = Transform::quarter_turn().apply_reported(&graph).unwrap();
+        let report = Transform::quarter_turn().apply_reported(&graph)?;
         assert!((report.confidence_before - 0.83).abs() < 1e-12);
         assert!((report.confidence_after - 0.83).abs() < 1e-12);
         // The graded fact really is still graded in the transformed scene.
@@ -3216,10 +3166,11 @@ mod tests {
         // An empty ledger is certainty, because nothing has been doubted.
         let empty = graph_from_points(vec![p("A", 0, 0)], vec![]);
         assert_eq!(scene_confidence(&empty), 1.0);
+        Ok(())
     }
 
     #[test]
-    fn test_a_dependency_naming_a_dropped_fact_is_not_left_dangling() {
+    fn test_a_dependency_naming_a_dropped_fact_is_not_left_dangling() -> anyhow::Result<()> {
         // A certificate that names a fact the graph no longer states is worse
         // than one naming fewer facts, so a permutation that drops a premise
         // drops the dependency with it.
@@ -3250,9 +3201,7 @@ mod tests {
             .iter()
             .map(|(x, y)| (x.to_string(), y.to_string()))
             .collect();
-        let report = Transform::permutation(rename)
-            .apply_reported(&graph)
-            .unwrap();
+        let report = Transform::permutation(rename).apply_reported(&graph)?;
         // The conclusion is looked for under the name the permutation gave it
         // (`C` became `A`), not the one it started with: a relabelling that
         // left the *statement* unrenamed would be a figure with a fact about a
@@ -3266,7 +3215,7 @@ mod tests {
             .facts
             .iter()
             .find(|fact| fact.constraint == carried_conclusion)
-            .expect("the conclusion to survive under its new name");
+            .context("the conclusion to survive under its new name")?;
         // The dependency was renamed along with the premise, and every name it
         // carries is a fact the transformed graph actually states.
         assert_eq!(carried.depends_on.len(), 1, "the dependency was lost");
@@ -3279,10 +3228,11 @@ mod tests {
         // And the name it carries is the *renamed* premise, which is the whole
         // point: `midpoint(D)=mid(A,B)` is not a fact of the permuted graph.
         assert_eq!(carried.depends_on[0], "midpoint(D)=mid(B,C)");
+        Ok(())
     }
 
     #[test]
-    fn test_dependencies_survive_a_drop_earlier_in_the_ledger() {
+    fn test_dependencies_survive_a_drop_earlier_in_the_ledger() -> anyhow::Result<()> {
         // The dropped fact comes *before* the premise, so a key map built by
         // zipping the kept facts against all facts pairs the premise's old key
         // with the wrong new fact (here: the conclusion itself).
@@ -3314,7 +3264,7 @@ mod tests {
             "given-figure",
             vec![premise.describe()],
         ));
-        let report = Transform::shear(Q::ONE).apply_reported(&graph).unwrap();
+        let report = Transform::shear(Q::ONE).apply_reported(&graph)?;
         // the stated length across the shear axis is the drop
         assert_eq!(report.dropped.len(), 1, "{}", report.summary());
         let carried = report
@@ -3322,19 +3272,20 @@ mod tests {
             .facts
             .iter()
             .find(|fact| fact.constraint == conclusion)
-            .expect("the conclusion survives a shear");
+            .context("the conclusion survives a shear")?;
         assert_eq!(carried.depends_on, vec![premise.describe()]);
         if let Provenance::Derived { inputs, .. } = &carried.provenance {
             assert_eq!(inputs, &vec![premise.describe()]);
         } else {
-            panic!("the conclusion lost its derivation");
+            anyhow::bail!("the conclusion lost its derivation");
         }
+        Ok(())
     }
 
     // ------------------------------------------------------------- examples --
 
     #[test]
-    fn test_a_small_request_spans_the_families() {
+    fn test_a_small_request_spans_the_families() -> anyhow::Result<()> {
         // The doc promises examples "drawn across families in turn": six
         // examples are one of each family, the shear included, not five
         // rotations and a reflection.
@@ -3344,7 +3295,7 @@ mod tests {
             a: "A".into(),
             b: "B".into(),
         };
-        let examples = augmentations(&graph, claim, 6).unwrap();
+        let examples = augmentations(&graph, claim, 6)?;
         let families: std::collections::BTreeSet<TransformFamily> =
             examples.iter().map(|e| e.transform.family()).collect();
         assert_eq!(
@@ -3352,23 +3303,24 @@ mod tests {
             TransformFamily::ALL.len(),
             "families seen: {families:?}"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_augmentations_give_distinct_presentations_of_one_graph() {
+    fn test_augmentations_give_distinct_presentations_of_one_graph() -> anyhow::Result<()> {
         let graph = triangle_scene();
         let claim = Constraint::MidpointOf {
             p: "D".into(),
             a: "A".into(),
             b: "B".into(),
         };
-        let examples = augmentations(&graph, claim.clone(), 8).unwrap();
+        let examples = augmentations(&graph, claim.clone(), 8)?;
         assert!(examples.len() >= 5, "only {} presentations", examples.len());
         // No two examples are the same picture: the generator filters on the
         // exact coordinates and names, so this is a real distinctness claim.
         let mut signatures: Vec<String> = Vec::new();
         for example in &examples {
-            let signature = presentation_signature(&example.graph).unwrap();
+            let signature = presentation_signature(&example.graph)?;
             assert!(
                 !signatures.contains(&signature),
                 "a duplicate presentation appeared"
@@ -3382,10 +3334,9 @@ mod tests {
             assert!(
                 constraint_holds_in(
                     &example.graph.circles,
-                    &coord_table(&example.graph),
+                    &coord_table(&example.graph)?,
                     &example.claim
-                )
-                .unwrap(),
+                )?,
                 "{} carries a claim its own figure does not satisfy",
                 example.presentation
             );
@@ -3404,10 +3355,11 @@ mod tests {
                     .len()
                     >= 3
         );
+        Ok(())
     }
 
     #[test]
-    fn test_an_augmented_example_says_whether_it_is_still_the_same_problem() {
+    fn test_an_augmented_example_says_whether_it_is_still_the_same_problem() -> anyhow::Result<()> {
         // The pairing a trainer consumes. An equivalent presentation (a
         // similarity) has a claim that still holds; a sheared one does not, and
         // must not be handed the original answer.
@@ -3432,7 +3384,7 @@ mod tests {
         // The catalogue is walked round-robin across families, so even a small
         // `count` reaches the shear; asking for the whole thing covers every
         // trial of every family.
-        let examples = augmentations(&graph, claim.clone(), 64).unwrap();
+        let examples = augmentations(&graph, claim.clone(), 64)?;
         assert!(!examples.is_empty());
         let sheared: Vec<&AugmentedExample> = examples
             .iter()
@@ -3454,10 +3406,11 @@ mod tests {
             assert!(example.claim_holds, "a similarity must keep the claim true");
             assert!(example.is_equivalent(), "{}", example.presentation);
         }
+        Ok(())
     }
 
     #[test]
-    fn test_a_transform_survives_a_json_round_trip() {
+    fn test_a_transform_survives_a_json_round_trip() -> anyhow::Result<()> {
         // `Frac` holds an `i128`, which `serde_json` refuses without its
         // `arbitrary_precision` feature -- a property of this crate's
         // `serde_json`, not of the transform. The round trip is therefore
@@ -3469,15 +3422,15 @@ mod tests {
         let transforms = vec![
             Transform::quarter_turn(),
             Transform::three_four_five_turn(),
-            Transform::translation(q(3, 7), q(-1, 2)),
-            Transform::scaling(q(3, 2), q(1, 5)).unwrap(),
+            Transform::translation(q(3, 7)?, q(-1, 2)?),
+            Transform::scaling(q(3, 2)?, q(1, 5)?)?,
             Transform::reflection_over_x_axis(),
             Transform::reflection_over_points("A", "B"),
-            Transform::shear(q(-3, 4)),
+            Transform::shear(q(-3, 4)?),
         ];
         for transform in transforms {
             let wire = TransformWire::from(&transform);
-            let back = Transform::try_from(wire).unwrap();
+            let back = Transform::try_from(wire)?;
             assert_eq!(back, transform, "round trip changed {transform}");
         }
         // A hand-written transform off the unit circle is refused on the way
@@ -3487,7 +3440,7 @@ mod tests {
             sin: f(3, 5),
         };
         assert!(matches!(
-            refusal(Transform::try_from(bad)),
+            refusal(Transform::try_from(bad))?,
             GeometryError::NoRationalSolution(_)
         ));
         // And a negative scale is refused there too.
@@ -3496,65 +3449,61 @@ mod tests {
             den: f(2, 1),
         };
         assert!(matches!(
-            refusal(Transform::try_from(negative)),
+            refusal(Transform::try_from(negative))?,
             GeometryError::NoRationalSolution(_)
         ));
+        Ok(())
     }
 
     // ------------------------------------------------------------- utilities --
 
     /// A coordinate table for a scene, which is what the kernel's predicates
     /// consume.
-    fn coord_table(graph: &SceneGraph) -> Vec<(String, Q, Q)> {
+    fn coord_table(graph: &SceneGraph) -> anyhow::Result<Vec<(String, Q, Q)>> {
         graph
             .points
             .iter()
-            .map(|point| {
-                (
-                    point.name.clone(),
-                    point.x.to_q().unwrap(),
-                    point.y.to_q().unwrap(),
-                )
-            })
-            .collect()
+            .map(|point| Ok((point.name.clone(), point.x.to_q()?, point.y.to_q()?)))
+            .collect::<anyhow::Result<_>>()
     }
 
     #[test]
-    fn test_the_affine_map_reports_its_own_length_scale_exactly() {
+    fn test_the_affine_map_reports_its_own_length_scale_exactly() -> anyhow::Result<()> {
         // The number a squared length gets multiplied by, checked per family.
         let graph = triangle_scene();
         let cases: [(Transform, Q); 5] = [
-            (Transform::quarter_turn(), q(1, 1)),
-            (Transform::half_turn(), q(1, 1)),
-            (Transform::translation(q(5, 1), q(5, 1)), q(1, 1)),
-            (Transform::reflection_over_x_axis(), q(1, 1)),
-            (Transform::scaling(q(3, 2), Q::ONE).unwrap(), q(9, 4)),
+            (Transform::quarter_turn(), q(1, 1)?),
+            (Transform::half_turn(), q(1, 1)?),
+            (Transform::translation(q(5, 1)?, q(5, 1)?), q(1, 1)?),
+            (Transform::reflection_over_x_axis(), q(1, 1)?),
+            (Transform::scaling(q(3, 2)?, Q::ONE)?, q(9, 4)?),
         ];
         for (transform, want) in cases {
-            let affine = transform.affine(&graph).unwrap();
-            assert_eq!(affine.squared_length_scale().unwrap(), want, "{transform}");
+            let affine = transform.affine(&graph)?;
+            assert_eq!(affine.squared_length_scale()?, want, "{transform}");
             assert!(
-                affine.is_similarity().unwrap(),
+                affine.is_similarity()?,
                 "{transform} should be a similarity"
             );
         }
         // The shear is the one that is not, and its scale is not a length scale
         // at all: `1 + k^2` is what a *horizontal* segment picks up, which is
         // precisely why it must not be used to rewrite a stated length.
-        let shear = Transform::shear(Q::ONE).affine(&graph).unwrap();
-        assert!(!shear.is_similarity().unwrap());
-        assert_eq!(shear.determinant().unwrap(), q(1, 1));
+        let shear = Transform::shear(Q::ONE).affine(&graph)?;
+        assert!(!shear.is_similarity()?);
+        assert_eq!(shear.determinant()?, q(1, 1)?);
         // Every other family has determinant of magnitude 1, as a similarity must.
         for transform in [
             Transform::quarter_turn(),
             Transform::half_turn(),
             Transform::reflection_over_x_axis(),
         ] {
-            let determinant = transform.affine(&graph).unwrap().determinant().unwrap();
+            let determinant = transform.affine(&graph)?.determinant()?;
             assert!(
-                determinant == q(1, 1) || determinant == q(-1, 1),
+                determinant == q(1, 1)? || determinant == q(-1, 1)?,
                 "{transform} has determinant {determinant}"
             );
         }
+        Ok(())
     }
 }

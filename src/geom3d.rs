@@ -1650,32 +1650,14 @@ pub fn lifted_fact_holds(scene: &SceneGraph, fact: &Fact) -> anyhow::Result<bool
 // -------------------------------------------------------------------- tests --
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use crate::geomkernel::{graph_from_points, Fact, KPoint};
+    use anyhow::Context as _;
 
     /// An exact rational, for the expected values a test asserts against.
-    fn q(num: i128, den: i128) -> Q {
-        Q::new(num, den).unwrap()
+    fn q(num: i128, den: i128) -> anyhow::Result<Q> {
+        Q::new(num, den)
     }
 
     /// A lattice point, which is what most of these figures are made of.
@@ -1686,117 +1668,119 @@ mod tests {
     /// The typed refusal an operation produced. A refusal that is not a
     /// `GeometryError` is a test failure, not a shrug: this module's whole claim
     /// is that it refuses *by name*.
-    fn refusal<T>(result: anyhow::Result<T>) -> GeometryError {
+    fn refusal<T>(result: anyhow::Result<T>) -> anyhow::Result<GeometryError> {
         result
             .err()
             .and_then(|why| why.downcast::<GeometryError>().ok())
-            .expect("a typed GeometryError")
+            .context("a typed GeometryError")
     }
 
     /// The exact radical `b sqrt d`, or the exact rational `num/den` when
     /// `d == 0`. `QSqrt` folds a zero radicand into its rational part, so a test
     /// that wants the rational has to ask for it that way.
-    fn radical(num: i128, den: i128, d: i64) -> QSqrt {
-        if d == 0 {
+    fn radical(num: i128, den: i128, d: i64) -> anyhow::Result<QSqrt> {
+        Ok(if d == 0 {
             QSqrt::rational(Frac { num, den })
         } else {
-            QSqrt::new(Frac::from_int(0), Frac { num, den }, d).unwrap()
-        }
+            QSqrt::new(Frac::from_int(0), Frac { num, den }, d)?
+        })
     }
 
     #[test]
-    fn test_rationals_stay_exact_where_floats_do_not() {
+    fn test_rationals_stay_exact_where_floats_do_not() -> anyhow::Result<()> {
         // The three vector identities, exactly, over Q. A float kernel gets the
         // third one wrong in the last bits and nobody notices until a face area
         // or a right angle depends on it.
         let a = Vec3::from_ints(1, 2, 3);
         let b = Vec3::from_ints(0, 1, 0);
-        let cross = a.cross(&b).unwrap();
+        let cross = a.cross(&b)?;
         assert_eq!(cross.describe(), "(-3, 0, 1)");
         // a x b = -(b x a)
-        assert!(b.cross(&a).unwrap().add(&cross).unwrap().is_zero());
+        assert!(b.cross(&a)?.add(&cross)?.is_zero());
         // a . (a x b) = 0
-        assert!(a.dot(&cross).unwrap().is_zero());
+        assert!(a.dot(&cross)?.is_zero());
         // |a x b|^2 = |a|^2 |b|^2 - (a . b)^2 = 14 - 4 = 10
-        assert_eq!(cross.length_sq().unwrap(), q(10, 1));
+        assert_eq!(cross.length_sq()?, q(10, 1)?);
         assert_eq!(
-            a.length_sq()
-                .unwrap()
-                .mul(&b.length_sq().unwrap())
-                .unwrap()
-                .sub(&a.dot(&b).unwrap().mul(&a.dot(&b).unwrap()).unwrap())
-                .unwrap(),
-            q(10, 1)
+            a.length_sq()?
+                .mul(&b.length_sq()?)?
+                .sub(&a.dot(&b)?.mul(&a.dot(&b)?)?)?,
+            q(10, 1)?
         );
         // and the same sum a float kernel cannot close exactly
-        assert_eq!(
-            q(1, 3).add(&q(1, 6)).unwrap().add(&q(1, 2)).unwrap(),
-            q(1, 1)
-        );
+        assert_eq!(q(1, 3)?.add(&q(1, 6)?)?.add(&q(1, 2)?)?, q(1, 1)?);
         assert_eq!((1.0f64 / 3.0) + (1.0f64 / 6.0) + 0.5, 1.0f64);
         assert_ne!(0.1f64 + 0.2f64, 0.3f64);
+        Ok(())
     }
 
     #[test]
-    fn test_unit_cube_is_a_solid_with_exact_face_areas_and_volume() {
+    fn test_unit_cube_is_a_solid_with_exact_face_areas_and_volume() -> anyhow::Result<()> {
         let cube = Polyhedron::unit_cube();
-        cube.sanity_check().unwrap();
-        assert!(cube.orientation_is_consistent().unwrap());
-        assert!(cube.is_convex().unwrap());
+        cube.sanity_check()?;
+        assert!(cube.orientation_is_consistent()?);
+        assert!(cube.is_convex()?);
         // Every face of the unit cube has area exactly 1...
         for face in &cube.faces {
             assert_eq!(
-                cube.face_area(face).unwrap(),
-                radical(1, 1, 0),
+                cube.face_area(face)?,
+                radical(1, 1, 0)?,
                 "{}",
                 face.describe()
             );
         }
         // ...so the total is exactly 6, and the volume is exactly 1.
-        assert_eq!(cube.total_surface_area().unwrap(), radical(6, 1, 0));
-        assert_eq!(cube.volume().unwrap(), q(1, 1));
-        assert_eq!(cube.signed_volume().unwrap(), q(1, 1));
+        assert_eq!(cube.total_surface_area()?, radical(6, 1, 0)?);
+        assert_eq!(cube.volume()?, q(1, 1)?);
+        assert_eq!(cube.signed_volume()?, q(1, 1)?);
         // The face plane is the equation, not a guess: the bottom face holds
         // exactly its four own vertices and not the fifth.
-        let bottom = cube.face_plane(&cube.faces[0]).unwrap();
+        let bottom = cube.face_plane(&cube.faces[0])?;
         assert_eq!(bottom.describe(), "plane(bottom: (0, 0, -1) . x = 0)");
         for corner in ["A", "B", "C", "D"] {
-            assert!(
-                bottom.contains(cube.vertex(corner).unwrap()).unwrap(),
-                "{corner}"
-            );
+            assert!(bottom.contains(cube.vertex(corner)?)?, "{corner}");
         }
-        assert!(!bottom.contains(cube.vertex("E").unwrap()).unwrap());
+        assert!(!bottom.contains(cube.vertex("E")?)?);
+        Ok(())
     }
 
     #[test]
-    fn test_unit_tetrahedron_face_areas_are_exact_and_irrational() {
+    fn test_unit_tetrahedron_face_areas_are_exact_and_irrational() -> anyhow::Result<()> {
         let tetra = Polyhedron::unit_tetrahedron();
-        tetra.sanity_check().unwrap();
-        assert!(tetra.orientation_is_consistent().unwrap());
-        assert!(tetra.is_convex().unwrap());
+        tetra.sanity_check()?;
+        assert!(tetra.orientation_is_consistent()?);
+        assert!(tetra.is_convex()?);
         // Three right-isoceles faces of area 1/2...
         for name in ["oxy", "oxz", "oyz"] {
-            let face = tetra.faces.iter().find(|f| f.name == name).unwrap();
-            assert_eq!(tetra.face_area(face).unwrap(), radical(1, 2, 0));
+            let face = tetra
+                .faces
+                .iter()
+                .find(|f| f.name == name)
+                .context("expected a matching item")?;
+            assert_eq!(tetra.face_area(face)?, radical(1, 2, 0)?);
         }
         // ...and the slanted one exactly sqrt(3)/2, not 0.8660254.
-        let slanted = tetra.faces.iter().find(|f| f.name == "xyz").unwrap();
-        assert_eq!(tetra.face_area(slanted).unwrap(), radical(1, 2, 3));
-        assert_eq!(tetra.volume().unwrap(), q(1, 6));
-        assert_eq!(tetra.signed_volume().unwrap(), q(1, 6));
+        let slanted = tetra
+            .faces
+            .iter()
+            .find(|f| f.name == "xyz")
+            .context("expected a matching item")?;
+        assert_eq!(tetra.face_area(slanted)?, radical(1, 2, 3)?);
+        assert_eq!(tetra.volume()?, q(1, 6)?);
+        assert_eq!(tetra.signed_volume()?, q(1, 6)?);
+        Ok(())
     }
 
     #[test]
-    fn test_total_surface_area_refuses_when_the_radicals_differ() {
+    fn test_total_surface_area_refuses_when_the_radicals_differ() -> anyhow::Result<()> {
         // The cube's six rational faces sum exactly.
         assert_eq!(
-            Polyhedron::unit_cube().total_surface_area().unwrap(),
-            radical(6, 1, 0)
+            Polyhedron::unit_cube().total_surface_area()?,
+            radical(6, 1, 0)?
         );
         // The tetrahedron's do not: `1/2 + 1/2 + 1/2 + sqrt(3)/2` is not in the
         // quadratic field, so this refuses rather than returning 2.366...
-        let refused = refusal(Polyhedron::unit_tetrahedron().total_surface_area());
+        let refused = refusal(Polyhedron::unit_tetrahedron().total_surface_area())?;
         assert!(
             matches!(refused, GeometryError::IrrationalRequired(_)),
             "{refused}"
@@ -1806,9 +1790,11 @@ mod tests {
         let areas: Vec<QSqrt> = tetra
             .faces
             .iter()
-            .map(|f| tetra.face_area(f).unwrap())
-            .collect();
-        assert!(areas.iter().all(|area| *area != radical(0, 1, 0)));
+            .map(|f| tetra.face_area(f))
+            .collect::<anyhow::Result<_>>()?;
+        let zero = radical(0, 1, 0)?;
+        assert!(areas.iter().all(|area| *area != zero));
+        Ok(())
     }
 
     /// The L-shaped prism: a solid whose base is the L `(0,0) (2,0) (2,1)
@@ -1816,7 +1802,7 @@ mod tests {
     /// base area 3, volume 3, total area 14 -- and a reflex corner at `(1,1)`,
     /// which is the whole point: a low-resolution picture of it is a blob, and
     /// the exact test says it is not a convex solid.
-    fn l_prism() -> Polyhedron {
+    fn l_prism() -> anyhow::Result<Polyhedron> {
         let base = [
             ("p0", 0, 0),
             ("p1", 2, 0),
@@ -1842,22 +1828,22 @@ mod tests {
             Face3::new("s4", &["p40", "p50", "p51", "p41"]),
             Face3::new("s5", &["p50", "p00", "p01", "p51"]),
         ];
-        Polyhedron::checked("L-prism", vertices, faces).unwrap()
+        Polyhedron::checked("L-prism", vertices, faces)
     }
 
     #[test]
-    fn test_concavity_is_decided_by_a_sign_not_by_a_picture() {
-        let solid = l_prism();
-        solid.sanity_check().unwrap();
+    fn test_concavity_is_decided_by_a_sign_not_by_a_picture() -> anyhow::Result<()> {
+        let solid = l_prism()?;
+        solid.sanity_check()?;
         assert_eq!(solid.vertices.len(), 12);
         assert_eq!(solid.faces.len(), 8);
         // Wound correctly and closed, so the volume means something...
-        assert!(solid.orientation_is_consistent().unwrap());
-        assert_eq!(solid.volume().unwrap(), q(3, 1));
-        assert_eq!(solid.total_surface_area().unwrap(), radical(14, 1, 0));
+        assert!(solid.orientation_is_consistent()?);
+        assert_eq!(solid.volume()?, q(3, 1)?);
+        assert_eq!(solid.total_surface_area()?, radical(14, 1, 0)?);
         // ...and the reflex corner at (1, 1) makes it not a convex solid, which
         // a sign per vertex per face decides exactly.
-        assert!(!solid.is_convex().unwrap());
+        assert!(!solid.is_convex()?);
         // The same figure with the reflex corner cut off *is* convex: drop the
         // two vertices beyond it and the remaining box is a 2x2x1 cuboid.
         let box_solid = Polyhedron::checked(
@@ -1880,570 +1866,532 @@ mod tests {
                 Face3::new("back", &["D", "H", "G", "C"]),
                 Face3::new("left", &["A", "E", "H", "D"]),
             ],
-        )
-        .unwrap();
-        assert!(box_solid.is_convex().unwrap());
-        assert_eq!(box_solid.volume().unwrap(), q(4, 1));
-        assert_eq!(box_solid.total_surface_area().unwrap(), radical(16, 1, 0));
+        )?;
+        assert!(box_solid.is_convex()?);
+        assert_eq!(box_solid.volume()?, q(4, 1)?);
+        assert_eq!(box_solid.total_surface_area()?, radical(16, 1, 0)?);
+        Ok(())
     }
 
     #[test]
-    fn test_polyhedron_orientation_must_be_consistent() {
+    fn test_polyhedron_orientation_must_be_consistent() -> anyhow::Result<()> {
         // The unit cube with its top face wound the other way: the same eight
         // vertices, the same six faces, and no coherent inside.
         let mut cube = Polyhedron::unit_cube();
         cube.faces[1] = Face3::new("top", &["E", "H", "G", "F"]);
-        cube.sanity_check().unwrap();
-        assert!(!cube.orientation_is_consistent().unwrap());
+        cube.sanity_check()?;
+        assert!(!cube.orientation_is_consistent()?);
         // Everything that needs to know which way is out refuses by name.
         assert!(matches!(
-            refusal(cube.signed_volume()),
+            refusal(cube.signed_volume())?,
             GeometryError::Unproven(_)
         ));
         assert!(matches!(
-            refusal(cube.is_convex()),
+            refusal(cube.is_convex())?,
             GeometryError::Unproven(_)
         ));
         // Sanity alone still passes: the mesh is structurally fine, which is
         // exactly why the orientation check is a separate question.
         assert!(cube.volume().is_err());
+        Ok(())
     }
 
     #[test]
-    fn test_right_angle_in_three_dimensions_is_a_zero_dot_product() {
+    fn test_right_angle_in_three_dimensions_is_a_zero_dot_product() -> anyhow::Result<()> {
         // A corner of the unit cube: (B - A) . (C - A) = (1,0,0) . (0,1,0) = 0.
         let (a, b, c) = (p("A", 0, 0, 0), p("B", 1, 0, 0), p("C", 0, 1, 0));
         assert_eq!(
-            b.to_vector()
-                .unwrap()
-                .sub(&a.to_vector().unwrap())
-                .unwrap()
-                .dot(&c.to_vector().unwrap().sub(&a.to_vector().unwrap()).unwrap())
-                .unwrap(),
-            q(0, 1)
+            b.to_vector()?
+                .sub(&a.to_vector()?)?
+                .dot(&c.to_vector()?.sub(&a.to_vector()?)?)?,
+            q(0, 1)?
         );
-        assert!(right_angle_at(&a, &b, &c).unwrap());
+        assert!(right_angle_at(&a, &b, &c)?);
         // The same fact stated about the vertex E, out along x and out along z.
-        assert!(right_angle_at(&p("E", 0, 0, 1), &p("F", 1, 0, 1), &p("H", 0, 1, 1)).unwrap());
+        assert!(right_angle_at(
+            &p("E", 0, 0, 1),
+            &p("F", 1, 0, 1),
+            &p("H", 0, 1, 1)
+        )?);
         // A collapsed leg is not an angle, in three dimensions as in two.
         assert!(matches!(
-            refusal(right_angle_at(&a, &a, &b)),
+            refusal(right_angle_at(&a, &a, &b))?,
             GeometryError::DegenerateAngle { .. }
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_a_diagonal_is_not_perpendicular_to_the_edge_it_sits_on() {
+    fn test_a_diagonal_is_not_perpendicular_to_the_edge_it_sits_on() -> anyhow::Result<()> {
         // At A, the edge AB and the face diagonal AC of the unit cube: the
         // dot product is exactly 1, so this is a 45-degree angle and not a right
         // one, however square the drawing looks.
         let (a, b, c) = (p("A", 0, 0, 0), p("B", 1, 0, 0), p("C", 1, 1, 0));
-        assert!(!right_angle_at(&a, &b, &c).unwrap());
-        let diagonal = c.to_vector().unwrap().sub(&a.to_vector().unwrap()).unwrap();
-        let face_normal = p("E", 0, 0, 1).to_vector().unwrap();
+        assert!(!right_angle_at(&a, &b, &c)?);
+        let diagonal = c.to_vector()?.sub(&a.to_vector()?)?;
+        let face_normal = p("E", 0, 0, 1).to_vector()?;
         // The face diagonal is exactly sqrt(2) long and the space diagonal
         // exactly sqrt(3) -- quadratic-field values, not rounded ones.
-        assert_eq!(diagonal.length().unwrap(), radical(1, 1, 2));
+        assert_eq!(diagonal.length()?, radical(1, 1, 2)?);
         assert_eq!(
-            p("A", 0, 0, 0).distance_to(&p("G", 1, 1, 1)).unwrap(),
-            radical(1, 1, 3)
+            p("A", 0, 0, 0).distance_to(&p("G", 1, 1, 1))?,
+            radical(1, 1, 3)?
         );
         // A face diagonal and the face normal are exactly perpendicular.
-        assert!(diagonal.is_perpendicular_to(&face_normal).unwrap());
-        assert_eq!(diagonal.dot(&face_normal).unwrap(), q(0, 1));
+        assert!(diagonal.is_perpendicular_to(&face_normal)?);
+        assert_eq!(diagonal.dot(&face_normal)?, q(0, 1)?);
+        Ok(())
     }
 
     #[test]
-    fn test_projection_onto_a_plane_lands_exactly_on_it() {
+    fn test_projection_onto_a_plane_lands_exactly_on_it() -> anyhow::Result<()> {
         // The plane x + y + z = 6 and the point (1, 1, 1): the projection walks
         // back along the normal by exactly its signed distance.
-        let plane = Plane3::new("sum", Vec3::from_ints(1, 1, 1), Q::from_int(6)).unwrap();
-        let projected = projection_point_plane(&p("P", 1, 1, 1), &plane).unwrap();
-        assert_eq!(projected.coords().unwrap(), (q(2, 1), q(2, 1), q(2, 1)));
+        let plane = Plane3::new("sum", Vec3::from_ints(1, 1, 1), Q::from_int(6))?;
+        let projected = projection_point_plane(&p("P", 1, 1, 1), &plane)?;
+        assert_eq!(projected.coords()?, (q(2, 1)?, q(2, 1)?, q(2, 1)?));
         // The certificate: re-derive the plane equation from the stored normal
         // and offset rather than trusting the projection.
-        assert!(plane.contains(&projected).unwrap());
-        let (nx, ny, nz) = plane.normal.coords().unwrap();
-        let (x, y, z) = projected.coords().unwrap();
+        assert!(plane.contains(&projected)?);
+        let (nx, ny, nz) = plane.normal.coords()?;
+        let (x, y, z) = projected.coords()?;
         assert_eq!(
-            nx.mul(&x)
-                .unwrap()
-                .add(&ny.mul(&y).unwrap())
-                .unwrap()
-                .add(&nz.mul(&z).unwrap())
-                .unwrap(),
-            plane.offset.to_q().unwrap()
+            nx.mul(&x)?.add(&ny.mul(&y)?)?.add(&nz.mul(&z)?)?,
+            plane.offset.to_q()?
         );
         // The displacement is parallel to the normal, so the projection really
         // did move along the normal and not somewhere else.
-        let moved = p("P", 1, 1, 1)
-            .to_vector()
-            .unwrap()
-            .sub(&projected.to_vector().unwrap())
-            .unwrap();
-        assert!(moved.is_parallel_to(&plane.normal).unwrap());
+        let moved = p("P", 1, 1, 1).to_vector()?.sub(&projected.to_vector()?)?;
+        assert!(moved.is_parallel_to(&plane.normal)?);
         // z = 0 is the easy case, and it is exact too.
-        let floor = Plane3::new("floor", Vec3::from_ints(0, 0, 1), Q::ZERO).unwrap();
-        let down = projection_point_plane(&p("Q", 1, 2, 3), &floor).unwrap();
-        assert_eq!(down.coords().unwrap(), (q(1, 1), q(2, 1), q(0, 1)));
-        assert_eq!(
-            distance_point_plane(&down, &floor).unwrap(),
-            radical(0, 1, 0)
-        );
+        let floor = Plane3::new("floor", Vec3::from_ints(0, 0, 1), Q::ZERO)?;
+        let down = projection_point_plane(&p("Q", 1, 2, 3), &floor)?;
+        assert_eq!(down.coords()?, (q(1, 1)?, q(2, 1)?, q(0, 1)?));
+        assert_eq!(distance_point_plane(&down, &floor)?, radical(0, 1, 0)?);
+        Ok(())
     }
 
     #[test]
-    fn test_projection_onto_a_line_lands_exactly_on_it() {
+    fn test_projection_onto_a_line_lands_exactly_on_it() -> anyhow::Result<()> {
         // The line through the origin in the direction (1, 1, 0), and the point
         // (0, 1, 0): the foot of the perpendicular is exactly (1/2, 1/2, 0).
-        let line = Line3::through_points("l", &p("O", 0, 0, 0), &p("U", 1, 1, 0)).unwrap();
-        let foot = projection_point_line(&p("P", 0, 1, 0), &line).unwrap();
-        assert_eq!(foot.coords().unwrap(), (q(1, 2), q(1, 2), q(0, 1)));
-        assert!(line.contains(&foot).unwrap());
+        let line = Line3::through_points("l", &p("O", 0, 0, 0), &p("U", 1, 1, 0))?;
+        let foot = projection_point_line(&p("P", 0, 1, 0), &line)?;
+        assert_eq!(foot.coords()?, (q(1, 2)?, q(1, 2)?, q(0, 1)?));
+        assert!(line.contains(&foot)?);
         // The displacement is perpendicular to the line, exactly: (0,1,0) and
         // (1,1,0) do not multiply to zero, but (-1/2, 1/2, 0) and (1, 1, 0) do.
-        let moved = p("P", 0, 1, 0)
-            .to_vector()
-            .unwrap()
-            .sub(&foot.to_vector().unwrap())
-            .unwrap();
-        assert!(moved.is_perpendicular_to(&line.dir).unwrap());
+        let moved = p("P", 0, 1, 0).to_vector()?.sub(&foot.to_vector()?)?;
+        assert!(moved.is_perpendicular_to(&line.dir)?);
         assert_eq!(
-            distance_point_line(&p("P", 0, 1, 0), &line).unwrap(),
-            radical(1, 2, 2)
+            distance_point_line(&p("P", 0, 1, 0), &line)?,
+            radical(1, 2, 2)?
         );
         // A point of the line is its own projection.
-        let on_line = projection_point_line(&p("U", 1, 1, 0), &line).unwrap();
-        assert!(on_line.same_location(&p("U", 1, 1, 0)).unwrap());
+        let on_line = projection_point_line(&p("U", 1, 1, 0), &line)?;
+        assert!(on_line.same_location(&p("U", 1, 1, 0))?);
+        Ok(())
     }
 
     #[test]
-    fn test_distances_are_exact_even_when_the_normal_is_not() {
+    fn test_distances_are_exact_even_when_the_normal_is_not() -> anyhow::Result<()> {
         // The plane 3x + 4y + 5z = 0 has a normal of length sqrt(50) = 5 sqrt 2,
         // which is irrational -- and the distance from (1, 1, 1) is still exact,
         // because the squared distance is the rational 72/25 and only the root
         // of it is irrational. A float kernel would divide by 7.0710678...
-        let plane = Plane3::new("n345", Vec3::from_ints(3, 4, 5), Q::ZERO).unwrap();
-        assert_eq!(
-            plane.distance_to(&p("P", 1, 1, 1)).unwrap(),
-            radical(6, 5, 2)
-        );
-        assert!(plane
-            .distance_to(&plane.point_on("foot").unwrap())
-            .unwrap()
-            .is_zero()
-            .unwrap());
+        let plane = Plane3::new("n345", Vec3::from_ints(3, 4, 5), Q::ZERO)?;
+        assert_eq!(plane.distance_to(&p("P", 1, 1, 1))?, radical(6, 5, 2)?);
+        assert!(plane.distance_to(&plane.point_on("foot")?)?.is_zero()?);
         // The distance from a point to a line is the same story: (1, 2, 1) to the
         // line through the origin along (1, 1, 0) is exactly sqrt(3/2).
-        let line = Line3::through_points("l", &p("O", 0, 0, 0), &p("U", 1, 1, 0)).unwrap();
+        let line = Line3::through_points("l", &p("O", 0, 0, 0), &p("U", 1, 1, 0))?;
         assert_eq!(
-            distance_point_line(&p("P", 1, 2, 1), &line).unwrap(),
-            radical(1, 2, 6)
+            distance_point_line(&p("P", 1, 2, 1), &line)?,
+            radical(1, 2, 6)?
         );
         // A point on the plane is at distance zero, and zero is a value here
         // rather than an absence.
         assert_eq!(
-            distance_point_plane(&p("O", 0, 0, 0), &plane).unwrap(),
-            radical(0, 1, 0)
+            distance_point_plane(&p("O", 0, 0, 0), &plane)?,
+            radical(0, 1, 0)?
         );
+        Ok(())
     }
 
     #[test]
-    fn test_line_plane_intersection_satisfies_the_plane_equation() {
+    fn test_line_plane_intersection_satisfies_the_plane_equation() -> anyhow::Result<()> {
         // The diagonal of the unit cube against the far face z = 1.
-        let diagonal = Line3::through_points("d", &p("A", 0, 0, 0), &p("G", 1, 1, 1)).unwrap();
-        let far = Plane3::new("far", Vec3::from_ints(0, 0, 1), Q::from_int(1)).unwrap();
-        let hit = intersect_line_plane(&diagonal, &far).unwrap();
-        assert_eq!(hit.coords().unwrap(), (q(1, 1), q(1, 1), q(1, 1)));
+        let diagonal = Line3::through_points("d", &p("A", 0, 0, 0), &p("G", 1, 1, 1))?;
+        let far = Plane3::new("far", Vec3::from_ints(0, 0, 1), Q::from_int(1))?;
+        let hit = intersect_line_plane(&diagonal, &far)?;
+        assert_eq!(hit.coords()?, (q(1, 1)?, q(1, 1)?, q(1, 1)?));
         // The certificate: the result satisfies the plane equation, re-derived.
-        assert!(far.contains(&hit).unwrap());
+        assert!(far.contains(&hit)?);
         let (nz, offset) = (Q::from_int(1), Q::from_int(1));
-        let (_, _, z) = hit.coords().unwrap();
-        assert_eq!(nz.mul(&z).unwrap(), offset);
+        let (_, _, z) = hit.coords()?;
+        assert_eq!(nz.mul(&z)?, offset);
         // ...and it is the cube vertex G, named -- which is also the far face's
         // own plane, so the solid agrees with the line-plane operation.
-        assert!(hit.same_location(&p("G", 1, 1, 1)).unwrap());
+        assert!(hit.same_location(&p("G", 1, 1, 1))?);
         let cube = Polyhedron::unit_cube();
-        let top = cube.face_plane(&cube.faces[1]).unwrap();
+        let top = cube.face_plane(&cube.faces[1])?;
         assert_eq!(top.describe(), "plane(top: (0, 0, 1) . x = 1)");
-        assert!(top.contains(&hit).unwrap());
-        assert!(diagonal.contains(&hit).unwrap());
+        assert!(top.contains(&hit)?);
+        assert!(diagonal.contains(&hit)?);
+        Ok(())
     }
 
     #[test]
-    fn test_line_plane_intersection_is_a_rational_point() {
+    fn test_line_plane_intersection_is_a_rational_point() -> anyhow::Result<()> {
         // The line (0,0,0) + t (1, 2, 2) against x + y + z = 6: t = 6/5 exactly.
         // A float kernel returns 1.1999999999999997 for the first coordinate.
-        let line = Line3::through_points("l", &p("O", 0, 0, 0), &p("D", 1, 2, 2)).unwrap();
-        let plane = Plane3::new("sum", Vec3::from_ints(1, 1, 1), Q::from_int(6)).unwrap();
-        let hit = intersect_line_plane(&line, &plane).unwrap();
-        assert_eq!(hit.coords().unwrap(), (q(6, 5), q(12, 5), q(12, 5)));
-        assert!(plane.contains(&hit).unwrap());
+        let line = Line3::through_points("l", &p("O", 0, 0, 0), &p("D", 1, 2, 2))?;
+        let plane = Plane3::new("sum", Vec3::from_ints(1, 1, 1), Q::from_int(6))?;
+        let hit = intersect_line_plane(&line, &plane)?;
+        assert_eq!(hit.coords()?, (q(6, 5)?, q(12, 5)?, q(12, 5)?));
+        assert!(plane.contains(&hit)?);
         // 6/5 is exactly 6/5; the point of asserting on `Q` is that the float
         // nearest to it is a different number from the rational the geometry
         // says, and every later comparison inherits that difference.
-        assert_eq!(q(6, 5).to_f64(), 1.2f64);
+        assert_eq!(q(6, 5)?.to_f64(), 1.2f64);
         // The parameter is recoverable from the point, which is the other half
         // of the certificate.
-        assert!(line.contains(&hit).unwrap());
+        assert!(line.contains(&hit)?);
+        Ok(())
     }
 
     #[test]
-    fn test_line_plane_intersection_refuses_a_parallel_line() {
+    fn test_line_plane_intersection_refuses_a_parallel_line() -> anyhow::Result<()> {
         // A line running along the plane's own direction never meets it, in one
         // place or in all of them; the kernel's planar refusal, reused.
-        let floor = Plane3::new("floor", Vec3::from_ints(0, 0, 1), Q::ZERO).unwrap();
-        let along = Line3::new("along", p("P", 0, 0, 3), Vec3::from_ints(1, 0, 0)).unwrap();
+        let floor = Plane3::new("floor", Vec3::from_ints(0, 0, 1), Q::ZERO)?;
+        let along = Line3::new("along", p("P", 0, 0, 3), Vec3::from_ints(1, 0, 0))?;
         assert!(matches!(
-            refusal(intersect_line_plane(&along, &floor)),
+            refusal(intersect_line_plane(&along, &floor))?,
             GeometryError::ParallelLines
         ));
         // A line in the plane's direction but not in the plane: still parallel,
         // and the refusal does not pretend to pick a point of the plane.
-        let above = Line3::new("above", p("Q", 0, 0, 5), Vec3::from_ints(1, 0, 0)).unwrap();
+        let above = Line3::new("above", p("Q", 0, 0, 5), Vec3::from_ints(1, 0, 0))?;
         assert!(matches!(
-            refusal(intersect_line_plane(&above, &floor)),
+            refusal(intersect_line_plane(&above, &floor))?,
             GeometryError::ParallelLines
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_plane_plane_intersection_is_a_line_in_both_planes() {
+    fn test_plane_plane_intersection_is_a_line_in_both_planes() -> anyhow::Result<()> {
         // z = 0 and x = 2 meet in the line (2, t, 0).
-        let floor = Plane3::new("floor", Vec3::from_ints(0, 0, 1), Q::ZERO).unwrap();
-        let wall = Plane3::new("wall", Vec3::from_ints(1, 0, 0), Q::from_int(2)).unwrap();
-        let edge = intersect_plane_plane(&floor, &wall).unwrap();
-        assert!(floor.contains(&edge.through).unwrap());
-        assert!(wall.contains(&edge.through).unwrap());
-        assert_eq!(edge.through.coords().unwrap(), (q(2, 1), q(0, 1), q(0, 1)));
-        assert!(edge.dir.is_parallel_to(&Vec3::from_ints(0, 1, 0)).unwrap());
+        let floor = Plane3::new("floor", Vec3::from_ints(0, 0, 1), Q::ZERO)?;
+        let wall = Plane3::new("wall", Vec3::from_ints(1, 0, 0), Q::from_int(2))?;
+        let edge = intersect_plane_plane(&floor, &wall)?;
+        assert!(floor.contains(&edge.through)?);
+        assert!(wall.contains(&edge.through)?);
+        assert_eq!(edge.through.coords()?, (q(2, 1)?, q(0, 1)?, q(0, 1)?));
+        assert!(edge.dir.is_parallel_to(&Vec3::from_ints(0, 1, 0))?);
         // Every point of the returned line is on both planes, at two different
         // parameters -- the certificate, re-derived rather than trusted.
-        for t in [q(0, 1), q(3, 2), q(-5, 1)] {
-            let on_edge = edge.at(&t).unwrap();
-            assert!(floor.contains(&on_edge).unwrap(), "t = {t}");
-            assert!(wall.contains(&on_edge).unwrap(), "t = {t}");
+        for t in [q(0, 1)?, q(3, 2)?, q(-5, 1)?] {
+            let on_edge = edge.at(&t)?;
+            assert!(floor.contains(&on_edge)?, "t = {t}");
+            assert!(wall.contains(&on_edge)?, "t = {t}");
         }
         // A non-axis-aligned pair, where the formula is not obvious.
-        let a = Plane3::new("a", Vec3::from_ints(1, 1, 0), Q::from_int(1)).unwrap();
-        let b = Plane3::new("b", Vec3::from_ints(1, 0, 1), Q::from_int(1)).unwrap();
-        let cut = intersect_plane_plane(&a, &b).unwrap();
-        assert!(a.contains(&cut.through).unwrap());
-        assert!(b.contains(&cut.through).unwrap());
-        assert_eq!(cut.through.coords().unwrap(), (q(2, 3), q(1, 3), q(1, 3)));
+        let a = Plane3::new("a", Vec3::from_ints(1, 1, 0), Q::from_int(1))?;
+        let b = Plane3::new("b", Vec3::from_ints(1, 0, 1), Q::from_int(1))?;
+        let cut = intersect_plane_plane(&a, &b)?;
+        assert!(a.contains(&cut.through)?);
+        assert!(b.contains(&cut.through)?);
+        assert_eq!(cut.through.coords()?, (q(2, 3)?, q(1, 3)?, q(1, 3)?));
+        Ok(())
     }
 
     #[test]
-    fn test_parallel_and_coincident_planes_refuse_to_intersect() {
+    fn test_parallel_and_coincident_planes_refuse_to_intersect() -> anyhow::Result<()> {
         // Distinct parallel planes: the cross product of the normals is zero and
         // no point of one satisfies the other.
-        let low = Plane3::new("low", Vec3::from_ints(0, 0, 1), Q::ZERO).unwrap();
-        let high = Plane3::new("high", Vec3::from_ints(0, 0, 1), Q::from_int(1)).unwrap();
+        let low = Plane3::new("low", Vec3::from_ints(0, 0, 1), Q::ZERO)?;
+        let high = Plane3::new("high", Vec3::from_ints(0, 0, 1), Q::from_int(1))?;
         assert!(matches!(
-            refusal(intersect_plane_plane(&low, &high)),
+            refusal(intersect_plane_plane(&low, &high))?,
             GeometryError::ParallelLines
         ));
         // The same plane stated with a scaled normal is the *same* plane, and
         // reporting a line for it would be reporting a fiction.
-        let scaled = Plane3::new("scaled", Vec3::from_ints(0, 0, 5), Q::ZERO).unwrap();
+        let scaled = Plane3::new("scaled", Vec3::from_ints(0, 0, 5), Q::ZERO)?;
         assert!(matches!(
-            refusal(intersect_plane_plane(&low, &scaled)),
+            refusal(intersect_plane_plane(&low, &scaled))?,
             GeometryError::CoincidentLines
         ));
         assert!(matches!(
-            refusal(intersect_plane_plane(&low, &low)),
+            refusal(intersect_plane_plane(&low, &low))?,
             GeometryError::CoincidentLines
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_skew_lines_refuse_to_intersect() {
+    fn test_skew_lines_refuse_to_intersect() -> anyhow::Result<()> {
         // One line along x through the origin, one along y through (0, 0, 1).
         // Not parallel, and not coplanar: they never meet, and the word for it
         // is skew.
-        let along_x = Line3::through_points("x-axis", &p("O", 0, 0, 0), &p("X", 1, 0, 0)).unwrap();
-        let along_y = Line3::through_points("y-shift", &p("S", 0, 0, 1), &p("Y", 0, 1, 1)).unwrap();
-        let refused = refusal(intersect_line_line(&along_x, &along_y));
+        let along_x = Line3::through_points("x-axis", &p("O", 0, 0, 0), &p("X", 1, 0, 0))?;
+        let along_y = Line3::through_points("y-shift", &p("S", 0, 0, 1), &p("Y", 0, 1, 1))?;
+        let refused = refusal(intersect_line_line(&along_x, &along_y))?;
         assert!(
             matches!(&refused, GeometryError::NoRationalSolution(why) if why.contains("skew")),
             "{refused}"
         );
         // The coplanarity sign that decides it, shown directly: (p2 - p1) is
         // (0, 0, 1) and d1 x d2 is (0, 0, 1), so their dot product is 1.
-        let normal = along_x.dir.cross(&along_y.dir).unwrap();
+        let normal = along_x.dir.cross(&along_y.dir)?;
         let w = along_y
             .through
-            .to_vector()
-            .unwrap()
-            .sub(&along_x.through.to_vector().unwrap())
-            .unwrap();
-        assert_eq!(w.dot(&normal).unwrap(), q(1, 1));
+            .to_vector()?
+            .sub(&along_x.through.to_vector()?)?;
+        assert_eq!(w.dot(&normal)?, q(1, 1)?);
         // The same pair in a plane *is* intersecting, and then it does meet.
-        let coplanar = Line3::through_points("y", &p("S", 0, 0, 0), &p("Y", 0, 1, 0)).unwrap();
-        let corner = intersect_line_line(&along_x, &coplanar).unwrap();
-        assert!(corner.same_location(&p("O", 0, 0, 0)).unwrap());
+        let coplanar = Line3::through_points("y", &p("S", 0, 0, 0), &p("Y", 0, 1, 0))?;
+        let corner = intersect_line_line(&along_x, &coplanar)?;
+        assert!(corner.same_location(&p("O", 0, 0, 0))?);
+        Ok(())
     }
 
     #[test]
-    fn test_skew_lines_still_have_a_closest_pair() {
+    fn test_skew_lines_still_have_a_closest_pair() -> anyhow::Result<()> {
         // The same skew pair: no intersection, but a nearest pair at distance 1,
         // and that distance is a question a 3D reasoner asks constantly.
-        let along_x = Line3::through_points("x-axis", &p("O", 0, 0, 0), &p("X", 1, 0, 0)).unwrap();
-        let along_y = Line3::through_points("y-shift", &p("S", 0, 0, 1), &p("Y", 0, 1, 1)).unwrap();
-        let (on_x, on_y) = closest_points_line_line(&along_x, &along_y).unwrap();
-        assert!(along_x.contains(&on_x).unwrap());
-        assert!(along_y.contains(&on_y).unwrap());
-        assert_eq!(on_x.coords().unwrap(), (q(0, 1), q(0, 1), q(0, 1)));
-        assert_eq!(on_y.coords().unwrap(), (q(0, 1), q(0, 1), q(1, 1)));
-        assert_eq!(on_x.distance_to(&on_y).unwrap(), radical(1, 1, 0));
+        let along_x = Line3::through_points("x-axis", &p("O", 0, 0, 0), &p("X", 1, 0, 0))?;
+        let along_y = Line3::through_points("y-shift", &p("S", 0, 0, 1), &p("Y", 0, 1, 1))?;
+        let (on_x, on_y) = closest_points_line_line(&along_x, &along_y)?;
+        assert!(along_x.contains(&on_x)?);
+        assert!(along_y.contains(&on_y)?);
+        assert_eq!(on_x.coords()?, (q(0, 1)?, q(0, 1)?, q(0, 1)?));
+        assert_eq!(on_y.coords()?, (q(0, 1)?, q(0, 1)?, q(1, 1)?));
+        assert_eq!(on_x.distance_to(&on_y)?, radical(1, 1, 0)?);
         // Intersecting lines get their intersection as the unique closest pair.
-        let coplanar = Line3::through_points("y", &p("S", 0, 0, 0), &p("Y", 0, 1, 0)).unwrap();
-        let (first, second) = closest_points_line_line(&along_x, &coplanar).unwrap();
-        assert!(first.same_location(&second).unwrap());
+        let coplanar = Line3::through_points("y", &p("S", 0, 0, 0), &p("Y", 0, 1, 0))?;
+        let (first, second) = closest_points_line_line(&along_x, &coplanar)?;
+        assert!(first.same_location(&second)?);
+        Ok(())
     }
 
     #[test]
-    fn test_parallel_and_coincident_lines_refuse_rather_than_guess() {
-        let along_x = Line3::through_points("x-axis", &p("O", 0, 0, 0), &p("X", 1, 0, 0)).unwrap();
-        let also_x = Line3::through_points("shifted", &p("P", 0, 1, 0), &p("Q", 1, 1, 0)).unwrap();
-        let same_x = Line3::through_points("same", &p("O", 0, 0, 0), &p("R", 3, 0, 0)).unwrap();
+    fn test_parallel_and_coincident_lines_refuse_rather_than_guess() -> anyhow::Result<()> {
+        let along_x = Line3::through_points("x-axis", &p("O", 0, 0, 0), &p("X", 1, 0, 0))?;
+        let also_x = Line3::through_points("shifted", &p("P", 0, 1, 0), &p("Q", 1, 1, 0))?;
+        let same_x = Line3::through_points("same", &p("O", 0, 0, 0), &p("R", 3, 0, 0))?;
         // Distinct parallel lines: no intersection, and no *unique* closest pair
         // either, so both operations refuse by name.
         assert!(matches!(
-            refusal(intersect_line_line(&along_x, &also_x)),
+            refusal(intersect_line_line(&along_x, &also_x))?,
             GeometryError::ParallelLines
         ));
         assert!(matches!(
-            refusal(closest_points_line_line(&along_x, &also_x)),
+            refusal(closest_points_line_line(&along_x, &also_x))?,
             GeometryError::ParallelLines
         ));
         // The same line named twice is a different failure from a different
         // parallel line, and the variants keep them apart.
         assert!(matches!(
-            refusal(intersect_line_line(&along_x, &same_x)),
+            refusal(intersect_line_line(&along_x, &same_x))?,
             GeometryError::CoincidentLines
         ));
         assert!(matches!(
-            refusal(closest_points_line_line(&along_x, &same_x)),
+            refusal(closest_points_line_line(&along_x, &same_x))?,
             GeometryError::CoincidentLines
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_mental_rotation_by_a_quarter_turn() {
+    fn test_mental_rotation_by_a_quarter_turn() -> anyhow::Result<()> {
         // The mental-rotation question, answered by transforming coordinates:
         // turn the point (1, 0, 0) a quarter turn about the z axis and it is
         // (0, 1, 0) -- exactly, with no picture of the object anywhere.
-        let axis = Line3::new("z", p("O", 0, 0, 0), Vec3::from_ints(0, 0, 1)).unwrap();
-        let turned =
-            rotation_about_axis(&axis, &Rotation::quarter_turn(), &p("P", 1, 0, 0)).unwrap();
-        assert_eq!(turned.coords().unwrap(), (q(0, 1), q(1, 1), q(0, 1)));
+        let axis = Line3::new("z", p("O", 0, 0, 0), Vec3::from_ints(0, 0, 1))?;
+        let turned = rotation_about_axis(&axis, &Rotation::quarter_turn(), &p("P", 1, 0, 0))?;
+        assert_eq!(turned.coords()?, (q(0, 1)?, q(1, 1)?, q(0, 1)?));
         // And the compound case that a 2D mental-rotation model gets wrong:
         // (1, 1, 0) is at 45 degrees in the plane and comes back at 135.
-        let diagonal =
-            rotation_about_axis(&axis, &Rotation::quarter_turn(), &p("P", 1, 1, 0)).unwrap();
-        assert_eq!(diagonal.coords().unwrap(), (q(-1, 1), q(1, 1), q(0, 1)));
+        let diagonal = rotation_about_axis(&axis, &Rotation::quarter_turn(), &p("P", 1, 1, 0))?;
+        assert_eq!(diagonal.coords()?, (q(-1, 1)?, q(1, 1)?, q(0, 1)?));
         // Distances are preserved exactly, which is the invariant the rotation
         // has to satisfy and the one a rounded matrix would break.
-        assert_eq!(
-            p("O", 0, 0, 0).distance_to(&diagonal).unwrap(),
-            radical(1, 1, 2)
-        );
+        assert_eq!(p("O", 0, 0, 0).distance_to(&diagonal)?, radical(1, 1, 2)?);
         // Four quarter turns are the identity.
         let mut spun = p("P", 3, 4, 5);
         for _ in 0..4 {
-            spun = rotation_about_axis(&axis, &Rotation::quarter_turn(), &spun).unwrap();
+            spun = rotation_about_axis(&axis, &Rotation::quarter_turn(), &spun)?;
         }
-        assert!(spun.same_location(&p("P", 3, 4, 5)).unwrap());
+        assert!(spun.same_location(&p("P", 3, 4, 5))?);
+        Ok(())
     }
 
     #[test]
-    fn test_mental_rotation_by_a_rational_three_four_five_turn() {
+    fn test_mental_rotation_by_a_rational_three_four_five_turn() -> anyhow::Result<()> {
         // cos 3/5, sin 4/5 about the axis (3, 4, 0): not an angle anyone
         // memorizes, and still exact. The image of (1, 0, 0) is
         // (93/125, 24/125, -80/125), worked out by hand from Rodrigues.
-        let axis = Line3::new("tilted", p("O", 0, 0, 0), Vec3::from_ints(3, 4, 0)).unwrap();
+        let axis = Line3::new("tilted", p("O", 0, 0, 0), Vec3::from_ints(3, 4, 0))?;
         let turn = Rotation::three_four_five_turn();
         assert_eq!(
             (turn.cos, turn.sin),
             (Frac { num: 3, den: 5 }, Frac { num: 4, den: 5 })
         );
-        let turned = rotation_about_axis(&axis, &turn, &p("P", 1, 0, 0)).unwrap();
-        assert_eq!(
-            turned.coords().unwrap(),
-            (q(93, 125), q(24, 125), q(-80, 125))
-        );
+        let turned = rotation_about_axis(&axis, &turn, &p("P", 1, 0, 0))?;
+        assert_eq!(turned.coords()?, (q(93, 125)?, q(24, 125)?, q(-80, 125)?));
         // A rotation preserves the distance from the axis point: length 1
         // exactly, checked as 93^2 + 24^2 + 80^2 == 125^2 rather than in floats.
+        assert_eq!(p("O", 0, 0, 0).distance_to(&turned)?, radical(1, 1, 0)?);
         assert_eq!(
-            p("O", 0, 0, 0).distance_to(&turned).unwrap(),
-            radical(1, 1, 0)
-        );
-        assert_eq!(
-            q(93, 125)
-                .mul(&q(93, 125))
-                .unwrap()
-                .add(&q(24, 125).mul(&q(24, 125)).unwrap())
-                .unwrap()
-                .add(&q(80, 125).mul(&q(80, 125)).unwrap())
-                .unwrap(),
-            q(1, 1)
+            q(93, 125)?
+                .mul(&q(93, 125)?)?
+                .add(&q(24, 125)?.mul(&q(24, 125)?)?)?
+                .add(&q(80, 125)?.mul(&q(80, 125)?)?)?,
+            q(1, 1)?
         );
         // The displacement is perpendicular to the axis, as it must be.
-        let moved = p("P", 1, 0, 0)
-            .to_vector()
-            .unwrap()
-            .sub(&turned.to_vector().unwrap())
-            .unwrap();
-        assert!(moved.is_perpendicular_to(&axis.dir).unwrap());
+        let moved = p("P", 1, 0, 0).to_vector()?.sub(&turned.to_vector()?)?;
+        assert!(moved.is_perpendicular_to(&axis.dir)?);
+        Ok(())
     }
 
     #[test]
-    fn test_a_point_on_the_axis_is_a_fixed_point() {
+    fn test_a_point_on_the_axis_is_a_fixed_point() -> anyhow::Result<()> {
         // A rotation is about a *line*; the points on it do not move. This is the
         // property a 2D habit silently gets wrong by rotating "about a point".
-        let axis = Line3::new("z", p("O", 0, 0, 0), Vec3::from_ints(0, 0, 1)).unwrap();
+        let axis = Line3::new("z", p("O", 0, 0, 0), Vec3::from_ints(0, 0, 1))?;
         for turn in [
             Rotation::quarter_turn(),
             Rotation::three_four_five_turn(),
             Rotation::identity(),
         ] {
-            let fixed = rotation_about_axis(&axis, &turn, &p("P", 0, 0, 5)).unwrap();
-            assert!(fixed.same_location(&p("P", 0, 0, 5)).unwrap(), "{turn:?}");
+            let fixed = rotation_about_axis(&axis, &turn, &p("P", 0, 0, 5))?;
+            assert!(fixed.same_location(&p("P", 0, 0, 5))?, "{turn:?}");
         }
         // A half turn about a line is a point reflection in it, still exact.
         let flipped = rotation_about_axis(
             &axis,
-            &Rotation::new(Q::from_int(-1), Q::ZERO).unwrap(),
+            &Rotation::new(Q::from_int(-1), Q::ZERO)?,
             &p("P", 2, 3, 0),
-        )
-        .unwrap();
-        assert_eq!(flipped.coords().unwrap(), (q(-2, 1), q(-3, 1), q(0, 1)));
+        )?;
+        assert_eq!(flipped.coords()?, (q(-2, 1)?, q(-3, 1)?, q(0, 1)?));
+        Ok(())
     }
 
     #[test]
-    fn test_rotation_preserves_a_solid_exactly() {
+    fn test_rotation_preserves_a_solid_exactly() -> anyhow::Result<()> {
         // Turn the unit cube a quarter turn about the z axis through the origin
         // and measure the result. A rotation is an isometry, so the volume must
         // still be exactly 1 and the solid still convex; the vertex coordinates
         // are known in advance and are the real assertion.
         let cube = Polyhedron::unit_cube();
-        let axis = Line3::new("z", p("O", 0, 0, 0), Vec3::from_ints(0, 0, 1)).unwrap();
+        let axis = Line3::new("z", p("O", 0, 0, 0), Vec3::from_ints(0, 0, 1))?;
         let turned: Vec<Point3> = cube
             .vertices
             .iter()
-            .map(|v| rotation_about_axis(&axis, &Rotation::quarter_turn(), v).unwrap())
-            .collect();
+            .map(|v| rotation_about_axis(&axis, &Rotation::quarter_turn(), v))
+            .collect::<anyhow::Result<_>>()?;
         let spun = Polyhedron::new("turned cube", turned, cube.faces.clone());
-        spun.sanity_check().unwrap();
-        assert!(spun.orientation_is_consistent().unwrap());
-        assert!(spun.is_convex().unwrap());
-        assert_eq!(spun.volume().unwrap(), q(1, 1));
-        assert_eq!(spun.total_surface_area().unwrap(), radical(6, 1, 0));
+        spun.sanity_check()?;
+        assert!(spun.orientation_is_consistent()?);
+        assert!(spun.is_convex()?);
+        assert_eq!(spun.volume()?, q(1, 1)?);
+        assert_eq!(spun.total_surface_area()?, radical(6, 1, 0)?);
         // A = (0,0,0) is the origin, on the axis, so it stays put; B = (1,0,0)
         // goes to (0,1,0); G = (1,1,1) goes to (-1,1,1).
-        assert!(spun
-            .vertex("A")
-            .unwrap()
-            .same_location(&p("A", 0, 0, 0))
-            .unwrap());
-        assert!(spun
-            .vertex("B")
-            .unwrap()
-            .same_location(&p("B", 0, 1, 0))
-            .unwrap());
-        assert!(spun
-            .vertex("G")
-            .unwrap()
-            .same_location(&p("G", -1, 1, 1))
-            .unwrap());
+        assert!(spun.vertex("A")?.same_location(&p("A", 0, 0, 0))?);
+        assert!(spun.vertex("B")?.same_location(&p("B", 0, 1, 0))?);
+        assert!(spun.vertex("G")?.same_location(&p("G", -1, 1, 1))?);
+        Ok(())
     }
 
     #[test]
-    fn test_rotation_refuses_what_it_cannot_do_exactly() {
+    fn test_rotation_refuses_what_it_cannot_do_exactly() -> anyhow::Result<()> {
         // A 60-degree turn needs sin = sqrt(3)/2, which is not a rational, so
         // there is no Rotation to build and no point to return. The refusal is
         // the answer, not a rounded substitute.
         assert!(Rotation::new(Q::from_int(1), Q::ZERO).is_ok());
         assert!(matches!(
-            refusal(Rotation::new(q(1, 2), q(1, 2))),
+            refusal(Rotation::new(q(1, 2)?, q(1, 2)?))?,
             GeometryError::NoRationalSolution(_)
         ));
         // The check is `cos^2 + sin^2 == 1`, exactly: (3/5, 4/5) passes and
         // (3/5, 1/2) does not, because 9/25 + 1/4 is 61/100.
-        assert!(Rotation::new(q(3, 5), q(4, 5)).is_ok());
-        assert!(Rotation::new(q(3, 5), q(1, 2)).is_err());
+        assert!(Rotation::new(q(3, 5)?, q(4, 5)?).is_ok());
+        assert!(Rotation::new(q(3, 5)?, q(1, 2)?).is_err());
         // The axis must have a rational length: (1, 1, 1) is sqrt(3).
-        let irrational_axis =
-            Line3::new("body", p("O", 0, 0, 0), Vec3::from_ints(1, 1, 1)).unwrap();
+        let irrational_axis = Line3::new("body", p("O", 0, 0, 0), Vec3::from_ints(1, 1, 1))?;
         let refused = refusal(rotation_about_axis(
             &irrational_axis,
             &Rotation::quarter_turn(),
             &p("P", 1, 0, 0),
-        ));
+        ))?;
         assert!(
             matches!(refused, GeometryError::IrrationalRequired(_)),
             "{refused}"
         );
         // The same direction written with a zero is not a direction at all.
         assert!(matches!(
-            refusal(Vec3::from_ints(1, 1, 0).unit()),
+            refusal(Vec3::from_ints(1, 1, 0).unit())?,
             GeometryError::IrrationalRequired(_)
         ));
         // ...while (3, 4, 0) normalizes to exactly (3/5, 4/5, 0).
-        assert_eq!(
-            Vec3::from_ints(3, 4, 0).unit().unwrap().describe(),
-            "(3/5, 4/5, 0)"
-        );
+        assert_eq!(Vec3::from_ints(3, 4, 0).unit()?.describe(), "(3/5, 4/5, 0)");
+        Ok(())
     }
 
     #[test]
-    fn test_a_zero_direction_and_a_zero_normal_are_refused() {
+    fn test_a_zero_direction_and_a_zero_normal_are_refused() -> anyhow::Result<()> {
         // A line with no direction is the degenerate segment the kernel already
         // refuses to build, and a plane with no normal is no geometry at all.
         assert!(matches!(
-            refusal(Line3::new("bad", p("O", 0, 0, 0), Vec3::zero())),
+            refusal(Line3::new("bad", p("O", 0, 0, 0), Vec3::zero()))?,
             GeometryError::DegenerateSegment
         ));
         assert!(matches!(
-            refusal(Plane3::new("bad", Vec3::zero(), Q::from_int(3))),
+            refusal(Plane3::new("bad", Vec3::zero(), Q::from_int(3)))?,
             GeometryError::EmptyGeometry(_)
         ));
         assert!(matches!(
-            refusal(Vec3::zero().unit()),
+            refusal(Vec3::zero().unit())?,
             GeometryError::EmptyGeometry(_)
         ));
         // A zero vector is parallel to nothing and perpendicular to nothing; the
         // vacuous `true` is exactly how a theorem about nothing gets stated.
         assert!(matches!(
-            refusal(Vec3::zero().is_parallel_to(&Vec3::from_ints(1, 0, 0))),
+            refusal(Vec3::zero().is_parallel_to(&Vec3::from_ints(1, 0, 0)))?,
             GeometryError::DegenerateSegment
         ));
         assert!(matches!(
-            refusal(Vec3::zero().is_perpendicular_to(&Vec3::from_ints(1, 0, 0))),
+            refusal(Vec3::zero().is_perpendicular_to(&Vec3::from_ints(1, 0, 0)))?,
             GeometryError::DegenerateAngle { .. }
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_a_line_through_two_coincident_points_is_refused() {
+    fn test_a_line_through_two_coincident_points_is_refused() -> anyhow::Result<()> {
         let a = p("A", 1, 2, 3);
         let b = p("B", 1, 2, 3);
         // Audit fix 11, in three dimensions: two names for one location is how a
         // kernel ends up dividing by zero and calling the result a point.
         assert!(matches!(
-            refusal(Line3::through_points("bad", &a, &b)),
+            refusal(Line3::through_points("bad", &a, &b))?,
             GeometryError::CoincidentPoints { .. }
         ));
-        assert!(a.same_location(&b).unwrap());
-        assert!(!a.same_location(&p("C", 1, 2, 4)).unwrap());
+        assert!(a.same_location(&b)?);
+        assert!(!a.same_location(&p("C", 1, 2, 4))?);
         // Through distinct points it is fine, and the direction is exact.
-        let line = Line3::through_points("good", &a, &p("C", 1, 2, 4)).unwrap();
+        let line = Line3::through_points("good", &a, &p("C", 1, 2, 4))?;
         assert_eq!(line.dir.describe(), "(0, 0, 1)");
+        Ok(())
     }
 
     #[test]
-    fn test_a_plane_through_three_collinear_points_is_refused() {
+    fn test_a_plane_through_three_collinear_points_is_refused() -> anyhow::Result<()> {
         // Three points on the z axis: the 2D kernel calls this a degenerate
         // triangle, and so does this, with the same variant, because a "plane"
         // through them is every plane containing the axis at once.
@@ -2452,7 +2400,7 @@ mod tests {
             &p("A", 0, 0, 0),
             &p("B", 0, 0, 1),
             &p("C", 0, 0, 2),
-        ));
+        ))?;
         assert!(
             matches!(refused, GeometryError::DegenerateTriangle { .. }),
             "{refused}"
@@ -2465,56 +2413,55 @@ mod tests {
                 &p("A", 0, 0, 0),
                 &p("A", 0, 0, 0),
                 &p("C", 1, 0, 0)
-            )),
+            ))?,
             GeometryError::DegenerateTriangle { .. }
         ));
         // Three non-collinear points give a plane, and the equation is exact.
         let plane =
-            Plane3::through_points("z0", &p("A", 0, 0, 0), &p("B", 1, 0, 0), &p("C", 0, 1, 0))
-                .unwrap();
+            Plane3::through_points("z0", &p("A", 0, 0, 0), &p("B", 1, 0, 0), &p("C", 0, 1, 0))?;
         assert_eq!(plane.describe(), "plane(z0: (0, 0, 1) . x = 0)");
-        assert!(plane.contains(&p("D", 7, 11, 0)).unwrap());
-        assert!(!plane.contains(&p("E", 7, 11, 1)).unwrap());
+        assert!(plane.contains(&p("D", 7, 11, 0))?);
+        assert!(!plane.contains(&p("E", 7, 11, 1))?);
+        Ok(())
     }
 
     #[test]
-    fn test_sphere_membership_is_exact_and_degenerate_radii_are_refused() {
+    fn test_sphere_membership_is_exact_and_degenerate_radii_are_refused() -> anyhow::Result<()> {
         // The sphere of squared radius 2 about the origin: (1, 1, 0) is on it and
         // (1, 0, 0) is not, decided by a squared-distance equality.
-        let sphere = Sphere::new("s", p("O", 0, 0, 0), Q::from_int(2)).unwrap();
-        assert!(sphere.contains(&p("P", 1, 1, 0)).unwrap());
-        assert!(!sphere.contains(&p("P", 1, 0, 0)).unwrap());
-        assert_eq!(sphere.distance_sq(&p("P", 1, 1, 0)).unwrap(), q(2, 1));
+        let sphere = Sphere::new("s", p("O", 0, 0, 0), Q::from_int(2))?;
+        assert!(sphere.contains(&p("P", 1, 1, 0))?);
+        assert!(!sphere.contains(&p("P", 1, 0, 0))?);
+        assert_eq!(sphere.distance_sq(&p("P", 1, 1, 0))?, q(2, 1)?);
         // The radius itself is exactly sqrt(2), which is why it is stored squared.
-        assert_eq!(sphere.radius().unwrap(), radical(1, 1, 2));
+        assert_eq!(sphere.radius()?, radical(1, 1, 2)?);
         // A rational radius works just as well: squared radius 9/4 is radius 3/2.
-        let ball = Sphere::new("b", p("C", 1, 1, 1), q(9, 4)).unwrap();
-        assert_eq!(ball.radius().unwrap(), radical(3, 2, 0));
+        let ball = Sphere::new("b", p("C", 1, 1, 1), q(9, 4)?)?;
+        assert_eq!(ball.radius()?, radical(3, 2, 0)?);
         // (5/2, 1, 1) is exactly 3/2 from the centre, so it is on the sphere,
         // and (1, 1, 5) is 4 away and is not.
-        assert!(ball
-            .contains(&Point3::new("P", q(5, 2), q(1, 1), q(1, 1)))
-            .unwrap());
-        assert!(!ball.contains(&p("Q", 1, 1, 5)).unwrap());
-        assert_eq!(ball.distance_sq(&p("Q", 1, 1, 5)).unwrap(), q(16, 1));
+        assert!(ball.contains(&Point3::new("P", q(5, 2)?, q(1, 1)?, q(1, 1)?))?);
+        assert!(!ball.contains(&p("Q", 1, 1, 5))?);
+        assert_eq!(ball.distance_sq(&p("Q", 1, 1, 5))?, q(16, 1)?);
         // A point of a zero radius: the kernel's circle refusal, reused.
         assert!(matches!(
-            refusal(Sphere::new("z", p("O", 0, 0, 0), Q::ZERO)),
+            refusal(Sphere::new("z", p("O", 0, 0, 0), Q::ZERO))?,
             GeometryError::ZeroRadiusCircle { .. }
         ));
         // A negative radius squared is not a degenerate sphere, it is no sphere.
         assert!(matches!(
-            refusal(Sphere::new("n", p("O", 0, 0, 0), Q::from_int(-1))),
+            refusal(Sphere::new("n", p("O", 0, 0, 0), Q::from_int(-1)))?,
             GeometryError::NoRationalSolution(_)
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_polyhedron_refuses_empty_faces_and_repeated_vertices() {
+    fn test_polyhedron_refuses_empty_faces_and_repeated_vertices() -> anyhow::Result<()> {
         // No faces: there is no solid to measure, and the message says so.
         let empty = Polyhedron::new("nothing", vec![p("A", 0, 0, 0)], vec![]);
         assert!(matches!(
-            refusal(empty.sanity_check()),
+            refusal(empty.sanity_check())?,
             GeometryError::EmptyGeometry(_)
         ));
         assert!(Polyhedron::checked("nothing", vec![p("A", 0, 0, 0)], vec![]).is_err());
@@ -2535,12 +2482,13 @@ mod tests {
                 vec![Face3::new("f", vertices)],
             );
             assert!(matches!(
-                refusal(flat.sanity_check()),
+                refusal(flat.sanity_check())?,
                 GeometryError::DegenerateTriangle { .. }
             ));
         }
         // And the cube, which is none of those things, passes.
-        Polyhedron::unit_cube().sanity_check().unwrap();
+        Polyhedron::unit_cube().sanity_check()?;
+        Ok(())
     }
 
     /// A 2D figure lifted to `z = 0`: three collinear points `A B C` on the
@@ -2584,25 +2532,24 @@ mod tests {
     }
 
     #[test]
-    fn test_lift_embeds_a_2d_figure_at_z_zero() {
+    fn test_lift_embeds_a_2d_figure_at_z_zero() -> anyhow::Result<()> {
         let scene = lifted_figure();
-        let lifted = lift_scene(&scene).unwrap();
+        let lifted = lift_scene(&scene)?;
         assert_eq!(lifted.len(), 6);
         // Every point keeps its name and its coordinates, and gains z = 0.
         for point in &lifted {
             assert_eq!(point.z, Frac::from_int(0));
         }
-        let first = lifted_point(&lifted, "C").unwrap();
-        assert_eq!(first.coords().unwrap(), (q(4, 1), q(0, 1), q(0, 1)));
+        let first = lifted_point(&lifted, "C")?;
+        assert_eq!(first.coords()?, (q(4, 1)?, q(0, 1)?, q(0, 1)?));
         assert!(lifted_point(&lifted, "Z").is_err());
         // A 2D collinearity is a 3D collinearity, and it is *re-decided* there:
         // a cross product of two offsets, not the 2D kernel's determinant.
         assert!(collinear_3d(
-            lifted_point(&lifted, "A").unwrap(),
-            lifted_point(&lifted, "B").unwrap(),
-            lifted_point(&lifted, "C").unwrap(),
-        )
-        .unwrap());
+            lifted_point(&lifted, "A")?,
+            lifted_point(&lifted, "B")?,
+            lifted_point(&lifted, "C")?,
+        )?);
         assert!(lifted_holds(
             &lifted,
             &Constraint::Collinear {
@@ -2610,8 +2557,7 @@ mod tests {
                 b: "B".into(),
                 c: "C".into(),
             },
-        )
-        .unwrap());
+        )?);
         // ...and the same three points are not a triangle, which is the negative
         // case that a "lift everything and assume it still holds" path would miss.
         assert!(!lifted_holds(
@@ -2621,8 +2567,7 @@ mod tests {
                 b: "B".into(),
                 c: "C".into()
             },
-        )
-        .unwrap());
+        )?);
         // The metric and affine facts survive too: a midpoint, a ratio, a
         // betweenness, a length, a parallelism, a perpendicularity.
         assert!(lifted_holds(
@@ -2632,8 +2577,7 @@ mod tests {
                 a: "A".into(),
                 b: "B".into()
             },
-        )
-        .unwrap());
+        )?);
         assert!(lifted_holds(
             &lifted,
             &Constraint::RatioOf {
@@ -2643,8 +2587,7 @@ mod tests {
                 num: 1,
                 den: 3,
             },
-        )
-        .unwrap());
+        )?);
         assert!(lifted_holds(
             &lifted,
             &Constraint::Between {
@@ -2652,8 +2595,7 @@ mod tests {
                 m: "M".into(),
                 b: "C".into()
             },
-        )
-        .unwrap());
+        )?);
         assert!(lifted_holds(
             &lifted,
             &Constraint::LengthIs {
@@ -2663,8 +2605,7 @@ mod tests {
                 },
                 square: Frac::from_int(4),
             },
-        )
-        .unwrap());
+        )?);
         assert!(lifted_holds(
             &lifted,
             &Constraint::Parallel {
@@ -2677,8 +2618,7 @@ mod tests {
                     to: "E".into()
                 },
             },
-        )
-        .unwrap());
+        )?);
         assert!(lifted_holds(
             &lifted,
             &Constraint::Perpendicular {
@@ -2691,8 +2631,7 @@ mod tests {
                     to: "D".into()
                 },
             },
-        )
-        .unwrap());
+        )?);
         assert!(lifted_holds(
             &lifted,
             &Constraint::RightAngle {
@@ -2702,8 +2641,7 @@ mod tests {
                     to: "D".into()
                 },
             },
-        )
-        .unwrap());
+        )?);
         // A false claim stays false after the lift: AB is not perpendicular to BC.
         assert!(!lifted_holds(
             &lifted,
@@ -2717,33 +2655,34 @@ mod tests {
                     to: "C".into()
                 },
             },
-        )
-        .unwrap());
+        )?);
+        Ok(())
     }
 
     #[test]
-    fn test_lift_triangle_refuses_what_the_2d_kernel_calls_degenerate() {
+    fn test_lift_triangle_refuses_what_the_2d_kernel_calls_degenerate() -> anyhow::Result<()> {
         let scene = lifted_figure();
         // ABC are collinear in the plane, so they are still collinear in space and
         // the lift of that "triangle" is refused with the kernel's own variant.
-        let refused = refusal(lift_triangle(&scene, &Tri3::new("A", "B", "C")));
+        let refused = refusal(lift_triangle(&scene, &Tri3::new("A", "B", "C")))?;
         assert!(
             matches!(refused, GeometryError::DegenerateTriangle { .. }),
             "{refused}"
         );
         // A genuine triangle lifts to three points in the plane z = 0.
-        let lifted = lift_triangle(&scene, &Tri3::new("A", "D", "E")).unwrap();
-        assert_eq!(lifted[0].coords().unwrap(), (q(0, 1), q(0, 1), q(0, 1)));
-        assert_eq!(lifted[1].coords().unwrap(), (q(0, 1), q(1, 1), q(0, 1)));
-        assert_eq!(lifted[2].coords().unwrap(), (q(4, 1), q(1, 1), q(0, 1)));
+        let lifted = lift_triangle(&scene, &Tri3::new("A", "D", "E"))?;
+        assert_eq!(lifted[0].coords()?, (q(0, 1)?, q(0, 1)?, q(0, 1)?));
+        assert_eq!(lifted[1].coords()?, (q(0, 1)?, q(1, 1)?, q(0, 1)?));
+        assert_eq!(lifted[2].coords()?, (q(4, 1)?, q(1, 1)?, q(0, 1)?));
         // A triangle naming a point nobody declared is refused by name.
         assert!(lift_triangle(&scene, &Tri3::new("A", "D", "Q")).is_err());
+        Ok(())
     }
 
     #[test]
-    fn test_lifted_holds_refuses_the_predicates_it_does_not_own() {
+    fn test_lifted_holds_refuses_the_predicates_it_does_not_own() -> anyhow::Result<()> {
         let scene = lifted_figure();
-        let lifted = lift_scene(&scene).unwrap();
+        let lifted = lift_scene(&scene)?;
         // A circle is a 2D object; its 3D analogue is a sphere, and reading one
         // as the other is the failure audit fix 1 was about. So this module
         // declines, by name, rather than guessing.
@@ -2753,7 +2692,7 @@ mod tests {
                 p: "A".into(),
                 circle: "k".into(),
             },
-        ));
+        ))?;
         assert!(
             matches!(refused, GeometryError::EmptyGeometry(_)),
             "{refused}"
@@ -2784,13 +2723,14 @@ mod tests {
                     num: 0,
                     den: 1,
                 },
-            )),
+            ))?,
             GeometryError::EmptyGeometry(_)
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_lifted_fact_holds_is_a_two_module_certificate() {
+    fn test_lifted_fact_holds_is_a_two_module_certificate() -> anyhow::Result<()> {
         let scene = lifted_figure();
         // Facts the 2D kernel holds, re-decided in 3D: the certificate requires
         // both verdicts, and here they agree.
@@ -2799,7 +2739,7 @@ mod tests {
             b: "B".into(),
             c: "C".into(),
         });
-        assert!(lifted_fact_holds(&scene, &collinear).unwrap());
+        assert!(lifted_fact_holds(&scene, &collinear)?);
         let perpendicular = Fact::given(Constraint::Perpendicular {
             first: Segment {
                 from: "A".into(),
@@ -2810,7 +2750,7 @@ mod tests {
                 to: "D".into(),
             },
         });
-        assert!(lifted_fact_holds(&scene, &perpendicular).unwrap());
+        assert!(lifted_fact_holds(&scene, &perpendicular)?);
         // A claim that is false in the plane is false after the lift: the
         // certificate is not a rubber stamp.
         let false_triangle = Fact::given(Constraint::Triangle {
@@ -2818,7 +2758,7 @@ mod tests {
             b: "B".into(),
             c: "C".into(),
         });
-        assert!(!lifted_fact_holds(&scene, &false_triangle).unwrap());
+        assert!(!lifted_fact_holds(&scene, &false_triangle)?);
         let false_parallel = Fact::given(Constraint::Parallel {
             first: Segment {
                 from: "A".into(),
@@ -2829,71 +2769,72 @@ mod tests {
                 to: "D".into(),
             },
         });
-        assert!(!lifted_fact_holds(&scene, &false_parallel).unwrap());
+        assert!(!lifted_fact_holds(&scene, &false_parallel)?);
         // The predicates with no 3D reading fall back to the 2D kernel's own
         // verdict rather than to a guess.
         let equal_areas = Fact::given(Constraint::AreaEqual {
             first: Tri3::new("A", "D", "E"),
             second: Tri3::new("A", "D", "E"),
         });
-        assert!(lifted_fact_holds(&scene, &equal_areas).unwrap());
+        assert!(lifted_fact_holds(&scene, &equal_areas)?);
+        Ok(())
     }
 
     #[test]
-    fn test_serde_round_trip_keeps_a_solid_exact() {
+    fn test_serde_round_trip_keeps_a_solid_exact() -> anyhow::Result<()> {
         // The scene graph is a file format an engine routes from, and a 3D solid
         // is part of it now, so the round trip has to be exact rather than
         // approximately-equal: `sqrt(3)/2` in, `sqrt(3)/2` out.
         let cube = Polyhedron::unit_cube();
-        let text = serde_json::to_string(&cube).unwrap();
-        let back: Polyhedron = serde_json::from_str(&text).unwrap();
+        let text = serde_json::to_string(&cube)?;
+        let back: Polyhedron = serde_json::from_str(&text)?;
         assert_eq!(back, cube);
-        assert_eq!(back.total_surface_area().unwrap(), radical(6, 1, 0));
-        assert_eq!(back.volume().unwrap(), q(1, 1));
+        assert_eq!(back.total_surface_area()?, radical(6, 1, 0)?);
+        assert_eq!(back.volume()?, q(1, 1)?);
         let tetra = Polyhedron::unit_tetrahedron();
-        let slanted = tetra.faces.iter().find(|f| f.name == "xyz").unwrap();
-        let encoded = serde_json::to_string(&tetra).unwrap();
-        let decoded: Polyhedron = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(decoded.face_area(slanted).unwrap(), radical(1, 2, 3));
+        let slanted = tetra
+            .faces
+            .iter()
+            .find(|f| f.name == "xyz")
+            .context("expected a matching item")?;
+        let encoded = serde_json::to_string(&tetra)?;
+        let decoded: Polyhedron = serde_json::from_str(&encoded)?;
+        assert_eq!(decoded.face_area(slanted)?, radical(1, 2, 3)?);
         // The other data types travel too.
-        let sphere = Sphere::new("s", p("O", 0, 0, 0), q(3, 2)).unwrap();
-        let text = serde_json::to_string(&sphere).unwrap();
-        let back: Sphere = serde_json::from_str(&text).unwrap();
+        let sphere = Sphere::new("s", p("O", 0, 0, 0), q(3, 2)?)?;
+        let text = serde_json::to_string(&sphere)?;
+        let back: Sphere = serde_json::from_str(&text)?;
         assert_eq!(back, sphere);
-        assert_eq!(back.radius().unwrap(), radical(1, 2, 6));
-        let plane = Plane3::new("pl", Vec3::from_ints(1, 2, 3), q(1, 7)).unwrap();
-        let back: Plane3 = serde_json::from_str(&serde_json::to_string(&plane).unwrap()).unwrap();
+        assert_eq!(back.radius()?, radical(1, 2, 6)?);
+        let plane = Plane3::new("pl", Vec3::from_ints(1, 2, 3), q(1, 7)?)?;
+        let back: Plane3 = serde_json::from_str(&serde_json::to_string(&plane)?)?;
         assert_eq!(back, plane);
+        Ok(())
     }
 
     #[test]
-    fn test_the_same_plane_stated_two_ways_gives_the_same_distance() {
+    fn test_the_same_plane_stated_two_ways_gives_the_same_distance() -> anyhow::Result<()> {
         // `2x = 1` and `x = 1/2` are one plane, so they give one distance. A
         // kernel that compared raw `n . p - offset` would answer 5 and 5/2 and
         // call it a contradiction.
-        let doubled = Plane3::new("doubled", Vec3::from_ints(2, 0, 0), Q::from_int(1)).unwrap();
-        let halved = Plane3::new("halved", Vec3::from_ints(1, 0, 0), q(1, 2)).unwrap();
+        let doubled = Plane3::new("doubled", Vec3::from_ints(2, 0, 0), Q::from_int(1))?;
+        let halved = Plane3::new("halved", Vec3::from_ints(1, 0, 0), q(1, 2)?)?;
         let far = p("P", 3, 0, 0);
-        assert_eq!(
-            distance_point_plane(&far, &doubled).unwrap(),
-            radical(5, 2, 0)
-        );
-        assert_eq!(
-            distance_point_plane(&far, &halved).unwrap(),
-            radical(5, 2, 0)
-        );
+        assert_eq!(distance_point_plane(&far, &doubled)?, radical(5, 2, 0)?);
+        assert_eq!(distance_point_plane(&far, &halved)?, radical(5, 2, 0)?);
         // Both projections land on the same point, and both of them on the plane.
-        let first = projection_point_plane(&far, &doubled).unwrap();
-        let second = projection_point_plane(&far, &halved).unwrap();
-        assert!(first.same_location(&second).unwrap());
-        assert_eq!(first.coords().unwrap(), (q(1, 2), q(0, 1), q(0, 1)));
-        assert!(doubled.contains(&first).unwrap());
-        assert!(halved.contains(&second).unwrap());
+        let first = projection_point_plane(&far, &doubled)?;
+        let second = projection_point_plane(&far, &halved)?;
+        assert!(first.same_location(&second)?);
+        assert_eq!(first.coords()?, (q(1, 2)?, q(0, 1)?, q(0, 1)?));
+        assert!(doubled.contains(&first)?);
+        assert!(halved.contains(&second)?);
         // The foot of the perpendicular from the origin is exact too, and it is
         // the point `intersect_plane_plane` uses to test coincidence.
         assert_eq!(
-            doubled.point_on("foot").unwrap().coords().unwrap(),
-            (q(1, 2), q(0, 1), q(0, 1))
+            doubled.point_on("foot")?.coords()?,
+            (q(1, 2)?, q(0, 1)?, q(0, 1)?)
         );
+        Ok(())
     }
 }

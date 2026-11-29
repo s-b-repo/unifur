@@ -329,7 +329,7 @@ impl BalanceScope {
 /// the plain Switch loss -- certified at tolerance zero. `k` is the gradient
 /// accumulation count by default: the optimizer step is taken over those
 /// micro-batches, so that is the batch the load should be measured over.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlobalLoad {
     windows: Vec<std::collections::VecDeque<Vec<f32>>>,
     k: usize,
@@ -518,23 +518,34 @@ where
         return 1.0;
     }
     let scale = max_norm / total_norm;
+    scale_gradients(grads, module, scale);
+    scale
+}
 
-    let mut visitor = ClipVisitor::<B> {
+/// Apply a scalar to every present parameter gradient.
+pub(crate) fn scale_gradients<B, M>(grads: &mut GradientsParams, module: &M, scale: f32)
+where
+    B: AutodiffBackend<FloatElem = f32>,
+    M: AutodiffModule<B>,
+{
+    if scale == 1.0 {
+        return;
+    }
+    let mut visitor = ScaleVisitor::<B> {
         grads,
         scale,
         _backend: std::marker::PhantomData,
     };
     module.visit(&mut visitor);
-    scale
 }
 
-struct ClipVisitor<'a, B: AutodiffBackend> {
+struct ScaleVisitor<'a, B: AutodiffBackend> {
     grads: &'a mut GradientsParams,
     scale: f32,
     _backend: std::marker::PhantomData<B>,
 }
 
-impl<B: AutodiffBackend<FloatElem = f32>> burn::module::ModuleVisitor<B> for ClipVisitor<'_, B> {
+impl<B: AutodiffBackend<FloatElem = f32>> burn::module::ModuleVisitor<B> for ScaleVisitor<'_, B> {
     fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
         if let Some(grad) = self.grads.remove::<B::InnerBackend, D>(param.id) {
             self.grads
@@ -790,31 +801,510 @@ impl LossScales {
     }
 }
 
+// ---------------------------------------------- warmup-stable-decay (as-01) --
+
+/// Warmup-stable-decay learning rate (alien set as-01): a linear warmup to
+/// `peak`, a plateau at `peak`, then a linear decay over `decay_steps` to
+/// `min_lr` that starts at `decay_start`, and `min_lr` after that.
+///
+/// `decay_start` is the schedule's one consequential free choice. A fixed
+/// fraction of the budget sets it up front ([`Wsd::from_fractions`]);
+/// [`DecaySensor`] can move it *earlier* at run time through
+/// [`Wsd::start_decay_at`]. Closed form, with `w(t)` the warmup factor the
+/// other schedules use:
+///
+/// ```text
+/// eta(t) = min(peak * w(t), d(t)),
+/// d(t)   = peak                                         t < decay_start
+///          peak + (min_lr - peak) * min(1, (t + 1 - decay_start) / decay_steps)   otherwise
+/// ```
+///
+/// so the step `decay_start + decay_steps - 1` is the first at `min_lr`
+/// (with the defaults, the run's last step).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Wsd {
+    pub peak: f64,
+    pub min_lr: f64,
+    pub warmup_steps: usize,
+    pub decay_start: usize,
+    pub decay_steps: usize,
+}
+
+impl Wsd {
+    /// A schedule over `total_steps`: warmup over the first 5 % (as
+    /// [`LrSchedule::cosine`]), decay starting at `start_frac * total` and
+    /// lasting `decay_frac * total`, ending at `floor_frac * peak`.
+    pub fn from_fractions(
+        peak: f64,
+        total_steps: usize,
+        start_frac: f64,
+        decay_frac: f64,
+        floor_frac: f64,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            peak.is_finite() && peak > 0.0,
+            "a WSD peak must be positive and finite, got {peak}"
+        );
+        for (name, value) in [
+            ("decay start fraction", start_frac),
+            ("decay length fraction", decay_frac),
+            ("floor fraction", floor_frac),
+        ] {
+            anyhow::ensure!(
+                value.is_finite() && (0.0..=1.0).contains(&value),
+                "the WSD {name} must lie in [0, 1], got {value}"
+            );
+        }
+        let total = total_steps.max(1);
+        // audit-allow: fractions in [0, 1] of a usize budget, rounded to a step index
+        let at = |frac: f64| (frac * total as f64).round() as usize;
+        Ok(Self {
+            peak,
+            min_lr: peak * floor_frac,
+            warmup_steps: (total / 20).max(1),
+            decay_start: at(start_frac),
+            decay_steps: at(decay_frac),
+        })
+    }
+
+    /// The same schedule with `peak` as its peak; a floor above the new peak
+    /// is lowered to it, the rule [`LrSchedule::WarmupCosine`] follows.
+    pub fn with_peak(self, peak: f64) -> Self {
+        Self {
+            peak,
+            min_lr: self.min_lr.min(peak),
+            ..self
+        }
+    }
+
+    /// Learning rate at `step`.
+    pub fn at(&self, step: usize) -> f64 {
+        let warm = self.peak * warmup_factor(step, self.warmup_steps);
+        warm.min(self.decayed(step))
+    }
+
+    /// The rate ignoring warmup: the plateau, then the linear decay.
+    fn decayed(&self, step: usize) -> f64 {
+        if step < self.decay_start {
+            return self.peak;
+        }
+        if self.decay_steps == 0 {
+            return self.min_lr;
+        }
+        let progress = ((step + 1 - self.decay_start) as f64 / self.decay_steps as f64).min(1.0);
+        self.peak + (self.min_lr - self.peak) * progress
+    }
+
+    /// Move the decay start to `step` if that is earlier than the current
+    /// one. Returns whether it moved: a sensor can only bring the decay
+    /// forward, never postpone a start the budget already fixed.
+    pub fn start_decay_at(&mut self, step: usize) -> bool {
+        if step < self.decay_start {
+            self.decay_start = step;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Start a [`Wsd`] decay when the sketched gradient signal-to-noise ratio
+/// (see [`GradSketch`]) falls below `threshold`, at a step `>= min_step`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DecaySensor {
+    pub threshold: f64,
+    pub min_step: usize,
+}
+
+impl DecaySensor {
+    pub fn new(threshold: f64, min_step: usize) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            threshold.is_finite() && threshold > 0.0,
+            "a decay-sensor threshold must be positive and finite, got {threshold}"
+        );
+        Ok(Self {
+            threshold,
+            min_step,
+        })
+    }
+
+    /// Whether the reading `rho` at `step` starts the decay.
+    pub fn fires(&self, step: usize, rho: f64) -> bool {
+        step >= self.min_step && rho.is_finite() && rho < self.threshold
+    }
+}
+
+/// Shape of a [`GradSketch`]: `dim` buckets, EMA factor `gamma`, and the
+/// seed of the bucket/sign hash.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GradSketchConfig {
+    pub dim: usize,
+    pub gamma: f64,
+    pub seed: u64,
+}
+
+impl Default for GradSketchConfig {
+    /// The as-01 pre-registration: `m = 64`, `gamma = 0.98`.
+    fn default() -> Self {
+        Self {
+            dim: 64,
+            gamma: 0.98,
+            seed: 0,
+        }
+    }
+}
+
+/// A count-sketch of the step gradient and the signal-to-noise ratio of its
+/// exponential moving averages (alien set as-01).
+///
+/// Every parameter element `i` (its index in traversal order) hashes to a
+/// bucket `h(i)` and a sign `s(i)`; the sketch is `y_b = sum_{h(i) = b} s(i)
+/// g_i`, never materialised as a matrix. Over the hash, `E ||y||^2 =
+/// ||g||^2`, because the cross terms carry independent random signs. With
+/// bias-corrected EMAs `mu` (of `y`) and `nu` (of `||y||^2`):
+///
+/// ```text
+/// rho = ||mu||^2 / max(nu - ||mu||^2, 1e-12 nu)
+/// ```
+///
+/// A constant gradient gives `rho -> infinity`; i.i.d. zero-mean gradients
+/// give the EMA noise floor `(1 - gamma) / (2 gamma)` (0.0102 at `gamma =
+/// 0.98`), not 0: the averaged noise never vanishes over a finite window.
+/// Observing only reads the gradients, so a run with a sketch takes exactly
+/// the steps a run without one does.
+#[derive(Debug, Clone)]
+pub struct GradSketch {
+    config: GradSketchConfig,
+    mu: Vec<f64>,
+    nu: f64,
+    updates: usize,
+    last_rho: f64,
+}
+
+impl GradSketch {
+    pub fn new(config: GradSketchConfig) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            config.dim > 0,
+            "a gradient sketch needs at least one bucket"
+        );
+        anyhow::ensure!(
+            config.gamma.is_finite() && config.gamma > 0.0 && config.gamma < 1.0,
+            "the sketch EMA factor must lie in (0, 1), got {}",
+            config.gamma
+        );
+        Ok(Self {
+            config,
+            mu: vec![0.0; config.dim],
+            nu: 0.0,
+            updates: 0,
+            last_rho: f64::NAN,
+        })
+    }
+
+    pub fn config(&self) -> GradSketchConfig {
+        self.config
+    }
+
+    /// Observations folded in so far.
+    pub fn updates(&self) -> usize {
+        self.updates
+    }
+
+    /// The last ratio [`Self::push`] returned (NaN before the first).
+    pub fn rho(&self) -> f64 {
+        self.last_rho
+    }
+
+    /// Bucket and sign of element `index` under hash seed `seed`.
+    pub fn bucket(seed: u64, dim: usize, index: u64) -> (usize, f64) {
+        let x = splitmix64(seed ^ index.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        // audit-allow: a u64 reduced modulo a usize bucket count fits in usize
+        let bucket = ((x >> 32) % dim as u64) as usize;
+        let sign = if x & 1 == 1 { -1.0 } else { 1.0 };
+        (bucket, sign)
+    }
+
+    /// Add the sketch of `values`, whose first element has global index
+    /// `offset`, into `into` (length `dim`).
+    pub fn sketch_into(&self, offset: u64, values: &[f32], into: &mut [f64]) {
+        let dim = self.config.dim;
+        for (i, v) in values.iter().enumerate() {
+            let (b, s) = Self::bucket(self.config.seed, dim, offset + i as u64);
+            if let Some(slot) = into.get_mut(b) {
+                *slot += s * f64::from(*v);
+            }
+        }
+    }
+
+    /// Fold one sketched gradient `y` in and return the new `rho`.
+    pub fn push(&mut self, y: &[f64]) -> f64 {
+        let g = self.config.gamma;
+        let mut norm2 = 0.0;
+        for (m, v) in self.mu.iter_mut().zip(y) {
+            *m = g * *m + (1.0 - g) * v;
+            norm2 += v * v;
+        }
+        self.nu = g * self.nu + (1.0 - g) * norm2;
+        self.updates += 1;
+        let correction = 1.0 - g.powf(self.updates as f64);
+        let signal: f64 = self
+            .mu
+            .iter()
+            .map(|m| {
+                let m = m / correction;
+                m * m
+            })
+            .sum();
+        let second = self.nu / correction;
+        let noise = (second - signal).max(1e-12 * second);
+        self.last_rho = if noise > 0.0 {
+            signal / noise
+        } else {
+            f64::NAN
+        };
+        self.last_rho
+    }
+
+    /// Sketch every gradient `grads` holds for `module`'s parameters (in
+    /// traversal order; a parameter without a gradient still advances the
+    /// index, so element indices are stable from step to step) and fold it in.
+    pub fn observe<B, M>(&mut self, grads: &GradientsParams, module: &M) -> f64
+    where
+        B: AutodiffBackend<FloatElem = f32>,
+        M: AutodiffModule<B>,
+    {
+        let mut visitor = SketchVisitor::<B> {
+            sketch: self,
+            grads,
+            offset: 0,
+            y: vec![0.0; self.config.dim],
+            _backend: std::marker::PhantomData,
+        };
+        module.visit(&mut visitor);
+        let y = visitor.y;
+        self.push(&y)
+    }
+}
+
+/// SplitMix64: a fixed, well-mixed hash of a 64-bit counter.
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+struct SketchVisitor<'a, B: AutodiffBackend> {
+    sketch: &'a GradSketch,
+    grads: &'a GradientsParams,
+    offset: u64,
+    y: Vec<f64>,
+    _backend: std::marker::PhantomData<B>,
+}
+
+impl<B: AutodiffBackend<FloatElem = f32>> burn::module::ModuleVisitor<B> for SketchVisitor<'_, B> {
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
+        let len = param.val().shape().num_elements() as u64;
+        if let Some(grad) = self.grads.get::<B::InnerBackend, D>(param.id) {
+            let values: Vec<f32> = grad.into_data().convert::<f32>().iter::<f32>().collect();
+            self.sketch.sketch_into(self.offset, &values, &mut self.y);
+        }
+        self.offset += len;
+    }
+}
+
+/// Certificates for the WSD schedule and the gradient sketch (group
+/// `schedule`): the closed form, the sketch's unbiasedness, and the two
+/// limits of `rho`. Each carries a control that must fail it.
+pub fn wsd_sketch_certificate_checks() -> anyhow::Result<Vec<crate::verify::Certificate>> {
+    let cert = |name: &'static str, theorem: &'static str, residual: f64, tolerance: f64| {
+        crate::verify::Certificate {
+            group: "schedule",
+            name,
+            theorem,
+            residual,
+            tolerance,
+        }
+    };
+    Ok(vec![
+        cert(
+            "wsd_matches_its_closed_form",
+            "Wsd::at equals the piecewise closed form (linear warmup, plateau, linear decay \
+             to the floor, floor after) at every step of four schedules, including a decay \
+             start inside the warmup and a zero-length decay (control: the same schedule \
+             with its decay one step later differs).",
+            wsd_closed_form_residual()?,
+            0.0,
+        ),
+        cert(
+            "count_sketch_norm_is_unbiased",
+            "Over 10^4 hash seeds the mean of ||S g||^2 / ||g||^2 is 1 within 0.01 for a fixed \
+             1000-element vector with a non-zero mean, m = 64 (control: the unsigned bucket sum \
+             is off by more than 1).",
+            sketch_unbiasedness_residual()?,
+            0.01,
+        ),
+        cert(
+            "sketch_snr_limits",
+            "A constant gradient drives rho above 1e9 within 200 steps; i.i.d. zero-mean \
+             gradients hold the time-average of rho over steps 500..5500 within 10% of the \
+             EMA floor (1 - gamma) / (2 gamma) (control: a gradient alternating in sign stays \
+             below 1).",
+            sketch_snr_residual()?,
+            0.1,
+        ),
+    ])
+}
+
+/// The independent statement of the WSD closed form, piece by piece.
+fn wsd_reference(w: &Wsd, t: usize) -> f64 {
+    let warm = if w.warmup_steps == 0 {
+        w.peak
+    } else {
+        w.peak * ((t + 1) as f64 / w.warmup_steps as f64).min(1.0)
+    };
+    let plateau = if t < w.decay_start {
+        w.peak
+    } else if w.decay_steps == 0 {
+        w.min_lr
+    } else {
+        let p = (t + 1 - w.decay_start) as f64 / w.decay_steps as f64;
+        let p = if p > 1.0 { 1.0 } else { p };
+        w.peak + (w.min_lr - w.peak) * p
+    };
+    if warm < plateau {
+        warm
+    } else {
+        plateau
+    }
+}
+
+fn wsd_closed_form_residual() -> anyhow::Result<f64> {
+    let schedules = [
+        Wsd::from_fractions(1e-3, 2000, 0.8, 0.2, 0.1)?,
+        Wsd::from_fractions(3e-4, 777, 0.6, 0.15, 0.0)?,
+        Wsd {
+            peak: 1.0,
+            min_lr: 0.25,
+            warmup_steps: 10,
+            decay_start: 4,
+            decay_steps: 3,
+        },
+        Wsd {
+            peak: 2.0,
+            min_lr: 0.5,
+            warmup_steps: 0,
+            decay_start: 7,
+            decay_steps: 0,
+        },
+    ];
+    let mut residual = 0.0f64;
+    for w in &schedules {
+        for t in 0..(w.decay_start + w.decay_steps + 20) {
+            residual = residual.max((w.at(t) - wsd_reference(w, t)).abs());
+        }
+    }
+    // Control: a decay one step later must be visible to the same check.
+    let base = Wsd::from_fractions(1e-3, 2000, 0.8, 0.2, 0.1)?;
+    let late = Wsd {
+        decay_start: base.decay_start + 1,
+        ..base
+    };
+    let control = (0..2000)
+        .map(|t| (late.at(t) - wsd_reference(&base, t)).abs())
+        .fold(0.0f64, f64::max);
+    Ok(if control > 0.0 {
+        residual
+    } else {
+        f64::INFINITY
+    })
+}
+
+fn sketch_unbiasedness_residual() -> anyhow::Result<f64> {
+    let n = 1000usize;
+    let g: Vec<f32> = (0..n).map(|i| 0.5 + (i as f32 * 0.37).sin()).collect();
+    let exact: f64 = g.iter().map(|v| f64::from(*v) * f64::from(*v)).sum();
+    let draws = 10_000u64;
+    let (mut signed, mut unsigned) = (0.0f64, 0.0f64);
+    for seed in 0..draws {
+        let sketch = GradSketch::new(GradSketchConfig {
+            dim: 64,
+            gamma: 0.98,
+            seed,
+        })?;
+        let mut y = vec![0.0; 64];
+        sketch.sketch_into(0, &g, &mut y);
+        signed += y.iter().map(|v| v * v).sum::<f64>() / exact;
+        let mut plain = vec![0.0; 64];
+        for (i, v) in g.iter().enumerate() {
+            let (b, _) = GradSketch::bucket(seed, 64, i as u64);
+            plain[b] += f64::from(*v);
+        }
+        unsigned += plain.iter().map(|v| v * v).sum::<f64>() / exact;
+    }
+    let signed = signed / draws as f64;
+    let unsigned = unsigned / draws as f64;
+    Ok(if (unsigned - 1.0).abs() > 1.0 {
+        (signed - 1.0).abs()
+    } else {
+        f64::INFINITY
+    })
+}
+
+fn sketch_snr_residual() -> anyhow::Result<f64> {
+    use rand::{Rng, SeedableRng};
+    let config = GradSketchConfig::default();
+    let mut rng = rand_chacha::ChaCha12Rng::seed_from_u64(7);
+    // Box-Muller; `1 - u` keeps the logarithm finite.
+    let mut normal = || {
+        let u1: f64 = 1.0 - rng.random::<f64>();
+        let u2: f64 = rng.random::<f64>();
+        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+    };
+    // Constant gradient: rho must diverge.
+    let constant: Vec<f64> = (0..config.dim).map(|_| normal()).collect();
+    let mut sketch = GradSketch::new(config)?;
+    let mut rho = 0.0;
+    for _ in 0..200 {
+        rho = sketch.push(&constant);
+    }
+    let diverges = if rho > 1e9 { 0.0 } else { f64::INFINITY };
+    // i.i.d. zero-mean gradients: rho sits at the EMA floor.
+    let mut sketch = GradSketch::new(config)?;
+    let mut sum = 0.0;
+    for step in 0..5500 {
+        let y: Vec<f64> = (0..config.dim).map(|_| normal()).collect();
+        let r = sketch.push(&y);
+        if step >= 500 {
+            sum += r;
+        }
+    }
+    let floor = (1.0 - config.gamma) / (2.0 * config.gamma);
+    let relative = (sum / 5000.0 - floor).abs() / floor;
+    // Control: an alternating gradient has no signal.
+    let mut sketch = GradSketch::new(config)?;
+    let mut alternating = 0.0;
+    for step in 0..400 {
+        let sign = if step % 2 == 0 { 1.0 } else { -1.0 };
+        let y: Vec<f64> = constant.iter().map(|v| sign * v).collect();
+        alternating = sketch.push(&y);
+    }
+    let control = if alternating < 1.0 {
+        0.0
+    } else {
+        f64::INFINITY
+    };
+    Ok(relative.max(diverges).max(control))
+}
+
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
 
     #[test]
-    fn test_global_load_window_means_the_last_k_and_resets_on_a_width_change() {
+    fn test_global_load_window_means_the_last_k_and_resets_on_a_width_change() -> anyhow::Result<()>
+    {
         let mut window = GlobalLoad::new(2);
         assert_eq!(window.window(), 2);
         assert_eq!(window.observe(0, &[1.0, 0.0]), vec![1.0, 0.0]);
@@ -831,9 +1321,10 @@ mod tests {
         // A grown layer starts over rather than averaging mismatched vectors.
         assert_eq!(window.observe(0, &[0.0, 0.0, 1.0]), vec![0.0, 0.0, 1.0]);
         assert_eq!(window.filled(0), 1);
-        assert_eq!(BalanceScope::parse("global").unwrap(), BalanceScope::Global);
-        assert_eq!(BalanceScope::parse("micro").unwrap().name(), "micro");
+        assert_eq!(BalanceScope::parse("global")?, BalanceScope::Global);
+        assert_eq!(BalanceScope::parse("micro")?.name(), "micro");
         assert!(BalanceScope::parse("batch").is_err());
+        Ok(())
     }
     use rand::SeedableRng;
 
@@ -868,7 +1359,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cosine_decays_monotonically_after_warmup() {
+    fn test_cosine_decays_monotonically_after_warmup() -> anyhow::Result<()> {
         let s = LrSchedule::cosine(1e-3, 1000);
         let LrSchedule::WarmupCosine {
             warmup_steps,
@@ -876,7 +1367,7 @@ mod tests {
             ..
         } = s
         else {
-            panic!("expected cosine");
+            anyhow::bail!("expected cosine");
         };
         assert_eq!(warmup_steps, 50);
 
@@ -894,6 +1385,7 @@ mod tests {
         assert!((s.at(1000) - min_lr).abs() < 1e-12);
         // Clamped past the horizon rather than turning back up.
         assert!((s.at(5000) - min_lr).abs() < 1e-12);
+        Ok(())
     }
 
     #[test]
@@ -921,20 +1413,12 @@ mod tests {
     }
 
     #[test]
-    fn test_schedule_parsing() {
-        assert_eq!(
-            LrSchedule::parse("constant", 1e-3, 100).unwrap().name(),
-            "constant"
-        );
-        assert_eq!(
-            LrSchedule::parse("cosine", 1e-3, 100).unwrap().name(),
-            "cosine"
-        );
-        assert_eq!(
-            LrSchedule::parse("warmup", 1e-3, 100).unwrap().name(),
-            "warmup"
-        );
+    fn test_schedule_parsing() -> anyhow::Result<()> {
+        assert_eq!(LrSchedule::parse("constant", 1e-3, 100)?.name(), "constant");
+        assert_eq!(LrSchedule::parse("cosine", 1e-3, 100)?.name(), "cosine");
+        assert_eq!(LrSchedule::parse("warmup", 1e-3, 100)?.name(), "warmup");
         assert!(LrSchedule::parse("triangular", 1e-3, 100).is_err());
+        Ok(())
     }
 
     #[test]
@@ -976,7 +1460,7 @@ mod tests {
     }
 
     #[test]
-    fn test_folding_actually_sums_the_gradients() {
+    fn test_folding_actually_sums_the_gradients() -> anyhow::Result<()> {
         // The bug this type was written to have and did not: counting
         // micro-batches and stepping on every k-th one silently discards the
         // other k-1 gradients. Folding two identical gradients must give twice
@@ -998,7 +1482,7 @@ mod tests {
 
         let one: Vec<f32> = grads_of()
             .get::<NdArray<f32>, 2>(layer.weight.id)
-            .expect("weight gradient")
+            .context("weight gradient")?
             .into_data()
             .convert::<f32>()
             .iter::<f32>()
@@ -1009,10 +1493,10 @@ mod tests {
         let summed = acc
             .fold(grads_of(), &layer)
             .into_gradients()
-            .expect("a completed cycle with two folds has gradients");
+            .context("a completed cycle with two folds has gradients")?;
         let two: Vec<f32> = summed
             .get::<NdArray<f32>, 2>(layer.weight.id)
-            .expect("weight gradient")
+            .context("weight gradient")?
             .into_data()
             .convert::<f32>()
             .iter::<f32>()
@@ -1025,6 +1509,7 @@ mod tests {
                 2.0 * b
             );
         }
+        Ok(())
     }
 
     #[test]
@@ -1087,7 +1572,7 @@ mod tests {
     }
 
     #[test]
-    fn test_clipping_rescales_to_the_bound_and_preserves_direction() {
+    fn test_clipping_rescales_to_the_bound_and_preserves_direction() -> anyhow::Result<()> {
         use crate::dblock::{DblockClassifier, DblockConfig};
         use crate::train::DefaultTrainBackend as A;
         use crate::vit::ViTDiTConfig;
@@ -1101,8 +1586,7 @@ mod tests {
                 ..DblockConfig::default()
             },
             &device,
-        )
-        .unwrap();
+        )?;
         let pixels =
             Tensor::<A, 4>::random([2, 3, 32, 32], Distribution::Uniform(-0.5, 0.5), &device);
         let labels = Tensor::<A, 1, burn::tensor::Int>::from_ints([1i64, 4].as_slice(), &device);
@@ -1143,10 +1627,11 @@ mod tests {
         assert_eq!(clip_gradients(&mut grads2, &model, n, n * 10.0), 1.0);
         // A non-finite norm must not produce a NaN scale.
         assert_eq!(clip_gradients(&mut grads2, &model, f32::NAN, 1.0), 1.0);
+        Ok(())
     }
 
     #[test]
-    fn test_ema_tracks_then_lags_the_live_weights() {
+    fn test_ema_tracks_then_lags_the_live_weights() -> anyhow::Result<()> {
         use crate::dblock::{DblockClassifier, DblockConfig};
         use crate::vit::ViTDiTConfig;
         use burn_ndarray::NdArray;
@@ -1160,8 +1645,7 @@ mod tests {
                 ..DblockConfig::default()
             },
             &device,
-        )
-        .unwrap();
+        )?;
         crate::tensor_ext::force_initialization(&model);
 
         let mut ema = Ema::new(&model, 0.99);
@@ -1191,8 +1675,7 @@ mod tests {
                 ..DblockConfig::default()
             },
             &device,
-        )
-        .unwrap()
+        )?
         .load_record(moved);
 
         ema.update::<N>(&moved);
@@ -1227,10 +1710,11 @@ mod tests {
             converged < gap_to_new,
             "the shadow must approach the live weights"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_ema_decay_weights_the_retained_shadow() {
+    fn test_ema_decay_weights_the_retained_shadow() -> anyhow::Result<()> {
         // `shadow <- d * shadow + (1 - d) * live`. Pinned numerically because
         // the inverted blend (`(1 - d) * shadow + d * live`) passes every
         // "lies between the two" check while turning a 0.999 average into a
@@ -1246,15 +1730,13 @@ mod tests {
             num_blocks: 2,
             ..DblockConfig::default()
         };
-        let model = DblockClassifier::<N>::new(&cfg, &db, &device).unwrap();
+        let model = DblockClassifier::<N>::new(&cfg, &db, &device)?;
         crate::tensor_ext::force_initialization(&model);
         let mut rec = model.clone().into_record();
         let shifted = rec.model.vit.embeddings.label_embeddings.weight.val() + 1.0;
         rec.model.vit.embeddings.label_embeddings.weight =
             burn::module::Param::from_tensor(shifted.detach());
-        let moved = DblockClassifier::<N>::new(&cfg, &db, &device)
-            .unwrap()
-            .load_record(rec);
+        let moved = DblockClassifier::<N>::new(&cfg, &db, &device)?.load_record(rec);
         let table = |m: &DblockClassifier<N>| m.model().label_embedding_weight();
         // How far the shadow moved toward `moved`, as a fraction of the unit gap.
         let pulled = |ema: &Ema<DblockClassifier<N>>| -> f32 {
@@ -1282,10 +1764,11 @@ mod tests {
             "a warmed-up 0.99 EMA must take 1% of the gap, took {}",
             pulled(&warm)
         );
+        Ok(())
     }
 
     #[test]
-    fn test_ema_survives_a_checkpoint_round_trip() {
+    fn test_ema_survives_a_checkpoint_round_trip() -> anyhow::Result<()> {
         // Regression guard. An earlier version paired shadow and live
         // parameters by `ParamId`, which `load_record` reassigns -- so after a
         // resume the EMA silently stopped updating and nothing looked wrong.
@@ -1302,13 +1785,12 @@ mod tests {
             ..DblockConfig::default()
         };
 
-        let model = DblockClassifier::<N>::new(&cfg, &db, &device).unwrap();
+        let model = DblockClassifier::<N>::new(&cfg, &db, &device)?;
         crate::tensor_ext::force_initialization(&model);
         let mut ema = Ema::new(&model, 0.5);
 
         // Round-trip the live model through a record, which reassigns ids.
-        let reloaded = DblockClassifier::<N>::new(&cfg, &db, &device)
-            .unwrap()
+        let reloaded = DblockClassifier::<N>::new(&cfg, &db, &device)?
             .load_record(model.clone().into_record());
 
         // Perturb it so an update has something to move toward.
@@ -1316,9 +1798,7 @@ mod tests {
         let shifted = rec.model.vit.embeddings.label_embeddings.weight.val() + 2.0;
         rec.model.vit.embeddings.label_embeddings.weight =
             burn::module::Param::from_tensor(shifted.detach());
-        let reloaded = DblockClassifier::<N>::new(&cfg, &db, &device)
-            .unwrap()
-            .load_record(rec);
+        let reloaded = DblockClassifier::<N>::new(&cfg, &db, &device)?.load_record(rec);
 
         let before = ema.shadow().model().label_embedding_weight();
         ema.update::<N>(&reloaded);
@@ -1329,6 +1809,7 @@ mod tests {
             moved > 0.0,
             "the EMA must still track a model whose ParamIds were reassigned"
         );
+        Ok(())
     }
 
     #[test]
@@ -1437,22 +1918,67 @@ mod tests {
     }
 
     #[test]
-    fn test_balance_schedule_parsing_round_trips() {
+    fn test_balance_schedule_parsing_round_trips() -> anyhow::Result<()> {
         assert_eq!(
-            BalanceSchedule::parse("constant", 0.02, 100)
-                .unwrap()
-                .name(),
+            BalanceSchedule::parse("constant", 0.02, 100)?.name(),
             "constant"
         );
         assert_eq!(
-            BalanceSchedule::parse("anneal", 0.02, 100).unwrap().name(),
+            BalanceSchedule::parse("anneal", 0.02, 100)?.name(),
             "anneal"
         );
         assert!(BalanceSchedule::parse("nope", 0.02, 100).is_err());
 
         // Annealing ends two decades below where it starts.
-        let annealed = BalanceSchedule::parse("anneal", 0.02, 100).unwrap();
+        let annealed = BalanceSchedule::parse("anneal", 0.02, 100)?;
         assert!((annealed.at(0) - 0.02).abs() < 1e-12);
         assert!((annealed.at(100) - 0.0002).abs() < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn test_wsd_and_sketch_certificates_pass() -> anyhow::Result<()> {
+        for c in wsd_sketch_certificate_checks()? {
+            assert!(
+                c.passed(),
+                "{}: residual {} > {}",
+                c.name,
+                c.residual,
+                c.tolerance
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_wsd_fractions_and_the_sensor_only_moves_the_decay_earlier() -> anyhow::Result<()> {
+        let mut w = Wsd::from_fractions(1e-3, 2000, 0.8, 0.2, 0.1)?;
+        assert_eq!(
+            (w.warmup_steps, w.decay_start, w.decay_steps),
+            (100, 1600, 400)
+        );
+        assert_eq!(w.at(1599), 1e-3);
+        assert!((w.at(1999) - 1e-4).abs() < 1e-15, "{}", w.at(1999));
+        assert!(w.at(1800) < 1e-3 && w.at(1800) > 1e-4);
+        assert!(
+            !w.start_decay_at(1700),
+            "never later than the budget's start"
+        );
+        assert!(w.start_decay_at(1200));
+        assert_eq!(w.decay_start, 1200);
+        assert!(Wsd::from_fractions(1e-3, 10, 1.5, 0.2, 0.1).is_err());
+        assert!(Wsd::from_fractions(-1.0, 10, 0.5, 0.2, 0.1).is_err());
+        let sensor = DecaySensor::new(0.05, 10)?;
+        assert!(!sensor.fires(9, 0.01), "before min_step");
+        assert!(sensor.fires(10, 0.01));
+        assert!(!sensor.fires(10, 0.06));
+        assert!(!sensor.fires(10, f64::NAN));
+        assert!(DecaySensor::new(0.0, 0).is_err());
+        assert!(GradSketch::new(GradSketchConfig {
+            dim: 0,
+            ..GradSketchConfig::default()
+        })
+        .is_err());
+        Ok(())
     }
 }

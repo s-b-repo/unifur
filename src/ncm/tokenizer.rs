@@ -85,19 +85,22 @@
 //! in [`train`] measures reconstruction cross-entropy and token accuracy per
 //! cutoff level, and codebook usage, on held-out data, and nothing else.
 
-use super::{ConceptCodec, LevelCodes, LevelSchedule, SoftConceptCodec};
+use super::{
+    instruction::SpecialTokens, ConceptCodec, LevelCodes, LevelSchedule, SoftConceptCodec,
+};
 use crate::tensor_ext::exact_gelu;
 use anyhow::{bail, ensure, Context as _, Result};
 use burn::module::{Module, Param, ParamId};
 use burn::tensor::activation::{log_softmax, softmax};
 use burn::tensor::backend::Backend;
-use burn::tensor::{Distribution, IndexingUpdateOp, Int, Tensor};
+use burn::tensor::{Distribution, IndexingUpdateOp, Int, Tensor, TensorData};
 use burn_nn::{
     Embedding, EmbeddingConfig, Initializer, LayerNorm, LayerNormConfig, Linear, LinearConfig,
 };
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 
+pub mod stitch;
 pub mod train;
 
 fn default_mlp_ratio() -> usize {
@@ -158,9 +161,44 @@ pub struct NcmTokenizerConfig {
     pub restart_every: usize,
     #[serde(default = "default_layer_norm_eps")]
     pub layer_norm_eps: f64,
+    /// Set by lexical conversion, which preserves learned coarse levels and ties
+    /// the finest code IDs to the token vocabulary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lexical: Option<SpecialTokens>,
 }
 
 impl NcmTokenizerConfig {
+    fn transformer_matmul_flops(&self) -> f64 {
+        let len = self.seq_len() as f64;
+        let d = self.latent_dim as f64;
+        let linear = (8.0 + 4.0 * self.mlp_ratio as f64) * d;
+        len * d * (linear + 4.0 * len)
+    }
+
+    fn lift_matmul_flops(&self, levels: usize) -> f64 {
+        let d = self.latent_dim as f64;
+        2.0 * d * d * self.schedule.lengths().iter().take(levels).sum::<usize>() as f64
+    }
+
+    fn assignment_matmul_flops(&self) -> f64 {
+        2.0 * self.latent_dim as f64
+            * self.codebook_size as f64
+            * self.schedule.lengths().iter().sum::<usize>() as f64
+    }
+
+    /// Matrix FLOPs per training window, with backward estimated at twice
+    /// forward for the encoder, trained lifts, and decoder. EMA and reductions
+    /// do not use matrix multiplication.
+    pub fn training_window_matmul_flops(&self) -> f64 {
+        let levels = self.schedule.levels();
+        let head = 2.0 * self.seq_len() as f64 * self.latent_dim as f64 * self.vocab as f64;
+        let trainable = self.transformer_matmul_flops()
+            * (self.encoder_blocks + self.decoder_blocks) as f64
+            + self.lift_matmul_flops(levels)
+            + head;
+        3.0 * trainable + self.assignment_matmul_flops()
+    }
+
     /// A CPU-sized configuration that trains in minutes: `L = 64`, `K = 6`
     /// (lengths 2, 4, 8, 16, 32, 64), `d = 64`, 256 codes per level, no
     /// encoder blocks and one decoder block.
@@ -181,6 +219,7 @@ impl NcmTokenizerConfig {
             dead_code_threshold: 0.03,
             restart_every: 20,
             layer_norm_eps: 1e-5,
+            lexical: None,
         })
     }
 
@@ -207,6 +246,7 @@ impl NcmTokenizerConfig {
             dead_code_threshold: 0.03,
             restart_every: 100,
             layer_norm_eps: 1e-5,
+            lexical: None,
         })
     }
 
@@ -248,6 +288,15 @@ impl NcmTokenizerConfig {
     /// Check every field, naming the one at fault.
     pub fn validate(&self) -> Result<()> {
         self.schedule.validate()?;
+        if let Some(special) = self.lexical {
+            special.validate(self.vocab)?;
+            ensure!(
+                self.codebook_size == self.vocab
+                    && self.encoder_blocks == 0
+                    && self.decoder_blocks == 0,
+                "a lexical codec needs one code per token and embedding-only encoding and decoding"
+            );
+        }
         ensure!(
             self.vocab >= 2,
             "vocab must be at least 2, got {}",
@@ -690,7 +739,11 @@ impl<B: Backend> NcmTokenizer<B> {
     /// The encoder `E`: tokens `[b, L]` to latents `z` `[b, L, d]`.
     pub fn latents(&self, tokens: Tensor<B, 2, Int>) -> Result<Tensor<B, 3>> {
         self.check_tokens(&tokens)?;
-        let mut z = self.token_embedding.forward(tokens) + self.encoder_positions.val();
+        let embedded = self.token_embedding.forward(tokens);
+        if self.config.lexical.is_some() {
+            return Ok(embedded);
+        }
+        let mut z = embedded + self.encoder_positions.val();
         for block in &self.encoder {
             z = block.forward(z);
         }
@@ -699,6 +752,24 @@ impl<B: Backend> NcmTokenizer<B> {
 
     /// The decoder `ψ`: `ẑ` `[b, L, d]` to token logits `[b, L, vocab]`.
     pub fn decode(&self, zhat: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
+        Ok(self.head.forward(self.decode_hidden(zhat)?))
+    }
+
+    pub(super) fn decode_argmax(&self, zhat: Tensor<B, 3>) -> Result<Tensor<B, 2, Int>> {
+        let hidden = self.decode_hidden(zhat)?;
+        let [batch, len, width] = hidden.dims();
+        let rows = hidden.reshape([batch * len, width]);
+        const BLOCK_ROWS: usize = 128;
+        let mut tokens = Vec::with_capacity((batch * len).div_ceil(BLOCK_ROWS));
+        for start in (0..batch * len).step_by(BLOCK_ROWS) {
+            let end = (start + BLOCK_ROWS).min(batch * len);
+            let block = rows.clone().slice([start..end, 0..width]);
+            tokens.push(self.head.forward(block).argmax(1));
+        }
+        Ok(Tensor::cat(tokens, 0).reshape([batch, len]))
+    }
+
+    pub(super) fn decode_hidden(&self, zhat: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
         let [_, l, d] = zhat.dims();
         ensure!(
             l == self.config.seq_len() && d == self.config.latent_dim,
@@ -706,11 +777,18 @@ impl<B: Backend> NcmTokenizer<B> {
             self.config.seq_len(),
             self.config.latent_dim
         );
+        if self.config.lexical.is_some() {
+            return Ok(zhat);
+        }
         let mut h = zhat + self.decoder_positions.val();
         for block in &self.decoder {
             h = block.forward(h);
         }
-        Ok(self.head.forward(self.final_norm.forward(h)))
+        Ok(self.final_norm.forward(h))
+    }
+
+    pub(super) fn token_projection(&self) -> &Linear<B> {
+        &self.head
     }
 
     /// Residual quantization of latents `z` `[b, L, d]`.
@@ -723,6 +801,16 @@ impl<B: Backend> NcmTokenizer<B> {
         z: Tensor<B, 3>,
         cutoffs: Option<&[usize]>,
         with_stats: bool,
+    ) -> Result<Quantized<B>> {
+        self.quantize_inner(z, cutoffs, with_stats, None)
+    }
+
+    fn quantize_inner(
+        &self,
+        z: Tensor<B, 3>,
+        cutoffs: Option<&[usize]>,
+        with_stats: bool,
+        lexical_ids: Option<Tensor<B, 2, Int>>,
     ) -> Result<Quantized<B>> {
         let [b, l, d] = z.dims();
         ensure!(
@@ -768,8 +856,10 @@ impl<B: Backend> NcmTokenizer<B> {
             let len = geometry.sizes.len();
             let u = pool_windows(residual.clone(), &geometry).detach();
             let rows = u.clone().reshape([b * len, d]);
-            let codebook = self.codebook(k)?;
-            let flat = nearest_codes(rows.clone(), codebook.clone());
+            let flat = match &lexical_ids {
+                Some(ids) if k + 1 == levels => ids.clone().reshape([b * len]),
+                _ => nearest_codes(rows.clone(), self.codebook(k)?),
+            };
             if with_stats {
                 let c = self.config.codebook_size;
                 let counts = Tensor::<B, 1>::zeros([c], &device).select_assign(
@@ -993,6 +1083,20 @@ impl<B: Backend> NcmTokenizer<B> {
         pooled: &[Tensor<B, 3>],
         rng: &mut R,
     ) -> Result<(Self, Vec<usize>)> {
+        self.restart_dead_codes_from(pooled, None, rng)
+    }
+
+    /// [`Self::restart_dead_codes`], drawing each replacement only from the
+    /// pooled rows of the batch samples listed in `samples`: a sample
+    /// uniformly from the list, then one of its rows uniformly. `None` draws
+    /// from every row and makes exactly the host-RNG draws of the untargeted
+    /// sweep. An empty or out-of-range list is refused.
+    pub fn restart_dead_codes_from<R: Rng>(
+        self,
+        pooled: &[Tensor<B, 3>],
+        samples: Option<&[usize]>,
+        rng: &mut R,
+    ) -> Result<(Self, Vec<usize>)> {
         ensure!(
             pooled.len() == self.levels.len(),
             "{} pooled levels for {} levels",
@@ -1024,7 +1128,24 @@ impl<B: Backend> NcmTokenizer<B> {
             }
             let [b, len, d] = u.dims();
             let rows = u.clone().reshape([b * len, d]);
-            let picks: Vec<usize> = dead.iter().map(|_| rng.random_range(0..b * len)).collect();
+            let picks: Vec<usize> = match samples {
+                None => dead.iter().map(|_| rng.random_range(0..b * len)).collect(),
+                Some(samples) => {
+                    ensure!(
+                        !samples.is_empty() && samples.iter().all(|&s| s < b),
+                        "targeted restarts need sample indices in 0..{b}, got {samples:?}"
+                    );
+                    let mut picks = Vec::with_capacity(dead.len());
+                    for _ in &dead {
+                        let sample = samples
+                            .get(rng.random_range(0..samples.len()))
+                            .copied()
+                            .context("a drawn sample index is past the list")?;
+                        picks.push(sample * len + rng.random_range(0..len));
+                    }
+                    picks
+                }
+            };
             this = this.reseed(k, rows, &dead, &picks, share as f32, 1e-3)?;
         }
         Ok((this, restarted))
@@ -1084,10 +1205,29 @@ impl<B: Backend> ConceptCodec<B> for NcmTokenizer<B> {
         self.config.vocab
     }
 
+    fn lexical_tokens(&self) -> Option<SpecialTokens> {
+        self.config.lexical
+    }
+
+    fn encoding_matmul_flops(&self) -> Option<f64> {
+        Some(
+            self.config.transformer_matmul_flops() * self.config.encoder_blocks as f64
+                + self.config.assignment_matmul_flops()
+                + self.config.lift_matmul_flops(self.levels.len()),
+        )
+    }
+
+    fn reconstruction_matmul_flops(&self, levels: usize) -> Option<f64> {
+        Some(self.config.lift_matmul_flops(levels))
+    }
+
     fn encode(&self, tokens: Tensor<B, 2, Int>) -> Result<LevelCodes<B>> {
-        let z = self.latents(tokens)?;
+        let z = self.latents(tokens.clone())?;
+        // The lexical codebook has one entry per token in vocabulary order.
+        // Preserve the ID at the finest level without a float nearest-code search.
+        let lexical_ids = self.config.lexical.map(|_| tokens);
         Ok(LevelCodes {
-            codes: self.quantize(z, None, false)?.codes,
+            codes: self.quantize_inner(z, None, false, lexical_ids)?.codes,
         })
     }
 
@@ -1120,9 +1260,114 @@ impl<B: Backend> ConceptCodec<B> for NcmTokenizer<B> {
     }
 }
 
+impl<B: Backend<FloatElem = f32>> NcmTokenizer<B> {
+    /// Preserve the learned coarse states and construct a reversible finest
+    /// level. Every token has a unit vector. The sum of coarse lifts has
+    /// norm at most one eighth of the minimum separation of these vectors.
+    pub fn into_lexical(mut self, special: SpecialTokens) -> Result<Self> {
+        let config = &self.config;
+        special.validate(config.vocab)?;
+        ensure!(
+            config.lexical.is_none(),
+            "the source codec is already lexical"
+        );
+        ensure!(config.encoder_blocks == 0 && config.codebook_size == config.vocab,
+            "lexical conversion needs an embedding-only source encoder and codebook_size equal to vocab");
+        let (classes, width) = (config.vocab, config.latent_dim);
+        let source = self.token_embedding.weight.val();
+        let device = source.device();
+        let data: Vec<f32> = source.into_data().iter().collect();
+        let mut normalized = Vec::with_capacity(data.len());
+        for row in data.chunks_exact(width) {
+            let average = row.iter().copied().map(f64::from).sum::<f64>() / width as f64;
+            let norm = row
+                .iter()
+                .map(|&x| (f64::from(x) - average).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            ensure!(
+                norm.is_finite() && norm > 1e-6,
+                "source codec has a degenerate token embedding"
+            );
+            normalized.extend(
+                row.iter()
+                    .map(|&x| ((f64::from(x) - average) / norm) as f32),
+            );
+        }
+        let vectors =
+            Tensor::<B, 2>::from_data(TensorData::new(normalized, [classes, width]), &device);
+        // Inspect all pairs while keeping only a bounded block of similarities.
+        let transposed = vectors.clone().transpose();
+        let mut closest = f32::NEG_INFINITY;
+        const ROWS: usize = 128;
+        for start in (0..classes).step_by(ROWS) {
+            let end = (start + ROWS).min(classes);
+            let similarity = vectors
+                .clone()
+                .slice([start..end, 0..width])
+                .matmul(transposed.clone())
+                .into_data();
+            for (index, dot) in similarity.iter::<f32>().enumerate() {
+                if start + index / classes != index % classes {
+                    closest = closest.max(dot);
+                }
+            }
+        }
+        let distance = (2.0 - 2.0 * closest).max(0.0).sqrt();
+        ensure!(
+            distance.is_finite() && distance >= 1e-3,
+            "source token vectors are indistinguishable"
+        );
+
+        let last = self.levels.len() - 1;
+        let mut budget = 0.0;
+        for index in 0..last {
+            let book = self.codebook(index)?;
+            let rows = book.clone() + self.level(index)?.lift.forward(book);
+            budget += rows.powf_scalar(2.0).sum_dim(1).sqrt().max().into_scalar();
+        }
+        ensure!(budget.is_finite(), "nonfinite coarse lift budget");
+        let scale = if budget > distance / 8.0 {
+            distance / (8.0 * budget)
+        } else {
+            1.0
+        };
+        let identity = Tensor::<B, 2>::eye(width, &device);
+        for level in &mut self.levels[..last] {
+            let lift = &mut level.lift;
+            let weight = (identity.clone() + lift.weight.val()) * scale - identity.clone();
+            lift.weight = frozen(lift.weight.id, weight);
+            if let Some(bias) = &mut lift.bias {
+                *bias = frozen(bias.id, bias.val() * scale);
+            }
+        }
+        let fine = &mut self.levels[last];
+        fine.cluster_size = frozen(fine.cluster_size.id, Tensor::ones([classes], &device));
+        fine.embed_sum = frozen(fine.embed_sum.id, vectors.clone());
+        fine.lift.weight = frozen(fine.lift.weight.id, Tensor::zeros([width, width], &device));
+        if let Some(bias) = &mut fine.lift.bias {
+            *bias = frozen(bias.id, Tensor::zeros([width], &device));
+        }
+        self.token_embedding.weight = frozen(self.token_embedding.weight.id, vectors.clone());
+        self.head.weight = frozen(self.head.weight.id, vectors.transpose());
+        if let Some(bias) = &mut self.head.bias {
+            *bias = frozen(bias.id, Tensor::zeros([classes], &device));
+        }
+        self.decoder.clear();
+        self.config.decoder_blocks = 0;
+        self.config.lexical = Some(special);
+        self.config.validate()?;
+        Ok(self.no_grad())
+    }
+}
+
 impl<B: Backend> SoftConceptCodec<B> for NcmTokenizer<B> {
     fn level_codebook(&self, level: usize) -> Result<Tensor<B, 2>> {
         self.codebook(level)
+    }
+
+    fn lift_level_vectors(&self, level: usize, vectors: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
+        self.lift(level, vectors)
     }
 }
 
@@ -1205,6 +1450,7 @@ pub(crate) fn micro_config() -> Result<NcmTokenizerConfig> {
         dead_code_threshold: 0.03,
         restart_every: 1,
         layer_norm_eps: 1e-5,
+        lexical: None,
     })
 }
 
@@ -1626,9 +1872,55 @@ pub(crate) fn nested_dropout_residual(offset: usize) -> Result<f64> {
 }
 
 /// The `ncm` certificate group's tokenizer checks.
+fn lexical_roundtrip_residual() -> Result<f64> {
+    let config = NcmTokenizerConfig {
+        vocab: 12,
+        codebook_size: 12,
+        encoder_blocks: 0,
+        ..micro_config()?
+    };
+    let device = Default::default();
+    let source = NcmTokenizer::<CertBackend>::new(&config, &device)?.randomize_lifts(0.2, &device);
+    crate::tensor_ext::force_initialization(&source);
+    let model = source.into_lexical(SpecialTokens {
+        bos: 0,
+        eos: 1,
+        pad: 2,
+    })?;
+    let tokens: Vec<i64> = (0..12).collect();
+    let tensor =
+        Tensor::<CertBackend, 1, Int>::from_ints(tokens.as_slice(), &device).reshape([1, 12]);
+    let mut codes = model.encode(tensor)?.codes;
+    let fine = codes
+        .last()
+        .context("lexical certificate has no finest level")?
+        .clone();
+    let expected: Vec<usize> = (0..12).collect();
+    let encoding_differs = host_ints(fine) != expected;
+    let exact = model.decode_argmax(model.reconstruct(&codes, 1)?)?;
+    // Check a different coarse prefix as well as the encoder's own choices.
+    for (level, code) in codes.iter_mut().take(2).enumerate() {
+        let len = config.schedule.lengths()[level];
+        let ids = host_ints(code.clone())
+            .into_iter()
+            .map(|id| (id + 1) as i64 % 12)
+            .collect::<Vec<_>>();
+        *code = Tensor::<CertBackend, 1, Int>::from_ints(ids.as_slice(), &device).reshape([1, len]);
+    }
+    let alternative = model
+        .decode_logits(model.reconstruct(&codes, 1)?)?
+        .argmax(2);
+    Ok(f64::from(u8::from(
+        encoding_differs || host_ints(exact) != expected || host_ints(alternative) != expected,
+    )))
+}
+
 pub fn certificate_checks() -> Result<Vec<crate::verify::Certificate>> {
     let intent = train::intent_off_check()?;
+    let field_dro = train::field_dro_check()?;
     Ok(vec![
+        ncm_cert("lexical_finest_codes_round_trip", "Every vocabulary ID survives lexical encoding and decoding, even under a different coarse prefix.",
+            lexical_roundtrip_residual()?, 0.0),
         ncm_cert(
             "schedule_and_weights",
             "Geometric schedules are strictly increasing from >=1 and end at L; impossible ones are \
@@ -1697,6 +1989,14 @@ pub fn certificate_checks() -> Result<Vec<crate::verify::Certificate>> {
             0.0,
         ),
         ncm_cert(
+            "padding_weight_applies_only_to_padding",
+            "For response losses averaged over features and weighted by position, content and EOS \
+             receive weight one, PAD receives its configured weight, and an entirely masked \
+             window returns zero loss. The position gradients match these weights.",
+            train::padding_loss_residual()?,
+            1e-6,
+        ),
+        ncm_cert(
             "intent_weight_zero_skips_the_term",
             "With the intent weight at 0 the reader is never called, the intent head gets no \
              gradient and the training loss is bit for bit that of a run without the term; a \
@@ -1712,37 +2012,28 @@ pub fn certificate_checks() -> Result<Vec<crate::verify::Certificate>> {
             intent.gradient,
             CROSS_PASS_GRADIENT_TOLERANCE,
         ),
+        ncm_cert(
+            "field_dro_weights_match_the_closed_form",
+            "Field-DRO: 60 exponentiated-gradient steps on a fixed per-row loss vector (one field \
+             above its reference, one below it, one absent) keep lambda and pi = 0.9 lambda + 0.1 \
+             share on the simplex and equal the closed form lambda_n ~ lambda_0 exp(eta xbar S_n), \
+             e_n = (1 - (1-s)^n) xbar, S_n = n - (1-s)(1 - (1-s)^n)/s, with xbar = max(x, 0) and an \
+             absent field's e held; an additive (non-exponentiated) step fails the same check.",
+            field_dro,
+            1e-12,
+        ),
     ])
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
 
     type B = CertBackend;
 
     #[test]
-    fn test_every_certificate_holds() {
-        for cert in certificate_checks().unwrap() {
+    fn test_every_certificate_holds() -> anyhow::Result<()> {
+        for cert in certificate_checks()? {
             assert!(
                 cert.passed(),
                 "{}: residual {} > tolerance {}",
@@ -1751,13 +2042,14 @@ mod tests {
                 cert.tolerance
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_presets_validate_and_have_the_paper_shapes() {
-        let tiny = NcmTokenizerConfig::tiny().unwrap();
+    fn test_presets_validate_and_have_the_paper_shapes() -> anyhow::Result<()> {
+        let tiny = NcmTokenizerConfig::tiny()?;
         assert_eq!(tiny.schedule.lengths(), &[2, 4, 8, 16, 32, 64]);
-        let owt = NcmTokenizerConfig::paper_owt().unwrap();
+        let owt = NcmTokenizerConfig::paper_owt()?;
         assert_eq!(
             (owt.seq_len(), owt.schedule.levels(), owt.latent_dim),
             (1024, 32, 384)
@@ -1766,7 +2058,7 @@ mod tests {
             (owt.encoder_blocks, owt.decoder_blocks, owt.codebook_size),
             (0, 1, 4096)
         );
-        let nina = NcmTokenizerConfig::nina_4k().unwrap();
+        let nina = NcmTokenizerConfig::nina_4k()?;
         assert_eq!((nina.seq_len(), nina.schedule.levels()), (4096, 32));
         let mut bad = tiny.clone();
         bad.heads = 5;
@@ -1774,24 +2066,30 @@ mod tests {
         bad = tiny;
         bad.ema_decay = 1.0;
         assert!(bad.validate().is_err());
+        Ok(())
     }
 
     #[test]
-    fn test_a_perturbed_code_breaks_the_nearest_check_but_not_the_telescope() {
+    fn test_a_perturbed_code_breaks_the_nearest_check_but_not_the_telescope() -> anyhow::Result<()>
+    {
         // Anti-vacuity: move one code to its worst choice. The reconstruction
         // still telescopes (it is self-consistent for any codes), but the
         // nearest-code certificate must fail.
         let device = Default::default();
-        let (model, tokens) = micro_tokenizer::<B>(7, 2, &device).unwrap();
-        let q = model
-            .quantize(model.latents(tokens).unwrap(), None, false)
-            .unwrap();
-        let first = q.pooled.first().unwrap().clone();
+        let (model, tokens) = micro_tokenizer::<B>(7, 2, &device)?;
+        let q = model.quantize(model.latents(tokens)?, None, false)?;
+        let first = q.pooled.first().context("expected a first item")?.clone();
         let [b, len, d] = first.dims();
         let rows = host(first.reshape([b * len, d]));
-        let codebook = host(model.codebook(0).unwrap());
-        let mut chosen = host_ints(q.codes.first().unwrap().clone().reshape([b * len]));
-        assert!(nearest_code_gap(&rows, &codebook, &chosen, d).unwrap() <= 1e-5);
+        let codebook = host(model.codebook(0)?);
+        let mut chosen = host_ints(
+            q.codes
+                .first()
+                .context("expected a first item")?
+                .clone()
+                .reshape([b * len]),
+        );
+        assert!(nearest_code_gap(&rows, &codebook, &chosen, d)? <= 1e-5);
         // The farthest code from row 0.
         let c = codebook.len() / d;
         let far = (0..c)
@@ -1801,11 +2099,11 @@ mod tests {
                         .map(|i| (rows[i] - codebook[k * d + i]).powi(2))
                         .sum()
                 };
-                dist(x).partial_cmp(&dist(y)).unwrap()
+                dist(x).total_cmp(&dist(y))
             })
-            .unwrap();
+            .context("expected a maximum")?;
         chosen[0] = far;
-        assert!(nearest_code_gap(&rows, &codebook, &chosen, d).unwrap() > 1e-3);
+        assert!(nearest_code_gap(&rows, &codebook, &chosen, d)? > 1e-3);
         // Telescoping with the perturbed code still holds.
         let mut codes = q.codes.clone();
         let mut flat = host_ints(codes[0].clone().reshape([b * len]));
@@ -1813,20 +2111,21 @@ mod tests {
         let ids: Vec<i64> = flat.iter().map(|&v| v as i64).collect();
         codes[0] = Tensor::<B, 1, Int>::from_ints(ids.as_slice(), &device).reshape([b, len]);
         let host_codes: Vec<Vec<usize>> = codes.iter().map(|c| host_ints(c.clone())).collect();
-        let model_side = host(model.reconstruct(&codes, b).unwrap());
-        let reference = host_reconstruction(&model, &host_codes, b).unwrap();
+        let model_side = host(model.reconstruct(&codes, b)?);
+        let reference = host_reconstruction(&model, &host_codes, b)?;
         assert!(max_abs_diff(&model_side, &reference) < 1e-4);
+        Ok(())
     }
 
     #[test]
-    fn test_wrong_ema_convention_and_detached_estimator_fail() {
+    fn test_wrong_ema_convention_and_detached_estimator_fail() -> anyhow::Result<()> {
         // Weighting the live statistics by the decay is the bug the crate's
         // EMA convention exists to prevent; the closed form must reject it.
         let inverted =
             |n: Tensor<B, 1>, m: Tensor<B, 2>, c: Tensor<B, 1>, s: Tensor<B, 2>, g: f64| {
                 ema_step(n, m, c, s, 1.0 - g)
             };
-        assert!(ema_closed_form_residual(inverted).unwrap() > 1e-2);
+        assert!(ema_closed_form_residual(inverted)? > 1e-2);
         // An estimator that forgets the straight-through term gives the
         // encoder no gradient at all.
         let detached = |z: Tensor<CertAutodiff, 3>, zhat: Tensor<CertAutodiff, 3>| {
@@ -1838,48 +2137,47 @@ mod tests {
         let halved = |z: Tensor<CertAutodiff, 3>, zhat: Tensor<CertAutodiff, 3>| {
             zhat + (z.clone() - z.detach()).mul_scalar(0.5)
         };
-        assert!(straight_through_residual(halved, false).unwrap() > 0.0);
-        assert!(straight_through_residual(halved, true).unwrap() > 1e-2);
+        assert!(straight_through_residual(halved, false)? > 0.0);
+        assert!(straight_through_residual(halved, true)? > 1e-2);
         // The cross-pass form passes with margin on the real estimator.
-        let gap = straight_through_residual(straight_through::<CertAutodiff>, true).unwrap();
+        let gap = straight_through_residual(straight_through::<CertAutodiff>, true)?;
         assert!(
             gap < CROSS_PASS_GRADIENT_TOLERANCE / 10.0,
             "cross-pass gap {gap}"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_nested_dropout_check_can_fail() {
-        assert_eq!(nested_dropout_residual(0).unwrap(), 0.0);
-        assert!(nested_dropout_residual(1).unwrap() > 0.0);
+    fn test_nested_dropout_check_can_fail() -> anyhow::Result<()> {
+        assert_eq!(nested_dropout_residual(0)?, 0.0);
+        assert!(nested_dropout_residual(1)? > 0.0);
+        Ok(())
     }
 
     #[test]
-    fn test_codec_shapes_and_empty_prefix() {
+    fn test_codec_shapes_and_empty_prefix() -> anyhow::Result<()> {
         let device = Default::default();
-        let (model, tokens) = micro_tokenizer::<B>(3, 2, &device).unwrap();
-        let codes = model.encode(tokens).unwrap().codes;
+        let (model, tokens) = micro_tokenizer::<B>(3, 2, &device)?;
+        let codes = model.encode(tokens)?.codes;
         let lengths: Vec<usize> = codes.iter().map(|c| c.dims()[1]).collect();
         assert_eq!(lengths, vec![2, 5, 12]);
-        let zero = model.reconstruct(&[], 2).unwrap();
+        let zero = model.reconstruct(&[], 2)?;
         assert_eq!(zero.dims(), [2, 12, 8]);
         assert!(host(zero).iter().all(|&v| v == 0.0));
-        let logits = model
-            .decode_logits(model.reconstruct(&codes, 2).unwrap())
-            .unwrap();
+        let logits = model.decode_logits(model.reconstruct(&codes, 2)?)?;
         assert_eq!(logits.dims(), [2, 12, crate::tokenizer::VOCAB_SIZE]);
-        assert_eq!(model.level_codebook(2).unwrap().dims(), [16, 8]);
+        assert_eq!(model.level_codebook(2)?.dims(), [16, 8]);
         assert!(model.level_codebook(3).is_err());
         assert!(model.reconstruct(&codes[..1], 3).is_err());
+        Ok(())
     }
 
     #[test]
-    fn test_dead_codes_are_restarted_and_live_ones_kept() {
+    fn test_dead_codes_are_restarted_and_live_ones_kept() -> anyhow::Result<()> {
         let device = Default::default();
-        let (model, tokens) = micro_tokenizer::<B>(9, 2, &device).unwrap();
-        let q = model
-            .quantize(model.latents(tokens).unwrap(), None, true)
-            .unwrap();
+        let (model, tokens) = micro_tokenizer::<B>(9, 2, &device)?;
+        let q = model.quantize(model.latents(tokens)?, None, true)?;
         // Decay every count towards zero except code 0's, then sweep.
         let mut model = model;
         for _ in 0..200 {
@@ -1898,13 +2196,13 @@ mod tests {
                     }
                 })
                 .collect();
-            model = model.apply_codebook_ema(&stats).unwrap();
+            model = model.apply_codebook_ema(&stats)?;
         }
-        let before = host(model.codebook(1).unwrap());
+        let before = host(model.codebook(1)?);
         let mut rng = <rand_chacha::ChaCha12Rng as rand::SeedableRng>::seed_from_u64(1);
-        let (model, restarted) = model.restart_dead_codes(&q.pooled, &mut rng).unwrap();
+        let (model, restarted) = model.restart_dead_codes(&q.pooled, &mut rng)?;
         assert_eq!(restarted, vec![15, 15, 15]);
-        let after = host(model.codebook(1).unwrap());
+        let after = host(model.codebook(1)?);
         // Code 0 (live) is untouched up to the smoothing renormalisation,
         // and it is the vector its statistics point at, not zero.
         assert!(max_abs_diff(&before[..8], &after[..8]) < 1e-3);
@@ -1929,6 +2227,7 @@ mod tests {
             nearest < 1e-3,
             "restarted code is {nearest} from every pooled vector"
         );
+        Ok(())
     }
 
     #[test]

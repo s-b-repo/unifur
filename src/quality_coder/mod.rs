@@ -233,25 +233,6 @@ impl Prompt {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
     use crate::codequality::Language;
@@ -338,32 +319,35 @@ mod tests {
     }
 
     #[test]
-    fn test_defect_severity_defaults_to_one() {
+    fn test_defect_severity_defaults_to_one() -> anyhow::Result<()> {
         // A classifier that does not report severity is implicitly
         // fully confident. This is the wrong default in production
         // but matches what every static-analysis tool emits, so it
         // is the safe assumption for the deserializer.
         let json = r#"{"category":"foo","span":[0,1]}"#;
-        let d: Defect = serde_json::from_str(json).unwrap();
+        let d: Defect = serde_json::from_str(json)?;
         assert_eq!(d.severity, 1.0);
+        Ok(())
     }
 
     #[test]
-    fn test_task_round_trip_through_json() {
+    fn test_task_round_trip_through_json() -> anyhow::Result<()> {
         let task = sample_task();
-        let json = serde_json::to_string(&task).unwrap();
-        let parsed: Task = serde_json::from_str(&json).unwrap();
+        let json = serde_json::to_string(&task)?;
+        let parsed: Task = serde_json::from_str(&json)?;
         assert_eq!(parsed, task);
+        Ok(())
     }
 
     #[test]
-    fn test_prompt_serializes_with_its_version() {
+    fn test_prompt_serializes_with_its_version() -> anyhow::Result<()> {
         // The version is part of the data: a future training run
         // that sees a prompt without a version is, by definition,
         // running against the wrong code.
         let task = sample_task();
         let prompt = task.prompt();
-        let json = serde_json::to_string(&prompt).unwrap();
+        let json = serde_json::to_string(&prompt)?;
         assert!(json.contains("\"version\":1"));
+        Ok(())
     }
 }

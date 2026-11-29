@@ -171,9 +171,11 @@ convention can reintroduce the imbalance. See
 ### Poor convergence
 
 Solutions:
-1. Increase warmup steps: `--num_warmup_steps 1000`
-2. Use cosine scheduler: `--scheduler_type cosine_with_min_lr`
-3. Increase consistency weight: `--consistency_weight 0.2`
+1. Use a schedule with warmup and decay: `--lr-schedule wsd` (the `q1`
+   quality-profile default for `lm train`) or `--lr-schedule cosine`
+2. Clip the global gradient norm: `--clip-norm 1`
+3. Normalize per-block losses: `dblocks train --normalize-block-loss` (see
+   the block-loss question above)
 4. Check sigma schedule visualization in W&B
 
 ### Slow inference

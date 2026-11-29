@@ -479,6 +479,11 @@ pub struct TraceReport {
     pub stopped: Option<String>,
     /// Traces written this run, per requested model id.
     pub served_by_model: std::collections::BTreeMap<String, usize>,
+    /// When [`Self::stopped`] is set: the earliest time (Unix ms) a rerun can
+    /// make progress -- the first pool reset, or the reset a
+    /// [`crate::teacher::GenerationHooks`] budget named. `None` when the run
+    /// was not stopped or no model will ever be usable again.
+    pub resume_at_unix_ms: Option<u64>,
 }
 
 /// Why one HTTP attempt did not produce a parseable body. Internal: the
@@ -500,6 +505,7 @@ enum AttemptError {
 pub struct NimClient {
     config: NimConfig,
     api_key: String,
+    direct_answers: bool,
 }
 
 impl NimClient {
@@ -527,7 +533,17 @@ impl NimClient {
             "NimConfig.timeout_secs must be positive"
         );
         ensure_curl()?;
-        Ok(Self { config, api_key })
+        Ok(Self {
+            config,
+            api_key,
+            direct_answers: false,
+        })
+    }
+
+    /// Request visible answers directly from a model that supports `enable_thinking`.
+    pub fn with_direct_answers(mut self) -> Self {
+        self.direct_answers = true;
+        self
     }
 
     /// Build a client from the process environment. Reads the endpoint
@@ -608,7 +624,9 @@ impl NimClient {
         request: &ChatRequest,
         allowance: &mut usize,
     ) -> anyhow::Result<ChatReply> {
-        let body = serde_json::to_vec(request).context("serialize chat request")?;
+        let body = self
+            .request_body(request)
+            .context("serialize chat request")?;
         let mut retries_used = 0u32;
         loop {
             ensure!(
@@ -794,7 +812,8 @@ impl NimClient {
     /// not run, the connection failed, the output was not HTTP). This is the
     /// transport [`crate::teacher`] builds its pause/rotate loop on.
     pub fn send_chat(&self, request: &ChatRequest) -> Result<HttpResponse, String> {
-        let body = serde_json::to_vec(request)
+        let body = self
+            .request_body(request)
             .map_err(|err| format!("failed to serialize the chat request: {err}"))?;
         curl_exchange(
             &self.config,
@@ -803,6 +822,15 @@ impl NimClient {
             &self.completions_url(),
             Some(&body),
         )
+    }
+
+    fn request_body(&self, request: &ChatRequest) -> serde_json::Result<Vec<u8>> {
+        if !self.direct_answers {
+            return serde_json::to_vec(request);
+        }
+        let mut body = serde_json::to_value(request)?;
+        body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": false});
+        serde_json::to_vec(&body)
     }
 
     /// The endpoint URL for one request.
@@ -1350,23 +1378,6 @@ fn fold_bucket(id: &str) -> u32 {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::wildcard_imports,
-    clippy::exit
-)]
 mod tests {
     use super::*;
 
@@ -1382,19 +1393,21 @@ mod tests {
     struct MockServer {
         addr: std::net::SocketAddr,
         stop: Arc<std::sync::atomic::AtomicBool>,
-        handle: Option<std::thread::JoinHandle<()>>,
+        handle: Option<std::thread::JoinHandle<anyhow::Result<()>>>,
         requests: Arc<AtomicCounter>,
         /// The raw header block of every request received, in order.
         heads: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl MockServer {
-        fn spawn(responder: impl Fn(usize) -> (u16, String) + Send + 'static) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        fn spawn(
+            responder: impl Fn(usize) -> (u16, String) + Send + 'static,
+        ) -> anyhow::Result<Self> {
+            let listener = TcpListener::bind("127.0.0.1:0").context("bind mock server")?;
             listener
                 .set_nonblocking(true)
-                .expect("nonblocking listener");
-            let addr = listener.local_addr().expect("local addr");
+                .context("nonblocking listener")?;
+            let addr = listener.local_addr().context("local addr")?;
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let requests = Arc::new(AtomicCounter::new(0));
             let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1406,26 +1419,31 @@ mod tests {
                     match listener.accept() {
                         Ok((stream, _)) => {
                             let n = thread_requests.fetch_add(1, AtomicOrdering::SeqCst) + 1;
-                            serve_connection(stream, &responder, n, &thread_heads);
+                            serve_connection(stream, &responder, n, &thread_heads)?;
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(2));
                         }
-                        Err(_) => break,
+                        Err(err) => return Err(err).context("accept mock request"),
                     }
                 }
+                Ok(())
             });
-            Self {
+            Ok(Self {
                 addr,
                 stop,
                 handle: Some(handle),
                 requests,
                 heads,
-            }
+            })
         }
 
-        fn heads(&self) -> Vec<String> {
-            self.heads.lock().expect("heads lock").clone()
+        fn heads(&self) -> anyhow::Result<Vec<String>> {
+            Ok(self
+                .heads
+                .lock()
+                .map_err(|err| anyhow::anyhow!("{}: {err}", "heads lock"))?
+                .clone())
         }
 
         fn url(&self) -> String {
@@ -1441,7 +1459,11 @@ mod tests {
         fn drop(&mut self) {
             self.stop.store(true, AtomicOrdering::SeqCst);
             if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
+                match handle.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => eprintln!("mock NIM server: {err:#}"),
+                    Err(err) => eprintln!("mock NIM server panicked: {err:?}"),
+                }
             }
         }
     }
@@ -1451,21 +1473,21 @@ mod tests {
         responder: &dyn Fn(usize) -> (u16, String),
         n: usize,
         heads: &std::sync::Mutex<Vec<String>>,
-    ) {
+    ) -> anyhow::Result<()> {
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
-            .expect("read timeout");
+            .context("read timeout")?;
         let mut head = Vec::new();
         let mut byte = [0u8; 1];
         while !head.ends_with(b"\r\n\r\n") && head.len() < 64 * 1024 {
             match stream.read(&mut byte) {
                 Ok(1) => head.push(byte[0]),
-                _ => return,
+                _ => return Ok(()),
             }
         }
         heads
             .lock()
-            .expect("heads lock")
+            .map_err(|err| anyhow::anyhow!("{}: {err}", "heads lock"))?
             .push(String::from_utf8_lossy(&head).into_owned());
         let head_text = String::from_utf8_lossy(&head).to_lowercase();
         let content_length = head_text
@@ -1479,7 +1501,7 @@ mod tests {
             .unwrap_or(0);
         let mut body = vec![0u8; content_length];
         if stream.read_exact(&mut body).is_err() {
-            return;
+            return Ok(());
         }
         let (status, body) = responder(n);
         let reason = match status {
@@ -1492,7 +1514,9 @@ mod tests {
             "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
-        let _ = stream.write_all(response.as_bytes());
+        stream
+            .write_all(response.as_bytes())
+            .context("write mock NIM response")
     }
 
     fn test_config(base_url: &str) -> NimConfig {
@@ -1511,8 +1535,8 @@ mod tests {
         }
     }
 
-    fn test_client(base_url: &str) -> NimClient {
-        NimClient::new(test_config(base_url), "test-key").expect("test client")
+    fn test_client(base_url: &str) -> anyhow::Result<NimClient> {
+        NimClient::new(test_config(base_url), "test-key").context("test client")
     }
 
     fn chat_request() -> ChatRequest {
@@ -1543,13 +1567,13 @@ mod tests {
             .collect()
     }
 
-    fn unique_tmp_dir(tag: &str) -> PathBuf {
+    fn unique_tmp_dir(tag: &str) -> anyhow::Result<PathBuf> {
         static COUNTER: AtomicCounter = AtomicCounter::new(0);
         let n = COUNTER.fetch_add(1, AtomicOrdering::SeqCst);
         let dir =
             std::env::temp_dir().join(format!("dblocks-nim-{tag}-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("create tmp dir");
-        dir
+        std::fs::create_dir_all(&dir).context("create tmp dir")?;
+        Ok(dir)
     }
 
     /// Removes an env var for the scope of the guard and restores it on drop.
@@ -1575,23 +1599,27 @@ mod tests {
     }
 
     #[test]
-    fn round_trip_parses_valid_response() {
-        let server = MockServer::spawn(|_| (200, ok_body("fn main() {}")));
-        let client = test_client(&server.url());
-        let reply = client.complete(&chat_request()).expect("completion");
+    fn round_trip_parses_valid_response() -> anyhow::Result<()> {
+        let server = MockServer::spawn(|_| (200, ok_body("fn main() {}")))?;
+        let client = test_client(&server.url())?;
+        let reply = client.complete(&chat_request()).context("completion")?;
         assert_eq!(reply.content, "fn main() {}");
         assert_eq!(reply.usage.prompt_tokens, 11);
         assert_eq!(reply.usage.completion_tokens, 7);
         assert_eq!(reply.usage.total_tokens, 18);
         assert_eq!(reply.model, "test-teacher");
         assert_eq!(server.request_count(), 1);
+        Ok(())
     }
 
     #[test]
-    fn unauthorized_names_the_key_env_var() {
-        let server = MockServer::spawn(|_| (401, "{\"error\":\"bad key\"}".to_string()));
-        let client = test_client(&server.url());
-        let err = client.complete(&chat_request()).unwrap_err();
+    fn unauthorized_names_the_key_env_var() -> anyhow::Result<()> {
+        let server = MockServer::spawn(|_| (401, "{\"error\":\"bad key\"}".to_string()))?;
+        let client = test_client(&server.url())?;
+        let err = client
+            .complete(&chat_request())
+            .err()
+            .context("expected the operation to fail")?;
         let message = format!("{err:#}");
         assert!(message.contains("401"), "status in error: {message}");
         assert!(
@@ -1599,52 +1627,66 @@ mod tests {
             "auth hint in error: {message}"
         );
         assert_eq!(server.request_count(), 1, "a 4xx must never be retried");
+        Ok(())
     }
 
     #[test]
-    fn server_error_is_retried_then_succeeds() {
+    fn server_error_is_retried_then_succeeds() -> anyhow::Result<()> {
         let server = MockServer::spawn(|n| {
             if n == 1 {
                 (500, "{\"error\":\"boom\"}".to_string())
             } else {
                 (200, ok_body("retried ok"))
             }
-        });
-        let client = test_client(&server.url());
+        })?;
+        let client = test_client(&server.url())?;
         let reply = client
             .complete(&chat_request())
-            .expect("completion after retry");
+            .context("completion after retry")?;
         assert_eq!(reply.content, "retried ok");
         assert_eq!(server.request_count(), 2);
+        Ok(())
     }
 
     #[test]
-    fn persistent_server_error_fails_after_bounded_retries() {
-        let server = MockServer::spawn(|_| (500, "{\"error\":\"always\"}".to_string()));
-        let client = test_client(&server.url());
-        let err = client.complete(&chat_request()).unwrap_err();
+    fn persistent_server_error_fails_after_bounded_retries() -> anyhow::Result<()> {
+        let server = MockServer::spawn(|_| (500, "{\"error\":\"always\"}".to_string()))?;
+        let client = test_client(&server.url())?;
+        let err = client
+            .complete(&chat_request())
+            .err()
+            .context("expected the operation to fail")?;
         assert!(format!("{err:#}").contains("500"));
         assert_eq!(server.request_count(), 3, "1 attempt + 2 retries");
+        Ok(())
     }
 
     #[test]
-    fn malformed_json_is_an_error() {
-        let server = MockServer::spawn(|_| (200, "this is not json".to_string()));
-        let client = test_client(&server.url());
-        let err = client.complete(&chat_request()).unwrap_err();
+    fn malformed_json_is_an_error() -> anyhow::Result<()> {
+        let server = MockServer::spawn(|_| (200, "this is not json".to_string()))?;
+        let client = test_client(&server.url())?;
+        let err = client
+            .complete(&chat_request())
+            .err()
+            .context("expected the operation to fail")?;
         assert!(format!("{err:#}").contains("not valid JSON"));
+        Ok(())
     }
 
     #[test]
-    fn empty_choices_is_an_error() {
-        let server = MockServer::spawn(|_| (200, "{\"choices\":[]}".to_string()));
-        let client = test_client(&server.url());
-        let err = client.complete(&chat_request()).unwrap_err();
+    fn empty_choices_is_an_error() -> anyhow::Result<()> {
+        let server = MockServer::spawn(|_| (200, "{\"choices\":[]}".to_string()))?;
+        let client = test_client(&server.url())?;
+        let err = client
+            .complete(&chat_request())
+            .err()
+            .context("expected the operation to fail")?;
         assert!(format!("{err:#}").contains("no choices"));
+        Ok(())
     }
 
     #[test]
-    fn null_content_names_the_token_cap() {
+    fn null_content_names_the_token_cap() -> anyhow::Result<()> {
         // A reasoning model that spends its whole budget thinking answers
         // with `content: null` and `finish_reason: "length"`; the error must
         // say so, not fail as a JSON parse.
@@ -1656,9 +1698,12 @@ mod tests {
                  \"completion_tokens\":8,\"total_tokens\":11}}"
                     .to_string(),
             )
-        });
-        let client = test_client(&server.url());
-        let err = client.complete(&chat_request()).unwrap_err();
+        })?;
+        let client = test_client(&server.url())?;
+        let err = client
+            .complete(&chat_request())
+            .err()
+            .context("expected the operation to fail")?;
         let message = format!("{err:#}");
         assert!(message.contains("no content"), "names the shape: {message}");
         assert!(message.contains("length"), "names the reason: {message}");
@@ -1666,44 +1711,46 @@ mod tests {
             message.contains("64"),
             "names the cap that was too small: {message}"
         );
+        Ok(())
     }
 
     #[test]
-    fn budget_caps_requests_and_reports_skips() {
-        let server = MockServer::spawn(|_| (200, ok_body("code")));
-        let client = test_client(&server.url());
-        let dir = unique_tmp_dir("budget");
+    fn budget_caps_requests_and_reports_skips() -> anyhow::Result<()> {
+        let server = MockServer::spawn(|_| (200, ok_body("code")))?;
+        let client = test_client(&server.url())?;
+        let dir = unique_tmp_dir("budget")?;
         let prompts = sample_prompts(3);
         let budget = TraceBudget { max_requests: 2 };
         let report = client
             .generate_traces(&prompts, &dir, budget)
-            .expect("generate traces");
+            .context("generate traces")?;
         assert_eq!(report.served, 2);
         assert_eq!(report.skipped_budget, 1);
         assert_eq!(report.skipped_existing, 0);
         assert_eq!(report.failed, 0);
         assert_eq!(server.request_count(), 2);
-        let text = std::fs::read_to_string(&report.out_path).expect("read traces");
+        let text = std::fs::read_to_string(&report.out_path).context("read traces")?;
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2);
-        let record: TraceRecord = serde_json::from_str(lines[0]).expect("parse trace line");
+        let record: TraceRecord = serde_json::from_str(lines[0]).context("parse trace line")?;
         assert_eq!(record.id, prompts[0].id());
         assert_eq!(record.language, "rust");
         assert_eq!(record.completion, "code");
         assert_eq!(record.usage.total_tokens, 18);
+        Ok(())
     }
 
     /// The budget caps HTTP *requests*, retries included, as its doc says. A
     /// prompt-counting budget let every prompt spend `max_retries + 1`
     /// requests: here that was 6 requests against a budget of 2.
     #[test]
-    fn budget_counts_retries_as_requests() {
-        let server = MockServer::spawn(|_| (500, "{\"error\":\"down\"}".to_string()));
-        let client = test_client(&server.url()); // max_retries: 2
-        let dir = unique_tmp_dir("budget-retries");
+    fn budget_counts_retries_as_requests() -> anyhow::Result<()> {
+        let server = MockServer::spawn(|_| (500, "{\"error\":\"down\"}".to_string()))?;
+        let client = test_client(&server.url())?; // max_retries: 2
+        let dir = unique_tmp_dir("budget-retries")?;
         let report = client
             .generate_traces(&sample_prompts(3), &dir, TraceBudget { max_requests: 2 })
-            .expect("generate traces");
+            .context("generate traces")?;
         assert_eq!(server.request_count(), 2, "the budget is a request cap");
         assert_eq!(
             report.failed, 1,
@@ -1711,17 +1758,18 @@ mod tests {
         );
         assert_eq!(report.skipped_budget, 2);
         assert_eq!(report.served, 0);
+        Ok(())
     }
 
     /// The key reaches the server, and it reaches it through curl's stdin,
     /// not its command line: the request carries exactly one Authorization
     /// header, and the body arrives intact from the staged file.
     #[test]
-    fn the_api_key_is_sent_as_a_header_and_the_body_intact() {
-        let server = MockServer::spawn(|_| (200, ok_body("ok")));
-        let client = test_client(&server.url());
-        client.complete(&chat_request()).expect("completion");
-        let heads = server.heads();
+    fn the_api_key_is_sent_as_a_header_and_the_body_intact() -> anyhow::Result<()> {
+        let server = MockServer::spawn(|_| (200, ok_body("ok")))?;
+        let client = test_client(&server.url())?;
+        client.complete(&chat_request()).context("completion")?;
+        let heads = server.heads()?;
         assert_eq!(heads.len(), 1);
         let lower = heads[0].to_lowercase();
         assert_eq!(
@@ -1730,23 +1778,24 @@ mod tests {
             "header block: {}",
             heads[0]
         );
-        let body_len = serde_json::to_vec(&chat_request()).unwrap().len();
+        let body_len = serde_json::to_vec(&chat_request())?.len();
         assert!(
             lower.contains(&format!("content-length: {body_len}")),
             "the body did not arrive whole: {}",
             heads[0]
         );
+        Ok(())
     }
 
     /// The staged body is private to the user, holds exactly the body, and is
     /// gone once the attempt that staged it is over.
     #[test]
-    fn a_staged_body_is_private_exact_and_removed() {
+    fn a_staged_body_is_private_exact_and_removed() -> anyhow::Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        let staged = BodyFile::create(b"{\"k\":1}").expect("stage");
+        let staged = BodyFile::create(b"{\"k\":1}").context("stage")?;
         let path = staged.path.clone();
-        assert_eq!(std::fs::read(&path).unwrap(), b"{\"k\":1}");
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(std::fs::read(&path)?, b"{\"k\":1}");
+        let mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "the staged body is readable by others");
         assert_eq!(
             staged.curl_arg(),
@@ -1754,6 +1803,7 @@ mod tests {
         );
         drop(staged);
         assert!(!path.exists(), "the staged body outlived its attempt");
+        Ok(())
     }
 
     #[test]
@@ -1762,62 +1812,67 @@ mod tests {
     }
 
     #[test]
-    fn resume_skips_prompts_already_in_the_file() {
-        let server = MockServer::spawn(|_| (200, ok_body("code")));
-        let client = test_client(&server.url());
-        let dir = unique_tmp_dir("resume");
+    fn resume_skips_prompts_already_in_the_file() -> anyhow::Result<()> {
+        let server = MockServer::spawn(|_| (200, ok_body("code")))?;
+        let client = test_client(&server.url())?;
+        let dir = unique_tmp_dir("resume")?;
         let prompts = sample_prompts(2);
         let budget = TraceBudget { max_requests: 10 };
 
         let first = client
             .generate_traces(&prompts, &dir, budget)
-            .expect("first run");
+            .context("first run")?;
         assert_eq!(first.served, 2);
         assert_eq!(server.request_count(), 2);
 
         let second = client
             .generate_traces(&prompts, &dir, budget)
-            .expect("second run");
+            .context("second run")?;
         assert_eq!(second.served, 0);
         assert_eq!(second.skipped_existing, 2);
         assert_eq!(server.request_count(), 2, "no new requests on resume");
 
         // The file still holds exactly the original two records.
-        let text = std::fs::read_to_string(second.out_path).expect("read traces");
+        let text = std::fs::read_to_string(second.out_path).context("read traces")?;
         assert_eq!(text.lines().count(), 2);
+        Ok(())
     }
 
     #[test]
-    fn resume_continues_after_a_budget_cutoff() {
-        let server = MockServer::spawn(|_| (200, ok_body("code")));
-        let client = test_client(&server.url());
-        let dir = unique_tmp_dir("resume-raise");
+    fn resume_continues_after_a_budget_cutoff() -> anyhow::Result<()> {
+        let server = MockServer::spawn(|_| (200, ok_body("code")))?;
+        let client = test_client(&server.url())?;
+        let dir = unique_tmp_dir("resume-raise")?;
         let prompts = sample_prompts(3);
 
         let first = client
             .generate_traces(&prompts, &dir, TraceBudget { max_requests: 1 })
-            .expect("first run");
+            .context("first run")?;
         assert_eq!((first.served, first.skipped_budget), (1, 2));
 
         let second = client
             .generate_traces(&prompts, &dir, TraceBudget { max_requests: 10 })
-            .expect("second run with raised budget");
+            .context("second run with raised budget")?;
         assert_eq!((second.served, second.skipped_existing), (2, 1));
         assert_eq!(server.request_count(), 3);
-        let text = std::fs::read_to_string(second.out_path).expect("read traces");
+        let text = std::fs::read_to_string(second.out_path).context("read traces")?;
         assert_eq!(text.lines().count(), 3);
+        Ok(())
     }
 
     #[test]
-    fn corrupt_trace_file_fails_loudly() {
-        let server = MockServer::spawn(|_| (200, ok_body("code")));
-        let client = test_client(&server.url());
-        let dir = unique_tmp_dir("corrupt");
-        std::fs::write(dir.join("traces.jsonl"), "not json at all\n").expect("seed corrupt file");
+    fn corrupt_trace_file_fails_loudly() -> anyhow::Result<()> {
+        let server = MockServer::spawn(|_| (200, ok_body("code")))?;
+        let client = test_client(&server.url())?;
+        let dir = unique_tmp_dir("corrupt")?;
+        std::fs::write(dir.join("traces.jsonl"), "not json at all\n")
+            .context("seed corrupt file")?;
         let err = client
             .generate_traces(&sample_prompts(1), &dir, TraceBudget::default())
-            .unwrap_err();
+            .err()
+            .context("expected the operation to fail")?;
         assert!(format!("{err:#}").contains("line 1"));
+        Ok(())
     }
 
     #[test]
@@ -1829,22 +1884,23 @@ mod tests {
     }
 
     #[test]
-    fn config_round_trips_through_serde_with_defaults() {
-        let config: NimConfig = serde_json::from_str("{}").expect("defaults parse");
+    fn config_round_trips_through_serde_with_defaults() -> anyhow::Result<()> {
+        let config: NimConfig = serde_json::from_str("{}").context("defaults parse")?;
         assert_eq!(config.base_url, DEFAULT_BASE_URL);
         assert_eq!(config.model, DEFAULT_MODEL);
         assert_eq!(config.api_key_env, DEFAULT_API_KEY_ENV);
         assert!(config.timeout_secs > 0);
+        Ok(())
     }
 
     #[test]
-    fn from_env_without_key_fails_with_instructions() {
+    fn from_env_without_key_fails_with_instructions() -> anyhow::Result<()> {
         let _guard = EnvGuard::unset(DEFAULT_API_KEY_ENV);
         // `.err()` avoids a `Debug` bound on `NimClient`: the client holds the
         // API key and deliberately does not implement `Debug`.
         let err = NimClient::from_env()
             .err()
-            .expect("from_env without a key must fail");
+            .context("from_env without a key must fail")?;
         let message = format!("{err:#}");
         assert!(
             message.contains(DEFAULT_API_KEY_ENV),
@@ -1855,29 +1911,31 @@ mod tests {
             message.contains("build.nvidia.com"),
             "says where to get a key: {message}"
         );
+        Ok(())
     }
 
     #[test]
-    fn read_traces_round_trips_a_generated_file() {
-        let server = MockServer::spawn(|_| (200, ok_body("code")));
-        let client = test_client(&server.url());
-        let dir = unique_tmp_dir("read");
+    fn read_traces_round_trips_a_generated_file() -> anyhow::Result<()> {
+        let server = MockServer::spawn(|_| (200, ok_body("code")))?;
+        let client = test_client(&server.url())?;
+        let dir = unique_tmp_dir("read")?;
         let prompts = sample_prompts(3);
         let report = client
             .generate_traces(&prompts, &dir, TraceBudget::default())
-            .expect("generate traces");
-        let records = read_traces(&report.out_path).expect("read traces back");
+            .context("generate traces")?;
+        let records = read_traces(&report.out_path).context("read traces back")?;
         assert_eq!(records.len(), 3);
         for (record, prompt) in records.iter().zip(prompts.iter()) {
             assert_eq!(record.id, prompt.id());
             assert_eq!(record.prompt, prompt.prompt);
             assert_eq!(record.completion, "code");
         }
+        Ok(())
     }
 
     #[test]
-    fn read_traces_names_the_corrupt_line() {
-        let dir = unique_tmp_dir("read-corrupt");
+    fn read_traces_names_the_corrupt_line() -> anyhow::Result<()> {
+        let dir = unique_tmp_dir("read-corrupt")?;
         let path = dir.join("traces.jsonl");
         let good = serde_json::to_string(&TraceRecord {
             id: "a".to_string(),
@@ -1891,20 +1949,23 @@ mod tests {
             provider: String::new(),
             requested_model: String::new(),
         })
-        .expect("serialize record");
-        std::fs::write(&path, format!("{good}\ngarbage\n")).expect("write file");
-        let err = read_traces(&path).unwrap_err();
+        .context("serialize record")?;
+        std::fs::write(&path, format!("{good}\ngarbage\n")).context("write file")?;
+        let err = read_traces(&path)
+            .err()
+            .context("expected the operation to fail")?;
         let message = format!("{err:#}");
         assert!(message.contains("line 2"), "names the line: {message}");
         assert!(
             message.contains("traces.jsonl"),
             "names the file: {message}"
         );
+        Ok(())
     }
 
     #[test]
-    fn read_traces_rejects_duplicate_ids() {
-        let dir = unique_tmp_dir("read-dup");
+    fn read_traces_rejects_duplicate_ids() -> anyhow::Result<()> {
+        let dir = unique_tmp_dir("read-dup")?;
         let path = dir.join("traces.jsonl");
         let record = TraceRecord {
             id: "dup".to_string(),
@@ -1918,12 +1979,15 @@ mod tests {
             provider: String::new(),
             requested_model: String::new(),
         };
-        let line = serde_json::to_string(&record).expect("serialize record");
-        std::fs::write(&path, format!("{line}\n{line}\n")).expect("write file");
-        let err = read_traces(&path).unwrap_err();
+        let line = serde_json::to_string(&record).context("serialize record")?;
+        std::fs::write(&path, format!("{line}\n{line}\n")).context("write file")?;
+        let err = read_traces(&path)
+            .err()
+            .context("expected the operation to fail")?;
         let message = format!("{err:#}");
         assert!(message.contains("dup"), "names the id: {message}");
         assert!(message.contains("line 2"), "names the line: {message}");
+        Ok(())
     }
 
     #[test]
@@ -1968,20 +2032,20 @@ mod tests {
     /// correct code, so the assertion is about *which* one reaches disk, not
     /// about the gate rejecting everything.
     #[test]
-    fn a_contaminated_teacher_reply_is_never_written() {
+    fn a_contaminated_teacher_reply_is_never_written() -> anyhow::Result<()> {
         let server = MockServer::spawn(|n| {
             if n == 1 {
                 (200, ok_body("fn add(a: i32, b: i32) -> i32 { todo!() }"))
             } else {
                 (200, ok_body("fn add(a: i32, b: i32) -> i32 { a + b }"))
             }
-        });
-        let client = test_client(&server.url());
-        let dir = unique_tmp_dir("gate");
+        })?;
+        let client = test_client(&server.url())?;
+        let dir = unique_tmp_dir("gate")?;
         let prompts = sample_prompts(3);
         let report = client
             .generate_traces(&prompts, &dir, TraceBudget { max_requests: 3 })
-            .expect("generate traces");
+            .context("generate traces")?;
 
         // Three replies came back; one was refused, so two are on disk and
         // `served` counts only what is actually there.
@@ -1999,45 +2063,47 @@ mod tests {
             Some(1)
         );
 
-        let records = read_traces(&report.out_path).expect("read traces");
+        let records = read_traces(&report.out_path).context("read traces")?;
         assert_eq!(records.len(), 2, "one reply must never reach the file");
         assert!(
             records.iter().all(|r| !r.completion.contains("todo!")),
             "a refused reply was written: {:?}",
             records.iter().map(|r| &r.completion).collect::<Vec<_>>()
         );
+        Ok(())
     }
 
     #[test]
-    fn a_gate_that_rejects_every_reply_leaves_no_traces_and_says_so() {
-        let server = MockServer::spawn(|_| (200, ok_body("fn f() { todo!() }")));
-        let client = test_client(&server.url());
-        let dir = unique_tmp_dir("gate-all");
+    fn a_gate_that_rejects_every_reply_leaves_no_traces_and_says_so() -> anyhow::Result<()> {
+        let server = MockServer::spawn(|_| (200, ok_body("fn f() { todo!() }")))?;
+        let client = test_client(&server.url())?;
+        let dir = unique_tmp_dir("gate-all")?;
         let report = client
             .generate_traces(&sample_prompts(2), &dir, TraceBudget { max_requests: 2 })
-            .expect("generate traces");
+            .context("generate traces")?;
         assert_eq!(report.served, 0);
         assert_eq!(report.cheat_scan.dropped, 2);
-        let records = read_traces(&report.out_path).expect("read traces");
+        let records = read_traces(&report.out_path).context("read traces")?;
         assert!(
             records.is_empty(),
             "an all-rejected run left {} traces behind",
             records.len()
         );
+        Ok(())
     }
 
     #[test]
-    fn split_is_deterministic_complete_and_exclusive() {
-        let server = MockServer::spawn(|_| (200, ok_body("code")));
-        let client = test_client(&server.url());
-        let dir = unique_tmp_dir("split");
+    fn split_is_deterministic_complete_and_exclusive() -> anyhow::Result<()> {
+        let server = MockServer::spawn(|_| (200, ok_body("code")))?;
+        let client = test_client(&server.url())?;
+        let dir = unique_tmp_dir("split")?;
         let report = client
             .generate_traces(&sample_prompts(20), &dir, TraceBudget { max_requests: 20 })
-            .expect("generate traces");
-        let records = read_traces(&report.out_path).expect("read traces");
+            .context("generate traces")?;
+        let records = read_traces(&report.out_path).context("read traces")?;
 
-        let (train_a, val_a) = split_traces(records.clone(), 25).expect("split");
-        let (train_b, val_b) = split_traces(records, 25).expect("split again");
+        let (train_a, val_a) = split_traces(records.clone(), 25).context("split")?;
+        let (train_b, val_b) = split_traces(records, 25).context("split again")?;
         let ids =
             |records: &[TraceRecord]| records.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(&train_a), ids(&train_b), "deterministic train fold");
@@ -2054,10 +2120,11 @@ mod tests {
         );
         // 20 distinct hash buckets should land some records in each fold at 25%.
         assert!(!train_a.is_empty() && !val_a.is_empty());
+        Ok(())
     }
 
     #[test]
-    fn split_edges_put_everything_in_one_fold() {
+    fn split_edges_put_everything_in_one_fold() -> anyhow::Result<()> {
         let records: Vec<TraceRecord> = sample_prompts(5)
             .iter()
             .map(|p| TraceRecord {
@@ -2073,17 +2140,18 @@ mod tests {
                 requested_model: String::new(),
             })
             .collect();
-        let (train, val) = split_traces(records.clone(), 0).expect("split 0");
+        let (train, val) = split_traces(records.clone(), 0).context("split 0")?;
         assert_eq!((train.len(), val.len()), (5, 0));
-        let (train, val) = split_traces(records.clone(), 100).expect("split 100");
+        let (train, val) = split_traces(records.clone(), 100).context("split 100")?;
         assert_eq!((train.len(), val.len()), (0, 5));
         assert!(split_traces(records, 101).is_err(), "101 is out of range");
+        Ok(())
     }
 
     /// A short 429 is waited out inside `complete` (the retry-after is 0 and
     /// the test policy has no jitter), and the retry succeeds.
     #[test]
-    fn a_short_rate_limit_is_waited_out_and_retried() {
+    fn a_short_rate_limit_is_waited_out_and_retried() -> anyhow::Result<()> {
         let server = MockServer::spawn(|n| {
             if n == 1 {
                 (
@@ -2094,19 +2162,20 @@ mod tests {
             } else {
                 (200, ok_body("after the pause"))
             }
-        });
-        let client = test_client(&server.url());
+        })?;
+        let client = test_client(&server.url())?;
         let reply = client
             .complete(&chat_request())
-            .expect("completion after pause");
+            .context("completion after pause")?;
         assert_eq!(reply.content, "after the pause");
         assert_eq!(server.request_count(), 2);
+        Ok(())
     }
 
     /// A daily cap whose reset is hours away is not slept through by
     /// `complete`: it fails at once, naming the kind and the reset.
     #[test]
-    fn a_far_daily_cap_fails_fast_with_its_reset() {
+    fn a_far_daily_cap_fails_fast_with_its_reset() -> anyhow::Result<()> {
         let reset = system_now_unix_ms() + 6 * 3_600_000;
         let server = MockServer::spawn(move |_| {
             (
@@ -2115,9 +2184,12 @@ mod tests {
                     "{{\"error\":{{\"code\":429,\"message\":\"Rate limit exceeded: free-models-per-day\",\"metadata\":{{\"headers\":{{\"X-RateLimit-Reset\":\"{reset}\"}}}}}}}}"
                 ),
             )
-        });
-        let client = test_client(&server.url());
-        let err = client.complete(&chat_request()).unwrap_err();
+        })?;
+        let client = test_client(&server.url())?;
+        let err = client
+            .complete(&chat_request())
+            .err()
+            .context("expected the operation to fail")?;
         let message = format!("{err:#}");
         assert!(message.contains("daily limit"), "{message}");
         assert!(
@@ -2125,13 +2197,14 @@ mod tests {
             "names the reset: {message}"
         );
         assert_eq!(server.request_count(), 1);
+        Ok(())
     }
 
     /// OpenRouter requests carry the generic attribution header, and a NIM
     /// request does not; the exchange's headers reach the caller.
     #[test]
-    fn openrouter_requests_carry_the_attribution_header() {
-        let server = MockServer::spawn(|_| (200, ok_body("ok")));
+    fn openrouter_requests_carry_the_attribution_header() -> anyhow::Result<()> {
+        let server = MockServer::spawn(|_| (200, ok_body("ok")))?;
         let client = NimClient::new(
             NimConfig {
                 provider: Provider::OpenRouter,
@@ -2139,13 +2212,16 @@ mod tests {
             },
             "test-key",
         )
-        .expect("client");
-        let response = client.send_chat(&chat_request()).expect("exchange");
+        .context("client")?;
+        let response = client
+            .send_chat(&chat_request())
+            .map_err(|err| anyhow!("OpenRouter exchange: {err}"))?;
         assert_eq!(response.status, 200);
         assert_eq!(response.header("content-type"), Some("application/json"));
-        let nim = test_client(&server.url());
-        nim.send_chat(&chat_request()).expect("exchange");
-        let heads = server.heads();
+        let nim = test_client(&server.url())?;
+        nim.send_chat(&chat_request())
+            .map_err(|err| anyhow!("NIM exchange: {err}"))?;
+        let heads = server.heads()?;
         assert!(
             heads[0].to_lowercase().contains("x-title: unifur"),
             "{}",
@@ -2159,12 +2235,13 @@ mod tests {
                 .count(),
             1
         );
+        Ok(())
     }
 
     #[test]
-    fn providers_parse_and_default() {
-        assert_eq!(Provider::parse("OpenRouter").unwrap(), Provider::OpenRouter);
-        assert_eq!(Provider::parse("nim").unwrap(), Provider::Nim);
+    fn providers_parse_and_default() -> anyhow::Result<()> {
+        assert_eq!(Provider::parse("OpenRouter")?, Provider::OpenRouter);
+        assert_eq!(Provider::parse("nim")?, Provider::Nim);
         assert!(Provider::parse("other").is_err());
         let open = NimConfig::for_provider(Provider::OpenRouter);
         assert_eq!(open.base_url, OPENROUTER_BASE_URL);
@@ -2173,16 +2250,17 @@ mod tests {
             .base_url
             .is_empty());
         // An old sidecar without the new fields still parses, as NIM.
-        let old: NimConfig = serde_json::from_str("{\"model\":\"m\"}").unwrap();
+        let old: NimConfig = serde_json::from_str("{\"model\":\"m\"}")?;
         assert_eq!(old.provider, Provider::Nim);
         // An old trace line without provenance still parses.
         let line = "{\"id\":\"a\",\"language\":\"rust\",\"prompt\":\"p\",\"completion\":\"c\",\"model\":\"m\",\"usage\":{},\"seed\":0}";
-        let record: TraceRecord = serde_json::from_str(line).unwrap();
+        let record: TraceRecord = serde_json::from_str(line)?;
         assert!(record.provider.is_empty() && record.requested_model.is_empty());
         assert!(
-            !serde_json::to_string(&record).unwrap().contains("provider"),
+            !serde_json::to_string(&record)?.contains("provider"),
             "empty provenance stays off the wire"
         );
+        Ok(())
     }
 
     /// Real-API smoke test. Ignored by default AND gated on the key: without
@@ -2194,12 +2272,12 @@ mod tests {
     /// ```
     #[test]
     #[ignore = "spends real tokens; run explicitly with NVIDIA_API_KEY set"]
-    fn real_api_smoke() {
+    fn real_api_smoke() -> anyhow::Result<()> {
         if std::env::var(DEFAULT_API_KEY_ENV).is_err() {
             eprintln!("[nim] {DEFAULT_API_KEY_ENV} not set; skipping real-API smoke test");
-            return;
+            return Ok(());
         }
-        let client = NimClient::from_env().expect("client from env");
+        let client = NimClient::from_env().context("client from env")?;
         let request = ChatRequest {
             model: client.config().model.clone(),
             messages: vec![ChatMessage::user("Reply with exactly the word: ok")],
@@ -2207,11 +2285,12 @@ mod tests {
             // Room for a reasoning model's hidden thinking plus the word.
             max_tokens: 256,
         };
-        let reply = client.complete(&request).expect("real completion");
+        let reply = client.complete(&request).context("real completion")?;
         assert!(!reply.content.trim().is_empty());
         eprintln!(
             "[nim] smoke usage: prompt={} completion={} total={}",
             reply.usage.prompt_tokens, reply.usage.completion_tokens, reply.usage.total_tokens
         );
+        Ok(())
     }
 }

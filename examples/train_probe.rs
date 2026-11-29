@@ -76,6 +76,15 @@ use diffusionblocks::student::{
 };
 use std::path::{Path, PathBuf};
 
+/// The allocator `dblocks` installs, so a seeded run of this example computes
+/// the same bits in every process and the same bits as the `dblocks` command
+/// it mirrors: without it the CPU backend's reciprocal depends on where each
+/// buffer happens to be allocated (see
+/// [`diffusionblocks::experiment::run::SimdAlignedAllocator`]).
+#[global_allocator]
+static ALLOCATOR: diffusionblocks::experiment::run::SimdAlignedAllocator =
+    diffusionblocks::experiment::run::SimdAlignedAllocator;
+
 /// One measured run: total trainer seconds for `steps` steps.
 struct RunOutcome {
     backend: &'static str,

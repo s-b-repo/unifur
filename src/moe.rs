@@ -988,27 +988,9 @@ impl<B: Backend> MoELayer<B> {
 }
 
 #[cfg(test)]
-// A test says "this must have worked" with `unwrap`, which is the right
-// thing for a test to say. The grant is scoped to this module: production
-// code in the same file is still denied it (see the `[lints]` table in
-// `Cargo.toml` and the contract in the crate docs).
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unreachable,
-    clippy::dbg_macro,
-    clippy::let_underscore_must_use,
-    clippy::redundant_pattern_matching,
-    clippy::mem_forget,
-    clippy::exit,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
     use burn::tensor::Distribution;
     use burn_ndarray::NdArray;
 
@@ -1050,7 +1032,7 @@ mod tests {
     }
 
     #[test]
-    fn test_selection_bias_survives_growth_and_starts_at_zero() {
+    fn test_selection_bias_survives_growth_and_starts_at_zero() -> anyhow::Result<()> {
         let device = Default::default();
         let mut router = TopKRouter::<B>::new(3, 2, &device);
         assert!(!router.has_balance_bias());
@@ -1062,7 +1044,7 @@ mod tests {
         router.ensure_balance_bias();
         let zeros: Vec<f32> = router
             .balance_bias()
-            .unwrap()
+            .context("expected balance bias")?
             .into_data()
             .convert::<f32>()
             .iter::<f32>()
@@ -1072,7 +1054,7 @@ mod tests {
         router.nudge_balance_bias(&[0.9, 0.1], 0.5);
         let moved: Vec<f32> = router
             .balance_bias()
-            .unwrap()
+            .context("expected balance bias")?
             .into_data()
             .convert::<f32>()
             .iter::<f32>()
@@ -1095,12 +1077,13 @@ mod tests {
         );
         let grown: Vec<f32> = wider
             .balance_bias()
-            .unwrap()
+            .context("expected balance bias")?
             .into_data()
             .convert::<f32>()
             .iter::<f32>()
             .collect();
         assert_eq!(grown, vec![-0.5, 0.5, 0.0]);
+        Ok(())
     }
 
     fn row(values: &[f32]) -> Tensor<B, 2> {
