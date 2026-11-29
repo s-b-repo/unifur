@@ -240,9 +240,9 @@ pub struct AdmissionDefaults {
     pub require_admitted_corpora: bool,
 }
 
-/// `examples/nim_distill_low_memory.rs`. This crate does not wire these
-/// (the trainer has its own owner); the table is the specification the
-/// trainer reads, with the inventory evidence per field.
+/// `examples/nim_distill_low_memory.rs`, which reads this table for every
+/// control its command line leaves unset (`Settings::resolve` there), with
+/// the inventory evidence per field.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LowMemoryTrainerDefaults {
     /// `--sampler` (Q03). Q1: `epoch-permutation` (v1 leaves ~31.9% of the

@@ -1016,9 +1016,8 @@ The table also specifies the `q1` defaults of `examples/nim_distill_low_memory.r
 byte on 512 rows, at least 12 kept checkpoints, run directory under `--out`,
 an always-on finite-update check, the answer-letter preflight, warm-start LR
 0.001 and full rotation cycles) in
-`diffusionblocks::defaults::defaults(profile).low_memory_trainer`. That
-trainer does not read the table yet: until it does, pass those flags
-explicitly.
+`diffusionblocks::defaults::defaults(profile).low_memory_trainer`, and that
+trainer reads it: see [Low-memory trainer run controls](#low-memory-trainer-run-controls).
 
 ### Low-memory trainer run controls
 
@@ -1026,14 +1025,44 @@ explicitly.
 from the last to the first, then one shared group (29 groups for the 28-layer
 science student). Update `step` trains group
 `(step / steps_per_group + group_offset) % groups` on row
-`splitmix64(seed, step) % rows` of a ChaCha12 shuffle of the traces. Every
-control below is opt-in. Without them, arguments, stdout and arithmetic are the
-historical ones (the arithmetic is now bit-reproducible; see **Determinism**
-below), and a recipe with offset 0 is unchanged, so earlier checkpoints resume. Each checkpoint's `student.state/state.json` `extras`
-records `group_cursor` (`next_group`, `updates_into_group`), `sampler`
-(version, row count, shuffle seed), `dataset_events` (`warm-start` and
-`prefix-extension` with previous and new row counts and digests),
-`build_provenance` and `trainer_source_sha256`.
+`splitmix64(seed, step) % rows` of a ChaCha12 shuffle of the traces. Under
+`--profile legacy` every control below is opt-in: without them, arguments,
+stdout and arithmetic are the historical ones (the arithmetic is now
+bit-reproducible; see **Determinism** below), and a recipe with offset 0 is
+unchanged, so earlier checkpoints resume. Each checkpoint's
+`student.state/state.json` `extras` records `group_cursor` (`next_group`,
+`updates_into_group`), `sampler` (version, row count, shuffle seed),
+`dataset_events` (`warm-start` and `prefix-extension` with previous and new
+row counts and digests), `build_provenance`, `trainer_source_sha256` and
+`host` (backend, CPU model, AVX2/AVX-512, compute threads).
+
+**Profiles.** The trainer reads `defaults(profile).low_memory_trainer`. A new
+run (and a warm start with `--init-weights`) takes the newest profile, `q1`,
+unless `--profile legacy` is given; a resume takes the profile its checkpoint
+recorded, a checkpoint without `quality_profile` (every checkpoint written
+before profiles) is `legacy`, and a different `--profile` on a resume is
+refused. Explicit flags always win; the boolean controls take `false` to turn
+a `q1` default off (`--trace-preflight false`). A non-legacy run prints
+`{"quality_profile": ...}` (the resolved values) first and saves
+`quality_profile` in its recipe; a legacy run prints and saves exactly what it
+did before. Under `q1`, a run with no explicit flags gets: `--sampler
+epoch-permutation`; `--lr-schedule wsd` (decay over the last 20% to 0.1x);
+held-out bits per byte on 512 rows (with `--heldout-traces`); 12 kept
+checkpoints and `--run-dir <out>/run` (with `--out`); the finite-update check
+on every step; `--trace-preflight`; `--lr 0.001` for a warm start; full
+rotation cycles for a new rotating run; and a check that `--traces` and
+`--heldout-traces` are the bytes a `manifest.json` beside them records
+(`files.<name>.sha256`; `--unverified-traces` trains anyway and is recorded).
+Without `--lr`, a resume uses its recorded rate.
+
+**Host records.** A resume compares the host in the checkpoint's
+`extras.host` with this one. A different backend or CPU class (model or vector
+extensions) is refused unless `--allow-host-change`: bits are reproducible
+only within one class. A different thread count alone is reported. Either
+change is printed as `{"host_change": ...}` and kept in `extras.host_changes`
+and the run record; `run.json` also records `resources.host`. A checkpoint
+without `extras.host` resumes as before. Moving a run to another machine, or
+later to a GPU backend, is that one flag.
 
 | Flag | Effect |
 |---|---|
@@ -1048,6 +1077,15 @@ records `group_cursor` (`next_group`, `updates_into_group`), `sampler`
 | `--heldout-traces F --heldout-rows K` | Early-stop metric: token-weighted completion CE of the first `K` rows (32) of `F` in seeded order, lower is better. |
 | `--early-stop-metric-file F` | Early-stop metric: `{"step": N, "value": x}` lines written by an evaluator for each window's checkpoint (`W` must be a multiple of `--checkpoint-every`). `--early-stop-goal max|min`; `--early-stop-wait-secs` waits for the line, and a missing value fails the run. |
 | `--fail-before-publish STEP` | Recovery drill: fail after staging the checkpoint of `STEP` and before publishing it, as an interrupted write would. |
+| `--all-groups` | One group: every parameter trains on every update (pretraining a base whose gradients fit). Saved in the recipe. |
+| `--sampler epoch-permutation` | Every row once per epoch, in a seeded per-epoch permutation indexed by the step (resume-exact). Saved in the recipe and as the sampler version. `q1` default. |
+| `--lr-schedule wsd` (`--wsd-decay-fraction 0.2`, `--wsd-floor 0.1`) | `--lr` as the stable phase, then a linear decay to `floor x lr` over the final fraction of `--steps`. Saved in the recipe. `q1` default. |
+| `--heldout-bits-per-byte` | The held-out metric is bits per byte (summed completion NLL / ln 2 / supervised completion bytes). Saved in the recipe. `q1` default with `--heldout-traces`. |
+| `--keep-checkpoints N` | Keep the newest `N` published checkpoints, never the one `best.json` pins. With early stopping and `--out`, `best.json` names the best held-out checkpoint; an early stop exports it, and the done marker names it as `export_checkpoint`. `q1`: 12. |
+| `--scan-prompt-secrets`, `--gate-version v2` | The loader also drops rows whose prompt holds a credential; gate with that AntiCheat gate version, routed by each row's `language` label. Both saved in the recipe. |
+| `--train-expert ... --init-expert-from <box>/<key>` | Start a grown expert from a stored module's weights (upcycling from `field/general`), checked by digest. Saved in the recipe. |
+| `--done-marker F` | Without `--export-expert`: written when the run stops, naming the last and best checkpoints. |
+| `--profile legacy\|q1`, `--unverified-traces`, `--allow-host-change` | See **Profiles** and **Host records** above. |
 
 `--run-dir` writes:
 

@@ -53,6 +53,22 @@
 //! - `--lr-schedule wsd`: the constant `--lr` as the stable phase, then a linear
 //!   decay to `--wsd-floor` x lr over the final `--wsd-decay-fraction` of the
 //!   steps (`schedule::Wsd`, no warmup).
+//!
+//! Quality profiles (`--profile legacy|q1`, `diffusionblocks::defaults`): the
+//! controls above that `defaults(profile).low_memory_trainer` names get their
+//! default from the run's profile. A new run (and a warm start) takes the
+//! newest profile, `q1`; a resume takes the profile its checkpoint recorded,
+//! and a checkpoint without `quality_profile` is `legacy`, whose defaults are
+//! every historical value above, so it resumes exactly as before. An explicit
+//! flag always wins, and a non-legacy profile is saved in the recipe.
+//!
+//! Every checkpoint also records the host it was computed on (`extras.host`:
+//! backend, CPU model, vector extensions, compute threads). A resume on a
+//! different backend or CPU class is refused unless `--allow-host-change` is
+//! given (a later move to another machine, or to a GPU backend, then needs
+//! only that flag); the change is recorded in `extras.host_changes` and the
+//! run record. A different thread count alone is reported and recorded, not
+//! refused.
 
 use std::{
     collections::BTreeMap,
@@ -76,9 +92,11 @@ use clap::Parser;
 use diffusionblocks::{
     cheat::{CheatGate, GateVersion},
     checkpoint::{self, BuildProvenance, TrainState},
+    defaults::{self, QualityProfile},
     experiment::run::{
         self as runs, CheckpointRecord, EarlyStop, Exposure, ExposureTally, GroupSchedule,
-        Heartbeat, MetricGoal, ParentRef, ResourceRecord, RunRecord, RunState, TraceRow,
+        Heartbeat, HostRecord, MetricGoal, ParentRef, ResourceRecord, RunRecord, RunState,
+        TraceRow,
     },
     modules::{self, ComposeRequest, ExpertTrainingPlan, LayoutPolicy, ModuleId, ModuleStore},
     mosme::TrainableSet,
@@ -116,8 +134,10 @@ struct Args {
     traces: PathBuf,
     #[arg(long)]
     steps: usize,
-    #[arg(long, default_value_t = 0.01)]
-    lr: f64,
+    /// Learning rate. Unset: the recorded rate on a resume, the profile's
+    /// warm-start rate with --init-weights (q1: 0.001), otherwise 0.01.
+    #[arg(long)]
+    lr: Option<f64>,
     #[arg(long, default_value_t = 42)]
     seed: u64,
     /// Number of consecutive updates before rotating to the next group.
@@ -144,19 +164,21 @@ struct Args {
     #[arg(long, requires = "init_weights", conflicts_with = "group_offset")]
     continue_group_cursor: bool,
     /// Refuse a window in which the groups would not all receive the same
-    /// positive number of updates.
-    #[arg(long)]
-    require_full_cycles: bool,
+    /// positive number of updates (`--require-full-cycles false` turns the
+    /// q1 default off). Unset: the profile's, for a new rotating run.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    require_full_cycles: Option<bool>,
     /// Report target answer letters per source and refuse the traces when one
-    /// letter's share exceeds --max-letter-share.
-    #[arg(long)]
-    trace_preflight: bool,
+    /// letter's share exceeds --max-letter-share (`--trace-preflight false`
+    /// turns the q1 default off). Unset: the profile's.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    trace_preflight: Option<bool>,
     /// Largest share one answer letter may have (overall and per source with
     /// at least 20 lettered rows) under --trace-preflight.
     #[arg(long, default_value_t = 0.40)]
     max_letter_share: f64,
     /// Report a skewed letter distribution without refusing the traces.
-    #[arg(long, requires = "trace_preflight")]
+    #[arg(long)]
     allow_letter_skew: bool,
     /// Add update telemetry to each step line and write cost to each
     /// checkpoint line.
@@ -166,14 +188,16 @@ struct Args {
     #[arg(long)]
     min_available_mib: Option<u64>,
     /// Write heartbeat.json, run.json, exposure.jsonl and
-    /// exposure-summary.json for this run here.
+    /// exposure-summary.json for this run here. Unset: `<out>/run` under a
+    /// profile that keeps a run directory (q1), otherwise none.
     #[arg(long)]
     run_dir: Option<PathBuf>,
-    /// Record label; part of the run id.
-    #[arg(long, requires = "run_dir")]
+    /// Record label; part of the run id (needs a run directory).
+    #[arg(long)]
     label: Option<String>,
-    /// The hypothesis this run tests, for the run record.
-    #[arg(long, requires = "run_dir")]
+    /// The hypothesis this run tests, for the run record (needs a run
+    /// directory).
+    #[arg(long)]
     hypothesis: Option<String>,
     /// Evaluate the early-stop metric at every multiple of this step.
     #[arg(long)]
@@ -199,12 +223,15 @@ struct Args {
     #[arg(long)]
     heldout_traces: Option<PathBuf>,
     /// Held-out rows scored per window (the first rows of the seeded order).
-    #[arg(long, default_value_t = 32)]
-    heldout_rows: usize,
+    /// Unset: the profile's (legacy 32, q1 512; never more than there are).
+    #[arg(long)]
+    heldout_rows: Option<usize>,
     /// The held-out metric is bits per byte (summed completion NLL / ln 2 /
-    /// supervised completion bytes) instead of the per-token CE.
-    #[arg(long, requires = "heldout_traces")]
-    heldout_bits_per_byte: bool,
+    /// supervised completion bytes) instead of the per-token CE
+    /// (`--heldout-bits-per-byte false` keeps CE under q1). Unset: the
+    /// profile's.
+    #[arg(long, requires = "heldout_traces", num_args = 0..=1, default_missing_value = "true")]
+    heldout_bits_per_byte: Option<bool>,
     /// Recovery drill: fail after staging this step's checkpoint and before
     /// publishing it, as an interrupted write would.
     #[arg(long, requires = "out")]
@@ -256,20 +283,22 @@ struct Args {
     all_groups: bool,
     /// How each update picks its row: `with-replacement` (historical:
     /// `splitmix64(seed, step) % rows`) or `epoch-permutation` (every row once
-    /// per epoch, in a seeded per-epoch order). Saved in the recipe.
-    #[arg(long, value_enum, default_value_t = Sampler::WithReplacement)]
-    sampler: Sampler,
+    /// per epoch, in a seeded per-epoch order). Saved in the recipe. Unset:
+    /// the profile's (legacy with-replacement, q1 epoch-permutation).
+    #[arg(long, value_enum)]
+    sampler: Option<Sampler>,
     /// Learning-rate schedule: `constant` (historical) or `wsd`. Saved in the
-    /// recipe.
-    #[arg(long, value_enum, default_value_t = LrSchedule::Constant)]
-    lr_schedule: LrSchedule,
+    /// recipe. Unset: the profile's (legacy constant, q1 wsd).
+    #[arg(long, value_enum)]
+    lr_schedule: Option<LrSchedule>,
     /// With `--lr-schedule wsd`: the share of --steps the final linear decay
-    /// lasts.
-    #[arg(long, default_value_t = 0.2)]
-    wsd_decay_fraction: f64,
-    /// With `--lr-schedule wsd`: the decay ends at this multiple of --lr.
-    #[arg(long, default_value_t = 0.1)]
-    wsd_floor: f64,
+    /// lasts (default 0.2).
+    #[arg(long)]
+    wsd_decay_fraction: Option<f64>,
+    /// With `--lr-schedule wsd`: the decay ends at this multiple of --lr
+    /// (default 0.1).
+    #[arg(long)]
+    wsd_floor: Option<f64>,
     /// Gate the traces with this AntiCheat gate version (`v1`, `v2`, ...),
     /// routed by each row's language label. Absent: the historical
     /// patterns-only gate by scanner family. Saved in the recipe.
@@ -281,8 +310,238 @@ struct Args {
     scan_prompt_secrets: bool,
     /// Keep only the newest N published checkpoints in --out: after each
     /// new checkpoint is published, older `step-*` directories are deleted.
+    /// Unset: the profile's (legacy keeps all, q1 keeps 12).
     #[arg(long, requires = "out")]
     keep_checkpoints: Option<usize>,
+    /// The quality profile whose defaults fill the unset controls
+    /// (`legacy`, `q1`). Unset: the newest for a new run, the recorded one
+    /// on a resume (absent = legacy). A resume refuses a different one.
+    #[arg(long, value_enum)]
+    profile: Option<QualityProfile>,
+    /// Train even though --traces (or --heldout-traces) does not match the
+    /// sha256 a `manifest.json` beside it records (the q1 check). Recorded.
+    #[arg(long)]
+    unverified_traces: bool,
+    /// Resume on a different backend or CPU class than the checkpoint was
+    /// computed on. The continuation is then not bit-identical to an
+    /// uninterrupted run; the change is recorded in the checkpoints and the
+    /// run record.
+    #[arg(long, requires = "resume")]
+    allow_host_change: bool,
+}
+
+/// Every control a quality profile can default, resolved: an explicit flag,
+/// else what the run's profile says ([`defaults::LowMemoryTrainerDefaults`]).
+#[derive(Debug, Clone)]
+struct Settings {
+    profile: QualityProfile,
+    resumed: bool,
+    lr: f64,
+    sampler: Sampler,
+    lr_schedule: LrSchedule,
+    wsd_decay_fraction: f64,
+    wsd_floor: f64,
+    heldout_bits_per_byte: bool,
+    heldout_rows: usize,
+    keep_checkpoints: Option<usize>,
+    run_dir: Option<PathBuf>,
+    /// Collect update statistics so every step's update is checked finite.
+    check_finite_updates: bool,
+    trace_preflight: bool,
+    require_full_cycles: bool,
+    verify_traces: bool,
+}
+
+impl Settings {
+    /// Resolve `args` against its profile: the recorded one on a resume
+    /// (absent = legacy), else `--profile` or the newest.
+    fn resolve(args: &Args) -> Result<Self> {
+        let saved = match &args.resume {
+            Some(path) => Some(TrainState::for_model(path)?),
+            None => None,
+        };
+        let recorded = match &saved {
+            Some(Some(state)) => Some(QualityProfile::of_record(&state.config)?),
+            Some(None) => Some(QualityProfile::Legacy),
+            None => None,
+        };
+        let profile = defaults::resolve(args.profile, recorded)?;
+        let table = defaults::defaults(profile).low_memory_trainer;
+        let recorded_lr = saved
+            .as_ref()
+            .and_then(Option::as_ref)
+            .and_then(|state| state.config.get("lr").and_then(Value::as_f64));
+        let lr = match (args.lr, recorded_lr, &args.init_weights) {
+            (Some(lr), _, _) => lr,
+            (None, Some(lr), _) => lr,
+            (None, None, Some(_)) => table.warm_start_lr.unwrap_or(DEFAULT_LR),
+            (None, None, None) => DEFAULT_LR,
+        };
+        let sampler = match args.sampler {
+            Some(sampler) => sampler,
+            None => <Sampler as clap::ValueEnum>::from_str(table.sampler, false)
+                .map_err(|err| anyhow::anyhow!("profile sampler {}: {err}", table.sampler))?,
+        };
+        let lr_schedule = match args.lr_schedule {
+            Some(schedule) => schedule,
+            None => <LrSchedule as clap::ValueEnum>::from_str(table.lr_schedule, false)
+                .map_err(|err| anyhow::anyhow!("profile schedule {}: {err}", table.lr_schedule))?,
+        };
+        let rotating = !args.all_groups && args.train_expert.is_none();
+        Ok(Self {
+            profile,
+            resumed: args.resume.is_some(),
+            lr,
+            sampler,
+            lr_schedule,
+            wsd_decay_fraction: args.wsd_decay_fraction.unwrap_or(table.wsd_decay_fraction),
+            wsd_floor: args.wsd_floor.unwrap_or(table.wsd_floor),
+            heldout_bits_per_byte: args.heldout_traces.is_some()
+                && args
+                    .heldout_bits_per_byte
+                    .unwrap_or(table.heldout_bits_per_byte),
+            heldout_rows: args.heldout_rows.unwrap_or(table.heldout_rows),
+            keep_checkpoints: args
+                .keep_checkpoints
+                .or(args.out.as_ref().and(table.keep_checkpoints_at_least)),
+            run_dir: args.run_dir.clone().or_else(|| {
+                table
+                    .run_dir_under_out
+                    .then(|| args.out.as_ref().map(|out| out.join("run")))
+                    .flatten()
+            }),
+            check_finite_updates: table.always_check_finite_updates,
+            trace_preflight: args.trace_preflight.unwrap_or(table.trace_preflight),
+            // A resume continues a window its new run already checked.
+            require_full_cycles: args
+                .require_full_cycles
+                .unwrap_or(table.require_full_cycles && rotating && args.resume.is_none()),
+            verify_traces: table.verify_traces_against_manifest && !args.unverified_traces,
+        })
+    }
+
+    /// What the profile resolved, for the profile's stdout line and the run
+    /// record.
+    fn json(&self) -> Value {
+        json!({
+            "profile": self.profile,
+            "why": defaults::describe(self.profile, self.resumed),
+            "lr": self.lr,
+            "sampler": value_name(&self.sampler),
+            "lr_schedule": value_name(&self.lr_schedule),
+            "heldout_bits_per_byte": self.heldout_bits_per_byte,
+            "heldout_rows": self.heldout_rows,
+            "keep_checkpoints": self.keep_checkpoints,
+            "run_dir": self.run_dir,
+            "check_finite_updates": self.check_finite_updates,
+            "trace_preflight": self.trace_preflight,
+            "require_full_cycles": self.require_full_cycles,
+            "verify_traces": self.verify_traces,
+        })
+    }
+}
+
+/// `--lr` of a from-scratch run under every profile.
+const DEFAULT_LR: f64 = 0.01;
+
+/// The command-line spelling of a value-enum flag's value.
+fn value_name<T: clap::ValueEnum>(value: &T) -> String {
+    value
+        .to_possible_value()
+        .map(|possible| possible.get_name().to_string())
+        .unwrap_or_default()
+}
+
+/// The compute backend a checkpoint's `extras.host` names. A host record
+/// from another backend is a different class: resuming on it needs
+/// `--allow-host-change`.
+const BACKEND: &str = "ndarray-cpu";
+
+/// This process's host, as a checkpoint records it.
+fn host_json(host: &HostRecord) -> Result<Value> {
+    let mut value = serde_json::to_value(host)?;
+    if let Some(fields) = value.as_object_mut() {
+        fields.insert("backend".into(), json!(BACKEND));
+    }
+    Ok(value)
+}
+
+/// How the host a resume runs on differs from the one its checkpoint was
+/// computed on: `None` when the checkpoint names no host (written before
+/// host records) or the same one; otherwise the change, refused for a
+/// different backend or CPU class unless `allow` (`--allow-host-change`).
+fn host_change(
+    recorded: Option<&Value>,
+    here: &HostRecord,
+    at_step: usize,
+    allow: bool,
+) -> Result<Option<Value>> {
+    let Some(recorded) = recorded else {
+        return Ok(None);
+    };
+    let backend = recorded
+        .get("backend")
+        .and_then(Value::as_str)
+        .unwrap_or(BACKEND);
+    let previous: HostRecord = serde_json::from_value(recorded.clone())
+        .context("the checkpoint's extras.host is not a host record")?;
+    let mut differences = previous.determinism_differences(here);
+    if backend != BACKEND {
+        differences.insert(0, "backend");
+    }
+    if differences.is_empty() {
+        return Ok(None);
+    }
+    let class_change = differences.iter().any(|field| *field != "compute_threads");
+    ensure!(
+        !class_change || allow,
+        "refusing to resume on a different {} ({backend} {} -> {BACKEND} {}): the run is          bit-reproducible only on the class it was computed on. Pass --allow-host-change to          continue anyway (recorded in the checkpoints and the run record)",
+        differences.join(", "),
+        previous.cpu_model,
+        here.cpu_model,
+    );
+    Ok(Some(json!({
+        "at_step": at_step,
+        "from": recorded,
+        "to": host_json(here)?,
+        "differences": differences,
+        "allowed_by": class_change.then_some("--allow-host-change"),
+    })))
+}
+
+/// The sha256 a `manifest.json` beside `path` records for it (`files.<name>`
+/// as a digest or `{sha256}`, or `records_hashes`/`corpus_hashes.<name>`), with
+/// the manifest's path; `None` when there is no such manifest or it does not
+/// name the file.
+fn manifest_sha256(path: &Path) -> Result<Option<(PathBuf, String)>> {
+    let manifest = path.with_file_name("manifest.json");
+    if !manifest.is_file() {
+        return Ok(None);
+    }
+    let value: Value = serde_json::from_slice(&fs::read(&manifest)?)
+        .with_context(|| format!("parse {}", manifest.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .with_context(|| format!("{} has no file name", path.display()))?;
+    let digest = ["files", "records_hashes", "corpus_hashes"]
+        .iter()
+        .find_map(|table| {
+            let entry = value.get(*table)?.get(name)?;
+            entry
+                .as_str()
+                .or_else(|| entry.get("sha256").and_then(Value::as_str))
+                .map(str::to_string)
+        });
+    Ok(digest.map(|digest| (manifest, digest)))
+}
+
+/// sha256 of a file's bytes, hex.
+fn file_sha256(path: &Path) -> Result<String> {
+    let mut sha = Sha256::new();
+    let mut file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    std::io::copy(&mut file, &mut sha).with_context(|| format!("read {}", path.display()))?;
+    Ok(format!("{:x}", sha.finalize()))
 }
 
 /// How an update picks its training row.
@@ -949,14 +1208,28 @@ fn run(args: Args) -> Result<Vec<String>> {
         args.checkpoint_every != Some(0),
         "checkpoint interval must be positive"
     );
+    let settings = Settings::resolve(&args)?;
     ensure!(
-        args.keep_checkpoints != Some(0),
+        settings.keep_checkpoints != Some(0),
         "--keep-checkpoints must keep at least one checkpoint"
     );
     ensure!(
-        args.lr.is_finite() && args.lr > 0.0,
+        settings.lr.is_finite() && settings.lr > 0.0,
         "lr must be finite and positive"
     );
+    ensure!(
+        settings.run_dir.is_some() || (args.label.is_none() && args.hypothesis.is_none()),
+        "--label and --hypothesis go into a run record: pass --run-dir"
+    );
+    ensure!(
+        settings.trace_preflight || !args.allow_letter_skew,
+        "--allow-letter-skew overrides the trace preflight, which this run does not run"
+    );
+    // A legacy run prints exactly the historical lines; any other profile
+    // says first what it resolved.
+    if !settings.profile.is_legacy() {
+        out.emit(json!({ "quality_profile": settings.json() }));
+    }
     let early_stop = match args.early_stop_window {
         None => {
             ensure!(
@@ -981,7 +1254,7 @@ fn run(args: Args) -> Result<Vec<String>> {
                 );
             }
             let goal = if args.heldout_traces.is_some() {
-                ensure!(args.heldout_rows > 0, "--heldout-rows must be positive");
+                ensure!(settings.heldout_rows > 0, "--heldout-rows must be positive");
                 MetricGoal::Min
             } else {
                 args.early_stop_goal
@@ -1066,6 +1339,31 @@ fn run(args: Args) -> Result<Vec<String>> {
     let load = |path: &Path| {
         LanguageBatch::load_gated_with(path, None, config.context, args.seed, &gate, load_options)
     };
+    // q1: the traces must be the bytes their pack manifest records.
+    let mut traces_verification = Vec::new();
+    if settings.verify_traces {
+        for path in std::iter::once(&args.traces).chain(args.heldout_traces.as_ref()) {
+            let sha256 = file_sha256(path)?;
+            let entry = match manifest_sha256(path)? {
+                Some((manifest, recorded)) => {
+                    ensure!(
+                        sha256 == recorded,
+                        "{} is not the file {} records (sha256 {sha256}, recorded {recorded}); \
+                         pass --unverified-traces to train on it anyway (recorded)",
+                        path.display(),
+                        manifest.display()
+                    );
+                    json!({"traces": path, "sha256": sha256, "manifest": manifest, "verified": true})
+                }
+                None => json!({
+                    "traces": path, "sha256": sha256, "verified": false,
+                    "reason": "no manifest.json beside it records its sha256",
+                }),
+            };
+            traces_verification.push(entry);
+        }
+        out.emit(json!({ "traces_verification": traces_verification }));
+    }
     let data = load(&args.traces)?;
     ensure!(
         data.cheat_scan().dropped == 0,
@@ -1073,7 +1371,7 @@ fn run(args: Args) -> Result<Vec<String>> {
     );
     let datasets = vec![data.identity()?];
     // The source rows behind each table index, only when something reads them.
-    let trace_rows = if args.trace_preflight || args.run_dir.is_some() {
+    let trace_rows = if settings.trace_preflight || settings.run_dir.is_some() {
         Some(runs::read_trace_rows(&args.traces)?)
     } else {
         None
@@ -1086,7 +1384,7 @@ fn run(args: Args) -> Result<Vec<String>> {
             .with_context(|| format!("traces line {line} was not read"))
     };
     let mut preflight = Value::Null;
-    if args.trace_preflight {
+    if settings.trace_preflight {
         let rows = (0..data.len()).map(table_row).collect::<Result<Vec<_>>>()?;
         let report =
             runs::letter_preflight(rows, args.max_letter_share, runs::PREFLIGHT_MIN_SOURCE_ROWS)?;
@@ -1105,28 +1403,37 @@ fn run(args: Args) -> Result<Vec<String>> {
     let mut recipe = json!({
         "training_mode": "causal-ncm-rotating-factored-v1",
         "student_config": config,
-        "lr": args.lr,
+        "lr": settings.lr,
         "steps_per_group": args.steps_per_group,
     });
+    if !settings.profile.is_legacy() {
+        recipe["quality_profile"] = json!(settings.profile);
+    }
     // Opt-in recipe fields, absent unless set, so a default recipe (and every
     // checkpoint saved before them) compares equal on resume.
-    let sampler_version = match args.sampler {
+    let sampler_version = match settings.sampler {
         Sampler::WithReplacement => runs::SAMPLER_VERSION,
         Sampler::EpochPermutation => {
             recipe["sampler"] = json!(EPOCH_SAMPLER_VERSION);
             EPOCH_SAMPLER_VERSION
         }
     };
-    let lr_schedule = match args.lr_schedule {
+    let lr_schedule = match settings.lr_schedule {
         LrSchedule::Constant => None,
         LrSchedule::Wsd => {
-            let wsd = wsd_schedule(args.lr, args.steps, args.wsd_decay_fraction, args.wsd_floor)?;
+            let wsd = wsd_schedule(
+                settings.lr,
+                args.steps,
+                settings.wsd_decay_fraction,
+                settings.wsd_floor,
+            )?;
             recipe["lr_schedule"] = json!({"kind": "wsd", "shape": "linear", "wsd": wsd});
             Some(wsd)
         }
     };
-    if args.heldout_bits_per_byte {
-        recipe["heldout_metric"] = json!({"metric": "bits-per-byte", "rows": args.heldout_rows});
+    if settings.heldout_bits_per_byte {
+        recipe["heldout_metric"] =
+            json!({"metric": "bits-per-byte", "rows": settings.heldout_rows});
     }
     if args.scan_prompt_secrets {
         recipe["prompt_scan"] = json!("secrets");
@@ -1160,7 +1467,8 @@ fn run(args: Args) -> Result<Vec<String>> {
             model = upcycle(model, run, source)?;
         }
     }
-    let stats = (args.telemetry || args.run_dir.is_some()).then(Arc::default);
+    let stats = (args.telemetry || settings.run_dir.is_some() || settings.check_finite_updates)
+        .then(Arc::default);
     let mut optimizer = OptimizerAdaptor::<Factored, Student, Training>::from(Factored {
         stats: stats.clone(),
     });
@@ -1169,6 +1477,9 @@ fn run(args: Args) -> Result<Vec<String>> {
     let mut group_offset = args.group_offset.unwrap_or(0);
     let mut parent = None;
     let mut dataset_events: Vec<Value> = Vec::new();
+    let host = HostRecord::current();
+    let mut host_changes: Vec<Value> = Vec::new();
+    let mut resumed_host_change = None;
     if let (Some(run), None) = (&expert, &args.resume) {
         dataset_events.push(json!({
             "kind": "expert-compose",
@@ -1196,6 +1507,19 @@ fn run(args: Args) -> Result<Vec<String>> {
         if args.resume.is_some() {
             if let Some(Value::Array(events)) = state.extras.get("dataset_events") {
                 dataset_events.clone_from(events);
+            }
+            if let Some(Value::Array(changes)) = state.extras.get("host_changes") {
+                host_changes.clone_from(changes);
+            }
+            resumed_host_change = host_change(
+                state.extras.get("host"),
+                &host,
+                state.step,
+                args.allow_host_change,
+            )?;
+            if let Some(change) = &resumed_host_change {
+                out.emit(json!({ "host_change": change }));
+                host_changes.push(change.clone());
             }
             let saved_offset = match state.config.get("group_offset") {
                 None => 0,
@@ -1348,7 +1672,7 @@ fn run(args: Args) -> Result<Vec<String>> {
         }
     };
     let schedule = GroupSchedule::new(groups.len(), args.steps_per_group, group_offset)?;
-    let full_cycles = if args.require_full_cycles {
+    let full_cycles = if settings.require_full_cycles {
         Some(schedule.require_full_cycles(start, args.steps)?)
     } else {
         None
@@ -1367,7 +1691,10 @@ fn run(args: Args) -> Result<Vec<String>> {
         "fp32_factored_moment_bytes_at_most": 4 * moments,
         "groups": groups.len(), "rows": data.len(), "resumed_from": start,
     }));
-    if args.telemetry || group_offset != 0 || args.require_full_cycles || args.continue_group_cursor
+    if args.telemetry
+        || group_offset != 0
+        || settings.require_full_cycles
+        || args.continue_group_cursor
     {
         out.emit(json!({
             "group_schedule": {
@@ -1396,10 +1723,10 @@ fn run(args: Args) -> Result<Vec<String>> {
     };
     let parent_digest = parent.as_ref().map(|p: &ParentRef| p.model_sha256.clone());
     let label = args.label.clone().unwrap_or_else(|| "unlabeled".into());
-    let mut life = match &args.run_dir {
+    let mut life = match &settings.run_dir {
         None => None,
         Some(dir) => {
-            let manifest = json!({
+            let mut manifest = json!({
                 "trainer": "nim_distill_low_memory",
                 "recipe": recipe,
                 "seed": args.seed,
@@ -1412,7 +1739,7 @@ fn run(args: Args) -> Result<Vec<String>> {
                 "intervention": {
                     "group_offset": group_offset,
                     "continue_group_cursor": args.continue_group_cursor,
-                    "require_full_cycles": args.require_full_cycles,
+                    "require_full_cycles": settings.require_full_cycles,
                     "extend_traces": args.extend_traces,
                     "checkpoint_every": args.checkpoint_every,
                     "trace_preflight": preflight,
@@ -1423,10 +1750,24 @@ fn run(args: Args) -> Result<Vec<String>> {
                         "goal": stop.goal,
                         "metric_file": args.early_stop_metric_file,
                         "heldout_traces": args.heldout_traces,
-                        "heldout_rows": args.heldout_traces.as_ref().map(|_| args.heldout_rows),
+                        "heldout_rows": args.heldout_traces.as_ref().map(|_| settings.heldout_rows),
                     })),
                 },
             });
+            // Keys a legacy run without a host change or a traces check never
+            // had, so its manifest (and run id) is the historical one.
+            if !settings.profile.is_legacy() {
+                manifest["quality_profile"] = settings.json();
+            }
+            if let Some(change) = &resumed_host_change {
+                manifest["intervention"]["host_change"] = change.clone();
+            }
+            if settings.verify_traces || args.unverified_traces {
+                manifest["intervention"]["traces_verification"] = json!({
+                    "checked": traces_verification,
+                    "unverified_traces": args.unverified_traces,
+                });
+            }
             let manifest_digest = runs::manifest_digest(&manifest)?;
             let run_id = runs::run_id(&manifest_digest, parent_digest.as_deref(), &label);
             let record = RunRecord {
@@ -1453,6 +1794,7 @@ fn run(args: Args) -> Result<Vec<String>> {
                 resources: ResourceRecord {
                     mem_available_kib_at_start: mem_available_at_start,
                     min_available_mib: args.min_available_mib,
+                    host: Some(host.clone()),
                     ..ResourceRecord::default()
                 },
                 last_metrics: Value::Null,
@@ -1477,10 +1819,10 @@ fn run(args: Args) -> Result<Vec<String>> {
                 MetricSource::Heldout(heldout) => Some(heldout_ce(
                     &model,
                     heldout,
-                    args.heldout_rows,
+                    settings.heldout_rows,
                     args.seed,
                     start,
-                    args.heldout_bits_per_byte,
+                    settings.heldout_bits_per_byte,
                 )?),
                 MetricSource::File(path) => runs::metric_at_step(path, start)?,
             };
@@ -1525,7 +1867,7 @@ fn run(args: Args) -> Result<Vec<String>> {
             }
             let seed = step_seed(args.seed, step);
             Training::seed(&device, seed);
-            let row = match args.sampler {
+            let row = match settings.sampler {
                 Sampler::WithReplacement => usize::try_from(seed % rows)?,
                 Sampler::EpochPermutation => {
                     epoch_row(args.seed, step, data.len(), &mut epoch_order)?
@@ -1572,7 +1914,7 @@ fn run(args: Args) -> Result<Vec<String>> {
                 Some(plan) => Some(plan.snapshot(&model)?),
                 None => None,
             };
-            let lr = lr_schedule.map_or(args.lr, |wsd| wsd.at(step));
+            let lr = lr_schedule.map_or(settings.lr, |wsd| wsd.at(step));
             model = optimizer.step(lr, model, grads);
             if let (Some(plan), Some(frozen)) = (&expert_plan, &frozen) {
                 model = plan.restore_frozen(model, frozen)?;
@@ -1674,7 +2016,11 @@ fn run(args: Args) -> Result<Vec<String>> {
                         "dataset_events": dataset_events,
                         "build_provenance": build,
                         "trainer_source_sha256": trainer_source_sha256,
+                        "host": host_json(&host)?,
                     });
+                    if !host_changes.is_empty() {
+                        extras["host_changes"] = json!(host_changes);
+                    }
                     let release_id =
                         runs::release_id(&model_file.sha256, parent_digest.as_deref(), &label);
                     if let Some(life) = &life {
@@ -1741,7 +2087,7 @@ fn run(args: Args) -> Result<Vec<String>> {
                             parameter_sha256: Some(runs::parameter_digest(&model)),
                         })?;
                     }
-                    if let Some(keep) = args.keep_checkpoints {
+                    if let Some(keep) = settings.keep_checkpoints {
                         let pruned = prune_checkpoints(out_dir, keep)?;
                         if !pruned.is_empty() {
                             out.emit(json!({ "pruned_checkpoints": pruned }));
@@ -1761,10 +2107,10 @@ fn run(args: Args) -> Result<Vec<String>> {
                         MetricSource::Heldout(heldout) => heldout_ce(
                             &model,
                             heldout,
-                            args.heldout_rows,
+                            settings.heldout_rows,
                             args.seed,
                             completed,
-                            args.heldout_bits_per_byte,
+                            settings.heldout_bits_per_byte,
                         )?,
                         MetricSource::File(path) => {
                             wait_for_metric(path, completed, args.early_stop_wait_secs)?
@@ -2007,7 +2353,20 @@ mod tests {
         Ok(path)
     }
 
+    /// The trainer's arguments under the legacy profile (the historical
+    /// defaults every test below was written against) unless `extra` names a
+    /// profile.
     fn args(config: &Path, traces: &Path, extra: &[&str]) -> Result<Args> {
+        let mut extra = extra.to_vec();
+        if !extra.contains(&"--profile") {
+            extra.extend(["--profile", "legacy"]);
+        }
+        raw_args(config, traces, &extra)
+    }
+
+    /// The trainer's arguments exactly as given (a new run gets the newest
+    /// profile, a resume its recorded one).
+    fn raw_args(config: &Path, traces: &Path, extra: &[&str]) -> Result<Args> {
         let mut argv = vec![
             "nim_distill_low_memory".to_string(),
             "--config".into(),
@@ -3636,6 +3995,298 @@ mod tests {
             &["--steps", "1", "--gate-version", "v9"]
         )?)
         .is_err());
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// `--profile q1` (the default of a new run) fills every control the
+    /// command line leaves unset from `defaults(q1).low_memory_trainer` and
+    /// saves the profile in the recipe; explicit flags win; a resume keeps the
+    /// recorded profile and refuses another; a legacy record resumes as legacy.
+    #[test]
+    fn test_profiles_fill_unset_controls_and_resumes_keep_the_recorded_one() -> Result<()> {
+        let _guard = serial();
+        let dir = scratch("profiles")?;
+        let config = tiny_config(&dir)?;
+        let traces = traces(&dir, "t.jsonl", 12, false)?;
+        let heldout = traces.display().to_string();
+        let path = |name: &str| dir.join(name).display().to_string();
+        // Five groups (four layers and the shared one) at one update each:
+        // five steps are one full rotation, which q1 requires of a new run.
+        let q1_flags = |out: &str| -> Vec<String> {
+            [
+                "--steps",
+                "5",
+                "--out",
+                out,
+                "--checkpoint-every",
+                "1",
+                "--heldout-traces",
+                &heldout,
+                "--early-stop-window",
+                "5",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+        };
+        let run_with = |extra: &[String]| -> Result<Vec<Value>> {
+            let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
+            parsed(&run(raw_args(&config, &traces, &extra)?)?)
+        };
+        let q1_out = path("q1");
+        let lines = run_with(&q1_flags(&q1_out))?;
+        let profile = &lines[0]["quality_profile"];
+        assert_eq!(profile["profile"], "q1", "{profile}");
+        assert_eq!(profile["sampler"], "epoch-permutation");
+        assert_eq!(profile["lr_schedule"], "wsd");
+        assert_eq!(profile["heldout_rows"], 512);
+        assert_eq!(profile["keep_checkpoints"], 12);
+        assert_eq!(profile["require_full_cycles"], true);
+        assert!(lines.iter().any(|l| l.get("trace_preflight").is_some()));
+        assert_eq!(lines[1]["traces_verification"][0]["verified"], false);
+        let step =
+            |out: &str, n: usize| PathBuf::from(out).join(format!("step-{n:08}/student.mpk"));
+        let state = TrainState::for_model(&step(&q1_out, 5))?.context("state")?;
+        assert_eq!(state.config["quality_profile"], "q1");
+        assert_eq!(state.config["sampler"], EPOCH_SAMPLER_VERSION);
+        assert_eq!(state.config["lr_schedule"]["kind"], "wsd");
+        assert_eq!(state.config["heldout_metric"]["rows"], 512);
+        assert_eq!(state.extras["host"]["backend"], BACKEND);
+        let record = RunRecord::read(&RunRecord::path(&PathBuf::from(&q1_out).join("run")))?;
+        assert_eq!(record.resources.host, Some(HostRecord::current()));
+        assert_eq!(record.manifest["quality_profile"]["profile"], "q1");
+
+        // Explicit flags win over the profile.
+        let explicit_out = path("explicit");
+        let mut explicit = q1_flags(&explicit_out);
+        explicit.extend(
+            [
+                "--sampler",
+                "with-replacement",
+                "--lr-schedule",
+                "constant",
+                "--heldout-bits-per-byte",
+                "false",
+                "--keep-checkpoints",
+                "1",
+                "--require-full-cycles",
+                "false",
+                "--lr",
+                "0.02",
+            ]
+            .map(String::from),
+        );
+        explicit[1] = "3".into();
+        run_with(&explicit)?;
+        let state = TrainState::for_model(&step(&explicit_out, 3))?.context("state")?;
+        assert_eq!(state.config["quality_profile"], "q1");
+        assert_eq!(state.config["lr"], 0.02);
+        for key in ["sampler", "lr_schedule", "heldout_metric"] {
+            assert!(state.config.get(key).is_none(), "{key}: {}", state.config);
+        }
+        assert!(
+            !step(&explicit_out, 2).exists(),
+            "--keep-checkpoints 1 pruned"
+        );
+
+        // A resume keeps q1 without naming it and continues bit for bit.
+        let resumed_out = path("q1-resumed");
+        let mut resume = q1_flags(&resumed_out);
+        resume.extend([
+            "--resume".to_string(),
+            step(&q1_out, 3).display().to_string(),
+        ]);
+        let resumed = run_with(&resume)?;
+        assert_eq!(resumed[0]["quality_profile"]["profile"], "q1");
+        assert_same_updates(&steps_of(&resumed), &steps_of(&lines)[3..]);
+        let mut refused = resume.clone();
+        refused.extend(["--profile".to_string(), "legacy".to_string()]);
+        refused[3] = path("q1-refused");
+        let err = run_with(&refused)
+            .err()
+            .context("a different profile on resume")?;
+        assert!(
+            format!("{err:#}").contains("recorded under --profile q1"),
+            "{err:#}"
+        );
+
+        // A legacy record (no quality_profile) resumes as legacy without --profile.
+        let legacy_out = path("legacy");
+        run(args(
+            &config,
+            &traces,
+            &[
+                "--steps",
+                "2",
+                "--out",
+                &legacy_out,
+                "--checkpoint-every",
+                "1",
+            ],
+        )?)?;
+        let continued = parsed(&run(raw_args(
+            &config,
+            &traces,
+            &[
+                "--steps",
+                "3",
+                "--out",
+                &path("legacy-resumed"),
+                "--resume",
+                &step(&legacy_out, 2).display().to_string(),
+            ],
+        )?)?)?;
+        assert!(
+            continued[0].get("quality_profile").is_none(),
+            "{:?}",
+            continued[0]
+        );
+        let state = TrainState::for_model(&step(&path("legacy-resumed"), 3))?.context("state")?;
+        assert!(state.config.get("quality_profile").is_none());
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// A resume on another CPU class is refused unless --allow-host-change,
+    /// which is then recorded; a thread-count change is recorded only; a
+    /// checkpoint from before host records resumes as before.
+    #[test]
+    fn test_a_resume_on_another_cpu_class_needs_the_override() -> Result<()> {
+        let _guard = serial();
+        let dir = scratch("host")?;
+        let config = tiny_config(&dir)?;
+        let traces = traces(&dir, "t.jsonl", 8, false)?;
+        let out = dir.join("out").display().to_string();
+        run(args(
+            &config,
+            &traces,
+            &["--steps", "2", "--out", &out, "--checkpoint-every", "1"],
+        )?)?;
+        let first = PathBuf::from(&out).join("step-00000001/student.mpk");
+        let original = TrainState::for_model(&first)?.context("state")?;
+        let here = HostRecord::current();
+        assert_eq!(
+            serde_json::from_value::<HostRecord>(original.extras["host"].clone())?,
+            here
+        );
+        let edit = |host: Option<Value>| -> Result<()> {
+            let mut state = original.clone();
+            match (host, state.extras.as_object_mut()) {
+                (Some(host), Some(extras)) => {
+                    extras.insert("host".into(), host);
+                }
+                (None, Some(extras)) => {
+                    extras.remove("host");
+                }
+                _ => anyhow::bail!("extras is not an object"),
+            }
+            state.write(&TrainState::dir_for(&first))?;
+            Ok(())
+        };
+        let resume = |name: &str, extra: &[&str]| -> Result<Vec<Value>> {
+            let target = dir.join(name).display().to_string();
+            let first = first.display().to_string();
+            let mut all = vec![
+                "--steps",
+                "2",
+                "--out",
+                &target,
+                "--checkpoint-every",
+                "1",
+                "--resume",
+                &first,
+            ];
+            all.extend_from_slice(extra);
+            parsed(&run(args(&config, &traces, &all)?)?)
+        };
+        let mut other = original.extras["host"].clone();
+        other["cpu_model"] = json!("Some Other CPU @ 1.0GHz");
+        edit(Some(other))?;
+        let err = resume("refused", &[]).err().context("another CPU class")?;
+        assert!(
+            format!("{err:#}").contains("--allow-host-change"),
+            "{err:#}"
+        );
+        let lines = resume("allowed", &["--allow-host-change"])?;
+        let change = lines
+            .iter()
+            .find_map(|line| line.get("host_change"))
+            .context("the change is reported")?;
+        assert_eq!(change["differences"], json!(["cpu_model"]));
+        assert_eq!(change["allowed_by"], "--allow-host-change");
+        let next = TrainState::for_model(&dir.join("allowed/step-00000002/student.mpk"))?
+            .context("state")?;
+        assert_eq!(next.extras["host_changes"][0]["at_step"], 1);
+
+        let mut threads = original.extras["host"].clone();
+        threads["compute_threads"] = json!(here.compute_threads + 1);
+        edit(Some(threads))?;
+        let lines = resume("threads", &[])?;
+        let change = lines
+            .iter()
+            .find_map(|line| line.get("host_change"))
+            .context("a thread change is reported")?;
+        assert_eq!(change["differences"], json!(["compute_threads"]));
+        assert!(change["allowed_by"].is_null());
+
+        edit(None)?;
+        let lines = resume("pre-host", &[])?;
+        assert!(lines.iter().all(|line| line.get("host_change").is_none()));
+        assert!(
+            Args::try_parse_from([
+                "nim_distill_low_memory",
+                "--config",
+                "c",
+                "--traces",
+                "t",
+                "--steps",
+                "1",
+                "--allow-host-change",
+            ])
+            .is_err(),
+            "--allow-host-change needs --resume"
+        );
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// q1 checks --traces against the sha256 its pack manifest records;
+    /// --unverified-traces trains anyway and says so in the run record.
+    #[test]
+    fn test_q1_verifies_traces_against_their_manifest() -> Result<()> {
+        let _guard = serial();
+        let dir = scratch("verify")?;
+        let config = tiny_config(&dir)?;
+        let traces = traces(&dir, "train.jsonl", 8, false)?;
+        let manifest = dir.join("manifest.json");
+        let run_q1 = |name: &str, extra: &[&str]| -> Result<Vec<Value>> {
+            let out = dir.join(name).display().to_string();
+            let mut all = vec!["--steps", "1", "--all-groups", "--out", &out];
+            all.extend_from_slice(extra);
+            parsed(&run(raw_args(&config, &traces, &all)?)?)
+        };
+        fs::write(
+            &manifest,
+            json!({"files": {"train.jsonl": {"sha256": "0".repeat(64)}}}).to_string(),
+        )?;
+        let err = run_q1("wrong", &[]).err().context("a changed pack")?;
+        assert!(
+            format!("{err:#}").contains("--unverified-traces"),
+            "{err:#}"
+        );
+        run_q1("waived", &["--unverified-traces"])?;
+        let record = RunRecord::read(&RunRecord::path(&dir.join("waived/run")))?;
+        assert_eq!(
+            record.manifest["intervention"]["traces_verification"]["unverified_traces"],
+            true
+        );
+        fs::write(
+            &manifest,
+            json!({"files": {"train.jsonl": {"sha256": file_sha256(&traces)?}}}).to_string(),
+        )?;
+        let lines = run_q1("right", &[])?;
+        assert_eq!(lines[1]["traces_verification"][0]["verified"], true);
         fs::remove_dir_all(&dir)?;
         Ok(())
     }
