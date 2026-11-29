@@ -9,8 +9,8 @@ with warnings as errors, the test suite, the pattern audit, the docs, and the
 numerical certificate suite. It takes several minutes. CI runs exactly these
 targets, so a green `make gate` and a green CI are the same command.
 
-The default suite has 1,873 library tests including seven explicit opt-ins,
-39 CLI tests, 42 integration and resume tests, 17 example tests, and 420
+The default suite has 1,914 library tests including seven explicit opt-ins,
+39 CLI tests, 42 integration and resume tests, 32 example tests, and 424
 numerical certificates. If your change makes a number smaller, that is the
 finding.
 
