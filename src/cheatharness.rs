@@ -86,6 +86,30 @@ pub const DEFAULT_CANDIDATES: usize = 8;
 /// documents is not a rate.
 pub const MIN_EVIDENCE_DOCUMENTS: usize = 32;
 
+/// Clean items a tightening candidate may drop that the baseline kept: none.
+/// [`accept`] refuses a candidate above it whatever its net gain
+/// ([`Refusal::Regression`]).
+pub const MAX_FALSE_DROPS_ADDED: i64 = 0;
+
+/// This module's thresholds by their `gates-v1.json` id (quality inventory
+/// Q20); [`crate::gates`] holds them to the register.
+pub fn gate_threshold_values() -> Vec<(&'static str, serde_json::Value)> {
+    vec![
+        (
+            "cheatharness.candidates_per_round",
+            serde_json::json!(DEFAULT_CANDIDATES),
+        ),
+        (
+            "cheatharness.min_evidence_documents",
+            serde_json::json!(MIN_EVIDENCE_DOCUMENTS),
+        ),
+        (
+            "cheatharness.max_false_drops_added",
+            serde_json::json!(MAX_FALSE_DROPS_ADDED),
+        ),
+    ]
+}
+
 /// Per-class operating point: the severity this profile assigns, or `None` to
 /// leave the scanner's own stated severity in force.
 ///
@@ -747,7 +771,7 @@ pub fn accept(
             reason: Refusal::NoImprovement,
         };
     }
-    if reward.false_drops_added() > 0 {
+    if reward.false_drops_added() > MAX_FALSE_DROPS_ADDED {
         return Acceptance::Refused {
             reason: Refusal::Regression,
         };

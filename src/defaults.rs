@@ -153,6 +153,22 @@ pub struct LmTrainDefaults {
 }
 
 /// `dblocks ncm train` (the concept-field generator).
+///
+/// Multi-window generation ([`crate::ncm::generator::generate_windows`],
+/// quality inventory Q15) is not a default in any profile, so it has no
+/// field here: every generator this repository trains, through triskele's
+/// `train_ncm.py`, `ncm_discover.py`, `train_byte_codec.py`,
+/// `train_agent_actions.py` and `train_byte_geometry.py`, samples aligned
+/// question → first-answer-window records (`--aligned-records` /
+/// `--aligned-windows`), so no generator has seen an answer window as its
+/// prompt; the old checkpoints at hand (the 2026-11-29 compat runs) are
+/// 4-step smoke generators. Measured on tiny trained generators (test
+/// `continuation_windows_are_out_of_distribution_for_aligned_training`):
+/// under aligned training the held-out loss on continuation windows is
+/// above the loss on first windows, and above a generator trained on the
+/// continuous text. It becomes a q-profile default only after a generator is
+/// trained with continuation windows and qualified on the 257-1024 byte band
+/// with [`crate::ncm::generator::continuation_gap`].
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct NcmGeneratorDefaults {
     /// `--lr-schedule`. Q1: `wsd` (decay from 80% of the steps; a run too

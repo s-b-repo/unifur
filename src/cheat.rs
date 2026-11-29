@@ -2404,6 +2404,9 @@ pub const GATE_FILES: &[&str] = &[
     // `load_from_dir` honours `.gitignore`, so an edit to it decides which
     // files the content scan reads.
     ".gitignore",
+    // The register of every gate threshold and its evidence (quality
+    // inventory Q20): the certificate that holds the code to it reads it.
+    "gates-v1.json",
 ];
 
 /// Pure path classification: every `changed` path that is, or sits under, a
@@ -16294,6 +16297,75 @@ pub struct Adaptation {
 /// next run, and a profile that changes when the data breathes is a profile
 /// nobody can hold the filter to.
 pub const MIN_CALIBRATION_DOCUMENTS: usize = 200;
+
+/// The default of `dblocks cheat adapt --max-fire-rate`: a declared/scored
+/// pair that fires on half of its declared language's documents is a constant,
+/// not a detector, and [`calibrate_mixing`] strikes it.
+pub const ADAPT_MAX_FIRE_RATE: f64 = 0.5;
+
+/// Every threshold this module applies, by its `gates-v1.json` id, read from
+/// the constants and defaults the gate actually uses (quality inventory Q20).
+///
+/// [`crate::gates`] compares this list with the register entry by entry, and
+/// the certificate `gate_thresholds_match_their_record` fails on any
+/// difference, so a threshold cannot change here without its record (value,
+/// evidence and date) changing with it. A new threshold belongs in this list.
+pub fn gate_threshold_values() -> Vec<(&'static str, serde_json::Value)> {
+    use serde_json::json;
+    let policy = MixingPolicy::default();
+    let training_gate = CheatGate::versioned(GateVersion::LATEST);
+    let learned_off = training_gate.learned.is_none()
+        && training_gate.policy.learned_quarantine_ppm.is_empty()
+        && policy.learned_quarantine_ppm.is_empty();
+    vec![
+        (
+            "cheat.gate_version.latest",
+            json!(GateVersion::LATEST.as_str()),
+        ),
+        ("cheat.mixing.min_score", json!(policy.min_score)),
+        ("cheat.mixing.min_margin", json!(policy.min_margin)),
+        (
+            "cheat.mixing.admitted_pairs",
+            json!(policy.admitted_pairs.len()),
+        ),
+        (
+            "cheat.mixing.calibration_min_documents",
+            json!(MIN_CALIBRATION_DOCUMENTS),
+        ),
+        (
+            "cheat.mixing.adapt_max_fire_rate",
+            json!(ADAPT_MAX_FIRE_RATE),
+        ),
+        ("cheat.content.marker_cap", json!(CONTENT_MARKER_CAP)),
+        ("cheat.content.union_min", json!(CONTENT_UNION_MIN)),
+        ("cheat.content.confident_min", json!(CONTENT_CONFIDENT_MIN)),
+        ("cheat.content.max_lines", json!(CONTENT_MAX_LINES)),
+        (
+            "cheat.secrets.entropy_bits_per_char",
+            json!(ENTROPY_THRESHOLD),
+        ),
+        (
+            "cheat.secrets.named_entropy_bits_per_char",
+            json!(NAMED_ENTROPY),
+        ),
+        (
+            "cheat.secrets.hex_entropy_bits_per_char",
+            json!(HEX_ENTROPY),
+        ),
+        ("cheat.secrets.min_length", json!(MIN_SECRET_LEN)),
+        ("cheat.v2.max_row_bytes", json!(GATE_MAX_ROW_BYTES)),
+        ("cheat.decode_depth", json!(DECODE_DEPTH)),
+        ("cheat.near_dup.shingle_words", json!(NEAR_DUP_SHINGLE)),
+        (
+            "cheat.learned.training_gate",
+            json!(if learned_off { "off" } else { "on" }),
+        ),
+        (
+            "cheat.learned.calibration_min_rows",
+            json!(MIN_LEARNED_CALIBRATION_ROWS),
+        ),
+    ]
+}
 
 /// Calibrate the language-mixing rule from what a scan actually saw.
 ///

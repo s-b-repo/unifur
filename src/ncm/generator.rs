@@ -3549,7 +3549,9 @@ pub fn window_answer(row: &[u32], eos: u32, pad: usize) -> (&[u32], Option<bool>
 /// Qualification is open: the generators trained so far never saw an
 /// earlier answer window as their prompt (training prompts are questions),
 /// so continuation windows are out of their training distribution until a
-/// generator is trained on such pairs. Nothing calls this by default.
+/// generator is trained on such pairs. [`continuation_gap`] measures exactly
+/// that on held-out records, and no profile turns this on (see
+/// [`crate::defaults::NcmGeneratorDefaults`]). Nothing calls this by default.
 pub fn generate_windows<B: Backend<FloatElem = f32>, C: SoftConceptCodec<B>>(
     model: &NcmGenerator<B>,
     codec: &C,
@@ -3605,6 +3607,74 @@ pub fn generate_windows<B: Backend<FloatElem = f32>, C: SoftConceptCodec<B>>(
         windows: plan.max_windows,
         terminated: false,
         nfe_total,
+    })
+}
+
+/// The first and the continuation windows of answer records (quality
+/// inventory Q15, qualification).
+///
+/// Each record is `[prompt (prompt_len tokens) | answer (at least 2 × window
+/// tokens)]`. The first window is `[prompt | answer[..window]]`, exactly a
+/// single-window generator's job; the continuation window is what
+/// [`generate_windows`] asks for next: `[the last prompt_len tokens of prompt
+/// + answer[..window] | answer[window..2 × window]]`.
+pub fn answer_windows(
+    records: &[Vec<u16>],
+    prompt_len: usize,
+    window: usize,
+) -> Result<(Vec<Vec<u16>>, Vec<Vec<u16>>)> {
+    ensure!(window > 0, "an answer window holds at least one token");
+    let mut first = Vec::with_capacity(records.len());
+    let mut continuation = Vec::with_capacity(records.len());
+    for (i, record) in records.iter().enumerate() {
+        ensure!(
+            record.len() >= prompt_len + 2 * window,
+            "record {i} holds {} tokens; a continuation needs {prompt_len} + 2 x {window}",
+            record.len()
+        );
+        first.push(record[..prompt_len + window].to_vec());
+        continuation.push(record[window..prompt_len + 2 * window].to_vec());
+    }
+    Ok((first, continuation))
+}
+
+/// What [`continuation_gap`] measured.
+#[derive(Debug, Clone)]
+pub struct ContinuationGap {
+    /// Held-out loss on first answer windows (the prompt is the question).
+    pub first: LevelEval,
+    /// Held-out loss on second answer windows (the prompt is the tail of the
+    /// question and the first window), what multi-window generation asks.
+    pub continuation: LevelEval,
+    /// `continuation.weighted − first.weighted` (nats per code): how far
+    /// outside its training distribution a continuation window is for this
+    /// generator. Near 0 when it was trained on continuation windows.
+    pub gap: f64,
+}
+
+/// Q15 qualification: a generator's held-out loss on continuation windows
+/// beside its loss on first windows of the same records ([`answer_windows`],
+/// window = the codec's `L`). Multi-window generation is only as good as the
+/// continuation loss: a generator trained on aligned question → answer
+/// records never saw an answer window as its prompt.
+pub fn continuation_gap<B: Backend<FloatElem = f32>, C: SoftConceptCodec<B>>(
+    model: &NcmGenerator<B>,
+    codec: &C,
+    records: &[Vec<u16>],
+    prompt_len: usize,
+    pad: usize,
+    relax: &RelaxOptions,
+    device: &B::Device,
+) -> Result<ContinuationGap> {
+    let window = codec.schedule().seq_len();
+    let (first, continuation) = answer_windows(records, prompt_len, window)?;
+    let first = evaluate_levels(model, codec, &first, prompt_len, pad, relax, device)?;
+    let continuation =
+        evaluate_levels(model, codec, &continuation, prompt_len, pad, relax, device)?;
+    Ok(ContinuationGap {
+        gap: continuation.weighted - first.weighted,
+        first,
+        continuation,
     })
 }
 
@@ -9639,6 +9709,140 @@ mod tests {
             prompt_len: 4,
             ..NcmGeneratorConfig::tiny()
         }
+    }
+
+    /// Q15 validation with tiny trained generators. One periodic text of 36
+    /// distinct bytes (every 4-token prompt fixes its continuation) trains
+    /// two generators: one on aligned records `[question | first answer
+    /// window]`, the regime of every shipped generator (`--aligned-records`
+    /// / `--aligned-windows`), and one on the continuous text, where any
+    /// answer window can be a prompt. The aligned generator's held-out loss
+    /// on continuation windows (what `generate_windows` asks after window 1)
+    /// is far above its loss on first windows, and above the continuous
+    /// generator's gap: multi-window generation is out of distribution until
+    /// a generator is trained on continuation windows. Multi-window
+    /// generation with the trained continuous generator is deterministic and
+    /// its first window is the single-window generator's answer.
+    #[test]
+    fn continuation_windows_are_out_of_distribution_for_aligned_training() -> anyhow::Result<()> {
+        let device = Default::default();
+        let cycle: Vec<u16> = b"abcdefghijklmnopqrstuvwxyz0123456789"
+            .iter()
+            .map(|&b| u16::from(b))
+            .collect();
+        let codec = ReferenceCodec::<AB>::new(
+            LevelSchedule::new(vec![1, 2, 4, 8])?,
+            12,
+            6,
+            crate::tokenizer::VOCAB_SIZE,
+            7,
+            &device,
+        )?;
+        let shape = CodecShape::of(&codec)?;
+        let model_config = small_config();
+        let p = model_config.prompt_len;
+        let l = codec.schedule().seq_len();
+        let record = cycle[..p + l].to_vec();
+        let aligned: Vec<u16> = record
+            .iter()
+            .copied()
+            .cycle()
+            .take(record.len() * 64)
+            .collect();
+        let continuous: Vec<u16> = cycle
+            .iter()
+            .copied()
+            .cycle()
+            .take(cycle.len() * 24)
+            .collect();
+        let train = |name: &str, tokens: &[u16], aligned_records: bool| {
+            let dir = std::env::temp_dir().join(format!("ncm-gen-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(&dir)?;
+            let path = dir.join("corpus.bin");
+            TokenCorpus::write(&path, tokens)?;
+            let mut corpus = TokenCorpus::in_memory(&path)?;
+            let config = NcmTrainConfig {
+                model: model_config.clone(),
+                steps: 80,
+                batch_size: 4,
+                peak_lr: 3e-3,
+                min_lr: 3e-4,
+                warmup_steps: 4,
+                aligned_records,
+                ..NcmTrainConfig::default()
+            };
+            AB::seed(&device, 11);
+            let model = NcmGenerator::<AB>::new(&model_config, &shape, &device)?;
+            let data = NcmTrainData {
+                train: &mut corpus,
+                validation: None,
+            };
+            let session = TrainSession {
+                tokenizer_sha256: "q15".into(),
+                resume: None,
+            };
+            let (model, _) =
+                train_generator(model, &codec, data, &config, session, &device, &mut |_| {})?;
+            std::fs::remove_dir_all(&dir)?;
+            anyhow::Ok(model)
+        };
+        let aligned_model = train("q15-aligned", &aligned, true)?;
+        let continuous_model = train("q15-continuous", &continuous, false)?;
+        // Held out: the question and two answer windows.
+        let held = vec![cycle[..p + 2 * l].to_vec(); 8];
+        let relax = model_config.relax();
+        let pad = model_config.pad_id;
+        let a = continuation_gap(&aligned_model, &codec, &held, p, pad, &relax, &device)?;
+        let c = continuation_gap(&continuous_model, &codec, &held, p, pad, &relax, &device)?;
+        assert!(a.gap.is_finite() && c.gap.is_finite());
+        assert!(
+            a.gap > 0.0 && a.gap > c.gap,
+            "aligned gap {} (first {}, continuation {}) against continuous gap {} (first {}, \
+             continuation {})",
+            a.gap,
+            a.first.weighted,
+            a.continuation.weighted,
+            c.gap,
+            c.first.weighted,
+            c.continuation.weighted
+        );
+        assert!(c.continuation.weighted < a.continuation.weighted);
+        // The windows answer_windows builds are the ones generate_windows asks for.
+        let (first, next) = answer_windows(&held, p, l)?;
+        assert_eq!(first[0], cycle[..p + l].to_vec());
+        assert_eq!(next[0], cycle[l..p + 2 * l].to_vec());
+        assert!(answer_windows(&[cycle[..p + l].to_vec()], p, l).is_err());
+        // Multi-window generation with a trained generator: deterministic, and
+        // window 1 is the single-window answer.
+        let options = GenerateOptions {
+            codes: CodeSampling::greedy(),
+            token_temperature: 0.0,
+            mbr_samples: 1,
+            seed: 3,
+            relax,
+            record_thoughts: false,
+        };
+        let plan = WindowPlan {
+            prompt: &cycle[..p],
+            prompt_len: p,
+            pad,
+            eos: u32::MAX,
+            max_windows: 3,
+        };
+        let once = generate_windows(&continuous_model, &codec, &plan, &options, &device)?;
+        let again = generate_windows(&continuous_model, &codec, &plan, &options, &device)?;
+        assert_eq!(once, again);
+        assert!(once.windows >= 1 && once.tokens.len() <= 3 * l);
+        let single = generate(
+            &continuous_model,
+            &codec,
+            Some(prompt_tensor::<AB>(&cycle[..p], p, pad, 1, &device)),
+            1,
+            &options,
+        )?;
+        let (answer, _) = window_answer(&single.tokens[0], plan.eos, pad);
+        assert_eq!(&once.tokens[..answer.len()], answer);
+        Ok(())
     }
 
     #[test]

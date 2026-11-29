@@ -128,6 +128,23 @@ raising the thread count.
 **Temp files need unique names.** Parallel tests share `/tmp`; the crate's test
 helpers include the process id and a counter.
 
+**Gate thresholds live in `gates-v1.json`.** Every AntiCheat, harness,
+learned-layer and provenance-family threshold is listed there with its value,
+status (calibrated, measured, convention, example or policy), evidence and the
+commit that set it. `dblocks verify --group cheat` fails
+(`gate_thresholds_match_their_record`) when the code and the register disagree,
+or when the code exposes a threshold the register does not list: change both
+together, with the new evidence. The learned layer stays off in every training
+path; its entry says why (AC-13: no recall gained at 1% added false positives).
+
+**A reported model gets a compute-matched baseline row.** `dblocks lm evaluate
+--sequential --report SCORE` writes an `unifur-eval-score/1` score with the
+checkpoint's training compute (6ND over the tokens its trainer counted);
+`dblocks lm baseline-plan --match SCORE` sizes an `lm train` baseline to another
+model's budget; `dblocks lm baseline-row` adds the comparison to a report as
+`compute_matched_baseline`, and calls it `not comparable` unless the metric, the
+evaluation data and the budget (within 10%) match.
+
 **`pyproject.toml` is inert.** This is a Rust crate. The Python snippets in the
 README are the original design specification, not files that exist here. Do not
 try to `pip install -e .` or add Python tests — nothing will run them.

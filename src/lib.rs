@@ -160,6 +160,7 @@ pub mod experiment;
 pub mod expert_index;
 pub mod expertlayout;
 pub mod flow;
+pub mod gates;
 
 pub mod geom3d;
 pub mod geomaugment;
@@ -186,6 +187,7 @@ pub mod lm;
 pub mod logging;
 pub mod loopgraph;
 pub mod lowrank;
+pub mod matched;
 pub mod merge;
 pub mod mix;
 pub mod mlcheat;

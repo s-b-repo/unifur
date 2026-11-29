@@ -452,6 +452,158 @@ mod lm_cli_tests {
         Ok(arch)
     }
 
+    fn parse_lm(argv: &[&str]) -> anyhow::Result<LmAction> {
+        let cli = Cli::try_parse_from(["dblocks", "lm"].into_iter().chain(argv.iter().copied()))?;
+        let Command::Lm { action } = cli.command else {
+            anyhow::bail!("expected an lm command")
+        };
+        Ok(action)
+    }
+
+    /// Q40: a tiny `lm train` baseline is scored with its training compute,
+    /// a plan for a model's budget reproduces its step count, and the row says
+    /// whether the model beats it, refusing a comparison at another budget.
+    #[test]
+    fn a_tiny_lm_baseline_gets_a_compute_matched_row() -> anyhow::Result<()> {
+        use diffusionblocks::corpus::TokenCorpus;
+        use diffusionblocks::matched::{lm_active_params, EvalScore, TrainingCompute, REPORT_KEY};
+        use diffusionblocks::train::{train_lm, DefaultTrainBackend, LmTrainConfig};
+        let dir = std::env::temp_dir().join(format!("dblocks-matched-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let train_text = dir.join("train.txt");
+        std::fs::write(
+            &train_text,
+            "all work and no play makes jack a dull boy. ".repeat(30),
+        )?;
+        let train_bin = dir.join("train.bin");
+        TokenCorpus::tokenize_file(&train_text, &train_bin)?;
+        let held_text = dir.join("held.txt");
+        std::fs::write(
+            &held_text,
+            "no play and all work makes a dull boy of jack. ".repeat(6),
+        )?;
+        let held_bin = dir.join("held.bin");
+        TokenCorpus::tokenize_file(&held_text, &held_bin)?;
+        let config = LmConfig::tiny();
+        let device = Default::default();
+        <DefaultTrainBackend as burn::tensor::backend::Backend>::seed(&device, 5);
+        let init = LanguageModel::<DefaultTrainBackend>::new(&config, &device)?;
+        diffusionblocks::tensor_ext::force_initialization(&init);
+        let mut corpus = TokenCorpus::in_memory(&train_bin)?;
+        let run = LmTrainConfig {
+            steps: 6,
+            batch_size: 2,
+            log_every: 0,
+            model_config: Some(config.clone()),
+            out_dir: Some(dir.join("baseline")),
+            ..Default::default()
+        };
+        let (_, report) = train_lm(init, &mut corpus, &run, &device)?;
+        let trained = report.checkpoint.context("the run wrote no checkpoint")?;
+        let s = |p: &Path| p.display().to_string();
+        let score_path = dir.join("baseline.score.json");
+        cmd_lm(parse_lm(&[
+            "evaluate",
+            "--checkpoint",
+            &s(&trained),
+            "--corpus",
+            &s(&held_bin),
+            "--sequential",
+            "--report",
+            &s(&score_path),
+        ])?)?;
+        let baseline = EvalScore::read(&score_path)?;
+        let compute = baseline
+            .training_compute
+            .clone()
+            .context("the score records no training compute")?;
+        // 6ND over the tokens the trainer counted, at the architecture's active size.
+        assert_eq!(compute.tokens, u64::try_from(report.tokens_seen)?);
+        assert_eq!(
+            compute,
+            TrainingCompute::six_nd(lm_active_params(&config)?, compute.tokens)
+        );
+        assert_eq!(
+            baseline.eval_data_sha256,
+            checkpoint::file_sha256_hex(&held_bin)?
+        );
+        assert!(baseline.value.is_finite() && baseline.value > 0.0);
+        // A model with the same budget on the same data: the plan reproduces the 6 steps.
+        let model = EvalScore {
+            model: "student".into(),
+            value: baseline.value - 0.25,
+            ..baseline.clone()
+        };
+        let model_path = dir.join("model.score.json");
+        write_json_file(&model_path, &serde_json::to_value(&model)?)?;
+        let plan_path = dir.join("plan.json");
+        cmd_lm(parse_lm(&[
+            "baseline-plan",
+            "--match",
+            &s(&model_path),
+            "--tiny",
+            "--batch-size",
+            "2",
+            "--out",
+            &s(&plan_path),
+        ])?)?;
+        let plan: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&plan_path)?)?;
+        assert_eq!(plan["plan"]["steps"], 6);
+        assert_eq!(plan["plan"]["within_tolerance"], true);
+        // The row, added to a report beside what it already holds.
+        let report_path = dir.join("report.json");
+        write_json_file(
+            &report_path,
+            &serde_json::json!({"bits_per_byte": model.value}),
+        )?;
+        let out = dir.join("report-with-row.json");
+        cmd_lm(parse_lm(&[
+            "baseline-row",
+            "--model",
+            &s(&model_path),
+            "--baseline",
+            &s(&score_path),
+            "--report",
+            &s(&report_path),
+            "--out",
+            &s(&out),
+        ])?)?;
+        let with_row: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&out)?)?;
+        assert_eq!(
+            with_row[REPORT_KEY]["verdict"],
+            "beats the compute-matched baseline"
+        );
+        assert_eq!(with_row[REPORT_KEY]["comparable"], true);
+        assert_eq!(with_row["bits_per_byte"], model.value);
+        // A baseline that spent twice the compute is not a comparison.
+        let doubled = EvalScore {
+            training_compute: Some(TrainingCompute::six_nd(
+                compute.active_params,
+                2 * compute.tokens,
+            )),
+            ..baseline.clone()
+        };
+        let doubled_path = dir.join("doubled.score.json");
+        write_json_file(&doubled_path, &serde_json::to_value(&doubled)?)?;
+        let row_path = dir.join("row.json");
+        cmd_lm(parse_lm(&[
+            "baseline-row",
+            "--model",
+            &s(&model_path),
+            "--baseline",
+            &s(&doubled_path),
+            "--out",
+            &s(&row_path),
+        ])?)?;
+        let row: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&row_path)?)?;
+        assert_eq!(row["comparable"], false);
+        assert!(row["verdict"]
+            .as_str()
+            .is_some_and(|v| v.starts_with("not comparable")));
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
     #[test]
     fn defaults_are_unchanged() -> anyhow::Result<()> {
         for (flags, expected) in [
@@ -1322,6 +1474,57 @@ enum LmAction {
     /// windows sampled from `--corpus` (prompt tokens excluded when a mask
     /// sidecar is present). Held out only if `--corpus` was not trained on.
     Evaluate(Box<LmEvaluateArgs>),
+    /// Plan a compute-matched `lm train` baseline (quality inventory Q40):
+    /// the step count whose 6ND budget matches a reported model's training
+    /// compute (`--match`, an evaluation score file) or `--budget-flops`,
+    /// with the baseline architecture the flags describe.
+    BaselinePlan(Box<LmBaselinePlanArgs>),
+    /// The compute-matched baseline row of a report: compare a model's
+    /// evaluation score with its baseline's, and optionally add the row to an
+    /// existing JSON report under `compute_matched_baseline`.
+    BaselineRow(Box<LmBaselineRowArgs>),
+}
+
+/// The flags of `LmAction::BaselinePlan`.
+#[derive(clap::Args)]
+struct LmBaselinePlanArgs {
+    /// An evaluation score (`unifur-eval-score/1`) whose training compute the
+    /// baseline must match.
+    #[arg(long, conflicts_with = "budget_flops")]
+    r#match: Option<PathBuf>,
+    /// The budget in FLOPs (6ND), instead of `--match`.
+    #[arg(long)]
+    budget_flops: Option<f64>,
+    #[arg(long, default_value_t = 4)]
+    batch_size: usize,
+    #[arg(long, default_value_t = 1)]
+    accumulate: usize,
+    /// Write the plan (JSON) here as well as to standard output.
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[command(flatten)]
+    arch: LmArchArgs,
+}
+
+/// The flags of `LmAction::BaselineRow`.
+#[derive(clap::Args)]
+struct LmBaselineRowArgs {
+    /// The reported model's evaluation score.
+    #[arg(long)]
+    model: PathBuf,
+    /// The baseline's evaluation score (`lm evaluate --report`).
+    #[arg(long)]
+    baseline: PathBuf,
+    /// Budgets match within 1 +/- this.
+    #[arg(long, default_value_t = diffusionblocks::matched::COMPUTE_TOLERANCE)]
+    tolerance: f64,
+    /// A JSON report to add the row to (written to `--out`).
+    #[arg(long, requires = "out")]
+    report: Option<PathBuf>,
+    /// Where the row (or the report with the row) goes; standard output
+    /// otherwise.
+    #[arg(long)]
+    out: Option<PathBuf>,
 }
 
 /// The flags of `LmAction::Evaluate`, built in their own call frame so
@@ -1348,6 +1551,18 @@ struct LmEvaluateArgs {
     batch_size: usize,
     #[arg(long, default_value_t = 42)]
     seed: u64,
+    /// With --sequential, also write the evaluation score
+    /// (`unifur-eval-score/1`: bits per token, the evaluation data's
+    /// identity, and the checkpoint's training compute and data from its
+    /// training state) for a compute-matched baseline row (Q40).
+    #[arg(long, requires = "sequential")]
+    report: Option<PathBuf>,
+    /// The evaluation data's identity in the score: the sha256 of the file
+    /// the corpus was built from (e.g. a pack's validation.jsonl, as its
+    /// manifest records it), so the model's and the baseline's scores name
+    /// the same data. Default: the corpus file's own sha256.
+    #[arg(long, requires = "report")]
+    eval_data_sha256: Option<String>,
     #[command(flatten)]
     arch: LmArchArgs,
     #[command(flatten)]
@@ -6387,6 +6602,123 @@ fn cmd_ncm(action: diffusionblocks::ncm::cli::NcmAction, runtime: &LmRuntimeArgs
     Ok(())
 }
 
+/// The evaluation score of an `lm train` checkpoint (Q40): bits per token
+/// on `corpus` (named `bits_per_byte` when every target is a byte token),
+/// the evaluation data's identity, and the training compute and data its
+/// training state records (absent when the checkpoint has no state).
+fn lm_eval_score(
+    checkpoint: &Path,
+    config: &LmConfig,
+    corpus: &Path,
+    eval_data_sha256: Option<String>,
+    (bits_per_token, bytes_only): (f64, bool),
+    tokens: usize,
+) -> Result<diffusionblocks::matched::EvalScore> {
+    use diffusionblocks::matched::{lm_training_compute, EvalScore, SCORE_FORMAT};
+    let state = checkpoint::TrainState::for_model(checkpoint)?;
+    let training_compute = state
+        .as_ref()
+        .map(|state| lm_training_compute(state, config))
+        .transpose()?;
+    let train_data_sha256 = state
+        .as_ref()
+        .and_then(|state| match state.datasets.as_slice() {
+            [one] => one.sha256.clone(),
+            _ => None,
+        });
+    Ok(EvalScore {
+        format: SCORE_FORMAT.to_string(),
+        model: checkpoint.display().to_string(),
+        metric: if bytes_only {
+            "bits_per_byte"
+        } else {
+            "bits_per_token"
+        }
+        .to_string(),
+        value: bits_per_token,
+        lower_is_better: true,
+        eval_data_sha256: match eval_data_sha256 {
+            Some(digest) => digest,
+            None => checkpoint::file_sha256_hex(corpus)?,
+        },
+        eval_units: u64::try_from(tokens)?,
+        training_compute,
+        train_data_sha256,
+    })
+}
+
+/// Pretty JSON to `path` (atomically).
+fn write_json_file(path: &Path, value: &serde_json::Value) -> Result<()> {
+    let mut text = serde_json::to_string_pretty(value)?;
+    text.push('\n');
+    diffusionblocks::interop::write_atomic(path, text.as_bytes())
+        .with_context(|| format!("write {}", path.display()))
+}
+
+/// `dblocks lm baseline-plan`: see [`LmAction::BaselinePlan`].
+fn cmd_lm_baseline_plan(args: LmBaselinePlanArgs) -> Result<()> {
+    use diffusionblocks::matched::{
+        lm_active_params, plan_lm_baseline, EvalScore, TrainingCompute,
+    };
+    let config = args.arch.config()?;
+    let target = match (&args.r#match, args.budget_flops) {
+        (Some(path), _) => EvalScore::read(path)?
+            .training_compute
+            .with_context(|| format!("{} records no training compute to match", path.display()))?,
+        (None, Some(flops)) => {
+            // A raw budget: express it as 6ND tokens at the baseline's own size.
+            let active = lm_active_params(&config)?;
+            let tokens = (flops / (6.0 * active as f64)).round(); // audit-allow: a positive budget over a positive parameter count
+            anyhow::ensure!(
+                tokens.is_finite() && tokens >= 1.0,
+                "--budget-flops {flops} is less than one token of this baseline"
+            );
+            TrainingCompute::six_nd(active, tokens as u64) // audit-allow: finite and at least one, checked above
+        }
+        (None, None) => anyhow::bail!("name the budget: --match SCORE or --budget-flops F"),
+    };
+    let plan = plan_lm_baseline(&target, &config, args.batch_size, args.accumulate)?;
+    let value = serde_json::json!({
+        "plan": plan,
+        "architecture": config.describe(),
+        "command": format!(
+            "dblocks lm train --steps {} --batch-size {} --accumulate {} <the same architecture flags> \
+             --corpus <the model's training data, tokenized> --out <dir>",
+            plan.steps, args.batch_size, args.accumulate
+        ),
+    });
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    if let Some(path) = &args.out {
+        write_json_file(path, &value)?;
+    }
+    Ok(())
+}
+
+/// `dblocks lm baseline-row`: see [`LmAction::BaselineRow`].
+fn cmd_lm_baseline_row(args: LmBaselineRowArgs) -> Result<()> {
+    use diffusionblocks::matched::{attach_baseline_row, baseline_row, EvalScore};
+    let model = EvalScore::read(&args.model)?;
+    let baseline = EvalScore::read(&args.baseline)?;
+    let row = baseline_row(&model, &baseline, args.tolerance)?;
+    let value = match &args.report {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("read the report {}", path.display()))?;
+            let mut report: serde_json::Value = serde_json::from_str(&text)
+                .with_context(|| format!("parse the report {}", path.display()))?;
+            attach_baseline_row(&mut report, &row)?;
+            report
+        }
+        None => serde_json::to_value(&row)?,
+    };
+    match &args.out {
+        Some(path) => write_json_file(path, &value)?,
+        None => println!("{}", serde_json::to_string_pretty(&value)?),
+    }
+    eprintln!("compute-matched baseline: {}", row.verdict);
+    Ok(())
+}
+
 fn cmd_lm(action: LmAction) -> Result<()> {
     let runtime = match &action {
         LmAction::Train(args) => Some(&args.runtime),
@@ -6428,6 +6760,8 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
             out,
             arch,
         } => cmd_lm_specialist(&checkpoint, Some(&trained), &specialist, &out, &arch),
+        LmAction::BaselinePlan(args) => cmd_lm_baseline_plan(*args),
+        LmAction::BaselineRow(args) => cmd_lm_baseline_row(*args),
         LmAction::Evaluate(args) => {
             let LmEvaluateArgs {
                 checkpoint,
@@ -6437,6 +6771,8 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
                 batches,
                 batch_size,
                 seed,
+                report: score_path,
+                eval_data_sha256,
                 arch,
                 ..
             } = *args;
@@ -6470,6 +6806,22 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
                     nll.exp(),
                     nll / std::f64::consts::LN_2
                 );
+                if let Some(path) = score_path {
+                    // Every target a byte: bits per token are bits per byte.
+                    let bytes_only = windows
+                        .iter()
+                        .all(|w| w.iter().skip(1).all(|&t| usize::from(t) < 256));
+                    let score = lm_eval_score(
+                        &checkpoint,
+                        &config,
+                        &corpus_path,
+                        eval_data_sha256,
+                        (nll / std::f64::consts::LN_2, bytes_only),
+                        tokens,
+                    )?;
+                    write_json_file(&path, &serde_json::to_value(&score)?)?;
+                    println!("score: {}", path.display());
+                }
                 return Ok(());
             }
             let mut corpus = TokenCorpus::streaming(&corpus_path)?;
@@ -8487,7 +8839,7 @@ enum CheatAction {
         /// Strike a declared/scored pair once it has fired on this fraction of
         /// its declared language. 0.5 by default: a rule that fires on half of
         /// what it is shown is a constant, not a detector.
-        #[arg(long, default_value_t = 0.5)]
+        #[arg(long, default_value_t = diffusionblocks::cheat::ADAPT_MAX_FIRE_RATE)]
         max_fire_rate: f64,
         /// Where to write the profile. Required.
         #[arg(long)]

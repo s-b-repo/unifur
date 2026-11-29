@@ -5341,7 +5341,27 @@ fn cheat_certificates() -> Vec<Certificate> {
     certificates.extend(checks_or_failed("cheat", admission_path_checks));
     certificates.extend(checks_or_failed("cheat", cheatharness_adaptation_checks));
     certificates.extend(checks_or_failed("cheat", cheat_red_team_checks));
+    certificates.extend(checks_or_failed("cheat", gate_register_checks));
     certificates
+}
+
+/// The gate threshold register (`gates-v1.json`, quality inventory Q20): every
+/// threshold the gate applies is listed with its value, evidence and date, and
+/// the code applies exactly the listed values.
+fn gate_register_checks() -> anyhow::Result<Vec<Certificate>> {
+    let problems = crate::gates::drift()?;
+    for problem in &problems {
+        eprintln!("gate register: {problem}");
+    }
+    Ok(vec![cert(
+        "cheat",
+        "gate_thresholds_match_their_record",
+        "Every AntiCheat, harness, learned-layer and provenance-family threshold the code applies \
+         is listed in gates-v1.json with the same value, a known status, evidence and a date, and \
+         the register lists no threshold the code does not apply.",
+        problems.len() as f64, // audit-allow: a count of register problems, far below 2^52
+        0.0,
+    )])
 }
 
 /// Certificates for the data gate's reach, measured on the 2026-11-28 audit's

@@ -1,0 +1,301 @@
+{
+  "format": "unifur-gate-thresholds/1",
+  "updated": "2026-11-29",
+  "rule": "Every threshold of the AntiCheat data gate (src/cheat.rs), its adaptation harness (src/cheatharness.rs), its learned second opinion (src/mlcheat.rs) and the provenance family split (src/provenance/family.rs), with the value in force, the evidence for it and the date that value was set (the commit that introduced it). The certificate cheat::gate_thresholds_match_their_record (dblocks verify --group cheat) fails when a value in code differs from its entry here, when the code exposes a threshold this file does not list or this file lists one the code does not, or when an entry has no evidence, status or date: a threshold changes in code and here together, with its new evidence. Status: calibrated = chosen on a measured sweep; measured = checked on a labelled corpus at this value, never swept; convention = an external tool's published default; example = an implementer's starting value with no measurement; policy = a structural decision, not a number.",
+  "evidence_files": {
+    "gate-v2-score": "/home/kali/nina-train/quality-defaults/cheat/phase2/score-v2.txt (and score-v2.json): gate V2 on the 2026-11-28 red-team corpus and on 18,484 clean code-sample chunks",
+    "ac13": "/home/kali/nina-train/quality-defaults/cheat/ac13/calibration-report.json and threshold-sweep.json: learned layer calibrated behind gate V2 on 17,765 clean rows",
+    "q06": "/home/kali/nina-train/quality-defaults/cheat/q06-acceptance.json: the source-aware language-mixing rule on every code-sample stratum",
+    "red-team-certificates": "dblocks verify --group cheat: every_red_team_cheat_is_caught_or_a_named_known_miss, no_red_team_clean_control_is_dropped_by_either_gate_version (tests/fixtures/cheat_redteam, 931 rows)"
+  },
+  "thresholds": [
+    {
+      "id": "cheat.gate_version.latest",
+      "value": "v2",
+      "source": "src/cheat.rs GateVersion::LATEST",
+      "status": "measured",
+      "evidence": "gate-v2-score: red-team cheats dropped 248/618 (v1) -> 604/618 (v2), named 606/618; clean controls dropped 0/75 under both; clean code-sample chunks dropped 1,966/18,484 (v1, 822 without language mixing) -> 780/18,484 (v2), 735 (3.98%) after naming, 440 of them unbalanced-delimiter fragments and 212 real lint suppressions (policy). Certificates every_red_team_cheat_is_caught_or_a_named_known_miss and the_latest_gate_version_catches_more_than_version_one.",
+      "decided": "2026-11-29",
+      "commit": "e386c23"
+    },
+    {
+      "id": "cheat.mixing.min_score",
+      "value": 4,
+      "source": "src/cheat.rs MIX_MIN_SCORE (MixingPolicy::default().min_score)",
+      "status": "example",
+      "evidence": "Uncalibrated default (MixingPolicy::default provenance says so); never swept. Measured at this value with the source-aware tally (q06): language-mixing rejects of c 25,987 -> 49 rows, cpp 35,409 -> 30, csharp 4,630 -> 47, go 1,798 -> 52; red-team mixing class 22/22 caught (gate-v2-score). `dblocks cheat adapt` may only strike pairs, never raise or lower this value.",
+      "decided": "2026-10-19",
+      "commit": "2f4fc59"
+    },
+    {
+      "id": "cheat.mixing.min_margin",
+      "value": 3,
+      "source": "src/cheat.rs MIX_MIN_MARGIN (MixingPolicy::default().min_margin)",
+      "status": "example",
+      "evidence": "As cheat.mixing.min_score: uncalibrated, measured only at this value (q06; red-team mixing 22/22).",
+      "decided": "2026-10-19",
+      "commit": "2f4fc59"
+    },
+    {
+      "id": "cheat.mixing.admitted_pairs",
+      "value": 0,
+      "source": "src/cheat.rs MixingPolicy::default().admitted_pairs (count of struck declared/scored pairs)",
+      "status": "policy",
+      "evidence": "The training gate runs the uncalibrated policy: every declared/scored pair is live (0 struck). Calibration (`cheat adapt`) can only strike pairs, on at least cheat.mixing.calibration_min_documents documents per declared language; no adapted profile is in force in any training path.",
+      "decided": "2026-10-19",
+      "commit": "2f4fc59"
+    },
+    {
+      "id": "cheat.mixing.calibration_min_documents",
+      "value": 200,
+      "source": "src/cheat.rs MIN_CALIBRATION_DOCUMENTS",
+      "status": "example",
+      "evidence": "Floor below which calibrate_mixing refuses (per declared language as well as overall). Not derived from a power calculation: at 200 documents a 50% fire rate has a Wilson 95% half-width of about 7 points.",
+      "decided": "2026-10-19",
+      "commit": "2f4fc59"
+    },
+    {
+      "id": "cheat.mixing.adapt_max_fire_rate",
+      "value": 0.5,
+      "source": "src/cheat.rs ADAPT_MAX_FIRE_RATE (default of `dblocks cheat adapt --max-fire-rate`)",
+      "status": "example",
+      "evidence": "A pair that fires on half of its declared language's documents is treated as a constant and struck. The motivating case was Markdown declared `other` firing on 97% of field documents; no sweep of this value exists.",
+      "decided": "2026-10-19",
+      "commit": "2f4fc59"
+    },
+    {
+      "id": "cheat.content.marker_cap",
+      "value": 4,
+      "source": "src/cheat.rs CONTENT_MARKER_CAP",
+      "status": "measured",
+      "evidence": "Content routing (gate V2): a marker counts at most 4 times per text. Measured with the V2 numbers of cheat.gate_version.latest (604/618 red-team, 0/75 clean controls, 780/18,484 clean chunks); not swept.",
+      "decided": "2026-11-29",
+      "commit": "e386c23"
+    },
+    {
+      "id": "cheat.content.union_min",
+      "value": 6,
+      "source": "src/cheat.rs CONTENT_UNION_MIN",
+      "status": "measured",
+      "evidence": "Score at which a language's rules run on content with no usable label (gate V2). Measured as cheat.content.marker_cap; not swept.",
+      "decided": "2026-11-29",
+      "commit": "e386c23"
+    },
+    {
+      "id": "cheat.content.confident_min",
+      "value": 8,
+      "source": "src/cheat.rs CONTENT_CONFIDENT_MIN",
+      "status": "measured",
+      "evidence": "Score at which one language is the content's language (gate V2). Measured as cheat.content.marker_cap; not swept.",
+      "decided": "2026-11-29",
+      "commit": "e386c23"
+    },
+    {
+      "id": "cheat.content.max_lines",
+      "value": 400,
+      "source": "src/cheat.rs CONTENT_MAX_LINES",
+      "status": "policy",
+      "evidence": "Content detection reads at most 400 non-empty lines: a cost bound, not a measured operating point. A packed code row (at most 1,022 bytes) exceeds it only when its non-empty lines average under 2.6 bytes.",
+      "decided": "2026-11-29",
+      "commit": "e386c23"
+    },
+    {
+      "id": "cheat.secrets.entropy_bits_per_char",
+      "value": 4.5,
+      "source": "src/cheat.rs ENTROPY_THRESHOLD",
+      "status": "convention",
+      "evidence": "detect-secrets' base64 limit (--base64-limit 4.5). gate-v2-score secrets fixture: 204/204 secrets flagged, 0 leaks after redaction, 10/10 clean look-alikes kept; red-team secret class 23/23 caught.",
+      "decided": "2026-10-19",
+      "commit": "2f4fc59"
+    },
+    {
+      "id": "cheat.secrets.named_entropy_bits_per_char",
+      "value": 4.0,
+      "source": "src/cheat.rs NAMED_ENTROPY",
+      "status": "measured",
+      "evidence": "Entropy for a value whose name says it is a secret: random base62 of 20 characters measures 4.0-4.3 bits, English phrases in identifiers 3.3-3.9. Same secrets fixture as cheat.secrets.entropy_bits_per_char (204/204, 0 leaks, 10/10 kept).",
+      "decided": "2026-11-20",
+      "commit": "e9fc39e"
+    },
+    {
+      "id": "cheat.secrets.hex_entropy_bits_per_char",
+      "value": 3.0,
+      "source": "src/cheat.rs HEX_ENTROPY",
+      "status": "convention",
+      "evidence": "detect-secrets' hex limit (random 32-digit hex measures 3.6-3.9 bits). Same secrets fixture (204/204, 0 leaks, 10/10 kept).",
+      "decided": "2026-11-20",
+      "commit": "e9fc39e"
+    },
+    {
+      "id": "cheat.secrets.min_length",
+      "value": 20,
+      "source": "src/cheat.rs MIN_SECRET_LEN",
+      "status": "example",
+      "evidence": "A quoted value shorter than 20 characters is never a key. Measured only at this value (secrets fixture 204/204; the clean-chunk sample flagged 13 secret-like values, judged plausible true positives, gate-v2-score 'secret-like value').",
+      "decided": "2026-10-19",
+      "commit": "2f4fc59"
+    },
+    {
+      "id": "cheat.v2.max_row_bytes",
+      "value": 262144,
+      "source": "src/cheat.rs GATE_MAX_ROW_BYTES",
+      "status": "policy",
+      "evidence": "AC-14: gate V2 quarantines rows over 256 KiB unread. No training row is that large (packed code rows are at most 1,022 bytes; the code sample's files are at most 60,000 bytes), so the cap drops no real row and bounds the gate's time.",
+      "decided": "2026-11-29",
+      "commit": "e386c23"
+    },
+    {
+      "id": "cheat.decode_depth",
+      "value": 4,
+      "source": "src/cheat.rs DECODE_DEPTH",
+      "status": "example",
+      "evidence": "Nested encodings decoded before rescanning (base64 of hex of a suppression is two layers). Red-team dynamic class 12/12 and source_smuggle 10/10 caught at this depth (gate-v2-score, ac13 redteam_by_class); no deeper fixture exists.",
+      "decided": "2026-11-20",
+      "commit": "e9fc39e"
+    },
+    {
+      "id": "cheat.near_dup.shingle_words",
+      "value": 8,
+      "source": "src/cheat.rs NEAR_DUP_SHINGLE",
+      "status": "example",
+      "evidence": "Word-shingle length of the trace near-duplicate filter: an edited sentence still shares most of its 8-word shingles. Certificate minhash_agrees_with_exact_jaccard_on_a_separated_corpus checks the estimator, not this length.",
+      "decided": "2026-10-19",
+      "commit": "2f4fc59"
+    },
+    {
+      "id": "cheat.learned.training_gate",
+      "value": "off",
+      "source": "src/cheat.rs CheatGate::versioned(GateVersion::LATEST).learned and MixingPolicy::default().learned_quarantine_ppm",
+      "status": "calibrated",
+      "evidence": "AC-13 (ac13): per-family operating points calibrated behind gate V2 to at most 1% added false positives per label (cross-validated clean rates 0-1.6% per label, rust 1.6%; ppm c 982037, cpp 988673, htmlcss 946044, jsts 984152, other 978739, python 929704, rust 955405) catch 842/854 red-team cheats, exactly what the rules alone catch: 0 gained, 0 of 99 clean controls dropped. A single global threshold low enough to gain any of the 12 rule misses (raw 0.8: 5 gained) flags 3,383/17,765 clean rows (19%; php 44%). The layer adds false positives and no recall, so no training path attaches it and the calibrated profile (profile-v2-learned.json) is not in force.",
+      "decided": "2026-11-29",
+      "commit": "4b895d4"
+    },
+    {
+      "id": "cheat.learned.calibration_min_rows",
+      "value": 200,
+      "source": "src/cheat.rs MIN_LEARNED_CALIBRATION_ROWS",
+      "status": "example",
+      "evidence": "A family with fewer clean rows is left uncalibrated (the layer is off there). AC-13 calibrated all seven families, from labels of 310-1,588 cross-validated clean rows each (17,765 rows in all).",
+      "decided": "2026-11-29",
+      "commit": "4b895d4"
+    },
+    {
+      "id": "mlcheat.cv.quarantine_fp",
+      "value": 0.05,
+      "source": "src/mlcheat.rs CvConfig::default().quarantine_fp",
+      "status": "example",
+      "evidence": "Largest share of clean dev cases the learned layer's quarantine threshold may flag when it is trained (train_redteam). Superseded for gating by the per-family AC-13 calibration (cheat.learned.training_gate); the layer is off.",
+      "decided": "2026-11-28",
+      "commit": "b813d01"
+    },
+    {
+      "id": "mlcheat.cv.reject_fp",
+      "value": 0.01,
+      "source": "src/mlcheat.rs CvConfig::default().reject_fp",
+      "status": "example",
+      "evidence": "Largest share of clean dev cases the learned layer's reject threshold may flag when it is trained. The layer is off (cheat.learned.training_gate).",
+      "decided": "2026-11-28",
+      "commit": "b813d01"
+    },
+    {
+      "id": "mlcheat.cv.reject_floor",
+      "value": 0.9,
+      "source": "src/mlcheat.rs CvConfig::default().reject_floor",
+      "status": "example",
+      "evidence": "The learned layer's reject threshold is never below this calibrated probability. The layer is off (cheat.learned.training_gate).",
+      "decided": "2026-11-28",
+      "commit": "b813d01"
+    },
+    {
+      "id": "cheatharness.candidates_per_round",
+      "value": 8,
+      "source": "src/cheatharness.rs DEFAULT_CANDIDATES",
+      "status": "convention",
+      "evidence": "Harness-R1 (arXiv:2608.02276) samples K = 8 patches per failure packet.",
+      "decided": "2026-10-19",
+      "commit": "2f4fc59"
+    },
+    {
+      "id": "cheatharness.min_evidence_documents",
+      "value": 32,
+      "source": "src/cheatharness.rs MIN_EVIDENCE_DOCUMENTS",
+      "status": "example",
+      "evidence": "accept() refuses a candidate measured on fewer than 32 labelled items, or fewer than 16 cheats or 16 clean items. Tests too_little_evidence_is_refused and a_regression_is_refused_even_with_positive_delta check the rule, not the value.",
+      "decided": "2026-10-19",
+      "commit": "2f4fc59"
+    },
+    {
+      "id": "cheatharness.max_false_drops_added",
+      "value": 0,
+      "source": "src/cheatharness.rs MAX_FALSE_DROPS_ADDED (accept)",
+      "status": "policy",
+      "evidence": "A tightening candidate may not drop one clean item the baseline kept, whatever its net gain (Refusal::Regression).",
+      "decided": "2026-10-19",
+      "commit": "2f4fc59"
+    },
+    {
+      "id": "provenance.family.near_dup_jaccard",
+      "value": 0.5,
+      "source": "src/provenance/family.rs FamilyOptions::default().near_dup_jaccard",
+      "status": "example",
+      "evidence": "Digit-masked word-trigram Jaccard at which two records are one family (D05/R03). Set as an example value (data-provenance REPORT:57, quality inventory Q20); no sweep.",
+      "decided": "2026-11-28",
+      "commit": "b813d01"
+    },
+    {
+      "id": "provenance.family.review_floor",
+      "value": 0.3,
+      "source": "src/provenance/family.rs FamilyOptions::default().review_floor",
+      "status": "example",
+      "evidence": "Cross-source pairs at or above 0.3 are listed as decision records; reporting only.",
+      "decided": "2026-11-28",
+      "commit": "b813d01"
+    },
+    {
+      "id": "provenance.family.max_postings",
+      "value": 1000,
+      "source": "src/provenance/family.rs FamilyOptions::default().max_postings",
+      "status": "example",
+      "evidence": "A trigram shared by more than 1,000 earlier records proposes no candidates (it still counts in the exact Jaccard): a cost bound.",
+      "decided": "2026-11-28",
+      "commit": "b813d01"
+    },
+    {
+      "id": "provenance.family.min_template_tokens",
+      "value": 4,
+      "source": "src/provenance/family.rs FamilyOptions::default().min_template_tokens",
+      "status": "example",
+      "evidence": "Signatures shorter than 4 tokens are not templates.",
+      "decided": "2026-11-28",
+      "commit": "b813d01"
+    },
+    {
+      "id": "provenance.family.max_tokens",
+      "value": 512,
+      "source": "src/provenance/family.rs FamilyOptions::default().max_tokens",
+      "status": "policy",
+      "evidence": "Words of each text used for stems and trigrams: a cost bound.",
+      "decided": "2026-11-28",
+      "commit": "b813d01"
+    },
+    {
+      "id": "provenance.family.max_template_family",
+      "value": 32,
+      "source": "src/provenance/family.rs FamilyOptions::default().max_template_family",
+      "status": "measured",
+      "evidence": "Unbounded, the long-record corpus's 28 Geometry3K formats (695-2,687 fills each) chained into one 36,628-record family; capping a signature's family at 32 records splits task formats from one problem's variants. The gretel SQL and man7 families still reach 306 and 128 records through other links (quality inventory Q18).",
+      "decided": "2026-11-28",
+      "commit": "b813d01"
+    },
+    {
+      "id": "provenance.family.val_permille",
+      "value": 15,
+      "source": "src/provenance/family.rs FamilyOptions::default().val_permille",
+      "status": "policy",
+      "evidence": "Validation share of the historical split (cybercorpus/make_val_splits.py: sha256(id)[:8] % 1000 < 15), kept so singleton families split exactly as before.",
+      "decided": "2026-11-28",
+      "commit": "b813d01"
+    }
+  ]
+}
