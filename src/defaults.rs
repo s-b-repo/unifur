@@ -282,18 +282,14 @@ pub struct LowMemoryTrainerDefaults {
     /// sha256; size checks counted it present).
     pub verify_traces_against_manifest: bool,
     /// Default `--lr` of a from-scratch run (no `--init-weights`, not a
-    /// resume). `None` is the historical 0.01. Q1: 0.003. Evidence (base
-    /// pretraining, paired arms on the same rows, 2026-11-29): with the
-    /// degenerate routers frozen (see `freeze_degenerate_routers`), which
-    /// leaves learning unchanged (train CE of the frozen arm F equals the
-    /// historical run's to three decimals over updates 1-1,000), lr 0.003
-    /// beats 0.01: held-out bits per byte 4.044 against 4.140 at step 1,000
-    /// and train CE 2.818 against 2.882 over updates 1,001-1,250 (one row per
-    /// update makes 0.01 noisy). The combination, arm G (lr 0.003, routers
-    /// frozen), is reported in docs/Training-Guide.md, "The 2026-11-29 base
-    /// divergence".
-    /// Omitted from the JSON when `None`, so the frozen legacy table is
-    /// unchanged.
+    /// resume). `None` is the historical 0.01. Q1: 0.01, stated. Evidence
+    /// (base pretraining, paired arms on the same rows, 2026-11-29): with the
+    /// degenerate routers frozen (see `freeze_degenerate_routers`), lr 0.01
+    /// and 0.003 tie on held-out bits per byte at step 1,000 (4.140 against
+    /// 4.134) and 0.01 learns faster on the training rows (train CE 2.957
+    /// against 2.977 over updates 751-1,000; 0.073 nats lower over updates
+    /// 1-1,004, paired). The 2026-11-29 divergence was the routers, not the
+    /// rate: frozen, 0.01 ran past the onset with a calm gradient norm.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from_scratch_lr: Option<f64>,
     /// `--divergence-guard`: roll back to the last healthy checkpoint at half
@@ -443,7 +439,7 @@ pub fn defaults(profile: QualityProfile) -> Defaults {
 
 /// The q1 low-memory trainer's from-scratch rate (see
 /// [`LowMemoryTrainerDefaults::from_scratch_lr`]).
-pub const Q1_FROM_SCRATCH_LR: f64 = 0.003;
+pub const Q1_FROM_SCRATCH_LR: f64 = 0.01;
 
 /// [`Defaults`] of [`QualityProfile::Legacy`] as JSON, frozen. The
 /// certificate `defaults::legacy_table_is_frozen` requires

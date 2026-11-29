@@ -150,7 +150,7 @@ struct Args {
     steps: usize,
     /// Learning rate. Unset: the recorded rate on a resume, the profile's
     /// warm-start rate with --init-weights (q1: 0.001), otherwise the
-    /// profile's from-scratch rate (legacy 0.01, q1 0.003).
+    /// profile's from-scratch rate (0.01 under both legacy and q1).
     #[arg(long)]
     lr: Option<f64>,
     #[arg(long, default_value_t = 42)]
