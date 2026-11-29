@@ -999,9 +999,17 @@ dblocks cheat admit --corpus pack/train.aligned.bin --record-width 768 --prompt-
 ```
 
 The triskele packers (`pack_training.py`, `pack_full.py`, `pack_lessons.py`,
-`train_byte_codec.py`, `train_chat.py`) call `cheat screen` and write the
-records. A record binds the corpus's sha256: a corpus changed after admission
-is refused.
+`train_byte_codec.py`, `train_chat.py`, and `pack_code_corpus.py` through
+`expert_modules screen-traces`) screen their rows and write the records. A
+record binds the corpus's sha256: a corpus changed after admission is refused.
+
+Admission screens new data, so it runs the newest AntiCheat gate
+(`GateVersion::LATEST`, V2: the red-team rules), routed by each row's own
+`language` label the way the low-memory trainer's `--gate-version` loads
+traces. `cheat screen --gate-version v1` screens by scanner family instead,
+as `LanguageBatch::load`'s default gate does. A record names its version
+(`"gate_version": "v2"`); a record without one was screened by V1 and still
+admits its bytes.
 
 The table also specifies the `q1` defaults of `examples/nim_distill_low_memory.rs`
 (sampler `epoch-permutation`, WSD with a 20% decay to 0.1x, held-out bits per

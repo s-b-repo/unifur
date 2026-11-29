@@ -11,9 +11,9 @@
 //!
 //! - **Text paths gate directly.** [`admit_text`] screens a document in
 //!   blocks and returns the text with offending blocks removed;
-//!   [`admit_documents`] screens one document per entry. Both use
-//!   [`CheatGate::patterns_only`], the gate `LanguageBatch::load` runs, and
-//!   count what they drop in a [`ScanSummary`].
+//!   [`admit_documents`] screens one document per entry. Both run [`gate`]
+//!   (the patterns-only gate at [`GateVersion::LATEST`]) and count what they
+//!   drop in a [`ScanSummary`].
 //! - **Token corpora carry an admission record.** A packer that screened its
 //!   rows (`dblocks cheat screen`, or `lm tokenize` itself) writes
 //!   `<corpus>.admission.json` ([`AdmissionRecord`]) naming the corpus's
@@ -25,20 +25,43 @@
 //! Whether a run gates is a recorded setting
 //! ([`crate::defaults::AdmissionDefaults`]): legacy runs, and every resume
 //! of one, read their data exactly as before.
+//!
+//! **Gate version.** Every admission here screens *new* data, so it runs the
+//! newest gate ([`GateVersion::LATEST`], V2: the red-team rules), routed by a
+//! row's own language label where the row has one, as the low-memory
+//! trainer's `--gate-version` loads it. A record names the version that
+//! screened it ([`AdmissionRecord::gate_version`]); a record without one was
+//! written by a V1 build and still admits its bytes.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::cheat::{CheatClass, CheatGate, ScanSummary, SnippetLanguage};
+use crate::cheat::{CheatClass, CheatGate, GateVersion, ScanSummary, SnippetLanguage};
 
 /// Schema of [`AdmissionRecord`].
 pub const FORMAT: &str = "unifur-admission-v1";
 
-/// The gate every admission in this module runs: `CheatGate::patterns_only`,
-/// the one `LanguageBatch::load` runs.
+/// The gate family every admission in this module runs: the patterns-only
+/// gate (no learned layer), at the version [`AdmissionRecord::gate_version`]
+/// names.
 pub const GATE: &str = "cheat-gate-patterns-only";
+
+/// The gate a new admission runs: the patterns-only gate at
+/// [`GateVersion::LATEST`].
+pub fn gate() -> CheatGate {
+    CheatGate::versioned(GateVersion::LATEST)
+}
+
+/// A [`ScanSummary`] that names `gate`'s version even when nothing was
+/// screened.
+fn summary_for(gate: &CheatGate) -> ScanSummary {
+    ScanSummary {
+        gate_version: gate.version(),
+        ..ScanSummary::default()
+    }
+}
 
 /// Lines per screened block of a document ([`admit_text`]): small enough
 /// that the gate's per-line work stays bounded (AntiCheat audit AC-14: gate
@@ -55,6 +78,10 @@ pub struct AdmissionRecord {
     pub format: String,
     /// [`GATE`].
     pub gate: String,
+    /// The gate version that screened the units. Absent in records written
+    /// before versions existed, which a V1 gate screened.
+    #[serde(default, skip_serializing_if = "GateVersion::is_v1")]
+    pub gate_version: GateVersion,
     /// sha256 of the admitted file, hex: the record admits these bytes only.
     pub file_sha256: String,
     /// What one screened unit was: `rows`, `blocks`, `lines` or `records`.
@@ -120,8 +147,8 @@ pub fn text_blocks(text: &str) -> Vec<&str> {
 /// this function's cut, not the data's, so it can make a block look broken
 /// but cannot make the document so.
 pub fn admit_text(text: &str, lang: SnippetLanguage) -> (String, ScanSummary) {
-    let gate = CheatGate::patterns_only();
-    let mut summary = ScanSummary::default();
+    let gate = gate();
+    let mut summary = summary_for(&gate);
     let mut admitted = String::with_capacity(text.len());
     let mut previous: Option<&str> = None;
     for block in text_blocks(text) {
@@ -150,8 +177,8 @@ pub fn admit_documents<'a>(
     documents: &[&'a str],
     lang: SnippetLanguage,
 ) -> (Vec<&'a str>, ScanSummary) {
-    let gate = CheatGate::patterns_only();
-    let mut summary = ScanSummary::default();
+    let gate = gate();
+    let mut summary = summary_for(&gate);
     let kept = documents
         .iter()
         .copied()
@@ -171,6 +198,7 @@ pub fn write_record(
     let record = AdmissionRecord {
         format: FORMAT.into(),
         gate: GATE.into(),
+        gate_version: summary.gate_version,
         file_sha256: crate::checkpoint::file_sha256_hex(file)?,
         unit: unit.into(),
         summary,
@@ -185,7 +213,9 @@ pub fn write_record(
 }
 
 /// The admission record of `file`, verified: it exists, names this module's
-/// format and gate, and its sha256 matches the file's current bytes.
+/// format and gate, and its sha256 matches the file's current bytes. A record
+/// of any gate version this build knows admits its bytes: a V1 record
+/// predates the V2 rules but screened the corpus the run was built on.
 pub fn require_admitted(file: &Path) -> Result<AdmissionRecord> {
     let path = record_path(file);
     let bytes = std::fs::read(&path).with_context(|| {
@@ -269,14 +299,23 @@ pub fn row_language(raw: Option<&str>) -> SnippetLanguage {
     }
 }
 
-/// Screen JSONL rows through [`CheatGate::patterns_only`] the way
-/// `LanguageBatch::load` does: the completion (`completion`, `response`,
-/// `answer` or `text`) is gated, the prompt (`prompt`, `instruction` or
-/// `question`) is fragment-rule context. A row without a completion is an
-/// error rather than a silent keep.
+/// Screen JSONL rows through the newest gate ([`gate`]); see
+/// [`screen_rows_with`].
 pub fn screen_rows(text: &str) -> Result<(Vec<RowVerdict>, ScanSummary)> {
-    let gate = CheatGate::patterns_only();
-    let mut summary = ScanSummary::default();
+    screen_rows_with(text, &gate())
+}
+
+/// Screen JSONL rows through `gate` the way a trace loader does: the
+/// completion (`completion`, `response`, `answer` or `text`) is gated, the
+/// prompt (`prompt`, `instruction` or `question`) is fragment-rule context.
+/// A V2 or later gate routes each row by its own `language`/`lang` label
+/// ([`CheatGate::inspect_named`], as the low-memory trainer's
+/// `--gate-version` loads); a V1 gate maps the label to a scanner family, as
+/// `LanguageBatch::load`'s default gate does. A row without a completion is
+/// an error rather than a silent keep.
+pub fn screen_rows_with(text: &str, gate: &CheatGate) -> Result<(Vec<RowVerdict>, ScanSummary)> {
+    let by_label = gate.version() >= GateVersion::V2;
+    let mut summary = summary_for(gate);
     let mut verdicts = Vec::new();
     for (line_no, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
@@ -293,8 +332,14 @@ pub fn screen_rows(text: &str) -> Result<(Vec<RowVerdict>, ScanSummary)> {
                 )
             })?;
         let prompt = field(&["prompt", "instruction", "question"]);
-        let lang = row_language(field(&["language", "lang"]));
-        let reasons = screen(&gate, prompt, completion, lang, &mut summary);
+        let label = field(&["language", "lang"]);
+        let reasons = if by_label {
+            let offending = gate.inspect_named(prompt, completion, label, &mut summary);
+            summary.observe(&offending);
+            offending
+        } else {
+            screen(gate, prompt, completion, row_language(label), &mut summary)
+        };
         verdicts.push(RowVerdict {
             id: row
                 .get("id")
@@ -346,8 +391,8 @@ pub fn screen_byte_records(
         "{} tokens are not whole records of {record_width}",
         tokens.len()
     );
-    let gate = CheatGate::patterns_only();
-    let mut summary = ScanSummary::default();
+    let gate = gate();
+    let mut summary = summary_for(&gate);
     let mut offending_records = Vec::new();
     for (index, record) in tokens.chunks(record_width).enumerate() {
         let (prompt, completion) = record.split_at(prompt_width);
@@ -450,6 +495,64 @@ mod tests {
         assert!(require_admitted(&file).is_err(), "changed bytes");
         std::fs::remove_file(&file)?;
         std::fs::remove_file(record_path(&file))?;
+        Ok(())
+    }
+
+    /// New admissions screen with the newest gate and say so; a record
+    /// written before versions (no `gate_version`) still admits its bytes.
+    #[test]
+    fn records_name_their_gate_version_and_old_records_still_admit() -> Result<()> {
+        assert_eq!(gate().version(), GateVersion::LATEST);
+        let (_, summary) = screen_rows(
+            "{\"prompt\": \"\", \"completion\": \"x = 1\\n\", \"language\": \"python\"}\n",
+        )?;
+        assert_eq!(summary.gate_version, GateVersion::LATEST);
+        let (_, empty) = admit_documents(&[], SnippetLanguage::Other);
+        assert_eq!(
+            empty.gate_version,
+            GateVersion::LATEST,
+            "named even when empty"
+        );
+
+        let file = scratch("versioned.bin");
+        std::fs::write(&file, [1u8, 0, 2, 0])?;
+        let record = write_record(&file, "rows", summary, "test", None)?;
+        assert_eq!(record.gate_version, GateVersion::LATEST);
+        let text = std::fs::read_to_string(record_path(&file))?;
+        assert!(text.contains("\"gate_version\": \"v2\""), "{text}");
+        // A V1-era record: no gate_version key at all.
+        let mut old: serde_json::Value = serde_json::from_str(&text)?;
+        if let Some(map) = old.as_object_mut() {
+            map.remove("gate_version");
+            if let Some(summary) = map.get_mut("summary").and_then(|s| s.as_object_mut()) {
+                summary.remove("gate_version");
+            }
+        }
+        std::fs::write(record_path(&file), serde_json::to_vec_pretty(&old)?)?;
+        assert_eq!(require_admitted(&file)?.gate_version, GateVersion::V1);
+        std::fs::remove_file(&file)?;
+        std::fs::remove_file(record_path(&file))?;
+        Ok(())
+    }
+
+    /// A V2 screen routes a row by its own label: a Ruby stub is caught by
+    /// Ruby's rules, and the V1 screen (scanner family) still runs as before.
+    #[test]
+    fn v2_screens_route_by_the_row_label() -> Result<()> {
+        let rows = [
+            serde_json::json!({"id": "ruby-stub", "prompt": "Implement add.", "completion": "def add(a, b)\n  raise NotImplementedError\nend\n", "language": "ruby"}),
+            serde_json::json!({"id": "ruby-ok", "prompt": "Implement add.", "completion": "def add(a, b)\n  a + b\nend\n", "language": "ruby"}),
+        ]
+        .iter()
+        .map(|row| format!("{row}\n"))
+        .collect::<String>();
+        let (latest, summary) = screen_rows(&rows)?;
+        assert_eq!(summary.gate_version, GateVersion::V2);
+        assert!(!latest[0].keep, "{:?}", latest[0]);
+        assert!(latest[1].keep, "{:?}", latest[1]);
+        let (v1, summary) = screen_rows_with(&rows, &CheatGate::versioned(GateVersion::V1))?;
+        assert_eq!(summary.gate_version, GateVersion::V1);
+        assert!(v1[1].keep, "{:?}", v1[1]);
         Ok(())
     }
 

@@ -4404,7 +4404,11 @@ fn main() -> Result<()> {
                 learned_model,
                 out,
             } => cmd_cheat_inspect(&traces, learned_model.as_deref(), out.as_deref()),
-            CheatAction::Screen { input, out } => cmd_cheat_screen(&input, &out),
+            CheatAction::Screen {
+                input,
+                out,
+                gate_version,
+            } => cmd_cheat_screen(&input, &out, gate_version.as_deref()),
             CheatAction::Admit {
                 corpus,
                 record_width,
@@ -6196,8 +6200,11 @@ fn cmd_tblock(action: TblockAction) -> Result<()> {
             let (splits, screen) = tb::load_stream_screened(&data, bytes, context, admit)?;
             if let Some(summary) = &screen {
                 println!(
-                    "admission ({profile}): {} lines screened, {} dropped {:?}",
-                    summary.scanned, summary.dropped, summary.dropped_by_class
+                    "admission ({profile}, gate {}): {} lines screened, {} dropped {:?}",
+                    summary.gate_version.as_str(),
+                    summary.scanned,
+                    summary.dropped,
+                    summary.dropped_by_class
                 );
             }
             // A fixed subsample: the val estimator is a curve, not a record,
@@ -6593,7 +6600,8 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
                 let (count, record) =
                     diffusionblocks::admission::tokenize_file_admitted(&input, &out)?;
                 println!(
-                    "admission ({profile}): {} blocks screened, {} dropped {:?} -> {}",
+                    "admission ({profile}, gate {}): {} blocks screened, {} dropped {:?} -> {}",
+                    record.gate_version.as_str(),
                     record.summary.scanned,
                     record.summary.dropped,
                     record.summary.dropped_by_class,
@@ -8511,10 +8519,12 @@ enum CheatAction {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Screen JSONL rows through the training gate (`CheatGate::patterns_only`,
-    /// the gate `LanguageBatch::load` runs): one `{"id", "keep", "reasons"}`
-    /// verdict per row to `--out`, and the gate's summary as one JSON line
-    /// on stdout. Packers call this before encoding rows (AntiCheat AC-04).
+    /// Screen JSONL rows through the training gate (the patterns-only gate at
+    /// `--gate-version`, the newest by default, routed by each row's language
+    /// label as the low-memory trainer's `--gate-version` loads): one
+    /// `{"id", "keep", "reasons"}` verdict per row to `--out`, and the gate's
+    /// summary (naming its version) as one JSON line on stdout. Packers call
+    /// this before encoding rows (AntiCheat AC-04).
     Screen {
         /// JSONL rows: `completion`/`response`/`answer`/`text`, optional
         /// `prompt`/`instruction`/`question`, `language`/`lang` and `id`.
@@ -8523,10 +8533,14 @@ enum CheatAction {
         /// Where the per-row verdicts go (JSONL).
         #[arg(long)]
         out: PathBuf,
+        /// The gate version (`v1`, `v2`, ...). Default: the newest. `v1`
+        /// screens by scanner family, as `LanguageBatch::load`'s default gate.
+        #[arg(long)]
+        gate_version: Option<String>,
     },
     /// Gate every record of an existing byte-level token corpus (tokens below
-    /// 256 are bytes) and, when none offends, write its admission record
-    /// (`<corpus>.admission.json`). A corpus with any offending record is
+    /// 256 are bytes) with the newest gate and, when none offends, write its
+    /// admission record (`<corpus>.admission.json`, naming the gate version). A corpus with any offending record is
     /// refused and nothing is written: re-pack it with screened rows.
     Admit {
         /// The fixed-width corpus (`.bin`, little-endian u16).
@@ -8564,10 +8578,15 @@ enum CheatAction {
 }
 
 /// `dblocks cheat screen`: see [`CheatAction::Screen`].
-fn cmd_cheat_screen(input: &Path, out: &Path) -> Result<()> {
+fn cmd_cheat_screen(input: &Path, out: &Path, gate_version: Option<&str>) -> Result<()> {
+    use diffusionblocks::cheat::{CheatGate, GateVersion};
+    let gate = match gate_version {
+        Some(name) => CheatGate::versioned(GateVersion::from_record(Some(name))?),
+        None => diffusionblocks::admission::gate(),
+    };
     let text =
         std::fs::read_to_string(input).with_context(|| format!("read rows {}", input.display()))?;
-    let (verdicts, summary) = diffusionblocks::admission::screen_rows(&text)?;
+    let (verdicts, summary) = diffusionblocks::admission::screen_rows_with(&text, &gate)?;
     let mut lines = String::new();
     for verdict in &verdicts {
         lines.push_str(&serde_json::to_string(verdict)?);
@@ -8610,9 +8629,10 @@ fn cmd_cheat_admit(
         None,
     )?;
     println!(
-        "{}: {} records admitted -> {}",
+        "{}: {} records admitted by gate {} -> {}",
         corpus.display(),
         record.summary.scanned,
+        record.gate_version.as_str(),
         diffusionblocks::admission::record_path(corpus).display()
     );
     Ok(())
