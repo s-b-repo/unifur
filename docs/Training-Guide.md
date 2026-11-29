@@ -1049,9 +1049,10 @@ did before. Under `q1`, a run with no explicit flags gets: `--sampler
 epoch-permutation`; `--lr-schedule wsd` (decay over the last 20% to 0.1x);
 held-out bits per byte on 512 rows (with `--heldout-traces`); 12 kept
 checkpoints and `--run-dir <out>/run` (with `--out`); the finite-update check
-on every step; `--trace-preflight`; `--lr 0.001` for a warm start and `--lr
-0.003` from scratch (legacy 0.01, see **Divergence guard** below); the
-divergence guard, with checkpoints also at steps 500, 1000 and 2000; full
+on every step; `--trace-preflight`; `--lr 0.001` for a warm start (from
+scratch, 0.01 as before); `--freeze-degenerate-routers`; the divergence
+guard, with checkpoints also at steps 500, 1000 and 2000 (see **Divergence
+guard** and **The 2026-11-29 base divergence** below); full
 rotation cycles for a new rotating run; and a check that `--traces` and
 `--heldout-traces` are the bytes a `manifest.json` beside them records
 (`files.<name>.sha256`; `--unverified-traces` trains anyway and is recorded).
@@ -1252,7 +1253,29 @@ and x3.4-5.1 (weights) by step 1,000: the growth is `exp(c x sum of lr)`, so
 a lower rate only postpones the divergence, to about step 1,150 x 0.01 / lr
 (~3,800 at 0.003, ~11,500 at 0.001), far inside a 201,016-step run. Freezing
 the degenerate routers removes the cause; the guard is the net for whatever
-else comes. ⟪ARMS_TABLE⟫
+else comes.
+
+The paired arms (seed 7, the base pack's epoch-permutation rows, WSD over
+201,016 steps, 4 threads each; the q1 guard column replays each arm's recorded
+updates through the q1 rules):
+
+| Arm | Recipe | Updates run | q1 guard | Max gradient norm | Train CE 751-1,000 / 1,001-1,298 | Held-out bits/byte at 1,000 |
+|---|---|---|---|---|---|---|
+| control | lr 0.01 (the logged run, 8 threads) | 3,128 | fires at 1,212 | 3,959,298 | 2.967 / 3.292 | 4.146 (D) |
+| D | lr 0.01, rerun with `--tensor-telemetry` (bit-identical) | 1,300 | fires at 1,212 | 27,517 | 2.967 / 3.292 | 4.146 |
+| A | lr 0.003 | 1,438 | quiet | 39.6 | 2.929 / 2.833 | 4.045 |
+| F | lr 0.01, routers frozen | 1,299 | quiet | 32.2 | 2.957 / 2.901 | 4.140 |
+| G | lr 0.003, routers frozen | 1,299 | quiet | 27.7 | 2.977 / 2.893 | 4.134 |
+
+Frozen, both rates run calmly through the steps where the base run diverged
+(median gradient norm at updates 1,101-1,298: F 4.5, G 6.4; D 358). They tie on
+held-out bits per byte at step 1,000 (4.140 against 4.134); 0.01 learns
+faster early (train CE 0.055 nats lower over updates 1-1,298, paired) and 0.003
+is 0.008 nats lower over 1,001-1,298, so q1 keeps the historical 0.01. A (lr
+0.003, routers growing) scores best at step 1,000, but its routers had already
+grown x19 (biases) and x3.4-5.1 (weights) and keep growing at 0.3% per update.
+Step times from different moments are not comparable on this shared host; the
+paired timings above are.
 
 Run the tests with
 `cargo test --example nim_distill_low_memory -- --test-threads=1`.
