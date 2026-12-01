@@ -2727,8 +2727,7 @@ fn integration_geometric_block_diffusion_trains_and_denoises() -> anyhow::Result
     // step's loss to the first is a claim about which random batch and sigma
     // the loop happened to draw, which is noise.
     let mut eval_rng = StdRng::seed_from_u64(1013);
-    let eval_windows =
-        sample_aligned_batch(&mut corpus, meta.scene_len, 8, &mut eval_rng).unwrap();
+    let eval_windows = sample_aligned_batch(&mut corpus, meta.scene_len, 8, &mut eval_rng)?;
     let eval_flat: Vec<i64> = eval_windows
         .iter()
         .flat_map(|w| w.iter().map(|t| *t as i64))
@@ -2737,10 +2736,9 @@ fn integration_geometric_block_diffusion_trains_and_denoises() -> anyhow::Result
         .reshape([8, meta.scene_len]);
     let eval_block = config.num_blocks / 2;
     let eval_sigma = sampler.sample(&mut eval_rng, eval_block, 1)[0];
-    let eval_z = model.clean_state(eval_tokens.clone()).unwrap();
+    let eval_z = model.clean_state(eval_tokens.clone())?;
     let baseline = model
-        .block_step(eval_tokens.clone(), eval_block, eval_sigma, &eval_z.0, 0.01)
-        .unwrap()
+        .block_step(eval_tokens.clone(), eval_block, eval_sigma, &eval_z.0, 0.01)?
         .loss
         .detach()
         .into_scalar();
@@ -2777,10 +2775,15 @@ fn integration_geometric_block_diffusion_trains_and_denoises() -> anyhow::Result
         let grads = GradientsParams::from_grads(loss.backward(), &model);
         model = optimizer.step(1e-3, model, grads);
     }
-    let trained_z = model.clean_state(eval_tokens.clone()).unwrap();
+    let trained_z = model.clean_state(eval_tokens.clone())?;
     let trained = model
-        .block_step(eval_tokens.clone(), eval_block, eval_sigma, &trained_z.0, 0.01)
-        .unwrap()
+        .block_step(
+            eval_tokens.clone(),
+            eval_block,
+            eval_sigma,
+            &trained_z.0,
+            0.01,
+        )?
         .loss
         .detach()
         .into_scalar();
