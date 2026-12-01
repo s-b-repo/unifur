@@ -2722,8 +2722,29 @@ fn integration_geometric_block_diffusion_trains_and_denoises() -> anyhow::Result
     let bounds = block_sigmas(config.num_blocks);
     let sampler = DblockSigmaSampler::new(config.num_blocks, 0.05);
 
-    let mut first = f32::NAN;
-    let mut last = f32::NAN;
+    // A held-out batch that never changes. Comparing the loss on *it* before and
+    // after training is a claim about learning; comparing the last training
+    // step's loss to the first is a claim about which random batch and sigma
+    // the loop happened to draw, which is noise.
+    let mut eval_rng = StdRng::seed_from_u64(1013);
+    let eval_windows =
+        sample_aligned_batch(&mut corpus, meta.scene_len, 8, &mut eval_rng).unwrap();
+    let eval_flat: Vec<i64> = eval_windows
+        .iter()
+        .flat_map(|w| w.iter().map(|t| *t as i64))
+        .collect();
+    let eval_tokens = Tensor::<B, 1, burn::tensor::Int>::from_ints(eval_flat.as_slice(), &device)
+        .reshape([8, meta.scene_len]);
+    let eval_block = config.num_blocks / 2;
+    let eval_sigma = sampler.sample(&mut eval_rng, eval_block, 1)[0];
+    let eval_z = model.clean_state(eval_tokens.clone()).unwrap();
+    let baseline = model
+        .block_step(eval_tokens.clone(), eval_block, eval_sigma, &eval_z.0, 0.01)
+        .unwrap()
+        .loss
+        .detach()
+        .into_scalar();
+
     for step in 0..24 {
         let windows = sample_aligned_batch(&mut corpus, meta.scene_len, 8, &mut rng)?;
         let flat: Vec<i64> = windows
@@ -2753,17 +2774,19 @@ fn integration_geometric_block_diffusion_trains_and_denoises() -> anyhow::Result
         }
         let value = loss.clone().detach().into_scalar();
         assert!(value.is_finite(), "step {step} loss {value} is not finite");
-        if step == 0 {
-            first = value;
-        }
-        last = value;
-
         let grads = GradientsParams::from_grads(loss.backward(), &model);
         model = optimizer.step(1e-3, model, grads);
     }
+    let trained_z = model.clean_state(eval_tokens.clone()).unwrap();
+    let trained = model
+        .block_step(eval_tokens.clone(), eval_block, eval_sigma, &trained_z.0, 0.01)
+        .unwrap()
+        .loss
+        .detach()
+        .into_scalar();
     assert!(
-        last < first,
-        "the diffusion loss should fall across the sigma windows: {first} -> {last}"
+        trained < baseline,
+        "training should reduce the diffusion loss on a held-out batch: {baseline} -> {trained}"
     );
 
     // the trained blocks denoise from pure noise into a decodable answer
