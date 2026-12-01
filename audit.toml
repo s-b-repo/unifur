@@ -1,0 +1,17 @@
+# cargo-audit configuration.
+#
+# These advisories have no fixed upstream version: bincode 2.0.1 and paste 1.0.15
+# are unmaintained (paste is a proc-macro helper pulled in by burn-ndarray), and
+# chacha20 0.10.1 is yanked. Neither can move without replacing the dependency,
+# which is a deliberate change rather than a patch.
+#
+# They are recorded here so the gate stays honest about what is still open, and
+# passed to the audit-check action so the reason is visible in the workflow.
+
+[advisories]
+ignore = [
+    # bincode 2.0.1 — no fixed upstream version exists
+    "RUSTSEC-2025-0141",
+    # paste 1.0.15 — unmaintained (proc-macro helper); no fixed upstream version
+    "RUSTSEC-2024-0436",
+]
