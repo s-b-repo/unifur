@@ -146,5 +146,6 @@ jobs:
       # someone makes on purpose rather than an accident of a `cargo update`.
       - name: Outdated dependencies (informational)
         run: |
-          cargo install cargo-outdated --locked
+          cargo install cargo-outdated --locked \
+            || echo "cargo-outdated did not install here; skipping the report"
           cargo outdated || true
