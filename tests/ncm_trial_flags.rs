@@ -129,17 +129,22 @@ fn from_bits_ref(values: [u64; 10]) -> Vec<f64> {
 
 /// Compare two runs value by value, to a relative tolerance.
 ///
-/// The golden vectors were captured as `f64::to_bits()`, which makes the test a
+/// The golden vectors were captured as `f64::to_bits()`, which made the test a
 /// bit-exact comparison: any difference in summation order - a different SIMD
 /// width, a different reduction schedule on another host - changes the low bits
-/// and fails the test even though the run is unchanged. What the test asserts is
-/// "the default path still trains the way it did", which a relative tolerance
-/// expresses while still catching a real behavioural change (which moves the
-/// value far more than 1e-12 relative).
+/// and fails it even though the run is unchanged. What the test asserts is "the
+/// default path still trains the way it did", which a tolerance expresses.
+///
+/// The bound is float32-derived, not f64: the values are produced by
+/// burn-ndarray in f32, so the last two digits of any given figure move with
+/// the accumulation order. CI measured a 4.8e-7 gap on a value of 2.64 - about
+/// 1.8e-7 relative, which is f32 precision. The bound here is `1e-5` relative
+/// (roughly 50x that), and a real behavioural change - a different objective,
+/// a different preconditioning - moves these figures by far more than that.
 fn within_tolerance(got: &[f64], expected: &[f64], label: &str) {
     assert_eq!(got.len(), expected.len(), "{label}: length");
     for (index, (g, e)) in got.iter().zip(expected.iter()).enumerate() {
-        let tolerance = e.abs() * 1e-12 + f64::EPSILON;
+        let tolerance = e.abs() * 1e-5 + f64::EPSILON;
         assert!(
             (g - e).abs() <= tolerance,
             "{label}[{index}]: {g} vs {e} (delta {:e})",
