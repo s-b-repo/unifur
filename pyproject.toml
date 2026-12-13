@@ -1,6 +1,6 @@
 [project]
 name = "diffusionblocks-plusplus"
-version = "0.1.1"
+version = "0.1.2"
 description = "Block-wise neural network training with parallel depth denoising, consistency, flow matching, MoE, and distillation"
 readme = "README.md"
 requires-python = ">=3.12"
