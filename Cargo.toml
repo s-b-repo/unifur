@@ -70,7 +70,7 @@ sha2 = "0.10"
 unicode-normalization = "0.1"
 
 [dev-dependencies]
-approx = "0.5"
+approx = "0.7"
 
 # build.rs digests the source tree when git is absent (a non-git copy), so a
 # checkpoint names its exact source instead of `unknown`.
