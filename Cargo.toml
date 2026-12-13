@@ -62,7 +62,7 @@ rand = "0.9"
 # directly, with its `serde` feature, so the training loops can snapshot and
 # restore their host RNG exactly: a resumed run must draw the same numbers the
 # uninterrupted run would have (roadmap Phase 28).
-rand_chacha = { version = "0.9", features = ["serde"] }
+rand_chacha = { version = "0.10", features = ["serde"] }
 sha2 = "0.10"
 # Already compiled transitively: NFC/NFD/NFKC/NFKD normalizers for
 # tokenizer.json files that declare them (Qwen declares NFC). Tables are
