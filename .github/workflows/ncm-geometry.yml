@@ -32,7 +32,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
@@ -56,7 +56,7 @@ jobs:
     outputs:
       steps: ${{ steps.budget.outputs.steps }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
@@ -162,7 +162,7 @@ jobs:
       THINKING_STEPS: ${{ matrix.thinking-steps }}
       GENERATOR_STEPS: ${{ needs.tokenizer.outputs.steps }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/download-artifact@v4
