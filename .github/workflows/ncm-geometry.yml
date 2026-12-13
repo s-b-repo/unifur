@@ -113,7 +113,7 @@ jobs:
               print(f'steps={steps}', file=output)
           print(json.dumps(plan))
           PY
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
           name: ncm-geometry-tokenizer-and-inputs
@@ -194,7 +194,7 @@ jobs:
             --out results/heldout-answers.json | tee -a "$GITHUB_STEP_SUMMARY"
           printf '\n' >> "$GITHUB_STEP_SUMMARY"
           grep -E '^(concept-field generator:|validation \()' results/train.log >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
           name: ncm-geometry-depth-${{ matrix.thinking-steps }}
