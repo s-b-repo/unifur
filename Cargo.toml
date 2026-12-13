@@ -33,7 +33,7 @@ burn-wgpu = { version = "0.21", default-features = false, features = ["std"], op
 # offline from the locked registry; it needs the NVIDIA driver (and NVRTC) only
 # at run time.
 burn-cuda = { version = "0.21", default-features = false, features = ["std"], optional = true }
-wgpu-types = { version = "29", optional = true }
+wgpu-types = { version = "31", optional = true }
 clap = { version = "4", features = ["derive"] }
 # Already compiled transitively (via idna): exact \p{L}/\p{M}/\p{N} classes
 # for the BPE splitter through CodePointMapData<GeneralCategory> with baked
