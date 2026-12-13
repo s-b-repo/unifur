@@ -1,6 +1,6 @@
 [package]
 name = "diffusionblocks"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 # Burn 0.21 requires Rust 1.92. The MSRV job checks this version against Cargo.lock.
 rust-version = "1.92"
