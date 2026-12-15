@@ -11,8 +11,18 @@ key/value cache, and pre-tokenized corpora that stream from disk.
 > `antipattern.rs` (rules and labels for negative supervision). The causal mask
 > lives in `vit.rs` (`causal_mask`, `ViTDiTConfig::causal`) and its general
 > form -- offsets, windows, cached keys -- in `hybrid.rs` (`attention_mask`).
-> CLI: `dblocks lm tokenize | corpus | label | scan | rules | train | generate`.
+> CLI: `dblocks lm tokenize | corpus | label | grade | scan | score | rules |
+> train | generate | bench | direction | ablate | direction-score | heretic |
+> policy | approvals | refusal-corpus | merge | select | evaluate |
+> export-specialist | apply-specialist`.
 > Certificates: the `lm` and `antipattern` groups.
+>
+> Note on defaults: under the default quality profile (`q1`),
+> `lm tokenize` screens text blocks through the training gate and writes an
+> `<out>.admission.json` sidecar; `--profile legacy` tokenizes unscreened.
+> And `--penalty` accepts label *or* grade sidecars: `lm grade` derives
+> signed `.grades` from the label sidecar (negative grades are charged,
+> positive half-credit grades are rewarded at half weight).
 >
 > Since Phase 25 the trunk's attention is configurable per layer (dense,
 > sliding, retrieval, linear, learned), positions can be a learned table,
@@ -108,7 +118,7 @@ after the damage.
 ## The model
 
 ```rust
-let model = LanguageModel::<B>::new(&LmConfig::default(), &device);
+let model = LanguageModel::<B>::new(&LmConfig::default(), &device)?; // fallible: validates the config
 let (loss, metrics) = model.next_token_loss(tokens, 0..model.num_layers());
 println!("perplexity {:.2}", metrics.perplexity);
 
@@ -216,10 +226,18 @@ on their own page: [Negative Supervision](Negative-Supervision.md).
 
 ## What is out of scope
 
-Loading pretrained Llama- or Mistral-class weights. It needs safetensors or GGUF
-parsing and a real tokenizer — dependencies this crate has deliberately avoided,
-and a much larger surface than the LM path itself. The trunk here trains from
-scratch.
+Loading pretrained Llama- or Mistral-class weights into this LM trunk. The
+crate does parse safetensors elsewhere (the Qwen3.8 trunk: `src/import.rs`,
+`src/qwennet.rs`) and ships a BPE tokenizer (`src/bpe.rs`), but no loader maps
+those weights into `LanguageModel`, and GGUF is out of scope. The LM trunk
+here trains from scratch.
+
+Related surfaces that do not replace this byte trunk: BPE serves the
+Qwen/geomfusion scene path; the Gated DeltaNet core (`src/deltanet.rs`) is a
+standalone certified reference, not selectable via `--attention`; the
+token-block substrate (`dblocks tblock`), the NCM byte model, the specialist
+student/router and compute-matched baselines (`src/matched.rs`, library-only —
+no trainer hook calls it yet) are separate paths.
 
 ---
 

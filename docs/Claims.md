@@ -10,14 +10,17 @@ Every load-bearing claim in this repository, classified the way issue #1 asks:
 | **UNKNOWN** | Insufficient evidence; the harness that would settle it is named |
 
 A mechanism being VERIFIED means it does what its documentation says, to a
-stated tolerance. It does **not** mean it improves accuracy: on this crate's
-hardware nothing has been trained long enough for a quality claim, and every
-quality claim below is UNKNOWN with its harness named. The governing rule is
+stated tolerance. It does **not** mean it improves accuracy: no converged
+end-to-end quality claim exists for the image/LM trunks on this hardware, and
+every quality claim below is UNKNOWN with its harness named (scoped
+measurements that *were* made are listed as such). The governing rule is
 the one the issue states: an optimization hypothesis does not become a fact
 without a measurement.
 
 > **In this repository.** Certificates: `src/verify.rs` (`dblocks verify`,
-> 31 groups). Measurements: the `Status` paragraphs of `TODO.md`. Harnesses:
+> 43 named groups in `verify::GROUPS`; the last recorded gate carried 445
+> certificates — recount after rebuilding, source is ahead of that gate).
+> Measurements: the `Status` paragraphs of `TODO.md`. Harnesses:
 > `dblocks sweep`, `dblocks bench --json`, `dblocks audit propagation`,
 > `dblocks lm bench`, `dblocks experiment compare`.
 
@@ -59,7 +62,7 @@ without a measurement.
 | NF4 error ≤ half the widest level gap; LoRA is the identity at init | VERIFIED | `quantize` group |
 | bf16/f16 emulation: relative error ≤ 2⁻ᵖ **and** rounding actually rounds | VERIFIED | `precision` group (the one-sided bound was a mutation-testing finding) |
 | ACT weights are a partition of unity; the loop-graph budget is hard | VERIFIED | `loopgraph` group |
-| Coalesced positional reads: a 16-record contiguous span costs one syscall | VERIFIED | `rawdata` test |
+| Coalesced positional reads: a 16-record contiguous span costs one read (`pread` on Unix) | VERIFIED | `rawdata` test (`reads_issued` delta = 1) |
 | A resumed run is bit-identical to an uninterrupted one (weights, EMA shadow, logged losses) | VERIFIED | `integration_resume_is_bit_identical_for_the_*_trainer` (Phase 28) |
 | A corrupted checkpoint file is refused by name | VERIFIED | same test |
 | Experiment intervals are the t interval on the mean; more trials narrow it | VERIFIED | `experiment` group |
@@ -81,7 +84,16 @@ without a measurement.
 | The routing state is bounded and carries history; with width 0 it adds no parameter and changes no router input | VERIFIED | `hybrid` group |
 | Token stability and layer agreement read as specified | VERIFIED | `hybrid` group |
 | The counted cost model (active parameters, FLOPs, keys read, decode state) matches a hand count | VERIFIED | `cost` unit tests (Phase 25) |
-| The certificate suite catches plausible defects | VERIFIED, with limits | Mutation sweep: 5 of 9 mutants survived until the certificates were rewritten to call the code; see `TODO.md` |
+| The certificate suite catches plausible defects | VERIFIED, with limits | Mutation sweep (historical): 5 of 9 mutants survived until the certificates were rewritten to call the code; see `TODO.md` |
+| Quality profiles: the legacy defaults table is frozen; a resume keeps its recorded profile; the q1 guard fires on the recorded base divergence at step 1212 and stays quiet on the frozen-router arm | VERIFIED | `defaults` group (8 certs); `src/defaults.rs` |
+| The gate-threshold register matches the constants in force (drift is a certificate) | VERIFIED | `gates` (`src/gates.rs`, `gates-v1.json`; cert in the `cheat` group) |
+| Gated DeltaNet reference core: recurrent step, norms, causal conv, per-pair state as specified | VERIFIED (reference core) | `deltanet` group (7 certs); `src/deltanet.rs` — standalone, not selectable via `--attention` |
+| Token-block substrate certificates (block-causal attention, KV cache, adaptive sizing) | VERIFIED (mechanism) | `tokenblocks` group; `src/tokenblocks.rs`, `dblocks tblock` |
+| Vector readout: logit-lens decoding and causal-validation properties | VERIFIED | `vecread` group (4 certs); `src/vecread.rs` |
+| Hierarchical routing: route weights are distributions; chosen specialists belong to chosen categories; deterministic | VERIFIED | `router` group (4 certs); `src/hrouter.rs` |
+| NCM tokenizer/generator/decode certificates (incl. byte model, stitch, schedule probe) | VERIFIED (mechanisms) | `ncm` and `ncm-decode` groups in `src/verify.rs::run_all`; counts are build-dependent — run `dblocks verify --group ncm` after rebuilding |
+| Cheat scan + gate scoring: suppression/evasion/fraud classes, all-or-nothing score | VERIFIED | `cheat` group (60 at the 2026-12-02 gate); `src/cheat.rs` |
+| Contamination-safe eval: 13-gram decontamination, threshold 0.10, split stability | VERIFIED | `codegen_eval` group (19 certs); `src/codegen_eval.rs` |
 
 ## Measurements made here (CPU, ≤ 400 steps)
 
@@ -99,9 +111,10 @@ without a measurement.
 
 ## Quality claims (all GPU-blocked)
 
-Every row below is UNKNOWN. The harness column is a single command once
-hardware exists; the records it writes carry environment, config, seeds and
-raw trials.
+Every quality/accuracy row below is UNKNOWN (the one mechanism row, cohort,
+is VERIFIED as a mechanism and says so). The harness column is a single
+command once hardware exists; the records it writes carry environment,
+config, seeds and raw trials.
 
 | Claim | Harness |
 |---|---|
@@ -125,14 +138,17 @@ raw trials.
 | A routing state raises layer agreement or expert specialization; routing locality justifies expert residency (issue #4, B7) | `dblocks lm bench --axis routing`; the `stability` and `agreement` columns of the routing log |
 | Rotating-cohort MoE: cohort plan covers every expert, replay schedule covers every expert, gatekeeping reinits redundant experts, redundancy requires dual-method agreement, load imbalance zero for uniform usage, calibration touches only the router when all experts are frozen | VERIFIED (mechanism) | `cohort` group (7 certs); `src/cohort.rs`. Training loops that consume these decisions are GPU-blocked |
 | The fused Qwen trunk + `GeomFusion` vector stream + MoSME readout beats the matched-depth transformer baseline on held-out geometric scenes and Geometry3K/GeoQA, with every emitted answer kernel-checked by `geomkernel` | UNKNOWN | `dblocks geom fused train ...` then `dblocks geom fused prove --checkpoint ...` (accuracy, margin vs chance, verified/falsified/indeterminate, refine sweep, per-kind accuracy) and `dblocks geom eval --baseline` for the side-by-side. Harness exists (`geomfusion::train_fused_qwen`, `geomfusion::prove`); no run recorded yet |
-| Rotating-cohort MoE training (shared expert, rotating groups, dual-method fingerprinting, early gatekeeping, cross-cohort replay, resident router, load balancing, light calibration) produces genuinely distinct expert specialization vs. training the same experts fully resident together | UNKNOWN | Stage 9 pilot: run the full pipeline on 3–4 experts + a small held-out task and compare specialization to the naive baseline. Strategy documented; no implementation or measurement yet |
+| Rotating-cohort MoE training (shared expert, rotating groups, dual-method fingerprinting, early gatekeeping, cross-cohort replay, resident router, load balancing, light calibration) produces genuinely distinct expert specialization vs. training the same experts fully resident together | UNKNOWN | The pure-logic mechanism is implemented (`src/cohort.rs`, `cohort` group, 7 certs — coverage, replay, gatekeeping, dual-method agreement, calibration scope); no trainer consumes those decisions yet, and specialization vs. fully-resident training is unmeasured. Stage 9 pilot: run the pipeline on 3–4 experts + a small held-out task and compare |
  
 ## Out of scope, and why
 
 Distributed training (needs a cluster), native bf16 (backend), hosted W&B and
-HTTP serving (network dependency tree), pretrained-weight loading (safetensors /
-GGUF and a real tokenizer), self-conditioning (breaks existing checkpoint
-records). Each is listed with its blocker in `TODO.md`.
+HTTP serving (network dependency tree), GGUF loading/export, and
+self-conditioning *in the image ViT trunk* (breaks existing checkpoint
+records). In scope and shipped since: safetensors parsing
+(`src/import.rs`, Qwen trunk in `src/qwennet.rs`), a BPE tokenizer
+(`src/bpe.rs`), and self-conditioning in the NCM generator. Each remaining
+item is listed with its blocker in `TODO.md`.
 
 ---
 

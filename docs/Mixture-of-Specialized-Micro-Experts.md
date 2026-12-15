@@ -18,8 +18,11 @@ what to load before loading anything.
 > | Layer | `MosmeFeedForward`, wired as `vit::FeedForward::Hierarchical` |
 > | Trunk placement | `ViTDiTConfig::mosme`, `MosmeTrunkConfig` |
 >
-> CLI: `dblocks experts init | list | validate`, and
-> `dblocks train --mosme-spec boxes.json --mosme-every 2`.
+> | Adapter site | `MosmeAdapterBank` |
+> | Model site | `MosmeEnsemble`, `SharedMicroExpert` |
+>
+> CLI: `dblocks experts init | list | validate | taxonomy`, and
+> `dblocks train --mosme-spec boxes.json --mosme-every 2 [--shared-experts N]`.
 
 ---
 
@@ -73,8 +76,16 @@ there is one router, one balance loss and one manifest, applied at three
 rather than of the individual expert — which costs nothing, since "coding:
 Rust, Python, secure-code" is naturally homogeneous.
 
-Currently shipped: the **MLP sub-layer** site. The adapter and model sites are
-specified in [`TODO.md`](../TODO.md) items 18.13 and 18.14.
+All three sites ship: the **MLP sub-layer** (`MosmeFeedForward`), the
+**adapter** site (`MosmeAdapterBank`, `src/mosme.rs:1445` — LoRA deltas over one
+shared frozen `Linear`), and the **model** site (`MosmeEnsemble`,
+`src/mosme.rs:1739` — whole micro-models mixed in probability space with real
+sparse dispatch). Selective freezing / training modes
+(`TrainingMode::{Joint,Router,Experts,Specialist}`, `TrainableSet`) also ship
+(TODO 18.12–18.14, all `[x]`). A shared always-on expert is implemented as
+`--shared-experts N` (requires `--mosme-spec`; 0 is bit-identical), and
+`MosmeFeedForward::forward_sparse` (`src/mosme.rs:1200`) skips switched-off
+experts exactly instead of evaluating them behind a zero gate.
 
 ---
 
@@ -359,9 +370,16 @@ zero from a grown start). Routing *between* independently trained modules
 composed together is therefore not learned by these runs; it is the request
 router's job (compose the module a request needs) or a later router-only pass.
 
-MoSME evaluates every expert of every box densely and gates them, so a forward
-costs every resident box's experts, enabled or not. The minimal layout is what
-keeps an expert run's cost to the base plus one box.
+The default dense forward evaluates every expert of every box and gates them,
+so a forward costs every resident box's experts, enabled or not;
+`forward_sparse` (`src/mosme.rs:1200`, used by `MosmeEnsemble`) skips
+switched-off experts exactly. The minimal layout is what keeps an expert run's
+cost to the base plus one box. Above the trunk sits the hierarchical prompt
+router (`src/hrouter.rs`, `dblocks route` / `dblocks router train`, `router`
+group) and the rotating-cohort policy (`src/cohort.rs`, `cohort` group —
+coverage/replay/gatekeeping decisions only; no trainer consumes them yet).
+The serving/selection layer is `src/routing_experts.rs` (`ModuleServing`),
+distinct from `src/modules.rs` (compose/train).
 
 ---
 
@@ -401,7 +419,9 @@ Industry consensus for small MoE, mapped to boxes:
 - **Shared expert: yes-but-one.** DeepSeekMoE, Kimi K2, GLM-4.5, Hunyuan and
   MiniMax M2 all carry exactly one shared expert; OLMoE is the outlier (none
   at 1B, arguing it kills routing combos). One shared + routed rest is the
-  safe default; zero shared is the experiment.
+  safe default; zero shared is the experiment. In this crate the shared path
+  is implemented (`--shared-experts N`, always-on `SharedMicroExpert` added to
+  the routed output; zero shared experts is bit-identical to no shared path).
 - **Balance globally, decay the pressure.** Qwen's global-batch study: sync
   the load fraction across the batch (micro-batch balancing kills
   single-domain specialization — the failure this crate refuses for MoSME in
@@ -418,19 +438,20 @@ Industry consensus for small MoE, mapped to boxes:
   explicit that token-level GRPO collapses high-sparsity MoE routing; use
   sequence ratios when that phase comes.
 
-## What is not built yet
+## Shipped sites and modes (TODO 18.12–18.14)
 
-- **Selective freezing** (18.12) — specialist and router training modes.
-  `GradientsParams::from_params` plus `burn::module::list_param_ids` are the
-  primitives. The hazard to design around: `ParamId` does **not** survive
-  `load_record`, so a trainable set captured before a `--resume` is stale.
-- **Adapter site** (18.13) — experts as LoRA deltas over one shared frozen
-  `Linear`, reusing `quantize::LoraAdapter`, whose zero-initialized `B` makes a
-  fresh adapter an exact no-op for *any* routing condition.
-- **Model site** (18.14) — whole micro-models mixed in probability space, with
-  real sparse dispatch and per-expert checkpoints. This is the one where dense
-  evaluation is genuinely expensive, and the one an index-reading engine most
-  wants.
+- **Selective freezing** (18.12) — `TrainingMode::{Joint,Router,Experts,
+  Specialist}` with `TrainableSet`, built on `GradientsParams::from_params`
+  plus `burn::module::list_param_ids`. The hazard to design around: `ParamId`
+  does **not** survive `load_record`, so a trainable set captured before a
+  `--resume` is stale and must be rebuilt after load.
+- **Adapter site** (18.13) — `MosmeAdapterBank`: experts as LoRA deltas over
+  one shared frozen `Linear`, reusing `quantize::LoraAdapter`, whose
+  zero-initialized `B` makes a fresh adapter an exact no-op for *any* routing
+  condition.
+- **Model site** (18.14) — `MosmeEnsemble`: whole micro-models mixed in
+  probability space, with real sparse dispatch (`forward_sparse` never
+  evaluates an unselected specialist) and per-expert checkpoints.
 
 ---
 

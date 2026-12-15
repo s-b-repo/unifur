@@ -62,14 +62,15 @@ Advanced performance features for DiffusionBlocks++.
 Use different numerical precision for different blocks or noise regimes
 to optimize the tradeoff between quality and memory/speed.
 
-### Precision Strategy
+### Precision Strategy (design sketch below — shipped policy differs)
 
-| Noise Regime | Precision | Reason |
-|---|---|---|
-| High noise (σ > 10) | FP32 | Large gradients need precision for stability |
-| Medium noise (1 < σ < 10) | BF16 | Balanced precision and memory |
-| Low noise (σ < 1) | FP16 | Fine refinement, less precision needed |
-| Inference | FP16/INT8 | Maximum speed |
+The table that stood here (high-σ FP32, low-σ FP16, inference FP16/INT8) is
+**backwards** relative to the shipped policy and is removed. Shipped:
+`PrecisionPolicy::mixed(Bf16, switch_sigma)` runs *high*-sigma windows in
+emulated bf16 (relative error `2^-8`, far below the noise floor there) and
+low-sigma windows in f32. Emulation is slower and saves no memory — it models
+representation error, it is not a speedup. The Python autocast sketch below
+is not shipped code.
 
 ### Dynamic Precision Scaling
 
@@ -112,7 +113,10 @@ class PrecisionDenoiser:
             return torch.float32
 ```
 
-### Memory Savings
+### Memory Savings (spec arithmetic — not applicable to shipped emulation)
+
+Emulated bf16/f16 values still occupy f32 storage in this crate, so the
+2-bytes/param rows below do not describe any shipped saving:
 
 | Strategy | Memory per Block | Quality Impact |
 |---|---|---|

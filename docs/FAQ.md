@@ -37,7 +37,8 @@ The original DiffusionBlocks trains one block per step. DiffusionBlocks++ adds:
   byte tokenizer, tied head, KV cache, streamed corpora. See
   [Language Modeling](Language-Modeling.md). Loading pretrained Llama- or
   Mistral-class weights is out of scope; the trunk trains from scratch
-- Image generation (DiT) — planned
+- Image generation (DiT) — the ViT-DiT backbone is implemented as a
+  classification denoiser; standalone image generation is planned
 - Masked-diffusion text generation — planned
 - Multi-task learning — planned
 
@@ -51,51 +52,35 @@ parameter, gradient and AdamW state before activations and codec buffers.
 Choose an accelerator and checkpoint storage using a measured footprint and
 throughput for the target shape. [Nina training resources](Training-Guide.md#training-resources)
 
-### How much memory does it use?
+### How much memory does it use? How long does training take?
 
-| Configuration | Memory per GPU |
-|---|---|
-| Original DiffusionBlocks (B=3) | ~2 GB |
-| Parallel K=2 | ~3 GB |
-| Parallel K=3 | ~4 GB |
-| With QLoRA | ~1 GB |
-
-### How long does training take?
-
-On a single A100 GPU with CIFAR-100:
-
-| Configuration | Time to 75% accuracy |
-|---|---|
-| ViT baseline | ~2 hours |
-| DiffusionBlocks (B=3) | ~6 hours |
-| Parallel K=2 | ~4 hours |
-| Parallel K=3 | ~3 hours |
-
-### Why is parallel training faster?
-
-Because K blocks are updated per step instead of 1, you need fewer total steps
-to cover all blocks. With B=3 and K=2, you need ~3 steps instead of 3×3=9 steps.
+No GPU memory or wall-clock table is reproduced here: none has been measured
+for this crate (the dev machine has no GPU; see `AGENTS.md` for the measured
+CPU throughput and the training-cost rule `6·N·D`). Claims like "Parallel K=2
+reaches equal quality faster" are UNKNOWN with named harnesses in
+[Claims](Claims.md) — e.g. `dblocks sweep --grid num_blocks=1,2,3 --dataset
+cifar100`. QLoRA here is storage quantization (NF4-resident, dequantised to
+f32 for the matmul), so do not budget a measured memory saving from it.
 
 ### Can I use my own dataset?
 
-Yes. Create a custom `ImageDataModule` in `src/diffusionblocks/data.py`:
-
-```python
-class CustomDataModule(ImageDataModule):
-    data_name = "your-dataset"
-    image_size = 64
-    num_labels = 10
-```
+The image path accepts `synthetic`, `cifar100` and `tiny-imagenet`
+(`DatasetChoice` in `src/train.rs`); custom image data goes through the
+fixed-record streaming format in `src/rawdata.rs` (`RawImageDataset`,
+`StreamingSplit`). Text corpora are tokenized with `dblocks lm tokenize`
+into the u16 corpus format in `src/corpus.rs`. There is no Python data
+module in this crate.
 
 ## Inference
 
 ### Which solver should I use?
 
-| Use Case | Recommended Solver | Steps |
-|---|---|---|
-| Maximum quality | DPM-Solver++ | 20-30 |
-| Balanced | Heun / DDIM | 10-20 |
-| Fastest | DDIM | 5-10 |
+Valid `--solver` values are `euler|heun|ddim|dpmpp2m|dpmpp3m` (the sample
+default is `euler` with `--num-inference-steps 3`). Which solver is best at
+equal compute is unmeasured here (UNKNOWN, [Claims](Claims.md)); compare with
+`dblocks bench --json` on a trained checkpoint. Note the CLI's `ddim` parses
+as η=1.0 (ancestral). Step counts in the original design spec
+(10–30) are literature expectations, not measurements in this repo.
 
 ### What is classifier-free guidance?
 
@@ -107,8 +92,9 @@ x0 = x0_uncond + scale * (x0_cond - x0_uncond)
 ```
 
 Higher scale → sharper conditioning, less diversity, and past some point worse
-fidelity. `dblocks sample --guidance 3.0` is a reasonable starting point;
-`--guidance-rescale 0.7` contains the norm inflation a strong scale causes.
+fidelity. The values `--guidance 3.0` / `--guidance-rescale 0.7` below are
+*examples*, not tuned recommendations (no quality claim here is swept; see
+[Claims](Claims.md)).
 
 Two things worth knowing here. "Unconditional" means a **zero image**, not a
 learned null embedding — this model has no null token, and a learned one is the
@@ -131,20 +117,24 @@ function before it does the work, not applied afterwards. See
 
 ### How does adaptive depth work?
 
-Each block learns a halting probability. At inference, if the probability
-exceeds a threshold, the remaining blocks are skipped. This means easy
-samples use fewer blocks (faster), while hard samples use more blocks
-(better quality).
+Two mechanisms: `Strategy::Adaptive` widens the executed span while batch
+confidence is below threshold and narrows it again once confident; the loop
+graph's ACT halting head instead exits when the *cumulative* halting
+probability crosses its threshold (default 0.99), skipping the rest. See
+[Adaptive Depth](Adaptive-Depth.md).
 
 ## Troubleshooting
 
 ### Out of memory during training
 
 Solutions:
-1. Reduce batch size: `--batch_size 64`
-2. Enable gradient checkpointing: `--gradient_checkpointing`
-3. Use QLoRA: `--use_qlora`
-4. Reduce parallel blocks: `--parallel_blocks 1`
+1. Reduce batch size: `--batch-size 64`
+2. Narrow the span: `--strategy sequential --k 1`
+3. On the CPU dev machine, prefer streaming datasets (`--streaming`) so the
+   corpus need not fit in RAM. (Gradient checkpointing exists as
+   `--grad-checkpointing` on the image trainer; there is no `--use-qlora`
+   flag — quantization is `src/quantize.rs`/`src/qwentrain.rs`, not a train
+   flag.)
 
 ### Why is one block's loss two orders of magnitude larger than another's?
 
@@ -176,14 +166,15 @@ Solutions:
 2. Clip the global gradient norm: `--clip-norm 1`
 3. Normalize per-block losses: `dblocks train --normalize-block-loss` (see
    the block-loss question above)
-4. Check sigma schedule visualization in W&B
+4. Inspect the sigma schedule with `dblocks sigmas` and the JSONL run log
+   (`--log-file`); there is no hosted W&B integration
 
 ### Slow inference
 
 Solutions:
-1. Use DPM-Solver++: `--solver dpmpp`
-2. Reduce steps: `--num_inference_steps 10`
-3. Enable adaptive depth: `--adaptive_depth`
+1. Use DPM-Solver++: `--solver dpmpp2m` (or `dpmpp3m`)
+2. Reduce steps: `--num-inference-steps 10`
+3. Enable adaptive depth: `--strategy adaptive`
 4. Use DDIM: `--solver ddim`
 
 ## Contributing
@@ -197,11 +188,20 @@ Solutions:
 
 ### What's the priority order?
 
-1. Phase 1 (Core DiffusionBlocks)
-2. Phase 2 (Parallel Denoising)
-3. Phase 4 (Inference Solvers)
-4. Phase 3 (Consistency Training)
-5. Phases 5-11 (Features in any order)
+Phases 1–11 are long landed. Current open work and its blockers are listed in
+[`TODO.md`](../TODO.md)'s roadmap table and Remaining table — read the
+blocker named there rather than a fixed order here.
+
+### How do I build and run it?
+
+```bash
+cargo build --release
+./target/release/dblocks --help
+```
+
+Rebuild before quoting certificate counts: `target/release/dblocks` can be
+older than `src/` (the recorded gate passes its binary revision in
+`build/gate.json`). The full contract is `make gate`.
 
 ## Citation
 

@@ -30,45 +30,22 @@ Original DiffusionBlocks trains **one block per step**. With B blocks, you need
 B× more steps than end-to-end training. Each block sees only 1/B of the
 gradient signal and has no mechanism to cooperate with other blocks.
 
-**Parallel depth denoising** addresses this by training K adjacent blocks at once
-on overlapping sigma windows. The overlapping regions act as a soft consensus
-mechanism.
+In this repo's training loop a step still picks **one random block**; what is
+parallel is *execution*: a span of K adjacent blocks can be run jointly on one
+shared latent (`Strategy::Parallel`), and consistency terms (including
+cross-fork, below) train that joint span against the sequential composition.
+The overlapping sigma windows act as a soft consensus mechanism.
 
 ## The Fork-Reconverge Protocol
 
-### Step 1: Fork
-
-The denoising trajectory splits into K parallel branches, one per active block.
-Each branch receives the input at the appropriate noise level.
-
-```
-Input z
-  │
-  ├── noise(σ_max) ──► zt_max  (for Block 0)
-  │
-  ├── noise(σ_a) ────► zt_a    (for Block 1)
-  │
-  └── noise(σ_b) ────► zt_b    (for Block 2, if K=3)
-```
-
-### Step 2: Denoise (Parallel)
-
-Each block independently minimizes its score-matching loss on its branch.
-
-```
-Block 0: zt_max → denoise(σ_max → σ_a) → output_0
-Block 1: zt_a   → denoise(σ_a → σ_b)   → output_1
-Block 2: zt_b   → denoise(σ_b → σ_min) → output_2  (if K=3)
-```
-
-### Step 3: Reconverge
-
-At the boundary sigma between adjacent blocks, a consistency loss encourages
-the blocks to agree on the denoised output.
-
-```
-L_total = Σ L_block_i + λ · Σ L_consistency(boundary_i,j)
-```
+There is no branching: one latent is stepped window by window. "Fork" in this
+crate means executing a joint span `i..=j` in one shot (`denoise_span`) and
+penalising its disagreement with running the same blocks sequentially
+(`ConsistencyWeights::cross_fork`, for `j ≥ i+2`); "reconverge" is that
+penalty, plus the boundary term at shared sigmas. The total step is the task
+loss plus `Σ w_k · λ(step) · L_k` over the enabled consistency terms
+(`src/consistency.rs`). The branch diagram this section originally carried
+(K independent noised branches) describes no shipped code path.
 
 ## Overlapping Sigma Windows
 
@@ -90,13 +67,17 @@ Full overlap (K=2, γ=0.5):
   Block 1: [σ_a, σ_min]
 ```
 
-**Tradeoff**: More overlap → more consensus signal, but each block's effective
-noise range is smaller.
+**Tradeoff**: overlap (`γ`) *widens* each block's window in log-sigma at both
+ends (clamped to the global bounds, `extended_window` in `src/sigma.rs`) — more
+consensus signal, but a wider effective range per block, so per-window
+specialisation is diluted.
 
 ## Gradient Routing
 
-Gradients flow **only** through the active block pair. Inactive blocks are
-frozen during the step.
+Gradients flow **only** through executed layers: routing is by span execution
+(running only a span *is* gradient routing, `src/dblock.rs`), not by masking
+inactive blocks with `requires_grad_(False)` — that Python mechanism does not
+exist here. Inactive blocks receive no gradient because they did not run.
 
 ```
 Step t (Block 0 + Block 1 active):
@@ -143,26 +124,15 @@ the same noisy input at the boundary sigma.
 
 ## Training Schedule
 
-With B blocks and K parallel blocks, the training schedule cycles through
-all C(B, K) combinations:
-
-```
-B=3, K=2:
-  Step 0: Block 0 + Block 1
-  Step 1: Block 1 + Block 2
-  Step 2: Block 0 + Block 2  (cross-fork)
-  Step 3: Block 0 + Block 1  (repeat)
-  ...
-```
-
-Each block appears in C(B-1, K-1) combinations, so it gets updated
-C(B-1, K-1) / C(B, K) = K / B fraction of steps.
+Training picks one block at random per step (`src/dblock.rs`); there is no
+cycling through block combinations. The `K/B` figure survives only as
+bookkeeping: under a uniform choice of K-blocks-wide spans, each block is
+executed in a K/B fraction of steps.
 
 ## Comparison with Original
 
 | Metric | Original (K=1) | Parallel (K=2) | Parallel (K=3) |
 |---|---|---|---|
-| Steps to cover all blocks | B | ⌈B/(K-1)⌉ | ⌈B/(K-1)⌉ |
 | Gradient signal per step | 1/B | K/B | K/B |
 | Inter-block communication | None | Via overlap + consistency | Via overlap + consistency |
 | Memory | O(1) | O(K) | O(K) |

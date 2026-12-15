@@ -247,7 +247,7 @@ impl Report {
 }
 
 /// Names of every certificate group, in the order [`run_all`] emits them.
-pub const GROUPS: [&str; 43] = [
+pub const GROUPS: [&str; 45] = [
     "schedule",
     "preconditioning",
     "stats",
@@ -286,6 +286,8 @@ pub const GROUPS: [&str; 43] = [
     "alien",
     "alienset",
     "integrity",
+    "nina-reader",
+    "student",
     "datasel",
     "merge",
     "lowrank",
@@ -366,6 +368,22 @@ pub fn run_all() -> Report {
         crate::ncm::tokenizer::stitch::certificate_checks,
     ));
     certificates.extend(checks_or_failed("ncm", crate::ncm::generator::certificates));
+    certificates.extend(checks_or_failed(
+        "ncm",
+        crate::ncm::generator::certificate_checks,
+    ));
+    certificates.extend(checks_or_failed(
+        "student",
+        crate::batchrows::certificate_checks,
+    ));
+    certificates.extend(checks_or_failed(
+        "ncm",
+        crate::ncm::byte_model::certificate_checks,
+    ));
+    certificates.extend(checks_or_failed(
+        "ncm",
+        crate::ncm::geodesic::certificate_checks,
+    ));
     certificates.extend(crate::ncm::grounding::certificates());
     certificates.extend(checks_or_failed(
         "ncm",
@@ -397,6 +415,15 @@ pub fn run_all() -> Report {
         "integrity",
         crate::integrity::certificate_checks,
     ));
+    certificates.extend(checks_or_failed("nina-reader", || {
+        Ok(vec![cert(
+            "nina-reader",
+            "grounded_calibration_matches_affine_tanh_reference",
+            "The native logit matches the standardized affine and tanh reference before thresholds.",
+            crate::nina_research::reader_calibration_residual()?,
+            1e-12,
+        )])
+    }));
     certificates.extend(checks_or_failed(
         "schedule",
         crate::schedule::wsd_sketch_certificate_checks,
@@ -2177,6 +2204,66 @@ fn mosme_checks() -> anyhow::Result<Vec<Certificate>> {
                 .into_scalar() as f64,
         );
     }
+    // The always-on shared micro expert (Step-5 style dispatch). Every
+    // comparison is between *clones* of one layer: Burn initialises lazily, so
+    // building the same site twice draws different weights and every
+    // difference below would measure the draw rather than the identity.
+    let mut shared_gate_zero_err: f64 = 0.0;
+    let mut shared_gate_scale_err: f64 = 0.0;
+    let mut sparse_dispatch_err: f64 = 0.0;
+    {
+        let spec = ragged(1, 2);
+        let (x, cond) = inputs();
+        let with_shared =
+            MosmeFeedForward::<B>::new(&config(spec.clone()).with_shared_experts(2), &device);
+        // The same layer with the shared experts removed: identical routed
+        // weights, because it is a clone rather than a second draw.
+        let mut without = with_shared.clone();
+        without.without_shared_experts();
+
+        let routed = without.forward(x.clone(), cond.clone()).output;
+
+        let gated = |gate: f32, template: &MosmeFeedForward<B>| -> Tensor<B, 3> {
+            let mut layer = template.clone();
+            for expert in layer.shared_experts_mut() {
+                expert.set_gate(gate);
+            }
+            layer.forward(x.clone(), cond.clone()).output
+        };
+        // A gate of 0 switches the shared path off exactly.
+        let off = gated(0.0, &with_shared);
+        shared_gate_zero_err = shared_gate_zero_err
+            .max((off.clone() - routed.clone()).abs().max().into_scalar() as f64);
+        // Scaling the gate scales that expert's contribution: the difference
+        // from the gated-off path at gate 2 is twice the difference at gate 1.
+        let one = gated(1.0, &with_shared);
+        let two = gated(2.0, &with_shared);
+        let doubled = (two - off.clone()) - (one - off.clone()) * 2.0;
+        shared_gate_scale_err = shared_gate_scale_err.max(doubled.abs().max().into_scalar() as f64);
+
+        // The sparse path on a site with a disabled box: it skips the
+        // switched-off experts and must match the dense forward exactly.
+        let mut disabled_spec = spec.clone();
+        disabled_spec.boxes.push(BoxSpec {
+            enabled: false,
+            ..BoxSpec::new(
+                "field:new",
+                "New",
+                vec![
+                    ExpertSpec::new("field:new/0", "New 0"),
+                    ExpertSpec::new("field:new/1", "New 1"),
+                ],
+            )
+        });
+        let sparse_layer = MosmeFeedForward::<B>::new(
+            &config(disabled_spec.clone()).with_shared_experts(1),
+            &device,
+        );
+        let dense = sparse_layer.forward(x.clone(), cond.clone()).output;
+        let sparse = sparse_layer.forward_sparse(x.clone(), cond.clone()).output;
+        sparse_dispatch_err =
+            sparse_dispatch_err.max((dense - sparse).abs().max().into_scalar() as f64);
+    }
     // The layered module format (`crate::modules`): export/import and the
     // absent-module identity on a real student. A setup failure fails all
     // three rows rather than the whole group.
@@ -2304,6 +2391,27 @@ fn mosme_checks() -> anyhow::Result<Vec<Certificate>> {
             "A -inf box mask gives the disabled box a gate of exactly zero.",
             box_gate_err,
             0.0,
+        ),
+        cert(
+            "mosme",
+            "a_shared_expert_with_a_zero_gate_is_the_routed_path",
+            "With the gate of every always-on micro expert at zero, a site's output is bit-identical to the same site without one: the shared path is additive and exactly switchable, so a site can carry the parameters and still compute what it computed before.",
+            shared_gate_zero_err,
+            0.0,
+        ),
+        cert(
+            "mosme",
+            "sparse_dispatch_skips_disabled_experts_exactly",
+            "The sparse forward skips every switched-off expert and produces the same output as the dense one that evaluates them and multiplies by an exactly-zero gate: a composition that leaves a box out does not pay for its experts, and the arithmetic is unchanged (0 * expert(x) is exactly zero, or NaN for an unbound output, so skipping is the safer of the two).",
+            sparse_dispatch_err,
+            0.0,
+        ),
+        cert(
+            "mosme",
+            "a_shared_expert_is_additive_over_its_gate",
+            "Scaling every shared expert's gate by c scales that expert's contribution by c and leaves the routed mixture untouched, so \"is the shared expert earning its parameters?\" is a one-scalar question rather than a retrain.",
+            shared_gate_scale_err,
+            1e-6,
         ),
     ]
     .into_iter()
@@ -2455,9 +2563,127 @@ fn lm_checks() -> anyhow::Result<Vec<Certificate>> {
         &mut StdRng::seed_from_u64(9),
         &device,
     );
+    // The student's own incremental decode: a cache instead of a whole-sequence
+    // forward per token. The fixture student's stream is zero-initialised, so
+    // the student is exactly its trunk, which is the case the cache promises.
+    let student_cached_decode_err = {
+        use crate::student::{GeometricStudent, StudentConfig};
+        let config = StudentConfig {
+            context: 32,
+            vocab_size: 259,
+            ..StudentConfig::default()
+        };
+        let student =
+            GeometricStudent::<B>::new(&config, &device).context("build the fixture student")?;
+        let prompt: Vec<u16> = (0..8u16).collect();
+        let cached = student
+            .generate_cached(&prompt, 6, |_| Ok(()))
+            .context("cached generation")?;
+        let last_row = |logits: &Tensor<B, 3>| -> Vec<f32> {
+            let [_, n, vocab] = logits.dims();
+            logits
+                .clone()
+                .slice([0..1, (n - 1)..n, 0..vocab])
+                .reshape([vocab])
+                .into_data()
+                .convert::<f32>()
+                .iter::<f32>()
+                .collect()
+        };
+        let argmax_row = |row: &[f32]| -> u16 {
+            let (best, _) =
+                row.iter()
+                    .enumerate()
+                    .fold((0usize, f32::NEG_INFINITY), |acc, (i, v)| {
+                        if *v > acc.1 {
+                            (i, *v)
+                        } else {
+                            acc
+                        }
+                    });
+            u16::try_from(best).unwrap_or(0)
+        };
+        // The naive loop: the whole sequence through `forward` every step.
+        let mut ids = prompt.clone();
+        let mut naive: Vec<u16> = Vec::new();
+        let mut naive_rows: Vec<Vec<f32>> = Vec::new();
+        for _ in 0..6 {
+            let flat: Vec<i64> = ids.iter().map(|t| i64::from(*t)).collect();
+            let tokens =
+                Tensor::<B, 1, Int>::from_ints(flat.as_slice(), &device).reshape([1, ids.len()]);
+            let row = last_row(&student.forward(tokens)?.logits);
+            let next = argmax_row(&row);
+            naive_rows.push(row);
+            ids.push(next);
+            naive.push(next);
+        }
+        // The cached walk spelled out by hand — absorb the prompt once,
+        // read the first token off that pass, append each generated token —
+        // compared at the logits. Token equality alone would not catch a
+        // walk that absorbs the last prompt token twice: on an untrained
+        // model the argmax can stay put while every logit moves.
+        let mut cache = student.new_cache();
+        let flat: Vec<i64> = prompt.iter().map(|t| i64::from(*t)).collect();
+        let tokens =
+            Tensor::<B, 1, Int>::from_ints(flat.as_slice(), &device).reshape([1, prompt.len()]);
+        let mut forward = student
+            .forward_cached(tokens, &mut cache)
+            .context("absorb the prompt")?;
+        let mut manual: Vec<u16> = Vec::new();
+        let mut logit_err = 0.0f64;
+        for (step, want_row) in naive_rows.iter().enumerate() {
+            let row = last_row(&forward.logits);
+            for (have, want) in row.iter().zip(want_row.iter()) {
+                logit_err = logit_err.max(f64::from(have - want).abs());
+            }
+            let next = argmax_row(&row);
+            manual.push(next);
+            if step + 1 < naive_rows.len() {
+                let tokens =
+                    Tensor::<B, 1, Int>::from_ints([i64::from(next)], &device).reshape([1, 1]);
+                forward = student
+                    .forward_cached(tokens, &mut cache)
+                    .context("append a generated token")?;
+            }
+        }
+        let mut err = logit_err;
+        if cached != naive || manual != naive {
+            err = err.max(1.0);
+        }
+        if cached.len() != naive.len() {
+            err = f64::INFINITY;
+        }
+        err
+    };
+    // Speculative decoding (roadmap 27): MTP-head drafts verified by the
+    // trunk emit exactly the greedy sequence — the drafts decide how many
+    // tokens a verification round buys, never which tokens. The fixture's
+    // heads are untrained (zero-residual), so acceptance is poor and the
+    // equality is earned by the verification, not by good drafts.
+    let speculative_err = {
+        let spec_config = LmConfig::tiny().with_mtp(3, 1.0);
+        let spec_model = LanguageModel::<B>::new(&spec_config, &device)
+            .context("build the speculative fixture model")?;
+        let prompt = vec![Special::Bos.id(), 65, 66];
+        let greedy = spec_model.generate(
+            &prompt,
+            6,
+            &Sampling::Greedy,
+            &mut StdRng::seed_from_u64(0),
+            &device,
+        );
+        let (speculative, stats) = spec_model
+            .generate_speculative(&prompt, 6, &device)
+            .context("speculative generation")?;
+        let tokens_match = greedy == speculative;
+        let accounting =
+            stats.committed == speculative.len() - prompt.len() && stats.accepted <= stats.drafted;
+        f64::from(u8::from(!(tokens_match && accounting)))
+    };
     let decode_err = f64::from(u8::from(plain != cached));
     let [pooled_loss_err, pooled_grad_err, pooled_update_err, trim_loss_err, _] =
         crate::train::lm_masked_accumulation_residuals()?;
+    let [scan_loss_err, scan_grad_err] = crate::train::lm_right_padding_residuals()?;
 
     Ok(vec![
         cert(
@@ -2500,6 +2726,20 @@ fn lm_checks() -> anyhow::Result<Vec<Certificate>> {
         ),
         cert(
             "lm",
+            "student_cached_generation_matches_the_naive_loop",
+            "Greedy decoding through the student's incremental cache emits exactly the tokens a naive loop that re-runs the whole-sequence forward emits — and a cached walk spelled out by hand (absorb the prompt once, read the first token off that pass, append each generated token) agrees with that loop at the logits, not just the argmax, so a walk that absorbs the last prompt token twice cannot hide behind a coincidentally stable argmax on an untrained model. For a student whose geometric stream is a no-op, which a zero-initialised stream always is. The tolerance is float summation order, as in `kv_cache_matches_full_recompute`; a token mismatch is charged a residual of 1.0. This is the generation path `dblocks nina chat` runs one whole-sequence forward per token today.",
+            student_cached_decode_err,
+            1e-5,
+        ),
+        cert(
+            "lm",
+            "speculative_decoding_emits_the_greedy_sequence",
+            "MTP-head drafts verified by the trunk emit exactly the tokens greedy decoding emits, with the round accounting (committed, drafted, accepted) consistent — the drafts decide how many tokens a verification round buys, never which tokens. Measured through the real generate paths on a model whose untrained heads draft poorly, so the equality is earned by verification.",
+            speculative_err,
+            0.0,
+        ),
+        cert(
+            "lm",
             "cached_decoding_emits_the_same_tokens",
             "Cached and uncached generation produce identical sequences from the same seed.",
             decode_err,
@@ -2539,9 +2779,26 @@ fn lm_checks() -> anyhow::Result<Vec<Certificate>> {
             "The variable-width training gate rejects above-limit gradient residuals even at identical masked loss.",
             f64::from(u8::from(
                 !crate::train::lm_padding_qualified(0.0, 0.0)
-                    || crate::train::lm_padding_qualified(0.0, 3e-5),
+                    || crate::train::lm_padding_qualified(
+                        0.0,
+                        crate::train::LM_PADDING_GRADIENT_TOLERANCE * 1.5,
+                    ),
             )),
             0.0,
+        ),
+        cert(
+            "lm",
+            "right_padding_scan_worst_loss_within_tolerance",
+            "Across the measured width/seed/batch/shape scan, trimming trailing padding changes the masked loss by at most the scan worst case (shape reduction-order noise; trailing-token swap control stays at zero).",
+            scan_loss_err,
+            crate::train::LM_PADDING_LOSS_TOLERANCE,
+        ),
+        cert(
+            "lm",
+            "right_padding_scan_worst_gradient_within_tolerance",
+            "Across the measured scan, trimming trailing padding changes gradients by at most the scan worst case, inside the tolerance the runtime qualification gate enforces (3x the worst measured case).",
+            scan_grad_err,
+            crate::train::LM_PADDING_GRADIENT_TOLERANCE,
         ),
     ])
 }
@@ -5341,7 +5598,29 @@ fn cheat_certificates() -> Vec<Certificate> {
     certificates.extend(checks_or_failed("cheat", admission_path_checks));
     certificates.extend(checks_or_failed("cheat", cheatharness_adaptation_checks));
     certificates.extend(checks_or_failed("cheat", cheat_red_team_checks));
+    certificates.extend(checks_or_failed("cheat", gate_register_checks));
     certificates
+}
+
+/// The gate threshold register (`gates-v1.json`, quality inventory Q20): every
+/// registered threshold equals the public code constant or default it names,
+/// with evidence and a date, and the register lists no threshold the code
+/// does not expose (and vice versa).
+fn gate_register_checks() -> anyhow::Result<Vec<Certificate>> {
+    let problems = crate::gates::drift()?;
+    for problem in &problems {
+        eprintln!("gate register: {problem}");
+    }
+    Ok(vec![cert(
+        "cheat",
+        "gate_thresholds_match_their_record",
+        "Every AntiCheat, harness, learned-layer and provenance-family threshold exposed by a \
+         public constant or default in this build is listed in gates-v1.json with the same \
+         value, a known status, evidence and a date, and the register lists no threshold \
+         the code does not expose.",
+        problems.len() as f64, // audit-allow: a count of register problems, far below 2^52
+        0.0,
+    )])
 }
 
 /// Certificates for the data gate's reach, measured on the 2026-11-28 audit's
@@ -6636,6 +6915,21 @@ fn codequality_certificates() -> Vec<Certificate> {
     let ext_no_op_err = f64::from(u8::from(
         composite_with_ext.analyze("fn main() {}") != composite_without_ext.analyze("fn main() {}"),
     ));
+    // Without the feature, a configured analyzer is refused by name rather
+    // than silently skipped, and an unconfigured one still declines: the
+    // score above is unchanged either way, but the refusal is the signal
+    // that keeps "the tool ran" from being believed when it did not. With
+    // the feature on there is nothing to refuse, and this term is 0.
+    #[cfg(not(feature = "codequality-external"))]
+    let ext_refusal_err = f64::from(u8::from(
+        ExternalAnalyzer::new("clippy", vec!["clippy".into()])
+            .score("fn main() {}")
+            .is_ok()
+            || !matches!(ExternalAnalyzer::default().score("fn main() {}"), Ok(None)),
+    ));
+    #[cfg(feature = "codequality-external")]
+    let ext_refusal_err = 0.0f64;
+    let ext_no_op_err = ext_no_op_err + ext_refusal_err;
 
     // ------------------------------------------------------------------
     // Down-weighting preserves total weight within the closed interval
@@ -6660,6 +6954,67 @@ fn codequality_certificates() -> Vec<Certificate> {
     let max_w = ws.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
     let bounds_err = f64::from(u8::from(min_w < 0.2 - 1e-6 || max_w > 0.8 + 1e-6))
         + f64::from(u8::from(ws.len() != varied.len()));
+
+    // ------------------------------------------------------------------
+    // The quality coder's diff application is exact discrete machinery,
+    // so its residuals are mismatch flags at tolerance 0: a gold diff
+    // reproduces the fixed text byte for byte, a diff against the wrong
+    // source is refused (its removed line does not match), and a refusal
+    // or empty patch applies to nothing. The prompt is built by the real
+    // renderer, so the source extraction the applier relies on is
+    // exercised end to end.
+    let qc_source = "fn f() -> i32 {\n    try_thing()\n}\n";
+    let qc_fixed =
+        "fn f() -> i32 {\n    match try_thing() {\n        Ok(v) => v,\n        Err(_) => 0,\n    }\n}\n";
+    let qc_task = crate::quality_coder::Task {
+        language: Language::Rust,
+        path: "src/f.rs".into(),
+        source: qc_source.into(),
+        defects: Vec::new(),
+        test_command: None,
+    };
+    let qc_prompt = qc_task.prompt().text;
+    let qc_diff = "--- a/src/f.rs\n+++ b/src/f.rs\n@@ -2,1 +2,4 @@\n-    try_thing()\n+    match try_thing() {\n+        Ok(v) => v,\n+        Err(_) => 0,\n+    }\n";
+    let qc_applied = crate::quality_coder::eval::apply_unified_diff(
+        &qc_prompt,
+        &crate::quality_coder::Patch {
+            diff: qc_diff.into(),
+            refusal_reason: None,
+        },
+    );
+    let qc_apply_err = f64::from(u8::from(qc_applied.as_deref() != Some(qc_fixed)));
+    let qc_wrong_source = "fn f() -> i32 {\n    something_else()\n}\n";
+    let qc_wrong_prompt = crate::quality_coder::Task {
+        language: Language::Rust,
+        path: "src/f.rs".into(),
+        source: qc_wrong_source.into(),
+        defects: Vec::new(),
+        test_command: None,
+    }
+    .prompt()
+    .text;
+    let qc_context_err = f64::from(u8::from(
+        crate::quality_coder::eval::apply_unified_diff(
+            &qc_wrong_prompt,
+            &crate::quality_coder::Patch {
+                diff: qc_diff.into(),
+                refusal_reason: None,
+            },
+        )
+        .is_some(),
+    ));
+    let qc_refusal_err = f64::from(u8::from(
+        crate::quality_coder::eval::apply_unified_diff(
+            &qc_prompt,
+            &crate::quality_coder::Patch::refuse("intentional"),
+        )
+        .is_some()
+            || crate::quality_coder::eval::apply_unified_diff(
+                &qc_prompt,
+                &crate::quality_coder::Patch::empty(),
+            )
+            .is_some(),
+    ));
 
     vec![
         cert(
@@ -6700,7 +7055,7 @@ fn codequality_certificates() -> Vec<Certificate> {
         cert(
             "codequality",
             "external_analyzer_without_feature_is_a_no_op",
-            "An ExternalAnalyzer produces a no-op composite score when the Cargo feature is off.",
+            "An ExternalAnalyzer produces a no-op composite score when the Cargo feature is off: a configured analyzer changes no score, is refused by name instead of silently skipped, and an unconfigured one declines quietly.",
             ext_no_op_err,
             0.0,
         ),
@@ -6709,6 +7064,27 @@ fn codequality_certificates() -> Vec<Certificate> {
             "downweight_weights_lie_in_the_closed_interval",
             "WindowFilter::downweight(floor, ceiling) assigns weights in [floor, ceiling].",
             bounds_err,
+            0.0,
+        ),
+        cert(
+            "codequality",
+            "qcoder_gold_diff_applies_byte_for_byte",
+            "A well-formed unified diff applied through the quality coder's applier (over a prompt built by the real renderer) reproduces the fixed source exactly.",
+            qc_apply_err,
+            0.0,
+        ),
+        cert(
+            "codequality",
+            "qcoder_diff_against_the_wrong_source_is_refused",
+            "A diff whose removed line does not match the source it is applied to applies to nothing: a patch generated against a different file corrupts silently otherwise.",
+            qc_context_err,
+            0.0,
+        ),
+        cert(
+            "codequality",
+            "qcoder_refusal_and_empty_patches_apply_to_nothing",
+            "A refusal patch and an empty patch both apply to nothing, so neither can be scored as a fix it did not make.",
+            qc_refusal_err,
             0.0,
         ),
     ]
@@ -9747,6 +10123,7 @@ mod tests {
                 "multisource",
                 "ncm",
                 "ncm-decode",
+                "nina-reader",
                 "optim",
                 "planner",
                 "policy",
@@ -9760,6 +10137,7 @@ mod tests {
                 "second-opinion",
                 "solver",
                 "stats",
+                "student",
                 "tokenblocks",
                 "vecread",
             ]

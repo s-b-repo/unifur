@@ -1,5 +1,9 @@
 # Plan: Frontier-Quality Geometric Reasoning Model (Vector Stream + MoSME + Anti-Cheat)
 
+> Dated agent plan snapshot (not a live status doc). Counts/hardware in this
+> file are as of writing; current status lives in `TODO.md` and
+> `docs/Geometric-Reasoning.md`.
+
 ## Goal
 
 Train a geometric reasoning model that beats the matched-depth transformer baseline on held-out geometric scenes and Geometry3K/GeoQA, using the repo's existing fused stack (`FusedQwen` = Qwen trunk + `GeomFusion` vector stream + MoSME readout), with every emitted answer kernel-checked by `geomkernel`, anti-cheat gates green, and the 6-stage research pipeline mapped onto existing machinery. Target hardware: RTX 3060 12 GB + ~46 GB RAM (consumer). Success gate is side-by-side task behavior + `geom eval`/`prove` margins, not benchmark chasing.

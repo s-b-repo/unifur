@@ -1,5 +1,16 @@
 # Handoff prompt: 27B Burn wiring + NF4/offload engine (Path 2, Phases C–E)
 
+> **HISTORICAL SNAPSHOT (Oct 2026) — superseded; do not run as a live prompt.**
+> Tasks 1–4 below are implemented in source (`src/qwennet.rs` GatedDeltaHead +
+> trunk loaders, `src/qwentrain.rs` paged trainer, `src/geomfusion.rs` fusion;
+> 27B-scale residency/proof gates remain unverified — no shards on the audit
+> machine). Counts in the body are frozen at writing: certificates are 445 at
+> the 2026-12-02 gate (`build/gate.json`), not 255; test counts per target are
+> not hand-split (see `AGENTS.md`). Paths (`/home/cortix/...`, `/srv/m-sdd/...`)
+> and hardware (RTX 3060) describe the original machine. The
+> "do not touch" list is superseded by landed Phase 33 work. Current status:
+> `TODO.md` (subsystems index) and `docs/Frontier-27B-Plan.md`.
+
 > Paste everything below the line into Kimi K3 as the task prompt. It is
 > written to be self-sufficient: repo state, ground truths, tasks,
 > verification gates, and hard-won API lessons are all inline.

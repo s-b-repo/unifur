@@ -9,12 +9,19 @@ model as proof (roadmap Phase 33).
 > `GeomBlock`, `GeomRouter`, `geodesic_attention`, `energy_value`,
 > `energy_grad_step`, `lipschitz_step`, `generate_corpus`,
 > `sample_aligned_batch`, `train_geom`, `evaluate_geom`, `GeomObjective`,
-> `GeomTrainConfig`, `GeomTrainReport`), `geomkernel.rs` (the exact
+> `GeomTrainConfig`, `GeomTrainReport`; note `energy_value`/`energy_grad_step`
+> are `pub(crate)`), `geomkernel.rs` (the exact
 > rational kernel: `Q`, `Constraint`, `SceneGraph`, `graph_from_points`,
-> `construct`, `rule_saturate`, `falsify`), `geombaseline.rs` (the
-> matched-depth transformer baseline). Wiring: `lib.rs` (`geometry`,
-> `geomkernel`, `geombaseline`), `main.rs` (`dblocks geom …` with wgpu
-> dispatch). Certificates: the `geom` group (18). Tests: `tests/integration.rs`
+> `construct`, `saturate_rules`, `falsify`), `geombaseline.rs` (the
+> matched-depth transformer baseline), plus the kernel-side modules
+> `geomfusion.rs` (Qwen trunk + MoSME readout, below), `geom3d.rs` (exact 3D),
+> `geomvision.rs` (grounding loop), `geomnonclid.rs` (axiom selection) and
+> `geomaugment.rs` (proof-graph augmentation) — the last four have no `geom`
+> CLI subcommand. Wiring: `lib.rs` (`geometry`, `geomkernel`, `geombaseline`,
+> `geomfusion`, `geom3d`, `geomvision`, `geomnonclid`, `geomaugment`),
+> `main.rs` (`dblocks geom …` with wgpu
+> dispatch). Certificates: the `geom` group (18) and `geomfusion` group (5).
+> Tests: `tests/integration.rs`
 > (`integration_a_geometric_reasoner_trains_and_answers`,
 > `integration_geometric_block_diffusion_trains_and_denoises`).
 > Every known flaw and its disposition: [Geometric Reasoning
@@ -313,9 +320,10 @@ and kernel-checks every emitted answer via `geomkernel`. CLI:
 Status: **unmeasured.** No fused run has been recorded; the stack sits at the
 identity at birth. The harness is in place and the configs validate
 (`GeomFusionConfig::validate`, `FusedTrainConfig::validate`,
-`ProofConfig::validate`); the anti-cheat gates (decontaminated stratified
-corpus, cheat scan, policy gate, audit propagation) must pass before a run is
-trusted. When a run lands, record here: checkpoint hash, held-out accuracy,
+`ProofConfig::validate`, covered by the `geomfusion` certificate group, 5);
+the anti-cheat gates (decontaminated stratified corpus, cheat scan, policy
+gate, audit propagation) must pass before a run is trusted — an external gate
+requirement, not a call site inside `geomfusion.rs`. When a run lands, record here: checkpoint hash, held-out accuracy,
 margin vs chance (`report.margin`), kernel verified/falsified/indeterminate
 counts, refine sweep (depth / accuracy / energy / agree-with-depth-1), and
 per-kind accuracy — and update the matching rows in `docs/Claims.md`.

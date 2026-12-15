@@ -1,5 +1,14 @@
 # Research-backed improvements: Unifur 6-stage pipeline
 
+> **Status: literature map, not an implementation plan.** No stage below is
+> implemented as described in this repo (no VL-JEPA/CLIP shared space, no
+> scene-graph prompt compiler, no GDPO RL stage, no vector-to-language
+> translator module). The nearest shipped pieces are the planner
+> (`src/planner.rs`), distillation (`src/distill.rs`) and the geometric
+> reasoner/kernel (`docs/Geometric-Reasoning.md`). External performance
+> figures below are as published by their authors and are not verified
+> against this codebase.
+
 1. Shared vector space (VL-JEPA/CLIP + topological alignment).
 2. Language prompt -> typed scene graph (LINC/Logic-LM pattern).
 3. Generation: structure branch + diffusion content branch (CommonScenes-style).

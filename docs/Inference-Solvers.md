@@ -34,121 +34,54 @@ basic Euler integration.
 
 ## Available Solvers
 
-### Euler (1st Order)
+The shipped implementations step in sigma space (`dz/dσ = (z − x0)/σ`, see
+`src/solver.rs`); step counts below are the caller's `--num-inference-steps`
+choice, not guidance from this crate. Solver *order* and evaluation counts
+are certified (`solver` group); quality at equal compute is unmeasured here
+([Claims](Claims.md)).
 
-The simplest solver. Uses a single function evaluation per step.
+### Euler
+1 evaluation/step. `euler|heun|ddim|dpmpp2m|dpmpp3m` are the valid
+`--solver` values.
 
-```
-z_{t+1} = z_t + dt * f(z_t, t)
-```
+### Heun (2nd order)
+2 evaluations/step (predictor + corrector).
 
-- **Function evaluations**: 1 per step
-- **Steps for good quality**: 50-100
-- **Use when**: Debugging, simple implementation
+### DDIM
+Not the textbook `c_skip` formula: an Euler step to `sigma_down` plus noise
+re-injected to `sigma_up` (ancestral split). η=0 reduces exactly to Euler;
+the CLI's `ddim` parses as η=1.0. Ancestral variance preservation is
+certified (`ancestral_variance_preserved`).
 
-### Heun (2nd Order)
+### DPM-Solver++ (2M)
+Multi-step, **1 evaluation/step** (reuses the previous x0 estimate; only
+the warm-up takes an extra evaluation). Published 2M update:
+`e^{−h}·z + (1−e^{−h})·D̃`.
 
-Predictor-corrector method with improved accuracy.
-
-```
-# Predictor
-z_pred = z_t + dt * f(z_t, t)
-
-# Corrector
-z_{t+1} = z_t + dt/2 * (f(z_t, t) + f(z_pred, t+1))
-```
-
-- **Function evaluations**: 2 per step (1 for predictor, 1 for corrector)
-- **Steps for good quality**: 20-50
-- **Use when**: Balanced quality/speed
-
-### DDIM (1st Order, Implicit)
-
-Non-Markovian interpretation that allows larger step sizes.
-
-```
-z_{t+1} = c_skip * denoised + c_out * x0_pred + noise_term
-```
-
-- **Function evaluations**: 1 per step
-- **Steps for good quality**: 10-50
-- **Use when**: Fast inference with reasonable quality
-
-### DPM-Solver++ (2nd Order)
-
-State-of-the-art solver for EDM-style models.
-
-```
-# Multi-step method with midpoint evaluation
-z_{t+1} = z_t + dt * (1 - 1/(2r)) * u_1 + dt * (1/(2r)) * u_2
-```
-
-where u_1 and u_2 are denoising evaluations at different points.
-
-- **Function evaluations**: 2 per step
-- **Steps for good quality**: 5-20
-- **Use when**: Maximum quality per step
-
-## Solver Selection Guide
-
-| Use Case | Recommended Solver | Steps | Notes |
-|---|---|---|---|
-| Maximum quality | DPM-Solver++ | 20-30 | Best FID scores |
-| Balanced | Heun / DDIM | 10-20 | Good quality, fast |
-| Fastest | DDIM | 5-10 | Lowest latency |
-| Debugging | Euler | 50-100 | Simplest, most evaluations |
+### DPM-Solver++ (3M)
+Three-step multi-step variant with the exact kernel; warm-up steps behave
+as 2M/1st-order until enough history exists (`src/solver.rs`).
 
 ## Implementation
 
-### Solver Factory
+Rust API (there is no Python solver factory in this crate):
 
-```python
-from diffusionblocks.solvers import get_solver
-
-solver = get_solver(
-    solver_name="dpmpp",  # "euler", "heun", "ddim", "dpmpp"
-    num_steps=20,
-    sigma_min=0.002,
-    sigma_max=80.0,
-    sigma_data=0.5,
-)
+```rust
+SolverKind::parse("dpmpp2m")?;  // euler | heun | ddim | dpmpp2m | dpmpp3m
+// solver::integrate(initial, schedule, predictor, kind, rng)
+//   with SolverState::step driving every strategy x solver combination
 ```
 
-### Inference Loop
-
-```python
-# Initialize from noise
-z = torch.randn(batch_size, hidden_size) * sigma_max
-
-# Run solver
-z_final = solver.solve(
-    z_init=z,
-    denoise_fn=model.denoise,
-    pixel_values=pixel_values,
-)
-
-# Get logits
-logits = model.forward_output_embeddings(z_final)
-```
+CLI: `dblocks sample --solver dpmpp2m --num-inference-steps 20`, and
+`dblocks bench` sweeps solvers × strategies reporting cost and agreement.
 
 ## Benchmark Results
 
-Expected results on CIFAR-100 (ViT-S, 3 blocks):
-
-| Solver | Steps | Accuracy | Time (ms) |
-|---|---|---|---|
-| Euler | 100 | 76.2% | 45 |
-| Euler | 50 | 75.8% | 23 |
-| Heun | 50 | 76.1% | 42 |
-| Heun | 20 | 75.5% | 17 |
-| DDIM | 50 | 76.0% | 22 |
-| DDIM | 20 | 75.2% | 9 |
-| DDIM | 10 | 73.8% | 5 |
-| DPM-Solver++ | 20 | 76.3% | 18 |
-| DPM-Solver++ | 10 | 75.5% | 9 |
-| DPM-Solver++ | 5 | 73.2% | 5 |
-
-*Note: These are expected results based on literature. Actual results may vary.*
+No CIFAR-100 accuracy/time table is reproduced here: no such harness or
+measurement exists in this repo (bench runs a synthetic batch). The table
+that stood here was literature expectation, removed in the 2026-12-15 docs
+audit. Solver-choice quality is the UNKNOWN harness
+`dblocks bench --json` on a trained checkpoint ([Claims](Claims.md)).
 
 ## References
 

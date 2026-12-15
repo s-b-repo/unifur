@@ -39,7 +39,8 @@ model calls: 6 | layers executed: 27 | mean span: 5.40 | gated samples: 0 | redu
 
 `layers executed` is the honest cost measure. `model calls` alone understates a
 wide-span strategy: `parallel-2` makes the same number of calls as `sequential`
-but runs nearly twice the layers per call.
+but runs up to ~2× the layers per call (when the block count and steps allow
+the wider span).
 
 ---
 
@@ -52,7 +53,7 @@ All five integrate `dz/dσ = (z - x0)/σ`, equivalently `dz/dλ = -z + x0(λ)` w
 |---|---|---|---|
 | `euler` | 1 | 1 | The original DiffusionBlocks path |
 | `heun` | 2 | **2** | Predictor–corrector; costs an extra model call |
-| `ddim` | 1 | 1 | Ancestral noise with `eta`; `eta = 0` is exactly Euler |
+| `ddim` | 1 | 1 | Ancestral noise with `eta`; `eta = 0` is exactly Euler (CLI `ddim` parses as η=1.0) |
 | `dpmpp2m` | 2 | 1 | Published DPM-Solver++(2M) coefficients |
 | `dpmpp3m` | 3 | 1 | Exact-kernel exponential integrator |
 
@@ -111,9 +112,9 @@ planned: 6 steps | mean lookahead depth 3.00 | 108 evaluations | 0 step(s) cut s
 ```
 
 `--plan-depth 0` is certified to be exactly the greedy policy, so the flag can
-stay on with depth as the only knob. The planning overhead is reported
-separately from the sampling cost rather than blended into it, because it is
-substantial. Full detail: [Next-Step Planning](Next-Step-Planning.md).
+stay on with depth as the only knob. Planning layers count *inside*
+`layers_executed` and are additionally reported as a percentage of it, because
+the overhead is substantial. Full detail: [Next-Step Planning](Next-Step-Planning.md).
 
 ### Guidance, normalization and ensembling
 
@@ -207,7 +208,7 @@ let engine = InferenceEngine::new(model, InferenceConfig {
 let preds = engine.classify(pixels, &mut rng);
 preds.labels;            // arg-max per input
 preds.confidence;        // max class probability
-preds.top_k(3);          // [(label, probability); 3] per input, descending
+preds.top_k(3);          // Vec<Vec<(label, probability)>>: one inner vec per input, truncated to 3, descending
 preds.accuracy(&truth);
 preds.stats.ledger;      // per-block gate tally, merged across batches
 ```

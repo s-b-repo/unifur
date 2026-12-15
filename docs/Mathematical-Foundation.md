@@ -138,6 +138,10 @@ $$\frac{dh}{dt} = f(h, t) - \frac{1}{2} g(t)^2 \nabla_h \log p_t(h)$$
 
 With $g(t) = \sqrt{d\sigma^2/dt}$ and appropriate parameterization, each block $H_b$ approximates the reverse ODE segment from $\sigma_b$ to $\sigma_{b+1}$. $\square$
 
+*Status: **PLAUSIBLE** — an interpretation, not a certified identity. The
+schedule and preconditioning identities it relies on are VERIFIED
+(`schedule`/`preconditioning` groups); see [Claims](Claims.md).* 
+
 ---
 
 ## Multi-Micro-Block Decomposition
@@ -188,7 +192,7 @@ For parallel training, micro-blocks share overlapping noise windows:
 
 $$\sigma_{b,m}^{\text{extended}} = \left[ \sigma_{b,m} \cdot e^{-\gamma \cdot \Delta \log \sigma}, \sigma_{b,m+1} \cdot e^{\gamma \cdot \Delta \log \sigma} \right]$$
 
-where $\gamma \in [0, 1]$ is the overlap parameter and $\Delta \log \sigma = \log \sigma_{b,m+1} - \log \sigma_{b,m}$.
+where $\gamma \in [0, 1]$ is the overlap parameter and $\Delta \log \sigma = |\log \sigma_{b,m+1} - \log \sigma_{b,m}|$ (sigmas descend in `b`, so the signed difference is negative; the repo uses the positive range $\ln hi - \ln lo$, `src/sigma.rs`).
 
 ---
 
@@ -218,7 +222,7 @@ $$\nabla_{z_t} \log p_\sigma(z_t) = \frac{1}{p_\sigma(z_t)} \int (z - z_t) \frac
 
 Rearranging gives the result. $\square$
 
-### Corollary 1 (Lossless Condition). *The denoiser $D_\theta$ is lossless if and only if:*
+### Remark (Lossless Condition, definition-dependent — not certified). *Informally, $D_\theta$ is lossless only if:*
 
 $$\nabla_{z_t} \log p_\sigma^\theta(z_t) = \nabla_{z_t} \log p_\sigma(z_t) \quad \forall z_t$$
 
@@ -243,6 +247,12 @@ $$\mathcal{L}(\theta) \to 0$$
 $$\mathcal{L}(\theta) = \mathbb{E} \left[ \lambda(\sigma) \| D_\theta(z_t, \sigma) - D^*(z_t, \sigma) \|^2 \right] + C$$
 
 where $C$ is a constant independent of $\theta$. Therefore $\mathcal{L}(\theta) \to 0$ implies $\| D_\theta - D^* \|_{L^2} \to 0$. $\square$
+
+*Status: **PLAUSIBLE** for the idealized objective — nothing here measures a
+trained trunk against $D^*$. Literally, $\mathcal{L} \to 0$ is vacuous when
+$C > 0$, and the conclusion is in the $\lambda$-weighted norm under
+integrability assumptions ($\lambda(\sigma)$ is unbounded near $\sigma = 0$);
+see [Claims](Claims.md).*
 
 ### Multi-Micro-Block Lossless Decomposition
 
@@ -292,13 +302,19 @@ By the triangle inequality and Lipschitz continuity of each block:
 
 $$\| H_{B-1} \circ \cdots \circ H_0(x) - y^* \| \leq \sum_{b=0}^{B-1} L_{B-1} \cdots L_{b+1} \| H_b(h_b) - h_b^* \|$$
 
-where $L_b$ is the Lipschitz constant of block $b$. Squaring and taking expectations:
+where $L_b$ is the Lipschitz constant of block $b$. Squaring uses
+$(\sum_b a_b)^2 \leq B \sum_b a_b^2$ (Cauchy–Schwarz — the factor $B$ is
+essential; $(\sum a_b)^2 \leq \sum a_b^2$ is false in general), so with
+expectation:
 
-$$\mathcal{L}_{\text{full}} \leq \sum_{b=0}^{B-1} \left( \prod_{k=b+1}^{B-1} L_k^2 \right) \mathcal{L}_b^*$$
+$$\mathcal{L}_{\text{full}} \leq B \sum_{b=0}^{B-1} \left( \prod_{k=b+1}^{B-1} L_k^2 \right) \mathcal{L}_b^*$$
 
-If all blocks are Lipschitz with $L_b \leq 1 + \alpha$ (residual networks typically have $L \approx 1$), then:
+and $\epsilon_{\text{prop}}$ above is whatever this bound exceeds
+$\sum_b \mathcal{L}_b^* + (\text{cross terms})$ by — it is defined by the
+bound, not an independent term. If all blocks are Lipschitz with
+$L_b \leq 1 + \alpha$ (residual networks typically have $L \approx 1$), then:
 
-$$\mathcal{L}_{\text{full}} \leq (1+\alpha)^{2(B-1)} \sum_{b=0}^{B-1} \mathcal{L}_b^*$$
+$$\mathcal{L}_{\text{full}} \leq B\,(1+\alpha)^{2(B-1)} \sum_{b=0}^{B-1} \mathcal{L}_b^*$$
 
 For small $\alpha$ and moderate $B$, $(1+\alpha)^{2(B-1)} \approx e^{2\alpha(B-1)} \approx 1 + 2\alpha(B-1)$. $\square$
 

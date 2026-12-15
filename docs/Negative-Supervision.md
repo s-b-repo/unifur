@@ -12,9 +12,9 @@ for the probability it assigns to those tokens instead of rewarding it.
 > `penalized_*` fields of `LmMetrics`), `train.rs` (`train_lm`, `LmTrainConfig`,
 > `LmTrainReport`). CLI: `dblocks lm tokenize --label`, `dblocks lm label | scan
 > | rules`, `dblocks lm train --penalty`. Certificates: the `antipattern` group.
-> The `codequality` module (window filter, quality regularizer) composes with
-> this page's objective; see [Quality Coder](Quality-Coder.md) for the design
-> those pieces serve.
+> The `codequality` module (window filter, quality regularizer) is adjacent,
+> not called by `train_lm`'s penalised loss; it is wired to `lm score` and to
+> q1 admission screening. See [Quality Coder](Quality-Coder.md).
 
 ---
 

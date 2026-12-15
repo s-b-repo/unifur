@@ -71,6 +71,12 @@ Input (batch, seq_len, hidden)
 
 ## Top-K Router
 
+> The pseudocode in this section is the original Python design spec, not
+> shipped code. The crate is Rust/Burn: `MoELayer` / `TopKRouter` in
+> `src/moe.rs` (router logits over conditioning + token features + routing
+> state, `router_logits_with`), with the Switch loss `E·Σ f_e·p_e`
+> (`switch_loss_parts`), not an MSE-to-uniform loss.
+
 The router computes routing probabilities:
 
 ```python
@@ -150,21 +156,15 @@ class MoEBlock(nn.Module):
 | Benefit | Description |
 |---|---|
 | **Specialization** | Different experts handle different noise regimes |
-| **Capacity** | More parameters without more compute per token |
-| **Scalability** | Experts can be distributed across devices |
-| **Efficiency** | Only K of N experts are active per token |
+| **Capacity** | More parameters without more compute per token — in this crate the dense forward still evaluates every expert and zero-gates the rest (`src/moe.rs` dense loop), so capacity rises without a corresponding compute saving |
+| **Scalability** | Experts can be distributed across devices (not implemented in this crate's layer) |
+| **Efficiency** | Only K of N experts contribute per token (gate-exact zeros); evaluation is dense unless a sparse path is used |
 
 ## Configuration
 
 ```bash
-# Enable MoE with 4 experts, top-2 routing
-uv run python -m diffusionblocks.main train cifar100 \
-    --model_type dblock --moe --num_experts 4 --top_k 2
-
-# With noise-aware routing
-uv run python -m diffusionblocks.main train cifar100 \
-    --model_type dblock --moe --num_experts 4 --top_k 2 \
-    --noise_aware_router
+# Enable MoE on every second trunk layer, 4 experts, top-2 (shipped Rust CLI)
+dblocks train --moe-every 2 --moe-experts 4 --moe-top-k 2
 ```
 
 ## References
@@ -236,11 +236,11 @@ each batch*. Since a micro-batch holds few distinct inputs, that pressure lands
 on individual sequences and forces even clearly domain-specific inputs to route
 uniformly — it **actively inhibits the specialization the experts exist for**.
 
-Their fix computes the loss over the global batch. That needs the per-expert
-counts to escape the forward pass, which this crate cannot do yet (roadmap
-23.4).
-
-What ships is the tractable half of the same idea: anneal the *weight*.
+Their fix computes the loss over the global batch — and that now ships for
+flat MoE in this crate (`--balance-scope global`; the counts escape the
+forward pass and are reassembled across the window, `src/train.rs`), alongside
+the tractable half of the same idea: anneal the *weight*. (The MoSME trunk
+path still rejects global scope, where it is not expressible — see below.)
 
 ```bash
 dblocks train --balance-schedule anneal --balance-weight 0.01
@@ -256,7 +256,7 @@ The decay is **geometric**, because the useful range spans two decades (`1e-2`
 early, `1e-4` late) and a linear ramp would spend almost all of its steps near
 the top.
 
-### Measured on MoSME
+### Measured on MoSME (historical measurement, this setting)
 
 400 steps, 3 blocks, seed 42, MoSME with 2 boxes / 5 experts on every second
 trunk layer. Identical block visit counts across every run (138 / 145 / 117):

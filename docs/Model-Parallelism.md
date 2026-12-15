@@ -12,7 +12,10 @@ training actually sits in the landscape.
 
 Forty independent Geometry3K fits finished in the hosted capacity trial,
 with 20 active fits at the peak. The native NCM probe also checked gradients
-and an AdamW update for two or 40 CPU ranks on one machine. A full 4B Nina
+and an AdamW update for two or 40 CPU ranks on one machine — but the
+four-step codec **exceeded the gradient tolerance at 40 ranks**, so the
+hosted preflight qualifies two ranks (`docs/Training-Guide.md`, Training
+resources). A full 4B Nina
 job needs resident state for a full replica or a qualified sharded runtime
 that synchronizes updates, sample order, and resume across accelerators.
 [Measured worker capacity and memory](Training-Guide.md#training-resources)

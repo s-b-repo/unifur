@@ -11,12 +11,12 @@ Detailed architecture description for DiffusionBlocks++.
 > The `1/sqrt(head_dim)` attention scale is folded into the Q projection at
 > initialization, so the forward pass needs no extra elementwise multiply.
 >
-> A layer's feed-forward is `FeedForward::{Dense, Sparse}` — an enum rather
+> A layer's feed-forward is `FeedForward::{Dense, Sparse, Hierarchical, DenseSwiGlu}` — an enum rather
 > than a boxed trait, so a checkpoint carries its own dense/sparse layout
 > through Burn's serialization.
 >
 > `forward_block(range, ..)` runs only a contiguous layer window and applies
-> the final LayerNorm; that primitive is what block-wise training, parallel
+> the final norm (LayerNorm by default, RMSNorm when `norm_kind=Rms`); that primitive is what block-wise training, parallel
 > spans and the loop graph are all built on.
 >
 > DiT initialization zeroes every adaLN modulation linear and the classifier,
@@ -32,7 +32,9 @@ the EDM (Elucidating Diffusion Models) framework.
 
 ## Base Architecture: Vision Transformer (ViT)
 
-The base model is a standard Vision Transformer:
+The base model is a standard Vision Transformer (this diagram is the CIFAR
+preset, `with_image_size(32, ·)`; the shipped trunk adds adaLN timestep
+conditioning on every layer, omitted here):
 
 ```
 Input Image (3×32×32)
@@ -66,7 +68,7 @@ Patch Embedding
     │
     ▼
 Block 0 (Layers 0-3)
-    ├── AdaLN conditioning on noise level σ
+    ├── AdaLN conditioning on noise level σ (per layer, not per block)
     ├── Multi-Head Self-Attention
     ├── MLP
     └── Residual Connection
@@ -94,13 +96,14 @@ Classification Head
 Each block uses Adaptive Layer Normalization (AdaLN) to condition on the
 noise level:
 
-```python
-def modulate(x, shift, scale):
-    return x * (1 + scale) + shift
+The shipped modulation is six-way, not `chunk(2)`: the adaLN-zero linear
+emits (shift, scale, gate) for both the attention and MLP sublayers
+(`src/vit.rs`), each sublayer computing `gate * (x*(1+scale) + shift)` on the
+normed input with the gate zero-initialised. In Rust terms:
 
-# In each layer:
-shift, scale = adaLN(sigma_embedding).chunk(2)
-x = modulate(layer_norm(x), shift, scale)
+```rust
+let (shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp) =
+    adaLN(sigma_embedding).chunk::<6>();
 ```
 
 The sigma embedding is computed by a TimestepEmbedder (2-layer MLP with sinusoidal
@@ -122,7 +125,9 @@ denoise(x, z_t, σ):
 
 ## Parallel Depth Architecture
 
-With parallel depth denoising (K=2), two blocks are trained simultaneously:
+With parallel depth denoising (K=2) a *contiguous span* of blocks is executed
+layer-by-layer in one shot on one latent — sequentially through the layers
+(`run_layers` loop in `src/vit.rs`), not as simultaneous branches:
 
 ```
                     ┌─────────────────────────────┐
@@ -159,7 +164,9 @@ With parallel depth denoising (K=2), two blocks are trained simultaneously:
 
 ## MoE Block Architecture
 
-With MoE routing enabled, each block has multiple expert MLPs:
+With MoE routing enabled, sparse layers (every `moe_every`-th layer, router
+conditioned on hidden + adaLN vector; MoSME supersedes flat MoE when both are
+set) have multiple expert MLPs:
 
 ```
 Input
@@ -178,39 +185,17 @@ Output
 
 ## Adaptive Depth Architecture
 
-With adaptive depth, each block has a halting module:
-
-```
-Block 0 ──► Halting Module 0 ──► p₀
-  │
-  ├── if p₀ > threshold: STOP
-  │
-  ▼
-Block 1 ──► Halting Module 1 ──► p₁
-  │
-  ├── if p₁ > threshold: STOP
-  │
-  ▼
-Block 2 ──► Halting Module 2 ──► p₂
-  │
-  ▼
-Output
-```
+Not a per-block halting module in the diffusion sampler: `Strategy::Adaptive`
+widens or narrows the executed span by batch confidence (see
+[Adaptive Depth](Adaptive-Depth.md)). The halting/ACT machinery belongs to the
+loop graph (`HaltingHead` in `src/loopgraph.rs`, cumulative-probability exit).
 
 ## QLoRA Block Architecture
 
-With QLoRA, block weights are quantized and LoRA adapters are added:
-
-```
-Input
-  │
-  ├──► Quantized Attention (4-bit) + LoRA Adapter (16-bit)
-  │
-  ├──► Quantized MLP (4-bit) + LoRA Adapter (16-bit)
-  │
-  ▼
-Output
-```
+Not in the ViT-DiT trunk: `DbLayer` construction contains Attention +
+FeedForward only — no NF4/LoRA in the trunk. NF4 quantization and LoRA live
+in `src/quantize.rs` (certified in the `quantize` group) and the
+adapters-only trainer in `src/qwentrain.rs`; see [QLoRA](QLoRA.md).
 
 ## Model Sizes
 
@@ -218,8 +203,8 @@ Output
 |---|---|---|---|---|---|---|
 | ViT-S (CIFAR) | 12 | 128 | 4 | 1.2M | 2.4 MB | 0.6 MB |
 | ViT-B (TinyImgNet) | 12 | 768 | 12 | 26M | 52 MB | 13 MB |
-| DiT-S (ImageNet) | 28 | 384 | 8 | 33M | 66 MB | 16.5 MB |
-| DiT-B (ImageNet) | 28 | 768 | 16 | 130M | 260 MB | 65 MB |
+| DiT-S/B (ImageNet) | 28 | — | — | — | — | — | external DiT reference sizes; no 28-layer constructor exists in this crate |
+
 
 ---
 

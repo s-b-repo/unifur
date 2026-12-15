@@ -91,7 +91,7 @@ anything from `1e-6` to `1e6`.
 - **Zero-initialized head.** `exp(-0) = 1`, so the reweighted loss starts
   identical to the unweighted one and enabling the feature cannot make step 0
   worse. The same zero-init argument the DiT blocks and the LoRA adapters use.
-- **Clamped log-variance.** `exp(-l)` is unbounded below; an unclamped head that
+- **Clamped log-variance.** `exp(-l)` is unbounded above (as `l → −∞`); an unclamped head that
   overshoots early can multiply a loss by `e^20` and destroy the run in one
   step. The bound is on the log, so it is symmetric in scale.
 

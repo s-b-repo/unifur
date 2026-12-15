@@ -1,28 +1,36 @@
 # TODO & Roadmap
 
 This file tracks the implementation progress for DiffusionBlocks++.
+Canonical file is `TODO.md` (uppercase). A lowercase `todo.md` duplicate was
+tracked with identical content; on case-insensitive filesystems the two names
+are one file and divergence is silent — remove the lowercase duplicate on a
+case-sensitive checkout (`git rm todo.md`).
 
 Status legend: `[x]` implemented & tested · `[#]` partial (notes inline) ·
 `[ ]` not started / blocked on external resources (noted inline).
 
 **Everything implementable without a GPU, a cluster, or a new dependency is
-done or in flight** (see the roadmap below). What cannot be done here is
-listed under [Remaining](#remaining-requires-external-resources) with the
-specific blocker.
+done or in flight, except the trunk features named as open below** (e.g. the
+Phase 26 MoVA/Engram modules and 22.2 self-conditioning in the ViT trunk,
+which are not hardware gaps). What cannot be done here is listed under
+[Remaining](#remaining-requires-external-resources) with the specific blocker.
 
-## Roadmap (2026-09-10)
+## Roadmap (updated 2026-12-15)
 
-Phases 1–25 and 28–31 are on `feat/phases-18-23` and pushed. The phases
-below are being built now, one commit each, and land on the same branch when
-their gate is green:
+Phases 1–25 and 28–33 have landed on the integrated branch
+(`local/integrated-20261129`); Phases 26, 27 and 32 are tracked in the table
+below (partially) and have no dedicated sections yet — this document jumps
+from Phase 31 to Phase 33. Newer subsystems (NCM, cheat/codegen_eval,
+defaults/gates, student/router, alien, teacher, corpus) are indexed after
+the Quality-gate table:
 
 | Phase | Scope | Source | State |
 |---|---|---|---|
-| 25 Hybrid attention, rotary positions, decode state, routing state, router diagnostics, cost model | `routing.rs`, attention modes and rotary positions in the LM trunk, a unified decode state, the `hybrid` certificate group (9) | issue #3 steps 1, 3, 4; issue #4 B2, B5–B6, D1; issue #5 §4–5 | landed: d10d321 (see Phase 25 below) |
-| 26 Attention modes, hierarchical MoVA, Engram, long-term memory | `attention.rs` (full / linear KDA-style / sparse DSA-style cores per layer), MoVA value experts as shared base + low-rank deltas, `memory.rs` (n-gram Engram, Titans-lite associative memory), `lm train --attention kda:3,dsa:1 --mova-spec --engram --long-memory` | issues #2, #3 steps 2, 6, 7; #4 B2–B4, C10 | in flight (same branch) |
-| 27 Adaptive MTP, token-level exits, compute policy | `mtp.rs` (offset heads, speculative decoding with exact rollback), token-level early exits with self-verification, `PolicyPlanner` over the existing beam, `lm generate --speculative --exit-threshold --policy` | issue #3 steps 5, 8, 9; #4 C3, C8, C9, D2 | in flight (same branch) |
-| 32 Latent reasoning and LM substrate gaps | persistent latent state with sequential and parallel refinement, progress objective, calibrated verifier, span semantics, LayerNorm conditioning ablation, rotary positions, unified inference state, experiment verdicts and the negative-result ledger, the falsification harness | issue #5 all sections; #4 C4–C8, D3, D6 | in flight (same branch) |
-| 33 Geometric reasoning over a learned Riemannian geometry | `geometry.rs` (dual-stream reasoner, `MetricField`, geodesic attention, certified attractor relaxation, block-diffusion objectives, synthetic geometric-QA corpus), `geomkernel.rs` (the exact rational kernel), the `geom` certificate group (14) | issue #5 §2–3, §6; #4 D4–D5 | landed: see Phase 33 below |
+| 25 Hybrid attention, rotary positions, decode state, routing state, router diagnostics, cost model | `routing.rs`, attention modes and rotary positions in the LM trunk, a unified decode state, the `hybrid` certificate group (16) | issue #3 steps 1, 3, 4; issue #4 B2, B5–B6, D1; issue #5 §4–5 | landed: d10d321 (see Phase 25 below) |
+| 26 Attention modes, hierarchical MoVA, Engram, long-term memory | `hybrid.rs` attention-mode schedules (full / linear / sliding / retrieval / learned) and `mtp_steps` in the LM loss (landed as Phase 25); still to build: MoVA value experts as shared base + low-rank deltas, and a memory module (n-gram Engram, Titans-lite associative memory) — target CLI `lm train --attention kda:3,dsa:1 --mova-spec --engram --long-memory` | issues #2, #3 steps 2, 6, 7; #4 B2–B4, C10 | partial: attention modes landed as Phase 25 (`hybrid.rs` schedules) and MTP heads as `mtp_steps` in the LM loss; the MoVA value-expert trunk and the Engram/long-term-memory module are **not** built — `cost::value_experts_cost` prices MoVA and `routing::RouterKind::Value` names it, but no layer executes it. Those two stay open below |
+| 27 Adaptive MTP, token-level exits, compute policy | `mtp.rs` (offset heads, speculative decoding with exact rollback), token-level early exits with self-verification, `PolicyPlanner` over the existing beam, `lm generate --speculative --exit-threshold --policy` | issue #3 steps 5, 8, 9; #4 C3, C8, C9, D2 | mostly landed: MTP offset heads in the LM loss (`mtp_steps`), greedy-exact speculative decoding (`LanguageModel::generate_speculative`, `dblocks lm generate --speculative`, certificate `speculative_decoding_emits_the_greedy_sequence`), token-level halting (`adaptive.rs` / loop graph). Open: sampling-based (non-greedy) speculative verification and a learned `PolicyPlanner` |
+| 32 Latent reasoning and LM substrate gaps | persistent latent state with sequential and parallel refinement, progress objective, calibrated verifier, span semantics, LayerNorm conditioning ablation, rotary positions, unified inference state, experiment verdicts and the negative-result ledger, the falsification harness | issue #5 all sections; #4 C4–C8, D3, D6 | partial: rotary positions and the unified decode state landed (Phase 25), persistent latent refinement is the geometric student (`student.rs`, `vecread.rs`) with its cached generation, and experiment verdicts are Phase 28. Open: the progress objective and calibrated verifier as LM-training terms |
+| 33 Geometric reasoning over a learned Riemannian geometry | `geometry.rs` (dual-stream reasoner, `MetricField`, geodesic attention, certified attractor relaxation, block-diffusion objectives, synthetic geometric-QA corpus), `geomkernel.rs` (the exact rational kernel), the `geom` certificate group (18) | issue #5 §2–3, §6; #4 D4–D5 | landed: see Phase 33 below |
 
 Each of those adds its certificate group (identity at tolerance 0 when the
 mechanism is off, the mechanism's own invariants on the real code path), its
@@ -241,7 +249,7 @@ invariants, not assumptions.
 
 - [x] **14.1–14.5** Every load-bearing identity is stated as a theorem and
       checked as a residual against a tolerance in `verify.rs`
-- [x] **14.6** Numerical verification — 130 certificates across 21 groups, run by
+- [x] **14.6** Numerical verification — 445 certificates across 43 groups at the last recorded gate (2026-12-02, `build/gate.json`; source has since added groups, and `nina-reader` is emitted without being listed in `GROUPS` yet — recount after `make gate`), run by
       `dblocks verify` (non-zero exit on failure) and by the test suite
 
 **Status**: See [Quality gate](#quality-gate) below.
@@ -318,7 +326,7 @@ route **without loading weights**.
 - [x] **18.9** Index emission from a live module, written next to the
       content-addressed checkpoint and keyed by its hash
 - [x] **18.10** CLI — `dblocks experts init | list | validate`
-- [x] **18.11** Certificates (`mosme` group, 11 of them)
+- [x] **18.11** Certificates (`mosme` group, 19 at the 2026-12-02 gate)
 - [x] **18.12** Selective freezing and training modes (`TrainingMode`,
       `TrainableSet`): specialist (one expert trainable), router (experts
       frozen), experts (routers frozen), joint. Built on
@@ -733,11 +741,16 @@ tokens instead of rewarding it.
       `QualityRegularizer` that pulls the loss toward a target score, with 7
       certificates. Composes with 24.3 as three independent knobs. *Partial*:
       the external-analyzer dimension shells out to `clippy`/`ruff`/`eslint`
-      behind the `codequality-external` feature and is unmeasured
+      behind the `codequality-external` feature and is unmeasured; without the
+      feature a configured analyzer is now refused by name (and contributes
+      no dimension) instead of being silently skipped
 - [#] **24.8** Quality coder (`quality_coder/`, `docs/Quality-Coder.md`):
       Task/Prompt/Patch contract, JSONL adapters for CodeReviewer, SWE-bench and
-      Code-Feedback, and an eval harness. *Design and scaffolding only*: it
-      targets a pretrained base model this crate cannot load
+      Code-Feedback, and an eval harness, wired as `dblocks qcoder`
+      (`dataset|render|synthetic|eval`, gold-target self-check included).
+      *Partial*: the data/eval side is shipped and certified; training or
+      serving the refiner model itself remains external (a Python pipeline),
+      by design
 
 **Status**: Done. Measured end to end by
 `integration_negative_supervision_unlearns_error_swallowing`: a corpus in which
@@ -813,7 +826,7 @@ defaults are the Phase 19 trunk bit for bit.
       architecture is reloaded from its training state, so a model is decoded
       as the trunk it was trained as; `lm bench --axis attention | positions
       | routing` (28.6 extended per axis, as promised)
-- [x] **25.9** Certificates (`hybrid` group, 9): an all-dense schedule is
+- [x] **25.9** Certificates (`hybrid` group, 16): an all-dense schedule is
       the Phase 19 trunk bit for bit; a window or a retrieval set covering
       the sequence is dense bit for bit; the linear recurrence equals the
       masked form; rotary scores depend only on distance; every mode decodes
@@ -1159,8 +1172,7 @@ defects, each applied alone:
 | z-loss penalizes logits instead of the log-sum-exp | caught | caught |
 | EMA drops its bias correction | **survived** | caught |
 
-Five of nine survived. The inverted importance weight survived **all 310 unit
-tests as well** — it would have biased every reweighted training run in the
+Five of nine survived. The inverted importance weight survived **all 310 unit tests as well** (the suite size at the time of the sweep; it is ~2k tests now — see Test inventory) — it would have biased every reweighted training run in the
 worst possible direction, amplifying the proposal's bias instead of removing it,
 with nothing in the repository able to tell.
 
@@ -1196,6 +1208,12 @@ from current behaviour. The command exits non-zero on any failure, and
 
 | Group | Certified |
 |---|---|
+
+> This table is **not exhaustive**: `verify::GROUPS` (`src/verify.rs`) names
+> 43 groups (also deltanet, geomfusion, qwennet, cheat, codegen_eval,
+> vecread, tokenblocks, cohort, routing, router, ncm, ncm-decode, alien,
+> alienset, integrity, datasel, merge, lowrank, second-opinion, defaults).
+> Run `dblocks verify` for the live list; do not hand-maintain counts here.
 | `schedule` | Endpoints, CDF-uniform spacing, window tiling, and that the training-time sigma sampler and the inference-time block router are mutual inverses |
 | `preconditioning` | The EDM identity `D(z) = x` for an exact denoiser; `c_in²(σ²+σ_d²) = 1`; `w(σ)·c_out² = 1` |
 | `stats` | `erf + erfc = 1`; `norm_ppf ∘ norm_cdf = id`; scipy reference values |
@@ -1208,7 +1226,7 @@ from current behaviour. The command exits non-zero on any failure, and
 | `lm` | Tokenization is lossless; causal attention leaks *exactly* nothing backwards; an untrained tied head starts at `ln(vocab)`; top-1 sampling is greedy decoding; the KV cache matches full recompute under every chunking, and cached decoding emits identical tokens |
 | `hybrid` | An all-dense schedule is the Phase 19 trunk bit for bit; a window or retrieval set covering the sequence is dense attention bit for bit; linear attention's recurrent state equals its masked form; rotary scores depend only on distance; every mode decodes from its state exactly as it recomputes, under every position kind; rotary decoding continues past the table and matches a full recompute; the routing state is bounded, carries history and costs nothing when off; token stability and layer agreement read as specified |
 | `antipattern` | Every rule matches its examples and none of its counterexamples; labels follow tokens through both readers; zero weights or zero alpha reproduce the plain loss bit for bit; the unlikelihood term is 0 at `p = 0` and bounded at `p = 1`; the objective recomputed from the logits with each target in exactly one sum; a penalized optimizer step ends strictly below the plain step, which raises `p(bad)` |
-| `codequality` | A regularizer at strength 0 is an exact zero; the identity filter policies keep every window at weight 1; analyzers are pure functions of the source; the geometric mean collapses on a zero dimension; the external analyzer without its feature is a no-op; down-weights lie in the closed interval |
+| `codequality` | A regularizer at strength 0 is an exact zero; the identity filter policies keep every window at weight 1; analyzers are pure functions of the source; the geometric mean collapses on a zero dimension; a *configured* external analyzer without its feature is refused by name (contributing no dimension) while an unconfigured one is a no-op; down-weights lie in the closed interval |
 | `planner` | The budget is never exceeded, even against an `expand` that ignores its allowance; depth 0 *is* the greedy policy; `beam(1)` reproduces greedy exactly; only a plan's first step is committed; planned sigmas fall monotonically without undershooting; lookahead defeats a myopic trap |
 | `optim` | Accumulation over `k` steps equals one `k`x batch and fires on that cadence; the EMA is a convex combination that never extrapolates; the LR schedule is bounded, its ramp monotone; the uncertainty optimum is `ln L` and its gradient scale is 1 for every loss magnitude; importance sampling is unbiased with weights bounded by the smoothing floor |
 | `experiment` | A record's 95% interval is the t interval on the mean; more trials narrow it; the median is the middle element; the t table is monotone and bounded by the normal quantile |
@@ -1306,15 +1324,17 @@ See [`docs/Quality-Gate.md`](docs/Quality-Gate.md).
 |---|---|
 | 1.6–1.8 result reproduction | GPU compute |
 | 2.9–2.10, 3.6–3.7, 5.5, 6.6, 7.7, 8.6, 12.7 ablations | Trained models (GPU). Harnesses exist; only the runs are missing. |
-| 13.1 / 13.6 native io_uring | Would require an external crate; the syscall-count win is already delivered |
+| 13.1 / 13.6 native io_uring | Shipped behind the optional `peregrine-uring` feature (`src/peregrine.rs`, one `io_uring_enter` per batch, `pread` fallback); remaining is anything beyond that read path |
 | 15.1 native bf16 | Backend support (ndarray = f32); emulation ships today |
 | 15.3 / 15.5 distributed | Cluster hardware |
 | 15.8 HTTP serving | Would require a network dependency tree; the library API ships today |
 | 17.x demos | Different artifact type (web/notebook/video) |
 | 18.15 MoSME benchmarks | GPU compute |
-| 19.10 language-model benchmarks | GPU compute. The LM path itself ships; pretrained-LLM *loading* additionally needs safetensors/GGUF parsing and a real tokenizer |
+| 19.10 language-model benchmarks | GPU compute. The LM path itself ships. Pretrained loading: Qwen3.8 safetensors + BPE loading shipped (`src/import.rs`, `src/bpe.rs`, `src/qwennet.rs`); generic Llama/Mistral layouts and GGUF remain out of scope, and real-weight proof needs shards not on this machine |
 | 20.x convergence *results* | GPU compute. The mechanisms ship and are certified; whether they improve final accuracy needs runs long enough for convergence to mean something |
-| 22.2 self-conditioning | Needs a new module parameter, which breaks existing checkpoint records — see the phase note |
+| 22.2 self-conditioning (image ViT trunk) | Needs a new module parameter, which breaks existing checkpoint records — see the phase note. (The NCM generator, a separate trunk, ships self-conditioning.) |
+| 26 MoVA value-expert trunk, Engram / long-term memory | Not built: only the cost model (`cost::value_experts_cost`) and the router kind exist. A trunk feature, not a harness gap |
+| 27 sampling-based speculative verification (LM trunk) | Greedy-exact speculation ships in the LM; exact *sampling* speculation needs the rejection-sampling correction, not implemented there. (NCM level-decoding ships speculative sampling with rejection correction, `src/ncm/decode`.) |
 | 22.7 learned step-value head | Trained models, to generate the value targets |
 | 23.4–23.6 quality effect of balancing | GPU compute: at 400 CPU steps the mechanisms move the load entropies as specified and CE not at all (measured, Phase 23); whether specialization buys quality needs convergence-length runs |
 | 24.x / 29.3 / 31.2 effect of negative supervision on generated code | GPU compute and a real corpus: the terms are certified to move the flagged probabilities per step; their effect on a trained model's output is unmeasured |
@@ -1324,12 +1344,44 @@ See [`docs/Quality-Gate.md`](docs/Quality-Gate.md).
 | 31 whether ablating a direction removes a behaviour; whether Heretic's search finds a better refusal/KL trade-off than uniform ablation | GPU compute and an instruction-tuned checkpoint with real prompt sets; `lm direction-score --ablated` and `lm heretic --json` are the harness |
 | 33 whether attractor relaxation beats a matched-depth transformer at *convergence-length* budgets | Measured at the 3000-step scale and REJECTED there (0.292 reasoner vs 0.312 baseline, equal budget — Claims.md); open at larger budgets. `dblocks geom baseline` + `geom eval --baseline --refine-sweep` are the harness |
 
+## Subsystems index (no phase section)
+
+These shipped outside any single phase above; pointers so their absence from
+the phase list is a decision, not an oversight:
+
+| Subsystem | Where |
+|---|---|
+| NCM tokenizer/generator/decode, byte runs | `src/ncm/`, `dblocks ncm ...` (`ncm`, `ncm-decode` groups) |
+| Token-block substrate | `src/tokenblocks.rs`, `dblocks tblock` (`tokenblocks` group) |
+| Specialist student + vector readout | `src/student.rs`, `src/vecread.rs`, `dblocks student ...` (`vecread` group; batch-rows checks in `src/batchrows.rs` not yet wired into `run_all`) |
+| Hierarchical router / routing experts / cohort | `src/hrouter.rs`, `src/routing_experts.rs`, `src/cohort.rs` (`router`, `routing`, `cohort` groups) |
+| Cheat scan, admission, ML-cheat, codegen eval | `src/cheat.rs`, `src/admission.rs`, `src/mlcheat.rs`, `src/codegen_eval.rs` (`cheat`, `codegen_eval` groups) |
+| Quality profiles + q1 divergence guard; gate register | `src/defaults.rs` (`defaults` group), `src/gates.rs` + `gates-v1.json` (drift cert in `cheat` group) |
+| ALIEN-FINDER | `src/alien.rs`, `src/alienset.rs`, `dblocks alien ...` |
+| Teacher pool (NIM/OpenRouter/custom) | `src/teacher.rs`, `src/nim.rs`, `dblocks teacher ...` |
+| Field corpora | `src/fieldnorm.rs`, `dblocks corpus build-field` |
+| Qwen3.8 wiring (BPE, DeltaNet, safetensors, NF4 trunk, fusion) | `src/bpe.rs`, `src/deltanet.rs`, `src/import.rs`, `src/qwen.rs`, `src/qwennet.rs`, `src/qwentrain.rs`, `src/geomfusion.rs`; plan in `docs/Frontier-27B-Plan.md` |
+| NINA registry/research | `src/nina.rs`, `src/nina_research/`, `dblocks nina ...` |
+
 ## Test inventory
 
-1201 unit + 38 integration tests, all passing; `cargo clippy --all-targets`
-clean; `cargo doc` warning-free. 255 numerical certificates in 29 groups, plus
-five-phase verification inside every training run and a bit-identity test
-for resumed training.
+Last recorded green gate (2026-12-02, dirty tree): 2,046 tests passed / 7
+ignored in aggregate across all targets, `cargo clippy --all-targets` clean,
+`cargo doc` warning-free, 445/445 numerical certificates in 43 groups (see
+`build/gate.json`; per-target splits are not recorded there — do not
+hand-split). Current source is ahead of that gate: it adds the `qcoder` CLI
+and further certificate sources (`ncm` byte/geodesic, `defaults` guard, the
+gate register), while `nina-reader` is emitted by `run_all` but absent from
+`verify::GROUPS` and the `student`/batch-rows checks in
+`src/batchrows.rs` are not yet wired into `run_all` — reconcile those, then
+re-run `make gate` before quoting a current total. Fresh-build check
+(2026-12-15, debug binary, dirty tree): **465 certificates, 463 passed** —
+`lm::right_padding_requires_gradient_qualification` and
+`codequality::qcoder_gold_diff_applies_byte_for_byte` fail (residual 1.0 vs
+tolerance 0.0), so the gate is not green on current source until those two
+are fixed. Plus five-phase
+verification inside every training run and a bit-identity test for resumed
+training.
 
 ## How to Contribute
 

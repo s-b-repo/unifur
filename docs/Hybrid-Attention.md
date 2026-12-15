@@ -16,7 +16,7 @@ diagnostics a multi-axis router needs (roadmap Phase 25).
 > `moe.rs` / `mosme.rs` (`state_size`, `forward_with_state`,
 > `RoutingStats::stability | agreement | kind`). CLI: `dblocks lm train |
 > generate | merge --attention --positions --routing-state --window
-> --retrieval-k`, `dblocks lm bench --axis attention | positions | routing`.
+> --retrieval-k`, `dblocks lm bench --axis trunk | attention | positions | routing`.
 > Certificates: the `hybrid` group (16).
 
 ---
@@ -197,7 +197,7 @@ sees it); RMSNorm starts at unit RMS; MTP at weight zero is the plain loss.
 
 Not claimed: that any schedule, position kind, routing state, GQA factor,
 gate, norm or MTP setting improves quality per FLOP.
-`dblocks lm bench --axis attention | positions | routing` is the harness;
+`dblocks lm bench --axis trunk | attention | positions | routing` is the harness;
 the numbers it produces on a CPU in a few steps say what the mechanisms
 cost, not what they buy. The labs' numbers (Kimi 3:1, GLM 0.5-RoPE) are
 their measurements on their scale, cited as priors, not transferred facts.
@@ -209,8 +209,9 @@ their measurements on their scale, cited as priors, not transferred facts.
   postmortem is attention logits past 100 with soft-cap/QK-Norm alone judged
   inadequate next to their MuonClip rescale. Under AdamW (this crate's
   optimizer) QK-Norm is the standard stabilizer: scores bounded by the head
-  dim whatever the projections learn. Not yet here: max-logit-per-layer
-  logging (K2's actual early-warning metric) — the next cheap addition.
+  dim whatever the projections learn. Max-logit logging (K2's early-warning
+  metric) is implemented as a single trunk-probe `maxlogit` per training log
+  line (`src/train.rs`); a per-layer breakdown is not emitted.
 - **Keep a dense layer first.** DeepSeekMoE, OLMoE, Kimi K2 and GLM all keep
   layer 0 (or the first blocks) dense: balance converges slowest there. The
   default `--moe-every 2` / `--mosme-every 2` already leaves layer 0 dense
@@ -228,6 +229,10 @@ their measurements on their scale, cited as priors, not transferred facts.
 - **More heads can help reasoning without helping loss** (GLM-4.5: 96 heads
   on 5120 dim, no train-loss gain, consistent MMLU/BBH gain). Do not prune
   `--num-heads` on loss alone.
+
+Related but separate: `src/deltanet.rs` (Gated DeltaNet reference core,
+`deltanet` group, 7 certs) is **not** selectable via `--attention` today —
+do not confuse it with the trunk's `Linear` mode.
 
 See also: [Language Modeling](Language-Modeling.md) ·
 [MoE Routing](MoE-Routing.md) · [Configuration](Configuration.md) ·

@@ -19,7 +19,8 @@ See [`TODO.md`](../TODO.md) for open items and their blockers.
 Before opening a PR:
 
 ```bash
-cargo test --all && cargo clippy --all-targets && dblocks verify
+make gate   # format, clippy -D warnings, full tests (single-threaded), audit, docs, certificates; writes build/gate.json
+target/release/dblocks verify   # only after the gate rebuilds the binary — quote counts from build/gate.json
 ```
 
 New mathematical claims belong in `src/verify.rs` as certificates, not as
