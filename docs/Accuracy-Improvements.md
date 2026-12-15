@@ -42,9 +42,10 @@ bits compound over the trajectory. `accuracy/guidance_identity_is_exact` checks
 it **bitwise**, at a tolerance of zero.
 
 **Large scales inflate the estimate**, and again the inflation compounds through
-the solver. `--guidance-rescale` interpolates the guided estimate back toward
-the conditional estimate's per-sample standard deviation; `0.0` disables it,
-`1.0` restores the spread exactly.
+the solver. `--guidance-rescale` rescales the guided estimate's per-sample
+standard deviation toward the conditional estimate's by interpolating the
+scale *factor* (`factor·rescale + (1−rescale)`), not by interpolating the
+estimates themselves; `0.0` disables it, `1.0` restores the spread exactly.
 
 Guidance costs a second model call per window, and `SamplingStats::model_calls`
 reports it rather than hiding it — a guided run is genuinely twice the compute.
@@ -64,12 +65,14 @@ to a residual of exactly zero.
 
 Which raises the obvious question: what is it for?
 
-**The gates.** `Strategy::Adaptive` widens its span when confidence is low, and
-`quality.rs` rejects updates on confidence thresholds. Both read a number whose
-scale is an artifact of how large the trained logits happen to be — a threshold
-tuned on one checkpoint means something else on the next. Normalizing first
-makes those thresholds portable. It is an accuracy improvement by way of the
-gates, not by way of the classifier.
+**Reported confidence, not the gates.** In this crate `logit_norm` is applied
+only to the final returned logits (`src/multi_block.rs`, `src/infer.rs`):
+`Strategy::Adaptive` and the `quality.rs` gates read *pre-normalisation*
+probabilities and x0 estimates, so normalising does **not** make their
+thresholds portable today — that would require applying it before the
+confidence reads. What it does change is the confidence reported to the
+caller, whose scale is otherwise an artifact of how large the trained logits
+happen to be, and it leaves the arg-max (hence top-1 accuracy) untouched.
 
 ```rust
 // Two checkpoints differing only in logit scale.
@@ -89,7 +92,7 @@ change and is deliberately not here.
 dblocks sample --ensemble probability
 ```
 
-The crate already has more than one way to reach an answer — four solvers, four
+The crate already has more than one way to reach an answer — five solvers, four
 span strategies, a planner — and they make different errors. Averaging them is
 the cheapest accuracy gain available, at a cost exactly linear in the member
 count.

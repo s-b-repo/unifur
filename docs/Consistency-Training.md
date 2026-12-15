@@ -69,13 +69,10 @@ This encourages each block to be self-consistent across its own sigma range.
 
 ### 3. Trajectory Consistency
 
-The full denoising trajectory should be smooth:
-
-```
-L_traj = E[ || denoise(x, σ_t, Block_i) - denoise(x, σ_{t+1}, Block_i) ||² ]
-```
-
-This penalizes large jumps between adjacent timesteps.
+As implemented (`src/consistency.rs`): a full-chain rollout from the top
+sigma is compared against direct noising at the *final* sigma, judged by the
+last block. It is a rollout-vs-direct agreement term, not an
+adjacent-timestep smoothness penalty.
 
 ## Implementation
 
@@ -105,7 +102,8 @@ def compute_boundary_consistency(model_i, model_j, z, boundary_sigma, pixel_valu
 ### Integration with Parallel Training
 
 In parallel depth denoising, consistency loss is computed between all active
-block pairs:
+block pairs (design pseudocode; the shipped boundary term uses only the
+chosen block and its successor, `src/consistency.rs`):
 
 ```python
 # For K active blocks, compute consistency at K-1 boundaries
@@ -143,15 +141,12 @@ lambda_consistency = 0.1
 lambda_consistency = min(0.1, step / warmup_steps * 0.1)
 ```
 
-### Adaptive Weight
+### Adaptive Weight (not implemented)
 
-```python
-# Increase when blocks disagree, decrease when they agree
-disagreement = compute_block_disagreement()
-lambda_consistency = base_lambda * (1 + disagreement)
-```
+`λ = base·(1 + disagreement)` has no counterpart here: the shipped schedules
+are exactly constant / linear / cosine (`ConsistencySchedule`).
 
-## Benefits
+## Hypothesised benefits (UNKNOWN — not measured here)
 
 | Benefit | Description |
 |---|---|
@@ -159,6 +154,10 @@ lambda_consistency = base_lambda * (1 + disagreement)
 | **Smoother trajectory** | No discontinuities at block boundaries |
 | **Fewer inference steps** | Consistent trajectory needs fewer integration steps |
 | **Better generalization** | Consistency acts as regularization |
+
+Whether consistency training improves end-to-end quality (vs merely making
+blocks agree) is UNKNOWN in this crate; the harness is
+`dblocks sweep --grid consistency=0,0.01,0.1,1` ([Claims](Claims.md)).
 
 ## Ablation Studies
 

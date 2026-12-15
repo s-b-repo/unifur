@@ -5,14 +5,40 @@ enforced by a tool that fails the build. If a rule here and a tool disagree, the
 tool is right and this file is stale — fix this file in the same change.
 
 **Run `make gate` before you stop.** It is the whole contract: format, clippy
-with warnings as errors, the test suite, the pattern audit, the docs, and the
-numerical certificate suite. It takes several minutes. CI runs exactly these
-targets, so a green `make gate` and a green CI are the same command.
+with warnings as errors, the test suite (library, binary, integration, resume
+and example tests), the pattern audit, the docs, and the numerical certificate
+suite. It takes several minutes. CI runs these targets plus `all-features`
+clippy and the gate-commits signature report (`.github/workflows/ci.yml`), so
+a green `make gate` is necessary for green CI but covers slightly less than CI.
 
-The default suite has 1,916 library tests including seven explicit opt-ins,
-39 CLI tests, 42 integration and resume tests, 37 example tests, and 428
-numerical certificates. If your change makes a number smaller, that is the
-finding.
+`make gate` also writes `build/gate.json`: the commit it ran on, the source
+digest, every target's exit code and duration, the counts its logs carried and
+the release binary's digest with the git revision embedded in it. Those
+numbers are what this file claims, checked against the run that produced them,
+and a stale `target/release/dblocks` fails the gate rather than passing
+certificates it was never rebuilt for.
+
+Quote counts from `build/gate.json`, not from this file: the last recorded
+green gate (2026-12-02, on a dirty tree; its release binary did not match the
+commit) carried 445/445 numerical certificates and 2,046 tests passed / 7
+ignored in aggregate across targets, with further new groups (`defaults`,
+`gates`, `ncm` byte/geodesic, `student`/batch-rows) added in source since.
+Those breakdowns (library / CLI / integration+resume / example) are not
+recorded per-target in `gate.json`, so do not hand-split the aggregate.
+Re-run `make gate` and quote the fresh `gate.json`. If your change makes a
+number smaller, that is the finding. (Fresh-build check, 2026-12-15, debug
+binary on the then-dirty tree: 465 certificates total, 463 passed —
+`lm::right_padding_requires_gradient_qualification` and
+`codequality::qcoder_gold_diff_applies_byte_for_byte` failing at residual
+1.0 vs tolerance 0.0; gate not green until those are fixed.)
+
+Two records exist so a long run's cost and its data are stated rather than
+remembered: the run record carries median and p95 step time over every timed
+update (`--step-p95-budget` declares the budget and records the alert), and
+`tools/pack_audit.py` states a pack's end-of-sequence and split-overlap
+counts (`make pack-audit PACK_DIR=...`). `tools/gate_commits.py` lists the
+commits that touched the gate and whether they are signed, because a
+co-author trailer is a claim and not proof.
 
 ---
 
@@ -210,7 +236,8 @@ is a single RTX 3090 (24 GB).
 - 23 GB RAM holds activations for an unrolled thinking loop at these sizes.
 
 **The real blocker is data, not compute.** The shared tokenizer corpus is
-~142k tokens (`nina-data/field-corpora/all-fields.corpus.bin`, 2026-11-20).
+~142k tokens (`nina-data/field-corpora/all-fields.corpus.bin`, 2026-11-20;
+path on the training host, not present in this checkout).
 That is enough for smoke tests only; a useful specialist needs tens of
 millions of tokens per field.
 
@@ -264,6 +291,9 @@ separately from NCM generation call counts.
 | `Cargo.toml` `[lints]` | the enforced rule set, with the reasoning inline |
 | `audit-bad-patterns.sh` | the checks the compiler cannot make |
 | `Makefile` | `make gate` and the targets it is made of |
+| `tools/gate_record.py` | what `make gate` runs, and the `build/gate.json` it writes |
+| `tools/pack_audit.py` | a pack's EOS and split-overlap counts, from the pack itself |
+| `tools/gate_commits.py` | the gate-affecting commits and their signature status |
 | `.github/workflows/ci.yml` | the same targets, on a clean machine |
 | `.githooks/pre-commit` | the fast subset; `make install-hooks` to enable |
 | `src/lib.rs` | the crate overview and the error-handling contract |

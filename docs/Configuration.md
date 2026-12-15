@@ -8,8 +8,11 @@ Every CLI flag and the config types behind them.
 
 Configuration is passed as command-line flags, not YAML. The types are plain
 Rust structs (`TrainConfig`, `MultiBlockConfig`, `InferenceConfig`,
-`TrainingChecks`, …) with `Default` implementations, so the library API and the
-CLI cannot drift apart.
+`TrainingChecks`, …) with `Default` implementations. CLI defaults usually
+mirror them, with known exceptions: image `--out-dir` (CLI `checkpoints`,
+library `None`), `lm train --steps` (CLI 200, library 100), `lm train
+--direction-weight` (CLI 1.0, library 0.0), and `--profile` (unset on the CLI
+resolves to the newest profile, `q1`; the library default is `legacy`).
 
 ```bash
 dblocks --help
@@ -27,9 +30,24 @@ dblocks train --help
 | `infer` | Batched classification with top-k output |
 | `bench` | Sweep solvers × strategies, plus a compute-scaling curve |
 | `lm` | Tokenize a corpus, describe it, and generate text |
-| `experts` | Inspect or scaffold an expert index |
+| `experts` | Inspect or scaffold an expert index (also `taxonomy`) |
 | `verify` | Run the numerical certificate suite |
 | `sigmas` | Print the block schedule and windows |
+| `sweep` | Train a grid of configurations into experiment records |
+| `merge` / `audit` / `experiment` | Checkpoint averaging; error-propagation audit; record show/compare |
+| `cheat` | Scan a tree for gate-defeating edits (`scan|adapt|policy|ml|inspect|screen|admit|judge-dry-run|harness`) |
+| `io` | Measure the parallel I/O engine and block-execution modes |
+| `ncm` | Next-concept modelling: tokenizer, generator, byte runs, decode (`tokenizer|train|train-bytes|verify-bytes|generate|evaluate|recipe|policy-train|prompts|calibrate-exit|quality|released|released-tune`) |
+| `tblock` | Token-block diffusion substrate (`train|bench`) |
+| `geom` | Geometric reasoning (`data|train|baseline|eval|generate|solve|counterexample|fused`) |
+| `route` / `router` | Hierarchical prompt routing; meta-router training |
+| `student` | Specialist coding student (`train|route|info|think|classify|classify-eval|fixture-store`) |
+| `qcoder` | Quality-coder data/eval surface (`dataset|render|synthetic|eval`; no model loaded) |
+| `nina` | NINA registry/research/MCP (`research|registry|chat|serve|...`) |
+| `corpus` | Field corpora (`build-field|to-pairs`) |
+| `teacher` | Teacher discovery/screening/pipeline (`models|eval|pipeline`) |
+| `alien` | ALIEN-FINDER candidate ranking (`rank|embed|survival|sets`) |
+| `interop-contract` | Print the versioned file-channel contract |
 
 ---
 
@@ -52,10 +70,9 @@ dblocks train --help
 | Flag | Default | Meaning |
 |---|---|---|
 | `--objective` | `dblock` | `dblock` \| `consistency` \| `flow` \| `distill` |
-| `--teacher` | — | Frozen teacher checkpoint for `distill` |
+| `--teacher` | — | Frozen teacher checkpoint for `distill`. Repeatable (Phase 29): several teachers distil at once, weighted by `--teacher-weights` (empty = uniform) |
 | `--num-blocks` | `3` | Must divide `num_hidden_layers` |
 | `--gamma` | `0.05` | Sigma-window extension, in log space |
-| `--teacher` | — | Repeatable (Phase 29): several teachers distil at once, weighted by `--teacher-weights` |
 
 ### Optimization
 
@@ -79,7 +96,7 @@ dblocks train --help
 | `--uncertainty` | `0.0` | Learned per-sigma uncertainty weighting, in `[0, 1]`. `0.0` is the exact identity; at its optimum the gradient becomes that of log-loss |
 | `--importance-bins` | `0` | Equal-probability CDF bins for sigma importance sampling. `0` disables it; a cold sampler is exactly plain sampling |
 | `--z-level` | `0.001` | Router z-loss weight (ST-MoE). Penalizes large routing logits, which the balance loss cannot see. `0.0` disables it exactly |
-| `--balance-schedule` | `constant` | `constant` \| `anneal`. Annealing decays the balance weight geometrically once routing collapse is no longer the risk, so it stops fighting specialization |
+| `--balance-schedule` | — | Unset keeps the model's fixed `moe_aux_weight`. `constant` \| `anneal`: annealing decays the balance weight geometrically once routing collapse is no longer the risk, so it stops fighting specialization |
 | `--balance-weight` | `0.01` | Starting weight for `--balance-schedule` |
 
 See [Loss Reduction](Loss-Reduction.md) for why the `+ l` term and the smoothing
@@ -104,10 +121,14 @@ See [Quality Gate](Quality-Gate.md).
 | `--moe-top-k` | `1` | Experts weighted per token |
 | `--mosme-spec` | — | Boxes-of-experts JSON; enables MoSME (conflicts with `--moe-every`) |
 | `--mosme-every` | `2` | Which trunk layers get expert boxes |
-| `--z-level` | `1e-3` | Router z-loss weight (ST-MoE); `0` disables it exactly |
-| `--balance-schedule` | `constant` | `constant` \| `anneal` — how the balance-loss weight evolves |
+| `--balance-schedule` | — | Unset = fixed `moe_aux_weight`; `constant` \| `anneal` — how the balance-loss weight evolves |
 | `--balance-weight` | `0.01` | Starting balance-loss weight |
 | `--balance-scope` | `micro` | `micro` \| `global` (Phase 23.4). `global` measures the expert load over the `--accumulate` window instead of each micro-batch alone, so the router is not pushed to balance every micro-batch by itself. Flat MoE only for now |
+| `--shared-experts` | `0` | Always-on shared experts in MoSME layers (requires `--mosme-spec`; `0` is bit-identical to none) |
+| `--index-out` | — | Expert-index output path (default: beside the checkpoint) |
+| `--step-p95-budget` | — | Step-time p95 budget recorded in the run record |
+| `--synthetic-negatives` | `0.0` | Fraction of synthetic samples relabelled as negatives |
+| `--negative-penalty` | `1.0` | Charge weight for those negatives |
 | `--bias-balance-rate` | `0` | Loss-free bias balancing (Phase 23.5): move each router's selection bias by this much per step against its observed load. `0` is off and attaches no bias. DeepSeek-V3 uses `1e-3` |
 
 Routing diagnostics (Phase 23.6) need no flag: every MoE or MoSME run logs
@@ -163,8 +184,9 @@ gains `load H` and `token H` columns. See [MoE Routing](MoE-Routing.md).
 | `--plan-beam` | `3` | Paths kept between expansions |
 | `--plan-budget` | `32` | Candidate evaluations per committed step |
 
-`--planned` and `--ensemble` are mutually exclusive; planning replaces the
-schedule outright, so combining them would silently pick one.
+`--planned` takes precedence over `--ensemble`: the flags are not declared
+mutually exclusive in clap, and with both given the ensemble is silently
+ignored (the planned branch runs first).
 
 ## `dblocks bench`
 
@@ -230,6 +252,25 @@ Language-model paths (Phases 19, 21b and 24).
 | `--out` | — | Corpus file: little-endian `u16` tokens, no header |
 | `--label` | `false` | Also label anti-patterns, writing `<out>.labels` and `<out>.labels.json` (Phase 24) |
 | `--rules` | built-in | Rule set JSON for `--label` |
+| `--profile` | unset ⇒ newest (`q1`) | Under `q1`, text blocks are screened through the training gate and `<out>.admission.json` is written; `legacy` tokenizes unscreened |
+
+Other `lm` surfaces not tabulated flag-by-flag here (see `--help` for exact
+flags/defaults): `lm grade` (derives signed `.grades` from the label
+sidecar), `lm evaluate`, `lm select`, `lm export-specialist` /
+`apply-specialist`, and `lm merge --rule mean|task-arithmetic|ties|
+adam-fisher|fisher [--base --scale 1.0 --density 0.2 --alpha 1.0
+--moment-eps 1e-12 --fisher-corpus --fisher-windows 200 --seed 0]`.
+`lm train` additionally takes `--lr-schedule` (unset ⇒ profile: q1 `wsd`,
+legacy `constant`), the WSD family (`--wsd-stable-fraction 0.8` etc.),
+`--grad-sketch`, `--decay-sensor`, `--eval-corpus/--eval-every`,
+`--truncate-at`, `--accumulate/--accumulation-weighting`, `--clip-norm`,
+`--ema-decay`, `--step-p95-budget`, `--profile`, `--unadmitted-corpus`,
+`--backend/--device`, and the architecture extras (`--ffn-kind`,
+`--hidden-size`, `--num-layers/--num-heads`, `--kv-heads`,
+`--rotary-fraction`, `--gated-attention`, `--qk-norm`, `--norm`,
+`--mtp-steps/--mtp-weight`); `lm generate` takes `--speculative`
+(conflicts with lookahead/cached/policy/non-greedy sampling),
+`--backend/--device`, and the same architecture flags.
 
 ### `dblocks lm corpus`
 
@@ -267,7 +308,7 @@ Language-model paths (Phases 19, 21b and 24).
 | `--language` | `rust` | Analyzer language |
 | `--lexical` | `true` | Include the anti-pattern dimension |
 | `--structural` | `true` | Include the structural heuristics dimension |
-| `--external` | — | `clippy` \| `ruff` \| `eslint` \| a command; needs the `codequality-external` Cargo feature, else silently skipped |
+| `--external` | — | `clippy` \| `ruff` \| `eslint` \| a command; requires the `codequality-external` Cargo feature, else the analyzer is **refused by name** (dimension absent, never a clean score). `clippy` is always refused (it cannot lint a stdin file); ruff/eslint run on stdin |
 | `--out` | stdout | Write the JSON report here |
 
 ### `dblocks lm train` (Phase 24)
@@ -344,7 +385,7 @@ is checked against the output blockers. See [Cyber Policy](Cyber-Policy.md).
 
 | Command | Flags | Meaning |
 |---|---|---|
-| `lm direction` | `--checkpoint --target a.txt --baseline b.txt [--layer auto\|n] --out dir.json [--tiny]` | Extract the behaviour direction (one prompt per line per file); `auto` keeps the layer with the largest separation |
+| `lm direction` | `--checkpoint --target a.txt --baseline b.txt [--layer N] --out dir.json [--tiny]` | Extract the behaviour direction (one prompt per line per file); omit `--layer` to keep the best-separated layer |
 | `lm ablate` | `--checkpoint --direction dir.json --out dir [--tiny]` | Orthogonalize every residual-writing weight against the direction; writes a new checkpoint whose state records the parent and the direction |
 | `lm direction-score` | `--checkpoint --direction dir.json --prompts p.txt [--prompts q.txt] [--ablated] [--tiny]` | Mean projection of each prompt file onto the direction at its layer; `--ablated` also reports it with the direction projected out at inference |
 | `lm heretic` | `--checkpoint --target a.txt --baseline b.txt [--trials 12] [--kl-weight 1] [--max-new 24] [--seed 0] --out dir [--json report.json] [--tiny]` | Heretic search over per-component weighted ablations against refusals and first-token KL; saves the best trial as a new checkpoint (Phase 31.6) |
@@ -385,13 +426,14 @@ command demonstrates is that the decoding paths agree and what each one costs.
 
 ## `dblocks infer`
 
-Adds `--top-k` (default 3) to the model flags above.
+The model flags above (probabilities, top-k printed), plus its own:
+`--batch-size 8`, `--num-inference-steps 4`, `--top-k 3`, `--solver euler`.
 
 ## `dblocks verify`
 
 | Flag | Meaning |
 |---|---|
-| `--group NAME` | Run only one group: `schedule`, `preconditioning`, `stats`, `solver`, `precision`, `quantize`, `loopgraph`, `moe`, `model`, `autodiff` |
+| `--group NAME` | Run only one group (43 named groups in `verify::GROUPS`: schedule, preconditioning, stats, solver, precision, quantize, loopgraph, moe, mosme, lm, hybrid, deltanet, geom, geomfusion, antipattern, codequality, planner, accuracy, optim, experiment, multisource, policy, ablation, model, autodiff, qwennet, cheat, codegen_eval, vecread, tokenblocks, cohort, routing, router, ncm, ncm-decode, alien, alienset, integrity, datasel, merge, lowrank, second-opinion, defaults). An unknown group is an error |
 
 Exits non-zero if any certificate fails.
 

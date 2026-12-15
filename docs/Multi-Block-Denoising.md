@@ -37,10 +37,10 @@ inference with multiple blocks at once:
 | Strategy | Description | Use Case |
 |---|---|---|
 | **Sequential** | One block at a time (original) | Baseline, memory-constrained |
-| **Parallel** | K blocks simultaneously | Faster training |
-| **Hybrid** | Mix of sequential and parallel | Flexible tradeoffs |
-| **Adaptive** | Dynamic block skipping | Dynamic compute |
-| **Quality-Gated** | Per-step quality checks | Prevent bad denoising |
+| **Parallel** | A span of K blocks executed in one shot on one latent | Same model calls as sequential, ~K× layers per window — any speed claim is empirical and UNKNOWN here |
+| **Hybrid** | σ-threshold mix of sequential and parallel spans | Flexible tradeoffs |
+| **Adaptive** | Widens/narrows the executed span by confidence (never skips) | Dynamic compute |
+| **Quality-Gated** | A wrapper (`Gated`) around any `Strategy`, adding per-block quality gates | Prevent bad denoising |
 
 ## Sequential Denoising (Original)
 
@@ -65,10 +65,25 @@ Step 1: Block 1 + Block 2 (overlap on σ_b)
 Step 2: Block 0 + Block 2 (cross-fork)
 ```
 
-**Pros**: K× faster, inter-block cooperation via overlap
-**Cons**: More memory (K blocks), needs consistency loss
+**Pros**: inter-block cooperation via overlap (joint-span vs sequential composition is trained with the cross-fork consistency term)
+**Cons**: more layers executed per window at the same model-call count (`SamplingStats::layers_executed` is the honest cost); needs consistency loss
 
 ## Hybrid Denoising
+
+> **Design sketch below — not implemented.** The shipped `Hybrid` is a
+> σ-threshold rule only (`σ > warmup_frac·σ_max` → sequential, else parallel
+> spans; `src/multi_block.rs`). Phase-based, noise-regime-table and
+> block-aware hybrids, and the epoch/loss-driven Adaptive python in the next
+> section, have no counterpart in the Rust trainer (`Strategy::Adaptive`
+> widens/narrows span width by ±1 per window from confidence). The same
+> applies to the Python quality-gate, autocast-precision, loop-graph-class,
+> io_uring-saver, CI-workflow and YAML-config sections further down: they are
+> the original design spec. Shipped equivalents: `src/quality.rs`
+> (`evaluate`, consecutive-x0 thresholds with no σ scaling),
+> `src/precision.rs` (f32 emulation rounding only — no INT8, no autocast),
+> `src/loopgraph.rs` (ACT planner), `src/peregrine.rs` (feature-gated ring
+> reads), and `make gate` for CI. The one shipped-mechanism section in
+> between is [Planned Denoising](#planned-denoising).
 
 Mix sequential and parallel strategies based on training phase or
 noise regime.

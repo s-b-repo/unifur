@@ -23,22 +23,24 @@ states can be read.
 
 ```bash
 dblocks lm direction --checkpoint lm.mpk --target refusals.txt --baseline plain.txt \
-    --layer auto --out dir.json
+    --out dir.json
+# Omit --layer to pick automatically; --layer N fixes the layer instead.
 ```
 
 Both files hold one prompt per line. For every layer the model's output at
 the last position is averaged over each set, and the direction is
-`normalize(mean_target − mean_baseline)`. `--layer auto` keeps the layer with
+`normalize(mean_target − mean_baseline)`. With no `--layer`, the layer with
 the largest **separation** (the gap between the two sets' mean projections
-in units of their pooled spread); the file records every candidate's
-separation so the choice is inspectable.
+in units of their pooled spread) is kept; every candidate's separation is
+printed, and the chosen direction (with its separation) is written to
+`--out`.
 
 ## Three ways to use it
 
 | Mechanism | What changes | When |
 |---|---|---|
 | **Ablate** (`dblocks lm ablate`) | Every weight that *writes* the residual stream — the attention output projection, the MLP output projection (each expert's, in a sparse layer), the token and position embeddings — is orthogonalized: each row `w` becomes `w − (w·d) d`. Readers of the stream (queries, keys, values, `fc_in`, norms, routers) are untouched. A new checkpoint is written whose state records the parent and the direction | permanently, once |
-| **Project out** (`forward_ablated`) | `h ← h − (h·d) d` after every layer | at inference, without touching the weights |
+| **Project out** (`forward_ablated`) | `h ← h − (h·d) d` after the embedding and after every layer | at inference, without touching the weights |
 | **Penalize** (`--direction --direction-weight λ`) | `λ · mean((h_L · d)²)` at the direction's layer joins the loss | during training, alongside the unlikelihood negatives of [Negative Supervision](Negative-Supervision.md) and the negative teacher of [Multi-Source Training](Multi-Source-Training.md) |
 
 `dblocks lm direction-score --checkpoint --direction --prompts` reports the

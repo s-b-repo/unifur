@@ -32,8 +32,11 @@ The quality-gate material that used to share this page now lives in
 > leaves it unchanged, so one threshold means the same thing at every point of
 > the trajectory.
 >
-> `LoopGraph::x0_estimate` has the same signature as the fixed-depth predictor,
-> so it plugs straight into `solver::integrate`.
+> `LoopGraph::x0_estimate` does **not** plug straight into `solver::integrate`:
+> it returns `(output, ExecutionTrace)` and also takes the classifier, pixel
+> values and config, whereas `integrate` expects a `FnMut(f64, &Tensor) ->
+> Tensor` predictor — a one-line closure adapter (`|sigma, z|
+> graph.x0_estimate(model, pixels, z, sigma, &cfg).0`) bridges the two.
 >
 > The quality-gate half of this page has moved to
 > [Quality Gate](Quality-Gate.md), which now also covers training-time
@@ -41,6 +44,14 @@ The quality-gate material that used to share this page now lives in
 
 
 ## Hybrid Loop Graph Dynamic Transformers
+
+> Everything from here to the end of this page is the original Python design
+> spec. The shipped `LoopPlanner` is sequential — run / skip / loop-back
+> only, with no fork/branch execution — and its config is the Rust
+> `LoopGraphConfig` (`src/loopgraph.rs`), not the YAML below. The
+> "Quality Gate" and "Performance Impact" sections that used to follow have
+> been removed: the gate lives in [Quality Gate](Quality-Gate.md), and the
+> unsourced percentage table had no measurement behind it in this repo.
 
 ### Overview
 
@@ -50,7 +61,7 @@ the model can:
 
 - **Skip blocks** when the output is already good enough
 - **Loop back** to refine earlier blocks when later blocks struggle
-- **Fork computation** into parallel branches that reconverge
+- **Fork computation** into parallel branches that reconverge *(design sketch — not shipped; the shipped planner is sequential)*
 - **Adjust depth** per sample based on difficulty
 
 ### Dynamic Graph Construction
@@ -238,237 +249,9 @@ class ConfidenceEarlyExit:
 
 ## Quality Gate
 
-### Overview
+Moved: see [Quality Gate](Quality-Gate.md). (The Python gate/threshold spec and the unsourced Performance Impact table that stood here were removed in the 2026-12-15 docs audit.)
 
-Quality gates prevent bad denoising from corrupting training or inference.
-Each block's output is checked against multiple quality metrics before
-being accepted.
-
-### Quality Metrics
-
-| Metric | Check | Threshold | Action |
-|---|---|---|---|
-| MSE | denoised vs target | < 0.1 × σ | Reject if exceeded |
-| Cosine Similarity | direction alignment | > 0.9 | Reject if below |
-| Confidence | model confidence | > 0.5 | Reject if below |
-| Gradient Norm | gradient magnitude | < 10.0 | Clip if exceeded |
-| Spectral Norm | weight stability | < 100.0 | Warning if exceeded |
-| Output Range | output magnitude | < 1000.0 | Clip if exceeded |
-
-### Quality Gate Implementation
-
-```python
-class QualityGate:
-    """
-    Multi-metric quality gate for denoising outputs.
-    
-    Each metric can be individually enabled/disabled and thresholds
-    can be configured per noise regime.
-    """
-    
-    def __init__(self, config):
-        self.mse_threshold = config.get('mse_threshold', 0.1)
-        self.cos_threshold = config.get('cos_threshold', 0.9)
-        self.min_confidence = config.get('min_confidence', 0.5)
-        self.max_grad_norm = config.get('max_grad_norm', 10.0)
-        self.max_output_magnitude = config.get('max_output_magnitude', 1000.0)
-        
-        # Per-regime thresholds
-        self.regime_thresholds = {
-            'high_noise': {'mse': 0.2, 'cos': 0.8},
-            'mid_noise': {'mse': 0.1, 'cos': 0.9},
-            'low_noise': {'mse': 0.05, 'cos': 0.95},
-        }
-    
-    def check(self, denoised, target, sigma, gradient=None):
-        """
-        Run all quality checks on denoised output.
-        
-        Returns:
-            passed: bool, True if all checks passed
-            metrics: dict with individual metric results
-        """
-        metrics = {}
-        
-        # MSE check
-        mse = F.mse_loss(denoised, target, reduction='mean')
-        mse_threshold = self.get_threshold(sigma, 'mse')
-        metrics['mse'] = {'value': mse.item(), 'threshold': mse_threshold, 
-                          'passed': mse < mse_threshold}
-        
-        # Cosine similarity check
-        cos_sim = F.cosine_similarity(
-            denoised.flatten(1), target.flatten(1)
-        ).mean()
-        cos_threshold = self.get_threshold(sigma, 'cos')
-        metrics['cos_sim'] = {'value': cos_sim.item(), 'threshold': cos_threshold,
-                              'passed': cos_sim > cos_threshold}
-        
-        # Gradient norm check
-        if gradient is not None:
-            grad_norm = gradient.norm().item()
-            metrics['grad_norm'] = {'value': grad_norm, 
-                                    'threshold': self.max_grad_norm,
-                                    'passed': grad_norm < self.max_grad_norm}
-        
-        # Output range check
-        output_mag = denoised.abs().max().item()
-        metrics['output_mag'] = {'value': output_mag,
-                                 'threshold': self.max_output_magnitude,
-                                 'passed': output_mag < self.max_output_magnitude}
-        
-        passed = all(m['passed'] for m in metrics.values())
-        
-        return passed, metrics
-    
-    def get_threshold(self, sigma, metric):
-        """Get threshold for current noise regime."""
-        sigma_val = sigma.mean().item()
-        
-        if sigma_val > 10.0:
-            regime = 'high_noise'
-        elif sigma_val > 1.0:
-            regime = 'mid_noise'
-        else:
-            regime = 'low_noise'
-        
-        return self.regime_thresholds[regime].get(metric, getattr(self, f'{metric}_threshold'))
-    
-    def filter_batch(self, denoised, target, sigma, gradients=None):
-        """
-        Filter out bad samples from batch.
-        
-        Returns:
-            mask: Boolean tensor, True for good samples
-            bad_indices: Indices of rejected samples
-        """
-        batch_size = denoised.shape[0]
-        mask = torch.ones(batch_size, dtype=torch.bool)
-        
-        for i in range(batch_size):
-            grad = gradients[i] if gradients is not None else None
-            passed, _ = self.check(denoised[i], target[i], sigma[i], grad)
-            if not passed:
-                mask[i] = False
-        
-        bad_indices = (~mask).nonzero(as_tuple=True)[0]
-        
-        return mask, bad_indices
-```
-
-### Per-Layer Quality Gate
-
-```python
-class QualityGatedBlock(nn.Module):
-    """
-    Block with integrated quality gate.
-    
-    If the output doesn't pass quality checks, the block can:
-    1. Use the previous output (temporal smoothing)
-    2. Use the input (identity fallback)
-    3. Re-run with different parameters
-    """
-    
-    def __init__(self, block, quality_gate):
-        super().__init__()
-        self.block = block
-        self.quality_gate = quality_gate
-        self.prev_output = None
-        self.prev_input = None
-    
-    def forward(self, x, sigma, target=None):
-        """Forward pass with quality gate."""
-        output = self.block(x, sigma)
-        
-        if target is not None and self.training:
-            passed, metrics = self.quality_gate.check(output, target, sigma)
-            
-            if not passed:
-                # Fallback strategy
-                if self.prev_output is not None:
-                    # Use previous output
-                    output = self.prev_output
-                else:
-                    # Identity fallback
-                    output = x
-                
-                # Log rejection
-                if not hasattr(self, 'rejection_count'):
-                    self.rejection_count = 0
-                self.rejection_count += 1
-        
-        self.prev_output = output.detach()
-        self.prev_input = x.detach()
-        
-        return output
-```
-
-### Adaptive Quality Thresholds
-
-Quality thresholds can adapt during training:
-
-```python
-class AdaptiveQualityGate(QualityGate):
-    """Quality gate with adaptive thresholds."""
-    
-    def __init__(self, config):
-        super().__init__(config)
-        self.recent_pass_rate = 1.0
-        self.target_pass_rate = 0.95
-    
-    def update_thresholds(self):
-        """Adjust thresholds based on recent pass rate."""
-        if self.recent_pass_rate > self.target_pass_rate:
-            # Too strict, relax thresholds
-            self.mse_threshold *= 1.01
-            self.cos_threshold *= 0.999
-        else:
-            # Too loose, tighten thresholds
-            self.mse_threshold *= 0.99
-            self.cos_threshold *= 1.001
-    
-    def track_pass_rate(self, passed, batch_size):
-        """Track recent pass rate for adaptation."""
-        current_rate = passed.sum().item() / batch_size
-        self.recent_pass_rate = 0.9 * self.recent_pass_rate + 0.1 * current_rate
-        
-        if self.recent_pass_rate < 0.9:
-            self.update_thresholds()
-```
-
-## Configuration
-
-```yaml
-# Quality gate configuration
-quality_gate:
-  enabled: true
-  mse_threshold: 0.1
-  cos_threshold: 0.9
-  min_confidence: 0.5
-  max_grad_norm: 10.0
-  max_output_magnitude: 1000.0
-  adaptive_thresholds: true
-  target_pass_rate: 0.95
-
-# Hybrid loop graph configuration
-hybrid_loop_graph:
-  enabled: true
-  max_iterations: 10
-  confidence_exit_threshold: 0.9
-  enable_loop_back: true
-  enable_skip_connections: true
-  learnable_skip_weights: true
-  compute_budget: null  # null = unlimited
-```
-
-## Performance Impact
-
-| Feature | Training Overhead | Inference Overhead | Quality Impact |
-|---|---|---|---|
-| Quality Gate | ~2% | ~1% | +2-5% accuracy |
-| Hybrid Loop Graph | ~5% | ~3% | +1-3% accuracy |
-| Confidence Early Exit | 0% | -30% compute | -1% accuracy |
-| Adaptive Thresholds | ~1% | ~0.5% | +0.5-1% accuracy |
+---
 
 ## References
 

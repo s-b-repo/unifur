@@ -60,10 +60,12 @@ L_flow = E[ || v̂(z_t, t) - (noise - z) ||² ]
 
 ### Inference
 
-At inference, we integrate the ODE from t=0 (noise) to t=1 (data):
+In this crate's convention `x_0` is data at `t = 0` and `x_1` is noise at
+`t = 1`, so sampling integrates **backwards** from noise at `t = 1` to data
+at `t = 0` (`flow::flow_sample`, Euler steps `z ← z − dt·v̂`):
 
 ```
-z_{t+dt} = z_t + dt * v̂(z_t, t)
+z_{t-dt} = z_t - dt * v̂(z_t, t)
 ```
 
 ## Comparison with EDM
@@ -73,9 +75,15 @@ z_{t+dt} = z_t + dt * v̂(z_t, t)
 | Target | Score ∇_x log p(x) | Velocity v(x,t) |
 | Path | Curved (diffusion) | Straight line |
 | Noise schedule | Log-normal CDF | Linear |
-| Preconditioning | c_skip, c_out, c_in | None needed |
+| Preconditioning | c_skip, c_out, c_in | none in the objective (this crate still conditions on `t` through its timestep embedding) |
 | Inference | Euler/ODE solver | Euler/ODE solver |
-| Steps needed | 20-50 | 10-30 |
+| Steps needed | literature-typical ranges only — flow-vs-EDM step counts at equal compute are **unmeasured here** (`docs/Claims.md`, UNKNOWN) | |
+
+> The pseudocode loops below predate the Rust port: training samples
+> `t ~ U(0,1)` over the full range for whichever block is executing (there is
+> no per-block `t`-range partition in training; blocks are chosen by progress
+> only during sampling), and inference starts at noise `t = 1` stepping
+> `z ← z − dt·v̂`. Treat the loops as design sketch, not shipped code.
 
 ## Integration with DiffusionBlocks
 
@@ -110,35 +118,31 @@ for batch in dataloader:
 ### Inference Loop
 
 ```python
-# Start from noise
+# Start from noise (t = 1 in this crate's convention)
 z = torch.randn(batch_size, hidden_size)
 
-# Integrate ODE
+# Integrate ODE backwards: t = 1 -> 0, z <- z - dt * v
 dt = 1.0 / num_steps
 for i in range(num_steps):
-    t = torch.full((batch_size,), i * dt)
+    t = torch.full((batch_size,), 1.0 - i * dt)
     v = model(pixel_values, z, t)
-    z = z + dt * v
+    z = z - dt * v
 ```
 
 ## Optimal Transport (OT) Flow
 
-An alternative to rectified flow that uses constant-velocity paths:
+Not implemented as a separate objective here. (A `sign(noise − z)` velocity
+would not integrate to `noise − z`; the OT velocity in `src/flow.rs` is the
+constant `x_1 − x_0`.)
 
-```
-v_ot = sign(noise - z)
-```
-
-This can be more stable in some cases.
-
-## Benefits
+## Benefits (hypotheses, unmeasured here)
 
 | Benefit | Description |
 |---|---|
 | **Simpler schedule** | Linear instead of log-normal |
-| **Straight paths** | Fewer integration steps needed |
-| **No preconditioning** | No c_skip/c_out/cin needed |
-| **Better for some tasks** | Especially classification |
+| **Straight paths** | Fewer integration steps needed — claimed in the literature, **UNKNOWN** at equal compute in this crate (`docs/Claims.md`) |
+| **No preconditioning** | No c_skip/c_out/c_in needed for the objective |
+| **Better for some tasks** | Especially classification — unmeasured here |
 
 ## References
 

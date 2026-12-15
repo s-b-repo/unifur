@@ -36,7 +36,7 @@ A claim that cannot be reduced to a residual is not listed.
 ### Running it
 
 ```bash
-dblocks verify                 # all 255 certificates; exits non-zero on failure
+dblocks verify                 # all certificates (445 at the 2026-12-02 gate, build/gate.json; recount after rebuilding); exits non-zero on failure
 dblocks verify --group solver  # one group
 ```
 
@@ -48,7 +48,7 @@ schedule       boundary_endpoints                       1.038e-11    1.000e-8   
                window_tiling                              0.000e0     0.000e0       -  ok
                block_routing_involution                   0.000e0     0.000e0       -  ok
 ...
-255 / 255 certificates passed
+445 / 445 certificates passed   # last recorded gate, 2026-12-02; your run will print its own total
 ```
 
 The **margin** column is residual ÷ tolerance. A certificate drifting toward
@@ -58,6 +58,15 @@ its bound is visible there long before it fails.
 
 | Group | Certified |
 |---|---|
+
+> This table lists the original 15 groups. The suite now has 43 named groups
+> in `verify::GROUPS` (`src/verify.rs`) — additionally hybrid, deltanet,
+> geom, geomfusion, antipattern, codequality, experiment, multisource,
+> policy, ablation, qwennet, cheat, codegen_eval, vecread, tokenblocks,
+> cohort, routing, router, ncm, ncm-decode, alien, alienset, integrity,
+> datasel, merge, lowrank, second-opinion, defaults (8 certs; the legacy
+> defaults table is frozen at tolerance 0, and the gate-register drift cert
+> lives in the `cheat` group). Run `dblocks verify` for the live list.
 | `schedule` | Endpoints, CDF-uniform spacing, window tiling, and that the training-time sigma sampler and the inference-time block router are **mutual inverses** |
 | `preconditioning` | The EDM identity `D(z) = x` for an exact denoiser; `c_in²(σ²+σ_d²) = 1`; `w(σ)·c_out² = 1` |
 | `stats` | `erf + erfc = 1`; `norm_ppf ∘ norm_cdf = id`; scipy reference values |
@@ -249,8 +258,8 @@ LayerGates::tightening(
 
 `min_cosine` interpolates linearly and `max_mse` geometrically, so both are
 monotone in the block index **by construction** — asserted by
-`test_tightening_gates_are_monotone` for every block count rather than checked
-at the endpoints.
+`test_tightening_gates_are_monotone` for block counts 1, 2, 3 and 8
+(`src/quality.rs`) rather than checked at the endpoints.
 
 ```bash
 dblocks sample --gate lenient      # reject only degenerate transitions
@@ -280,17 +289,19 @@ repository shipped briefly and now has a regression test for.
 The development loop that exercises all three levels:
 
 ```bash
-cargo test --all              # certificates + unit + integration
-
-# The gate that scores the trainer is itself attackable, so it is scanned:
-dblocks cheat scan --root .    # suppressions, test evasion, gate tampering
-dblocks cheat scan --root . --all   # every finding, not just the worst
-cargo clippy --all-targets
-dblocks verify                # the gate, standalone
+make gate                     # the whole contract: fmt-check, anti-cheat scan,
+                              # clippy -D warnings, full tests (single-threaded —
+                              # load-bearing, see Makefile), pattern audit, docs,
+                              # certificates; recorded in build/gate.json
+make gate-steps               # the same targets, unrecorded, in order
+dblocks cheat scan --root . --all   # every gate-defeat finding, not just the worst
 dblocks train --verify-every 100 --steps 2000
 ```
 
-### Mutation testing: does the gate actually catch anything?
+CI additionally runs `make all-features` and `make provenance` (gate-commit
+signatures).
+
+### Mutation testing: does the gate actually catch anything? (historical account — suite sizes below are as of the sweep)
 
 A certificate that recomputes a formula proves the formula, which was never in
 doubt. The `--accumulate` bug shipped past a unit test *and* a certificate for
@@ -298,7 +309,7 @@ exactly that reason.
 
 So the suite was audited by breaking the implementation and checking whether the
 gate noticed. Nine small, plausible defects, each applied alone — **five
-survived**, and one of those survived all 310 unit tests as well (an importance
+survived**, and one of those survived all 310 unit tests as well — the suite size then (an importance
 weight inverted from `p/q` to `q/p`, which would have biased every reweighted
 run in the worst possible direction).
 

@@ -2,6 +2,40 @@
 
 Everything `dblocks train` can do, and how to read what it reports.
 
+> Outputs and counts below were captured on earlier builds; the release
+> binary in tree can predate `src/` (see `build/gate.json` for the last gate
+> it passed). Rebuild (`cargo build --release` / `make gate`) before comparing
+> numbers, and treat dated tables as historical measurements, not current
+> claims.
+
+## Other command trees (summary — see `--help` per tree)
+
+- `dblocks ncm train-bytes` / `verify-bytes`: byte-level NCM runs over raw
+  bytes; the run directory is hash-sealed (`integrity.json`) and
+  `verify-bytes` re-checks it against the manifest. Also `ncm calibrate-exit`,
+  `ncm quality`, `ncm tokenizer schedules` (training-free CKA-surrogate
+  schedules).
+- `dblocks tblock train|bench`: token-block diffusion substrate (block-causal
+  attention, per-block KV cache, entropy-adaptive block sizing); defaults in
+  `src/main.rs` (`TblockTrainArgs`).
+- `dblocks student think|classify|classify-eval`: specialist-student inference
+  and its routing readout (flags in `src/main.rs` `StudentAction`).
+- `dblocks router train` / `dblocks route`: hierarchical meta-router training
+  and prompt routing above the trunk router.
+- `dblocks teacher models|eval|pipeline`: teacher discovery/screening and the
+  trace-generation pool (distinct from the `--objective distill` teacher).
+- `dblocks alien rank|embed|survival|sets`: ALIEN-FINDER candidate ranking —
+  it ranks coherent-but-unproposed points; it does not establish that any of
+  them works.
+- `dblocks qcoder dataset|render|synthetic|eval`: quality-coder data/eval
+  surface; no model is loaded in-crate.
+- `dblocks interop-contract`: prints the versioned file-channel contract
+  built into this runtime.
+- Certificate groups for all of the above are wired in `src/verify.rs`
+  (`run_all`/`GROUPS`: `ncm`, `ncm-decode`, `tokenblocks`, `router`, `alien`,
+  `alienset`, `defaults`, …); `dblocks verify --group <name>` runs one group,
+  and the preflight subset is schedule + preconditioning + stats.
+
 ## Native Nina workers
 
 Nina's NCM codec and concept-field generator train in two stages. The
@@ -284,7 +318,7 @@ only. Every control is opt-in; default builds and splits are unchanged.
   fails unless every file's size and SHA-256 are listed. `corpus build-field`
   enforces the same rule when its config sidecar sets
   `"verified_manifest": {"path": M, "name": N}`, and the triskele trainer
-  `tools/train_ncm.py` accepts `--require-verified-manifest`.
+  `triskele-nina-demo` sibling checkout's `tools/train_ncm.py` accepts `--require-verified-manifest` (external tool; not in this repo).
 - `lock --dir D --name N [--ingest-provenance P]` pins every file digest,
   the approved IDs of every JSONL file per source, and the ingest record from
   `cybercorpus/ingest_hf.py --provenance P` (revision, selection, limit and
@@ -337,13 +371,13 @@ second ceiling is the window itself: packs drop answers longer than `L`
   ID for ID. Each stitched window reconstructs as it does alone. A lexical
   codec round-trips every length. Stitching does not make a lossy codec
   exact.
-- Gate: triskele `tools/codec_gate.py --fixture rows.jsonl --binary dblocks
+- Gate: triskele (sibling checkout) `tools/codec_gate.py --fixture rows.jsonl --binary dblocks
   --codec C` reviews a byte codec at any answer length. It stitches long
   answers by default, and `--no-stitch` scores them as failures. Fixture
   reviews add `language` and `language_x_length` slices. `--domains
   domains-v1.json` checks the field and language keys and lists the domains
   that have no cases.
-- Job: triskele `tools/train_byte_codec.py` runs as one resumable command.
+- Job: triskele (sibling checkout) `tools/train_byte_codec.py` runs as one resumable command.
   It writes aligned byte corpora, trains, lexicalizes and gates the codec,
   then writes `DONE.json`, but only after the gate passes.
 - Multi-window generation (opt-in, library only, unqualified):
@@ -665,7 +699,7 @@ their own training and behavioral evaluations. [Upstream XSum weights](https://h
 | Shared-prefix adapter training | Source passes fell from 4 to 1 and concept-level passes from 36 to 33. The original release probe returned identical adapter biases and held-out losses. |
 | Pooling before the value projection | The isolated diagnostic moved from 360 to 48 value projections with maximum FP32 difference `8.94e-8`. |
 | Certified integer attention | All 48 decisions matched the full integer reference, and 32 of 1,440 token scores were skipped. Agreement with the floating-point readout was 46/48. |
-| Generation and certificates | The reference comparison matched 200 concept codes and 48 output tokens. The original XSum build passed all 34 NCM certificates with LTO disabled. The integrated build matched generation again and passed all 36 NCM and eight NCM-decode certificates. |
+| Generation and certificates | The reference comparison matched 200 concept codes and 48 output tokens. At that build the XSum build passed all 34 NCM certificates with LTO disabled, and the integrated build then passed all 36 NCM and eight NCM-decode certificates. (Historical counts — current source carries far more NCM sources; recount with `dblocks verify --group ncm` after rebuilding.) |
 
 Shared-prefix reuse is the adapter training default. The pooled projection
 comparison and integer readout run on demand with
@@ -872,7 +906,7 @@ Default behaviour:
 ### Reading the report
 
 ```text
-preflight: 12 certificates passed
+preflight: 13 certificates passed   # schedule + preconditioning + stats
 step      0 | loss 25.5619 | grad 2.321e1 | avg 25.5619 | skipped 0 | 4.0 steps/s
 ...
 done: 200 steps in 51.2s (mean loss 18.3, 0 rejected by a quality check, 0.0% reject rate)
@@ -1119,7 +1153,9 @@ later to a GPU backend, is that one flag.
   build provenance, trainer source digest, the manifest (recipe, seed, steps,
   trace identity, parent digest and intervention flags), the parent
   checkpoint, the exposure summary, checkpoints with release IDs, sizes,
-  write times and `parameter_sha256` (below), peak RSS, mean and maximum step time, the early-stop history
+  write times and `parameter_sha256` (below), peak RSS, mean and maximum step time, the
+  exact median and p95 step time (`resources.step_time`, over every update this process timed),
+  the RMS-cap counts and the early-stop history
   and the stop reason. `run_id` is `run-` plus 16 hex digits of
   sha256(manifest digest, parent weight digest, label); a checkpoint's
   `release_id` hashes its weight digest, the parent digest and the label.
@@ -1223,7 +1259,11 @@ rate scale; every rollback is also kept in each later checkpoint's
 `extras.divergence_guard` (with the guard statistics and `healthy`) and in
 `run.json`'s `divergence_guard`. After two rollbacks the next divergence
 writes `<out>/diverged.json`, records the run as failed and exits 86; a resume
-of that run is refused while the file exists. The exposure ledger keeps the
+of that run is refused while the file exists. When `--done-marker` was given
+the stop is recorded there too: `stop_reason: "diverged"` with the rule, the
+divergence detail, the rollback ledger and the checkpoint the last rollback
+went back to, so a caller reading the marker learns the run diverged instead
+of finding no marker and re-submitting it. The exposure ledger keeps the
 replayed updates (each again, after the rollback). With `--out`, the guard
 adds checkpoints at steps 500, 1000 and 2000 so an early rollback loses
 little. A rollback, a resume after one and the whole run stay
@@ -1333,6 +1373,30 @@ The low-memory distillation trainer can refuse to start below a stated
 memory budget (`--min-available-mib`) and record peak RSS, step time and
 checkpoint write time and size (`--telemetry`, `--run-dir`); see
 [Low-memory trainer run controls](#low-memory-trainer-run-controls).
+
+Step time is recorded as a median and a p95 over every update the process
+timed, not as a mean over one window: a run that slows down after its first
+checkpoint, and a run with one update that stalled on a swap, are different
+records, and only the tail separates them. `--step-p95-budget SECONDS`
+declares the wall-clock budget a job queue plans against; a run whose p95
+exceeds it by more than 10% prints the alert, emits it as a `step_time_alert`
+line, records `resources.step_time_alert` and keeps going, because a slow step
+is a fact to report rather than a reason to abandon a long run. Test
+`test_a_step_time_over_budget_is_recorded_and_emitted`.
+
+A data pack's EOS and split-overlap counts are properties of the pack, and
+they belong in a run's evidence rather than in a reader's memory:
+
+```
+tools/pack_audit.py /path/to/pack            # the counts, as JSON
+tools/pack_audit.py /path/to/pack --strict    # exit 1 on a 50% overlap row
+```
+
+It states how many rows end their file, how many mid-file chunks carry no
+end-of-sequence marker (the correct arrangement), how many validation rows
+share 50%, 25% and 10% of their 4-line shingles with the same language's train
+split, how many are exact duplicates, how many are too short to compare, and
+whether the file digests match the pack manifest.
 
 ---
 

@@ -1,7 +1,9 @@
 # Block Distillation
 
-Compress N DiffusionBlocks → fewer blocks for efficient inference using
-teacher-student knowledge distillation.
+Compress *solver substeps per window* (teacher takes `teacher_substeps`,
+student must land the same latent in one) for efficient inference using
+teacher-student knowledge distillation. Shipped distillation keeps the same
+trunk architecture — it does not map N blocks onto M fewer blocks.
 
 > **In this repository.** `src/distill.rs`, via
 > `DblockClassifier::distill_step` and
@@ -34,12 +36,10 @@ teacher-student knowledge distillation.
 
 ## Overview
 
-After training a large DiffusionBlocks model with many blocks, you may want
-to deploy a smaller model with fewer blocks for faster inference.
-
-**Block distillation** transfers knowledge from a teacher (many blocks) to
-a student (fewer blocks) by minimizing the difference between their denoising
-trajectories.
+What ships (`src/distill.rs`) is progressive *step* distillation over block
+windows, as described in the header block above. The N-blocks → M-blocks
+framing that follows is the original design sketch: there is no block-count
+mapping in `distill.rs`.
 
 ## Methods
 
@@ -59,7 +59,10 @@ Match the output probability distributions:
 L_kl = E[ KL(teacher_logits(z, σ) || student_logits(z, σ)) ]
 ```
 
-### 3. Feature Distillation
+### 3. Feature Distillation (not built)
+
+No hidden/feature-matching term exists in `src/distill.rs` (only latent
+trajectory + KL logits + hard labels). Sketch:
 
 Match intermediate hidden states:
 
@@ -67,7 +70,7 @@ Match intermediate hidden states:
 L_feat = E[ || teacher_hidden(z, σ) - student_hidden(z, σ) ||² ]
 ```
 
-## Block Mapping
+## Block Mapping (design sketch — not shipped)
 
 When distilling N → M blocks (N > M), we need to map student blocks to
 teacher blocks:

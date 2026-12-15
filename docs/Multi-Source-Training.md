@@ -87,7 +87,10 @@ same-architecture checkpoints parameter by parameter (pairing by traversal
 order, as the EMA does, with a shape check at every parameter) and writes a
 new content-addressed model whose state directory records the parents'
 hashes and weights. Merging a checkpoint with itself is the identity to the
-bit; merging is linear in the weights.
+bit; merging is linear in the weights. (`dblocks lm merge` additionally
+dispatches specialist rules — `--rule mean|task-arithmetic|ties|adam-fisher|
+fisher` with `--base/--scale/--density/--alpha` — certified in the separate
+`merge` group (3 certs), not `multisource`.)
 
 ## What is certified
 

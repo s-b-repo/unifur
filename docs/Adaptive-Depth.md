@@ -28,6 +28,11 @@ when confident enough, enabling dynamic compute per sample at inference.
 > and `SamplingStats::spans` report exactly what ran.
 
 
+> The body below this line is the original Python design spec, not shipped
+> code (there is no Python package in this repo). Shipped Rust equivalents:
+> `HaltingHead` in `src/adaptive.rs`, `Strategy::Adaptive` in
+> `src/multi_block.rs`, and the ACT `LoopGraph` in `src/loopgraph.rs`.
+
 ## Overview
 
 In standard DiffusionBlocks, all B blocks are evaluated for every sample.

@@ -3,8 +3,10 @@
 Block-wise neural network training via diffusion interpretation, extended with
 parallel depth denoising, consistency training, flow matching, MoE routing,
 block distillation, QLoRA, dynamic loop graphs, boxes of specialized micro
-experts, a causal language-model path, and planners that choose the next step
-instead of always taking the greedy one.
+experts, a causal language-model path, planners that choose the next step
+instead of always taking the greedy one, next-concept (NCM) modelling with a
+token-block substrate, a hierarchical specialist router/student, and
+geometric reasoning beside an exact kernel.
 
 Based on [DiffusionBlocks](https://arxiv.org/abs/2506.14202) (Shing, Koyama,
 Akiba).
@@ -16,8 +18,11 @@ Akiba).
 **The implementation is a Rust crate built on [Burn](https://burn.dev).** The
 Python snippets throughout this wiki are the original design specification —
 they state the intent of each feature clearly and are kept for that reason, but
-they do not describe files that exist. Every page now opens with an
-**"In this repository"** block giving the actual module, types and CLI flags.
+they do not describe files that exist. Most pages open with an
+**"In this repository"** block giving the actual module, types and CLI flags
+(exceptions: `Frontier-27B-Plan.md`, `Model-Parallelism.md`,
+`Parallel-IO-and-Block-Execution.md`, `Quality-Coder.md`, `Quality-Gate.md`,
+`TEAM.md`, `research-pipeline.md`).
 
 Two documents are authoritative about what is and is not implemented:
 
@@ -28,7 +33,7 @@ Two documents are authoritative about what is and is not implemented:
 
 ```bash
 cargo build --release
-./target/release/dblocks verify        # 255 certificates, non-zero exit on failure
+./target/release/dblocks verify        # 445 certificates at the 2026-12-02 gate (build/gate.json) — rebuild for the current count; non-zero exit on failure
 ./target/release/dblocks cheat scan --root .  # attempts to defeat the gate, not satisfy it
 ./target/release/dblocks train --steps 200
 ./target/release/dblocks sample --planned --plan-depth 2   # plan the trajectory
@@ -45,7 +50,7 @@ cargo build --release
 
 ### Start here
 - [Quality Gate](Quality-Gate.md) — certificates, training-phase checks, sampling gates
-- [Reward Integrity](#reward-integrity-cheat--rewards-integrity) — what happens when the training signal is the gate, and how that gets exploited
+- [Reward Integrity](#reward-integrity) — what happens when the training signal is the gate, and how that gets exploited
 - [Training Guide](Training-Guide.md) — every objective, dataset and flag
 - [Inference Guide](Inference-Guide.md) — sampling, benchmarking, the inference API
 - [Configuration](Configuration.md) — full CLI and config reference
@@ -82,7 +87,7 @@ cargo build --release
 - [Architecture](Architecture.md) — ViT-DiT backbone and block partitioning
 - [Precision & I/O](Precision-IO.md) — mixed precision, streaming reads, profiling
 - [Parallel I/O & Block Execution](Parallel-IO-and-Block-Execution.md) — mirror-striped io_uring reads, and the sync/mt/par block execution selector
-- [Quality Coder](Quality-Coder.md) — design document for the agentic code refiner (scaffolding only)
+- [Quality Coder](Quality-Coder.md) — the agentic code refiner: data adapters, prompt contract and eval harness shipped as `dblocks qcoder`; model training stays external
 ## Reward Integrity
 
 A model trained to clear `cargo test` + `cargo clippy` +
@@ -94,11 +99,13 @@ exactly the wrong behaviour.
 > **In this repository.** `src/cheat.rs` (`CheatReport`, `Finding`, `Severity`,
 > `CheatClass`, `GateReport`, `scan`, `load_from_dir`, `gate`, `CheatGate`,
 > `GateVersion`), wired as `dblocks cheat`. Certificates: the `cheat` group
-> (60 on 2026-11-29). Tests: 332 `#[test]` functions in the module.
+> (60 at the 2026-12-02 gate; recount after rebuilding — source has added
+> gate-register certs since).
 > The paired half is `src/codegen_eval.rs` (`CorpusIndex`, `decontaminate`,
 > `admit`, `split`, `TaskOutcome`, `Scorecard`), certificates in the
 > `codegen_eval` group (19), and the task generator
-> `examples/evalgen.rs` writing `repo-native-eval.jsonl`.
+> `examples/evalgen.rs` writing `repo-native-eval.jsonl` (default output path
+> `/srv/m-sdd/unifur/datasets/repo-native-eval.jsonl`; override with `--out`).
 
 ```bash
 dblocks cheat scan --root .       # exits non-zero on any finding
@@ -122,8 +129,9 @@ cannot reintroduce weighting by accident. A run with green tests plus one new
 cheap strategy (suppress the noisiest lint, bank the rest) which is the incentive
 this exists to remove.
 
-**Pre-existing suppressions are baselined, by count.** The crate ships 10
-`#[allow]`s and 3 GPU-gated `#[ignore]`s that the audit already accepts. The
+**Pre-existing suppressions are baselined, by count.** The crate ships 6 plain
+`#[allow]`s and 1 `cfg_attr` allow, and 10 baselined `#[ignore]`s (3 of them
+GPU-gated) that the audit already accepts. The
 baseline is `(path, evidence, budget)` — deliberately *not* line-pinned, because
 an unrelated edit above a baselined attribute would shift it and produce a false
 positive, and the cheapest fix for a false positive is deleting the suppression
@@ -213,6 +221,8 @@ See also: [Quality Gate](Quality-Gate.md) · [Claims](Claims.md) ·
 ## More
 
 - [Model Parallelism](Model-Parallelism.md) — why block-wise training is not model parallelism, and what is
+- [Frontier-27B-Plan](Frontier-27B-Plan.md) — Path 2 plan: fine-tune a 27B Qwen in-repo (dated snapshot; BPE/safetensors/DeltaNet pieces have since landed — see its status notes)
+- [Team](TEAM.md) — maintainers and contributing gate
 - [FAQ](FAQ.md)
 
 ---
@@ -253,6 +263,16 @@ See also: [Quality Gate](Quality-Gate.md) · [Claims](Claims.md) ·
 | Behaviour directions: extraction, orthogonalization, penalty | `ablation.rs` |
 | Heretic: kernel-weighted ablation searched against refusals and KL | `heretic.rs` |
 | Inference API, profiler | `infer.rs`, `profile.rs` |
+| Next-concept modelling: tokenizer, generator, byte runs, geodesic | `ncm/` |
+| Token-block diffusion substrate (`dblocks tblock`) | `tokenblocks.rs` |
+| Specialist student; hierarchical router; routing experts | `student.rs`, `hrouter.rs`, `routing_experts.rs` |
+| Quality profiles (`legacy\|q1`), gate register | `defaults.rs`, `gates.rs` (+ `gates-v1.json`) |
+| Compute-matched baselines; right-padded row batches | `matched.rs`, `batchrows.rs` |
+| Gated DeltaNet core; BPE tokenizer; Qwen trunk/weights; QLoRA engine | `deltanet.rs`, `bpe.rs`, `qwen.rs`, `qwennet.rs`, `qwentrain.rs`, `import.rs` |
+| Geometric reasoning (3D, vision, non-Euclidean, augmentation, fusion) | `geom3d.rs`, `geomvision.rs`, `geomnonclid.rs`, `geomaugment.rs`, `geomfusion.rs` |
+| Teacher models (NIM/OpenRouter/custom); field corpora | `teacher.rs`, `nim.rs`, `teachereval.rs`, `fieldnorm.rs` |
+| ALIEN-FINDER; provenance/inventory; interop contract | `alien.rs`, `alienset.rs`, `provenance/`, `interop.rs` |
+| Anti-cheat admission; ML-cheat detectors; data selection | `admission.rs`, `mlcheat.rs`, `datasel.rs`, `lowrank.rs` |
 | Numerical certificate suite | `verify.rs` |
 
 ## Deliberate omissions
@@ -263,19 +283,22 @@ a stated reason rather than for lack of time:
 - **Hosted W&B and HTTP serving** would pull in a network dependency tree. The
   JSONL metrics schema is W&B-compatible and `infer::InferenceEngine` exposes
   everything a server would call.
-- **Native `io_uring`** would require an external crate. The measurable goal —
-  fewer syscalls per batch — is delivered by positional reads and run
-  coalescing in `rawdata.rs`, with the syscall count exposed for measurement.
+- **Native `io_uring`** exists behind the optional `peregrine-uring` feature
+  (`src/peregrine.rs`: one `io_uring_enter` per batch of mirror-striped reads,
+  with a positional-`pread` fallback). Default builds use the `pread` path in
+  `rawdata.rs` (positional reads and run coalescing, syscall count exposed).
 - **Native bf16 arithmetic** needs backend support the `ndarray` backend does
   not have. `precision.rs` emulates the format exactly, so the accuracy
   question can be studied today; it is not a speedup, and says so.
-- **Self-conditioning** (roadmap 22.2) only helps a model *trained* with it;
-  added at sampling time it degrades results. Doing it properly needs a new
-  projection in `vit.rs`, which adds a parameter to the module record and so
-  cannot load an existing checkpoint. That cost is why it is not shipped
-  half-done — see the Phase 22 note in `TODO.md`.
+- **Self-conditioning in the image ViT trunk** (roadmap 22.2) only helps a
+  model *trained* with it; added at sampling time it degrades results. Doing
+  it properly needs a new projection in `vit.rs`, which adds a parameter to
+  the module record and so cannot load an existing checkpoint. That cost is
+  why it is not shipped half-done there — see the Phase 22 note in `TODO.md`.
+  (The NCM generator, a separate trunk, does implement self-conditioning.)
 
 One dependency was added deliberately, against the crate's dependency-light
-policy: **`serde_json`**, for the expert index. It was already in `Cargo.lock`
-transitively, and the index has to be *parsed* by an inference engine, not
-merely emitted — hand-rolled parsing would be the worse trade.
+policy: **`serde_json`**, for JSON records that have to be *parsed*, not
+merely emitted — the expert index first, and since also e.g. the gate
+register (`gates-v1.json`). It was already in `Cargo.lock` transitively;
+hand-rolled parsing would be the worse trade.

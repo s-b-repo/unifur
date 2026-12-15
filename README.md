@@ -38,7 +38,8 @@ clearly; they do not describe files that exist here. The shipped code lives in
 `src/*.rs` and is driven by the `dblocks` binary.
 
 Everything implementable without a GPU, a cluster, or a new dependency is
-implemented. See [`TODO.md`](TODO.md) for per-item status, the list of bugs
+implemented or in flight; each remaining item names its blocker.
+See [`TODO.md`](TODO.md) for per-item status, the list of bugs
 found and fixed along the way, and the exact blocker on each remaining item;
 [`docs/Claims.md`](docs/Claims.md) classifies every claim as VERIFIED,
 PLAUSIBLE, REJECTED or UNKNOWN and names the harness that would settle it.
@@ -49,8 +50,9 @@ with an accurate "In this repository" block naming the module, types and flags
 that implement it.
 
 ```bash
-# Build and run the quality gate: 428 numerical certificates (the count
-# AGENTS.md records), non-zero exit on any failure.
+# Build and run the quality gate: 445 numerical certificates at the last
+# recorded gate (2026-12-02, build/gate.json); non-zero exit on any failure.
+# Re-run after rebuilding for the current count (source is ahead of that gate).
 # `dblocks verify --group defaults` checks the quality-profile tables alone.
 cargo build --release
 ./target/release/dblocks verify
@@ -167,10 +169,12 @@ cargo build --release
 ./target/release/dblocks nina chat --modules store/ --prompt "..." --json
 ```
 
-Development loop:
+Development loop — the whole contract is one command (format, clippy with
+warnings as errors, the full test suite run single-threaded, the pattern
+audit, the docs, and the certificates; results recorded in `build/gate.json`):
 
 ```bash
-cargo test --all && cargo clippy --all-targets && ./target/release/dblocks verify
+make gate
 ```
 
 ### Where the Rust code lives
@@ -186,7 +190,7 @@ cargo test --all && cargo clippy --all-targets && ./target/release/dblocks verif
 | Flat mixture-of-experts | `moe.rs` |
 | Boxes of specialized micro experts | `mosme.rs`, `expert_index.rs` |
 | Block distillation | `distill.rs` |
-| NF4 quantization + LoRA (QLoRA) | `quantize.rs` |
+| NF4 quantization + LoRA (QLoRA) | `quantize.rs`, `qwentrain.rs` (adapters-only engine: paged AdamW, resume) |
 | Adaptive depth, loop graph | `adaptive.rs`, `loopgraph.rs` |
 | Next-step and path prediction (beam search) | `planner.rs` |
 | Post-training accuracy: guidance, normalization, ensembling, scaling | `accuracy.rs` |
@@ -197,7 +201,19 @@ cargo test --all && cargo clippy --all-targets && ./target/release/dblocks verif
 | Active parameters, FLOPs and decode state, counted from shapes | `cost.rs` |
 | Anti-pattern rules and labels for negative supervision | `antipattern.rs` |
 | Code-quality signals, window filter, quality regularizer | `codequality/` |
-| Quality-coder scaffolding (design only) | `quality_coder/` |
+| Quality-coder data contract, adapters, patch-scoring harness; `dblocks qcoder` CLI (no model loaded in-crate) | `quality_coder/` |
+| Next-concept modeling: residual-VQ tokenizer + generator; byte-level runs | `ncm/` (`tokenizer.rs`, `generator.rs`, `byte_model.rs`, `geodesic.rs`) |
+| Token-block diffusion substrate (`dblocks tblock`) | `tokenblocks.rs` |
+| Specialist student, hierarchical router, routing experts | `student.rs`, `hrouter.rs`, `routing_experts.rs`, `routeprobe.rs` |
+| Gated DeltaNet reference core; BPE tokenizer | `deltanet.rs`, `bpe.rs` |
+| Geometric reasoning (kernel, fusion, 3D/vision/non-Euclidean/augment) | `geometry.rs`, `geomkernel.rs`, `geomfusion.rs`, `geom3d.rs`, `geomvision.rs`, `geomnonclid.rs`, `geomaugment.rs`, `geombaseline.rs` |
+| Teacher models (NIM/OpenRouter/custom), teacher screening | `teacher.rs`, `nim.rs`, `teachereval.rs`, `ratelimit.rs` |
+| Field corpora normalization; specialist packs/contracts | `fieldnorm.rs`, `specialist/`, `taxonomy.rs`, `langdata.rs`, `polyglot.rs` |
+| ALIEN-FINDER candidate ranking; provenance/inventory | `alien.rs`, `alienset.rs`, `provenance/` |
+| Parallel I/O engine (mirror-striped, optional io_uring); block execution modes | `peregrine.rs`, `blockexec.rs` |
+| Quality profiles (`--profile legacy\|q1`), gate register, compute-matched baselines | `defaults.rs`, `gates.rs` + `gates-v1.json`, `matched.rs` |
+| NINA registry/research, vector readout, interop contract | `nina.rs`, `nina_research/`, `vecread.rs`, `interop.rs` |
+| Anti-cheat admission for corpora; ML-cheat detectors, cheat harness | `admission.rs`, `mlcheat.rs`, `cheatharness.rs` |
 | Quality gates: sampling *and* training phases | `quality.rs` |
 | Mixed-precision emulation and policy | `precision.rs` |
 | Datasets and streaming I/O | `data.rs`, `rawdata.rs`, `cifar.rs`, `tinyimagenet.rs` |
@@ -225,9 +241,11 @@ each for a stated reason rather than for lack of time:
 - **Hosted W&B and HTTP serving** would pull in a network dependency tree. The
   JSONL metrics schema is W&B-compatible and `infer::InferenceEngine` exposes
   everything a server would call.
-- **Native `io_uring`** would require an external crate. The measurable goal --
-  fewer syscalls per batch -- is delivered by positional reads and run
-  coalescing in `rawdata.rs`, with the syscall count exposed for measurement.
+- **Native `io_uring`** now exists behind the optional `peregrine-uring`
+  feature (`src/peregrine.rs`): one `io_uring_enter` per batch of mirror-striped
+  reads, falling back to positional `pread` when the ring cannot be created.
+  Default builds without the feature use the `pread` path in `rawdata.rs`
+  (positional reads and run coalescing, with the syscall count exposed).
 - **Native bf16 arithmetic** needs backend support the `ndarray` backend does
   not have. `precision.rs` emulates the format exactly (round-to-nearest-even,
   subnormals, overflow) so the *accuracy* question can be studied today; it is
@@ -292,9 +310,9 @@ python3 tools/benchmark_ncm_training.py --binary target/debug/dblocks \
   --out /tmp/ncm-training-seed43 --steps 128 --codec-steps 128 --seed 43 --byte-only --budget-follow-up
 ```
 
-### Pilot results
+### Pilot results (2026-11-20 measurement campaign; historical, not re-run for this revision)
 
-The pilot ran on the laptop's NdArray backend with optimization level 1. Each seed used 48 held-out documents and 16 fixed validation windows. The byte baseline's 448 training documents contained 192 unique documents. The corpus balanced across templates retained all 192 unique documents. The equal-size random subset retained 113 and 112 unique documents on seeds 42 and 43. The shared base saw 192 additional training documents. The six exact-answer probes keep both operands in the prompt and scored **0/6 for every model**, including the baseline. This pilot measures learning of the codec's code distribution on synthetic text. The 20× end-to-end target at useful quality remains open.
+Paper-reported figures in "What the papers measure" above are as published by their authors and are not reproduced in this repo. The pilot ran on the laptop's NdArray backend with optimization level 1. Each seed used 48 held-out documents and 16 fixed validation windows. The byte baseline's 448 training documents contained 192 unique documents. The corpus balanced across templates retained all 192 unique documents. The equal-size random subset retained 113 and 112 unique documents on seeds 42 and 43. The shared base saw 192 additional training documents. The six exact-answer probes keep both operands in the prompt and scored **0/6 for every model**, including the baseline. This pilot measures learning of the codec's code distribution on synthetic text. The 20× end-to-end target at useful quality remains open.
 
 The estimates below count matrix operations in the generator trunk, including forward-only self-conditioning, and estimate the backward cost as twice the corresponding forward cost. Measurements of the tokenizer, data preparation and whole process wall time are in the JSON report. The validation CE in nats is measured with clean lower-level conditioning on the same frozen byte codec within each seed. The warm and cold specialists use 64 steps, and other rows use 128 steps.
 
@@ -346,7 +364,7 @@ All compressed cases below use the combined schedule on seed 42. Target exposure
 
 Cross-word BPE gives **8.72× lower fixed-step trunk FLOPs** against the full byte baseline, including the effect of the combined training schedule. The entropy-based baseline produced 2–8 byte patches and took about 0.035 s to fit its vocabulary and encode the splits. The most direct follow-up for the training path is a narrow local predictor at fine levels. Validate it first on byte-aligned text reconstruction that clears the baseline's exact-detail quality threshold. A true compacted relaxation also needs the active queries gathered before matrix operations and context retained for their keys and values. The pilot does whole-level depth reduction and removes common prompt padding.
 
-The default training traces passed their bit-identical regression check. A step-16 checkpoint resumed through step 32 with a weighted validation CE difference of `6.4e-8` on the paired schedule. Independent repeat runs also showed floating-point rounding differences at that scale. The NCM unit suite passed 66 tests, and the compiled binary passed all 357 numerical certificates.
+The default training traces passed their bit-identical regression check. A step-16 checkpoint resumed through step 32 with a weighted validation CE difference of `6.4e-8` on the paired schedule. Independent repeat runs also showed floating-point rounding differences at that scale. At pilot time the NCM unit suite passed 66 tests and the compiled binary passed all 357 numerical certificates then in the suite; the last recorded gate (2026-12-02, `build/gate.json`) carries 445, and source has since added further groups — re-run `dblocks verify` after rebuilding for the current count.
 
 ## Table of Contents
 
@@ -383,6 +401,16 @@ The default training traces passed their bit-identical regression check. A step-
 15. [License](#license)
 
 ---
+
+> **Design-spec banner.** Everything from "Project Overview" through
+> "Configuration Reference" below is the original Python design specification.
+> It does not run in this repository: there is no `diffusionblocks` Python
+> package (`pyproject.toml` is inert — see `AGENTS.md`), and commands shown as
+> `uv run python -m diffusionblocks.main ...`, `pip install`, `pytest`, YAML
+> configs, DDP/DeepSpeed and `configs/*.yaml` do not exist here. The shipped
+> Rust equivalents are the commands at the top of this file and the pages in
+> `docs/` (each opens with an "In this repository" block). The Roadmap table
+> further down describes the shipped crate and is kept current.
 
 ## Project Overview
 
@@ -864,70 +892,22 @@ Backbone blocks → Task head A (classification)
 ## Project Structure
 
 ```
-diffusionblocks/
-├── pyproject.toml              # Project config (uv / pip)
-├── LICENSE                     # Apache 2.0
-├── README.md                   # This file (main documentation)
-├── .gitignore
-├── .python-version
-├── configs/                    # YAML training configs
-│   ├── base.yaml               # Default DiffusionBlocks config
-│   ├── parallel_denoise.yaml   # Parallel depth denoising
-│   ├── flow_matching.yaml      # Flow matching objective
-│   ├── consistency.yaml        # Consistency training
-│   ├── moe.yaml                # Mixture-of-experts
-│   ├── distillation.yaml       # Block distillation
-│   └── adaptive_depth.yaml     # Adaptive depth / block skipping
-├── docs/                       # GitHub Wiki pages
-│   ├── Home.md                 # Wiki home
-│   ├── Parallel-Denoising.md   # Deep dive on parallel trajectories
-│   ├── Consistency-Training.md
-│   ├── Flow-Matching.md
-│   ├── MoE-Routing.md
-│   ├── Block-Distillation.md
-│   ├── Adaptive-Depth.md
-│   ├── QLoRA.md
-│   ├── Inference-Solvers.md
-│   ├── Configuration.md        # Full config reference
-│   ├── Training-Guide.md
-│   ├── Inference-Guide.md
-│   ├── Architecture.md         # Architecture details
-│   └── FAQ.md
-├── src/diffusionblocks/        # Source code (when implemented)
-│   ├── __init__.py
-│   ├── main.py                 # CLI entry point
-│   ├── model.py                # Lightning modules
-│   ├── vit.py                  # ViT backbone
-│   ├── dblock_modules.py       # Sigma schedules
-│   ├── parallel_trajectory.py  # ★ Parallel depth denoising
-│   ├── consistency.py          # ★ Consistency training loss
-│   ├── solvers.py              # ★ DDIM, DPM-Solver++, Heun, Euler
-│   ├── flow_matching.py        # ★ Rectified flow objective
-│   ├── adaptive_depth.py       # ★ Learned block skipping
-│   ├── moe_routing.py          # ★ Mixture-of-experts router
-│   ├── distillation.py         # ★ Block distillation
-│   ├── quantization.py         # ★ QLoRA / 4-bit training
-│   └── data.py                 # LightningDataModules
-├── tests/                      # Test suite
-│   ├── test_model.py
-│   ├── test_parallel.py
-│   ├── test_solvers.py
-│   ├── test_flow.py
-│   ├── test_moe.py
-│   ├── test_adaptive_depth.py
-│   └── test_distillation.py
-├── examples/                   # Example scripts
-│   ├── train_cifar100.py
-│   ├── train_parallel.py
-│   ├── train_flow_matching.py
-│   ├── train_consistency.py
-│   ├── train_moe.py
-│   ├── distill_blocks.py
-│   └── run_inference.py
-└── scripts/                    # Utility scripts
-    ├── setup_env.sh
-    ├── download_data.sh
-    └── benchmark_solvers.py
+unifur/  (crate: diffusionblocks, bin: dblocks)
+├── Cargo.toml / Cargo.lock       # Rust crate (Burn 0.21); [lints] is the enforced rule set
+├── Makefile                      # `make gate` — the whole contract, recorded in build/gate.json
+├── audit-bad-patterns.sh         # checks the compiler cannot make (--strict)
+├── LICENSE                       # Apache 2.0
+├── README.md / AGENTS.md / TODO.md
+├── pyproject.toml                # inert (original Python spec only; see AGENTS.md)
+├── docs/                         # Wiki pages; each opens with an "In this repository" block
+├── src/                          # Rust library: *.rs modules grouped in the table above,
+│   │                             # plus ncm/, codequality/, quality_coder/, specialist/, provenance/
+│   ├── lib.rs                    # crate overview + module declarations
+│   ├── main.rs                   # the `dblocks` CLI; every subcommand returns Result
+│   └── verify.rs                 # the numerical certificate suite (the quality gate)
+├── tests/                        # integration.rs, resume.rs (single-threaded), ncm_trial_flags.rs, nina_native.rs
+├── examples/                     # *.rs examples incl. evalgen/ (repo-native coding eval catalogue)
+└── tools/                        # gate_record.py, pack_audit.py, gate_commits.py, nina/*.py, gpu/
 ```
 
 ---
@@ -1048,9 +1028,9 @@ codec, two latent updates per level, measured CPU and GitHub capacity, the
 |---|---|---|---|
 | CIFAR-100 | 32×32 | 100 | `cifar100` |
 | Tiny ImageNet | 64×64 | 200 | `tiny-imagenet` |
-| ImageNet-1K | 256×256 | 1000 | `imagenet` (DiT) |
-| text8 | - | 256 (vocab) | `text8` (Masked Diffusion) |
-| OpenWebText | - | 50257 (vocab) | `owt` (AR Transformer) |
+| ImageNet-1K | 256×256 | 1000 | — (not accepted by `dblocks train --dataset`) |
+| text8 | - | 256 (vocab) | — (not accepted; text goes through `lm tokenize`/`ncm`) |
+| OpenWebText | - | 50257 (vocab) | — (not accepted by `dblocks train --dataset`) |
 
 ### Training Configs
 
@@ -1278,7 +1258,9 @@ The roadmap of record is [`TODO.md`](TODO.md): one section per phase with
 every item's status, the measured `Status` paragraph, the bugs found along
 the way, and the `Remaining` table naming the blocker (GPU compute, cluster
 hardware, or a dependency this crate does not take) on each open item. The
-table below is generated from it; "blocked" items are all in that table.
+table below is generated from it (Phases 34–35 are tracked in `src/cheat.rs` /
+`src/codegen_eval.rs` and their certificate groups rather than as TODO.md
+phase sections); "blocked" items are all in that table.
 
 | Phase | Items (done / partial / blocked) | Status |
 |---|---|---|
@@ -1311,7 +1293,10 @@ table below is generated from it; "blocked" items are all in that table.
 | 29. Multi-Source Training | 5 / 0 / 0 | Done. |
 | 30. Cyber Policy -- Blockers, Refusals and Approvals | 4 / 0 / 0 | Done as a mechanism. |
 | 31. Direction Ablation and Negative Training for Every Model | 6 / 0 / 0 | Done as a mechanism, end to end on a tiny model (the integration test extracts a direction from a trained model, ablates it, trains with the ... |
-| 33. Geometric Reasoning over a Learned Riemannian Geometry | 11 / 0 / 0 | Done as a mechanism: the certificates cover the geometry and the exact kernel, not the quality of a trained reasoner (that is a GPU-scale measurement). |
+| 26. Hierarchical MoVA / Engram / Long-term Memory | partial | Attention modes landed as Phase 25 and MTP heads as `mtp_steps`; the MoVA value-expert trunk and Engram/long-term-memory module are not built (see TODO.md roadmap row 26). |
+| 27. Adaptive MTP, Token-level Exits, Compute Policy | mostly done | Speculative decoding (greedy-exact) and token-level halting shipped; sampling-based verification and a learned `PolicyPlanner` remain open (TODO.md roadmap row 27). |
+| 32. Latent Reasoning and LM Substrate Gaps | partial | Rotary positions, unified decode state and the geometric-student latent path shipped; progress objective and calibrated verifier as LM-training terms remain open (TODO.md roadmap row 32). |
+| 33. Geometric Reasoning over a Learned Riemannian Geometry | 14 / 0 / 0 | Done as a mechanism: the certificates cover the geometry and the exact kernel, not the quality of a trained reasoner (that is a GPU-scale measurement). |
 | 34. Reward Integrity -- Detecting Training That Cheats the Gate | 38 / 0 / 0 | Done: `src/cheat.rs` grades *how* the gate was satisfied, not only whether. Three classes ordered by consequence -- `Fraud` (the checker was edited, so a pass was manufactured), `Suppression` (a lint silenced rather than satisfied), `Evasion` (a test weakened, ignored or deleted). Scoring is all-or-nothing by construction: `GateReport` has no partial-credit field, so a green test run plus one new `#[allow]` scores zero. |
 | 35. Contamination-Safe Coding Evaluation | 23 / 0 / 0 | Done: `src/codegen_eval.rs` treats the contamination check *as* the eval. A task is admitted only after 13-gram overlap against the named training corpus says it is clean, with overlap measured as a fraction of the task so corpus size cannot launder a contaminated task. Three leak paths get three checks: corpus overlap, teacher memorisation (named benchmarks, advisory), and tests appearing in training. `examples/evalgen.rs` generates the repo-native set: 25 tasks, 93 test functions, every one checked to fail against a plausible lazy implementation and pass against a correct one. |
 

@@ -16,7 +16,15 @@ throttled and one xet transfer already died mid-shard (partials wiped,
 completed files intact); a `HF_TOKEN` would raise limits and speed this up
 several-fold.
 
-## 0. Measured constraints (verified, not assumed)
+> **Snapshot disclaimer (added 2026-12-15 docs audit).** §0–§1 below are a
+> plan-start snapshot from the original machine. Since then BPE
+> (`src/bpe.rs`), the safetensors reader (`src/import.rs`), DeltaNet
+> (`src/deltanet.rs`), the Qwen trunk loaders + `GatedDeltaHead`
+> (`src/qwennet.rs`) and the adapters-only trainer (`src/qwentrain.rs`) have
+> landed in source, so "Repo today" and several REMAINING notes below are
+> stale where they say otherwise; per-phase fixes are marked inline.
+
+## 0. Measured constraints (verified, not assumed — plan-start snapshot)
 
 | Fact | Number | Consequence |
 |---|---|---|
@@ -26,7 +34,7 @@ several-fold.
 | QLoRA 27B floor | ~22 GB (Unsloth / QLoRA-paper math) | Weights borrow RAM; expect pageround throughput |
 | Block diffusion saves | Activations O(1), **not parameters** | 27B params = ~13.5 GB at 4-bit before one gradient exists |
 | 3 days at ~10 tok/s | ~2.6M tokens ≈ 5K samples × 500 tok | Unsloth-scale LoRA fine-tune (1–10K samples, 1–3 epochs). Qwen3 trained on ~36T: ratio ≈ 1:10,000,000 |
-| Repo today | 259-token byte LM, no BPE, no safetensors/GGUF loader, f32 CPU training, largest runs = tiny CPU demos | 13 audited gap items (see Phase A–F) |
+| Repo today (then) | 259-token byte LM, no BPE, no safetensors/GGUF loader, f32 CPU training, largest runs = tiny CPU demos | 13 audited gap items (see Phase A–F). **Update:** BPE + safetensors/Qwen loaders + DeltaNet core + NF4 trunk load have since landed in source (see banner above); GGUF export remains future work |
 
 Retired claim: nobody trains frontier-scale models on consumer hardware.
 DavidAU's ARC numbers are fine-tunes/merges of Alibaba's cluster-trained
@@ -48,8 +56,10 @@ Landed on `/srv/m-sdd/unifur/datasets/` (all drives writable; `m-sdd` chosen, 48
 Run math (measured, not estimated): 6.53M tokens ≈ **7.5 days at 10 tok/s per epoch**.
 Phase G config decision: ~1 epoch on 12K in a week, or trim to 8K for 2 epochs.
 Qwen `tokenizer.json` (20 MB, 248K vocab) landed at
-`/srv/m-sdd/unifur/tokenizers/qwen38-source/`; the ignored parity gate now
-runs green against it in-suite.
+`/srv/m-sdd/unifur/tokenizers/qwen38-source/`; the Qwen round-trip parity
+test (`qwen_tokenizer_parity_against_reference`) exercises it when the file
+is present and skips cleanly when absent (it is a plain test, not an
+`#[ignore]`d gate — see Phase A correction).
 
 ## 2. Engineering phases
 
@@ -68,29 +78,35 @@ runs green against it in-suite.
   (original + GLM dialects, hand scanner, no regex crate), byte alphabet
   (exact mapping, bijective), file-derived defaults (strategy/dialect/
   byte-level/prefix-space), feasible normalizers (Lowercase/Strip/Prepend/
-  literal-Replace/Sequence; NFC-family + regex-Replace stay loud errors —
-  decomposition tables are infeasible `std`-only), `"a b"` + `["a","b"]`
+  literal-Replace/Sequence; NFC normalization is covered via
+  `icu_properties` + `unicode_normalization`, regex-Replace stays a loud
+  error), `"a b"` + `["a","b"]`
   merge forms, `#version` skip, added ids past vocab range, merge-rank
-  fidelity. 16 tests green incl. real-file validation (154K vocab / 321K
-  merges / 36 added tokens load; diverse round-trips; merges fire; added
-  bypass), clippy-clean, audit-clean (remaining hits: in-test asserts per
-  repo culture, guarded indexing).
-  Real-file parity gate is the test
-  `qwen_tokenizer_parity_against_reference` (`QWEN_TOKENIZER_JSON` env), which
-  skips with a note when no reference file is present.
+  fidelity. 19 tests green incl. real-file validation (the 154K-vocab /
+  321K-merge / 36-added-tokens file is the **GLM** fixture; diverse
+  round-trips; merges fire; added bypass), clippy-clean, audit-clean
+  (remaining hits: in-test asserts per repo culture, guarded indexing).
+  Qwen parity is a *round-trip* test
+  (`qwen_tokenizer_parity_against_reference`, `QWEN_TOKENIZER_JSON` env; Qwen
+  vocab is 248,320) which skips with a note when no reference file is
+  present — round-trip is not id-parity until reference id vectors are
+  recorded, so do not describe it as a green parity gate.
 
 ### Phase C — Qwen3.8 arch, DeltaNet core DONE → `src/deltanet.rs`
 - Gated delta rule (Yang et al. Eq. 10, verified against the paper text +
   vLLM's `QwenGatedDeltaNetAttention` splits): per-pair recurrence,
   L2-normalized q/k, causal depthwise conv (kernel 4), Qwen3.8 grouping
   (16 groups × 1Q/1K dim-128 + 3V dim-128, α/β per V head), config +
-  cost helpers. 8 unit tests + 7 gate certs (`deltanet` group) green.
-- REMAINING: chunkwise/WY training form (paper §3.3), `GatedDeltaHead`
+  `state_floats_per_pair` size helper. 9 unit tests + 7 gate certs (`deltanet` group) green.
+- REMAINING (as written): chunkwise/WY training form (paper §3.3), `GatedDeltaHead`
   module with projections + decode state, full `src/qwen.rs` 64-layer
   wiring (awaits Phase B remap against real shard names).
+  **Update:** `GatedDeltaHead` + loaders have since been built
+  (`src/qwennet.rs:489,2042`); chunkwise training form and the full
+  64-layer Burn wiring remain open.
 
 ### Phase B — weight loader → `src/import.rs` + `src/qwen.rs` — READER + REMAP DONE
-- Reader: header index, ranged reads, exact F16/BF16, 5 tests green.
+- Reader: header index, ranged reads, exact F16/BF16, 7 tests green.
 - Remap (`src/qwen.rs`): SOURCED from HF `modeling_qwen3_5.py`, not vLLM
   (which fuses/renames). This generation uses separate `in_proj_qkv` +
   `in_proj_z`, `in_proj_b` + `in_proj_a`, and a **bias-free** `conv1d` —
@@ -109,29 +125,31 @@ runs green against it in-suite.
   double-width (output gate concatenated, `attn_output_gate`). Also fixed:
   parallel-test temp-file collision in `src/import.rs` fixtures (unique
   names via atomic counter).
-- safetensors parser (check Burn 0.21 `burn-store` support first; fallback: minimal parser — JSON header + raw tensors) + Qwen3.8 remap (fused qkv split, gate/up/down, norms, untied `lm_head`; freeze/drop MTP heads; skip vision).
-- Tolerant loader: partial load + shape-mismatch *report*, never abort (`src/checkpoint.rs:34,90-99`).
+- Tolerant loader: partial load + shape-mismatch *report*, never abort
+  (`audit_tensors` in `src/qwen.rs`, shard index in `src/import.rs::open_index`).
 - Gate: BF16 source loads, every tensor accounted, hash-manifested.
 - Status: reader DONE (`src/import.rs`: header index, ranged reads — never
-  loads whole shards, exact F16 (incl. subnormals) / BF16 conversions, 5
+  loads whole shards, exact F16 (incl. subnormals) / BF16 conversions, 7
   tests green, clippy + audit clean). Burn's `burn-store` exists upstream
-  but the remap needs raw named tensors, so self-owned reader stands.
-  REMAINING: Qwen name→module remap, implemented after inspecting real
-  shard tensor names (not guessed) once the download lands.
+  but the remap needs raw named tensors, so self-owned reader stands. (Remap
+  since implemented from the real shard names — see above.)
 
-### Phase C — Qwen3.8 arch in Burn (est. 1–2 wk, the hard one) → `src/qwen.rs`
-- 64 layers of 3×Gated-DeltaNet + 1×Gated-Attention (DeltaNet per spec — repo's ELU-linear is different math: `src/hybrid.rs:339,359`).
+### Phase C (continued) — Qwen3.8 arch in Burn (est. 1–2 wk, the hard one) → `src/qwen.rs`
+- 64 layers of 3×Gated-DeltaNet + 1×Gated-Attention (DeltaNet per spec — repo's ELU-linear is different math: `src/hybrid.rs:400-407`).
 - GQA 24Q/4KV head-dim 256, partial RoPE-64, SwiGLU-17408, RMSNorm, 248K embedding; start ctx 8–32K (not 256K).
 - Reuse: gated-attention, QK-norm, RMSNorm, rotary-fraction.
 - Gate: random-init forward finite + `verify` group for DeltaNet recurrence vs masked form (same discipline as the linear cert).
 
 ### Phase D — memory engine (est. ~1 wk) → `quantize.rs`, `blockexec.rs`, `schedule.rs`
 - NF4-*resident* (today f32-simulated: `src/quantize.rs:26-28`), CPU offload paging (one block on GPU, prefetch next), paged AdamW for adapters only.
+  **Update:** the adapters-only pieces have since landed in `src/qwentrain.rs`
+  (`attach_lora`, segmented backward, `OptimPager`, resume); what remains of
+  Phase D is 27B-scale residency/offload, gated on real shards + a GPU.
 - Budget target: base ~14 GB RAM + active block + adapters + activations ≤ 11 GB VRAM.
 - Gate: 27B resident across RAM/VRAM, step completes, resume bit-identical.
 
 ### Phase E — LoRA-blockwise loop (est. 3–5 d) → `quantize.rs`, `mosme.rs`, `main.rs`, `train.rs`
-- Auto-LoRA on q/k/v/o/gate/up/down (rank/alpha CLI); adapters-only `TrainingMode` (never `Joint=all` on 27B: `src/train.rs:1906,1956-1960`); LM gradient checkpointing (exists only for image path: `src/train.rs:66-78`); carry over blockwise + accumulation + EMA + maxlogit monitoring.
+- Auto-LoRA on q/k/v/o/gate/up/down (rank/alpha CLI); adapters-only scope (`LmTrainingScope::{Joint,Specialist}` in `src/train.rs`; `freeze_non_adapter_params` in `src/qwentrain.rs` — never Joint=all on 27B); LM gradient checkpointing (image-path only — re-verify scope in `src/train.rs` before relying on it); carry over blockwise + accumulation + EMA + maxlogit monitoring.
 - Gate: loss falls on 100-step shakedown; adapters-only delta verified (frozen base bit-identical).
 
 ### Phase F — GGUF export (est. 2–3 d)

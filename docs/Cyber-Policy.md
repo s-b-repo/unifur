@@ -89,8 +89,7 @@ result with the ordinary corpus through [Multi-Source Training](Multi-Source-Tra
 |---|---|
 | `hmac_matches_rfc_4231` | The HMAC-SHA256 primitive reproduces the RFC 4231 test vectors |
 | `tampered_or_expired_grants_fail` | A grant edited in any byte, signed by another key, expired, or revoked fails verification, each by name |
-| `blocked_prompt_never_reaches_the_model` | Without a covering grant the model is not called (a call counter stays at zero) |
-| `foreign_scope_does_not_unblock` | A grant for another scope leaves the blocker in force |
+| `blocked_prompt_never_reaches_the_model` | Without a covering grant the model is not called (a call counter stays at zero); a grant for another scope does not lift the blocker; an output blocker replaces what the model produced |
 | `removing_a_blocker_allows_exactly_its_prompts` | After removal its prompts pass and every other blocker still fires |
 | `policy_round_trips` | A policy written and read back is the same policy |
 

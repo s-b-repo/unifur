@@ -3,7 +3,13 @@
 Memory-efficient block training using 4-bit NormalFloat quantization with
 LoRA adapters.
 
-> **In this repository.** `src/quantize.rs`.
+> **In this repository.** `src/quantize.rs` for the NF4/LoRA types, and
+> `src/qwentrain.rs` for the adapters-only training engine (`attach_lora`,
+> segmented next-token backward, `OptimPager` paged AdamW, bit-identical
+> resume; wired in `src/lib.rs`, exercised via the geomfusion trainer — there
+> is no standalone `dblocks qlora` CLI). Certified properties: the `quantize`
+> group (5 certs, incl. packed-NF4 storage round-trip and the
+> dequantize-then-matmul identity).
 >
 > | Piece | Type |
 > |---|---|
@@ -45,9 +51,14 @@ the memory footprint by:
 
 1. Storing block weights in 4-bit NormalFloat (NF4)
 2. Using LoRA adapters for trainable parameters
-3. Only the adapters are stored in full precision (16-bit)
+3. Only the adapters are trainable — as backend full-precision (f32)
+   parameters, not 16-bit; the paged optimizer (`OptimPager`) exists because
+   resident adapter/optimizer state is not the naive table below
 
-This enables training 3× more blocks per GPU.
+No "3× more blocks per GPU" figure is measured in this repo. The memory
+table further down is bitsandbytes-paper arithmetic, not a measurement here;
+use `OptimPager::resident_bytes` / `QLoraLinear::resident_bits` for the
+crate's own accounting.
 
 The native Nina 4B worker uses full FP32 generator training. Its optimizer
 and memory estimates apply to that recipe. Adapter training over frozen
@@ -148,7 +159,7 @@ class QLoRABlock(nn.Module):
 
 | Benefit | Description |
 |---|---|
-| **Memory** | 3-4× reduction in block memory |
+| **Memory** | 3-4× reduction in block memory (paper arithmetic; unmeasured here — see Overview) |
 | **More blocks** | Train more blocks on same hardware |
 | **Quality** | Minimal quality loss vs full precision |
 | **Flexibility** | Can enable/disable LoRA per block |
