@@ -994,6 +994,10 @@ fn disk_available_bytes(path: &Path) -> Result<u64> {
 enum Sampler {
     WithReplacement,
     EpochPermutation,
+    /// Seeded epoch permutation sorted by token length inside mega-batches of
+    /// `16 * batch_rows`, eliminating random right-padding waste on CPU/GPU
+    /// while visiting every row once per epoch and staying resume-exact.
+    LengthBucketed,
 }
 
 /// The learning-rate schedule of a run.
@@ -1039,6 +1043,42 @@ fn epoch_row(
         .as_ref()
         .and_then(|(_, order)| order.get(step % rows).copied())
         .context("the epoch order has no row for this step")
+}
+
+const LENGTH_BUCKET_SAMPLER_VERSION: &str = "length-bucketed-epoch-v1";
+
+fn row_effective_len(data: &LanguageBatch, row: usize) -> usize {
+    data.mask(row)
+        .iter()
+        .rposition(|&keep| keep > 0.0)
+        .map_or(0, |i| i + 1)
+}
+
+fn bucketed_epoch_row(
+    seed: u64,
+    slot: usize,
+    batch_rows: usize,
+    data: &LanguageBatch,
+    cache: &mut Option<(usize, Vec<usize>)>,
+) -> Result<usize> {
+    use rand::{seq::SliceRandom, SeedableRng};
+    let rows = data.len();
+    ensure!(rows > 0, "the length-bucketed sampler needs at least one row");
+    let epoch = slot / rows;
+    if cache.as_ref().map(|(e, _)| *e) != Some(epoch) {
+        let mut order: Vec<usize> = (0..rows).collect();
+        let epoch_seed = step_seed(seed ^ EPOCH_SEED_SALT, epoch);
+        order.shuffle(&mut rand_chacha::ChaCha12Rng::seed_from_u64(epoch_seed));
+        let mega = (16usize.saturating_mul(batch_rows.max(1))).max(batch_rows.max(1));
+        for chunk in order.chunks_mut(mega) {
+            chunk.sort_by_key(|&r| (row_effective_len(data, r), r));
+        }
+        *cache = Some((epoch, order));
+    }
+    cache
+        .as_ref()
+        .and_then(|(_, order)| order.get(slot % rows).copied())
+        .context("the length-bucketed epoch order has no row for this slot")
 }
 
 /// The rows of one update, right-padded with `<pad>` to the longest. Row `r`
@@ -2686,6 +2726,10 @@ fn run_on<Training: AutodiffBackend<FloatElem = f32>>(
             recipe["sampler"] = json!(EPOCH_SAMPLER_VERSION);
             EPOCH_SAMPLER_VERSION
         }
+        Sampler::LengthBucketed => {
+            recipe["sampler"] = json!(LENGTH_BUCKET_SAMPLER_VERSION);
+            LENGTH_BUCKET_SAMPLER_VERSION
+        }
     };
     let lr_schedule = match settings.lr_schedule {
         LrSchedule::Constant => {
@@ -3379,6 +3423,9 @@ fn run_on<Training: AutodiffBackend<FloatElem = f32>>(
                         }
                         Sampler::EpochPermutation => {
                             epoch_row(args.seed, slot, data.len(), &mut epoch_order)?
+                        }
+                        Sampler::LengthBucketed => {
+                            bucketed_epoch_row(args.seed, slot, args.batch_rows, &data, &mut epoch_order)?
                         }
                     })
                 })
