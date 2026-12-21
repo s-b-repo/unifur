@@ -147,7 +147,7 @@ pub fn records_from_rows(
         let text = ["question", "prompt", "text", "completion", "answer"]
             .iter()
             .find_map(|key| field_text(row, key))
-            .unwrap_or_default();
+            .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
         let mut keys = Vec::new();
         for (kind, fields) in [
             ("family", &["family"][..]),
@@ -480,7 +480,7 @@ pub fn family_split(records: &[FamilyRecord], options: &FamilyOptions) -> Result
             .iter()
             .map(|&i| records[i].id.as_str())
             .min()
-            .unwrap_or_default()
+            .unwrap_or_default() // audit-allow: an absent Option uses its existing default value; this does not discard a Result
             .to_owned();
         let held = list
             .iter()

@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "seed": 42,
+  "codec_steps": 32,
+  "codec_hidden": 16,
+  "codec_heads": 2,
+  "codec_batch": 8,
+  "model": {
+    "blocks": 1,
+    "hidden": 32,
+    "heads": 2,
+    "mlp_ratio": 2,
+    "alpha": 1.0,
+    "thinking_steps": 2,
+    "attractor_scale": "Normalized",
+    "reuse_prompt_projections": true,
+    "rope_geodesic": true
+  },
+  "stage_steps": [100, 100, 300],
+  "baseline_stage_steps": [115, 115, 345],
+  "train_baseline": true,
+  "batch_size": 8,
+  "peak_lr": 0.003,
+  "min_lr": 0.0001,
+  "warmup_steps": 10,
+  "validation_every": 100,
+  "validation_groups": 1,
+  "max_windows": 4,
+  "decoded_token_weight": 0.5,
+  "max_training_days": 0.25,
+  "step_p95_budget": 2.0
+}

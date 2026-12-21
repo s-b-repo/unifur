@@ -187,6 +187,7 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
 
     /// Contiguous transformer-layer window owned by `block_idx`.
     pub fn layer_range(&self, block_idx: usize) -> std::ops::Range<usize> {
+        // audit-allow: index precondition: block_idx comes from iteration over this model's own blocks; out-of-range is a programming error
         assert!(block_idx < self.num_blocks);
         let start = block_idx * self.layer_split;
         start..start + self.layer_split
@@ -294,6 +295,7 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
     ) -> (Tensor<B, 2>, Option<crate::vit::RouterAux<B>>) {
         let device = zt.device();
         let b = zt.dims()[0];
+        // audit-allow: shape precondition: sigmas/labels are built per sample by the same caller from one batch; a length mismatch is a programming error
         assert_eq!(sigmas.len(), b, "one sigma per sample required");
 
         // Per-sample EDM preconditioning coefficients.
@@ -406,7 +408,7 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
         num_steps: usize,
         span: Option<std::ops::Range<usize>>,
         rng: &mut impl Rng,
-    ) -> Tensor<B, 2> {
+    ) -> anyhow::Result<Tensor<B, 2>> {
         let b = pixel_values.dims()[0];
         let h_dim = self.model.label_embedding_weight().dims()[1];
 
@@ -437,13 +439,13 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
                 |sigma, z| self.x0_estimate(pixel_values, z, sigma, span.clone()),
                 kind,
                 rng,
-            )
+            )?
         };
 
         // The schedule is non-empty (at least one step, above), so this is
         // its smallest sigma.
         let min_sigma = schedule.last().copied().unwrap_or(s0);
-        self.denoise(pixel_values.clone(), z_end, &vec![min_sigma; b], None)
+        Ok(self.denoise(pixel_values.clone(), z_end, &vec![min_sigma; b], None))
     }
 
     pub(crate) fn block_bounds(&self) -> Vec<f64> {
@@ -527,7 +529,9 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
     ) -> StepParts<B> {
         let device = pixel_values.device();
         let b = pixel_values.dims()[0];
+        // audit-allow: shape precondition: sigmas/labels are built per sample by the same caller from one batch; a length mismatch is a programming error
         assert_eq!(sigmas.len(), b, "one sigma per sample required");
+        // audit-allow: shape precondition: sigmas/labels are built per sample by the same caller from one batch; a length mismatch is a programming error
         assert!(
             block_idx < self.num_blocks,
             "block {block_idx} out of range"
@@ -564,6 +568,7 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
         let (nll, negative_samples, negative_prob) = match &negatives {
             None => (-label_log_prob, 0, 0.0),
             Some(neg) => {
+                // audit-allow: shape precondition: sigmas/labels are built per sample by the same caller from one batch; a length mismatch is a programming error
                 assert_eq!(
                     neg.mask.dims(),
                     [b],
@@ -613,6 +618,7 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
         //    `ln(w L)` -- it would learn to absorb the proposal rather than the
         //    loss scale.
         let importance = importance.map(|weights| {
+            // audit-allow: shape precondition: sigmas/labels are built per sample by the same caller from one batch; a length mismatch is a programming error
             assert_eq!(
                 weights.len(),
                 b,

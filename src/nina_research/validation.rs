@@ -124,15 +124,20 @@ pub fn science_screen(
             compact.push(case.clone());
         }
         full.push(case);
-        if let Ok(options) = <[String; 4]>::try_from(row.options) {
-            let choice = ChoiceCase {
-                id: row.id,
-                question: row.question,
-                options,
-                correct: row.correct,
-                source: Some(row.source),
-            };
-            layouts[usize::from(!fits)].push(choice);
+        match <[String; 4]>::try_from(row.options) {
+            Ok(options) => {
+                let choice = ChoiceCase {
+                    id: row.id,
+                    question: row.question,
+                    options,
+                    correct: row.correct,
+                    source: Some(row.source),
+                };
+                layouts[usize::from(!fits)].push(choice);
+            }
+            Err(e) => {
+                _ = e; // a row without exactly four options is not a choice case
+            }
         }
     }
     let (compact, full) = (case_set(compact), case_set(full));

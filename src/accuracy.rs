@@ -94,6 +94,7 @@ impl Guidance {
         conditional: Tensor<B, 2>,
         unconditional: Tensor<B, 2>,
     ) -> Tensor<B, 2> {
+        // audit-allow: invariant: conditional/unconditional are halves of one batched tensor built by the caller; their dims match by construction
         debug_assert_eq!(
             conditional.dims(),
             unconditional.dims(),
@@ -136,13 +137,15 @@ fn row_std<B: Backend<FloatElem = f32>>(x: &Tensor<B, 2>) -> Tensor<B, 1> {
 /// arg-max never moves**: top-1 accuracy is identical before and after. What
 /// changes is the confidence the softmax reports.
 ///
-/// That is the point. [`crate::multi_block::Strategy::Adaptive`] widens its
-/// span when confidence is low, and [`crate::quality`] rejects updates on
-/// confidence thresholds. Both read a number whose scale is an artifact of how
-/// large the trained logits happen to be — a threshold tuned on one checkpoint
-/// means something else on the next. Normalizing first makes those thresholds
-/// portable, which is an accuracy improvement by way of the gates, not by way
-/// of the classifier.
+/// That is the point — for the *reported* confidence. In this crate the
+/// normalization is applied only to the final returned logits; the gates
+/// that read confidence ([`crate::multi_block::Strategy::Adaptive`]'s span
+/// widening, [`crate::quality`]'s thresholds) consume pre-normalization
+/// probabilities and x0 estimates, so their thresholds do **not** become
+/// portable today. Making them so requires applying a normalization before
+/// those reads; until then this changes only the confidence a caller sees,
+/// whose scale is otherwise an artifact of how large the trained logits
+/// happen to be.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum LogitNorm {
     /// Leave the logits alone.
@@ -268,6 +271,7 @@ impl Ensemble {
     /// returning a uniform distribution would hide a caller's bug behind
     /// plausible-looking numbers.
     pub fn combine<B: Backend<FloatElem = f32>>(&self, members: &[Tensor<B, 2>]) -> Tensor<B, 2> {
+        // audit-allow: precondition: members is the ensemble list built by the caller (non-empty by construction); empty is a programming error
         assert!(!members.is_empty(), "an ensemble needs at least one member");
         let n = members.len() as f32;
 
@@ -595,8 +599,10 @@ mod tests {
     fn test_logit_normalization_makes_confidence_comparable() {
         // Two checkpoints of the same classifier can differ only in logit
         // scale. A confidence threshold tuned on one is then meaningless on the
-        // other -- which is exactly the situation the adaptive strategy and the
-        // quality gates are in. Standardization removes the difference.
+        // other -- the situation the adaptive strategy and the quality gates
+        // are in if they ever read normalized logits (they read pre-norm
+        // probabilities today; see the LogitNorm docs). Standardization
+        // removes the difference in the values themselves.
         let small = logits(&[1.0, 2.0, 0.5], 1, 3);
         let large = logits(&[10.0, 20.0, 5.0], 1, 3);
 

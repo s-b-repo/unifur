@@ -177,6 +177,23 @@ dblocks geom counterexample --claim claim.json --trials 4096
 Both backends dispatch through the same `LmRuntimeArgs` as the language
 trunk, so `--backend cpu|wgpu` and `--device discrete:N` work identically.
 
+## The byte-NCM geometric reasoner (a different path)
+
+`src/ncm/geom_reasoner.rs` trains a byte-level version of this idea on the
+Next-Concept-Modeling pipeline instead of the dual-stream reasoner above:
+coarse concept levels play the role of continuous latent thoughts,
+thinking steps relax them, and the finest lexical level crystallises the
+byte answer (`dblocks ncm train-geometric-bytes`, then
+`dblocks ncm geometric-eval` for counterfactual strict-flip scoring). Its
+curriculum is MiniBench-spirit synthetic families with computed answers —
+stage A documents carry an explicit trace, stage B omits it (the
+explicit→latent annealing) — inspired by Sophontic's Geometric Reasoner
+124M study (clean-room reimplementation; BSD-3-Clause with Explicit Patent
+Reservation, see the module docs). It shares no weights, corpus or verifier
+with the reasoner on this page; the exact rational kernel here remains the
+only proof path for this page's scenes. See *Training Guide*, "Byte-level
+NCM runs".
+
 ## The two streams
 
 | Stream | Carries | Refined by |
@@ -327,6 +344,29 @@ requirement, not a call site inside `geomfusion.rs`. When a run lands, record he
 margin vs chance (`report.margin`), kernel verified/falsified/indeterminate
 counts, refine sweep (depth / accuracy / energy / agree-with-depth-1), and
 per-kind accuracy — and update the matching rows in `docs/Claims.md`.
+
+## Byte-NCM geometric reasoner findings (2026-12-16)
+
+Alongside the coordinate-scene reasoner above, `src/ncm/byte_instruction/` runs
+a byte-level NCM curriculum (`chain`, `addition`, `program`, plus `--include-code`
+for oracle-verified Python/Rust loop execution traces certified by
+`ncm-byte::byte_code_oracle_executes_rendered_python_and_rust`, tolerance `0.0`).
+
+Two configuration traps were measured and fixed on CPU (`experiments/ncm_bytes/`):
+- Omitting `"attractor_scale"` defaults to legacy `Raw`, producing 24.5×–2,609×
+  codebook hull drift; setting `"attractor_scale": "Normalized"` with
+  `"alpha": 1.0` and `"reuse_prompt_projections": true` lowered stage-02
+  weighted val CE 4.2× (`2.874 -> 0.687`), balanced level visits across levels
+  0–6, tightened median hull distance 12.2× (`24.54× -> 2.01×`), and beat the
+  `T = 1` baseline 5.5× on OOD test exact (`11/288` vs `2/288`) with 42.4% fewer
+  FLOPs (set `"baseline_stage_steps"` to ~`1.15×` `stage_steps` for matched
+  compute under `reuse_prompt_projections: true`).
+- Parallel finest-level NCM decoding (`p(r_K | ẑ^(K-1))`) still blends bytes
+  under uncertainty (e.g., `"Taue"`/`"Taee"` between `"True"` and `"False"`),
+  so strict code generation should use the causal autoregressive
+  `GeometricStudent` (`src/student.rs`, combining causal byte decoding with the
+  causal Riemannian stream and MoSME coding boxes — verified with monotone
+  4-step Lyapunov energy descent `119.8 -> 90.7` on CPU).
 
 ---
 

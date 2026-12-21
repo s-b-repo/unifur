@@ -56,6 +56,7 @@ type Eval = burn_ndarray::NdArray<f32>;
 #[derive(Parser)]
 #[command(
     name = "dblocks",
+    long_version = concat!(env!("CARGO_PKG_VERSION"), "\ngit ", env!("DBLOCKS_GIT_REVISION")),
     version,
     about = "DiffusionBlocks++ in Rust (Burn backend)"
 )]
@@ -147,6 +148,11 @@ struct LmArchArgs {
     mosme_spec: Option<PathBuf>,
     #[arg(long, default_value_t = 2, value_parser = parse_positive_usize, requires = "mosme_spec")]
     mosme_every: usize,
+    /// Always-on micro experts at every MoSME site, added to the routed
+    /// mixture unconditionally (Step-5 style dispatch). 0 adds none — the
+    /// model is bit-identical to one built without the option.
+    #[arg(long, default_value_t = 0, requires = "mosme_spec")]
+    shared_experts: usize,
     /// Grouped-query attention: this many key/value heads (Qwen3 style GQA).
     /// Must divide --num-heads; empty is full MHA.
     #[arg(long, value_parser = parse_positive_usize)]
@@ -303,13 +309,11 @@ fn lm_wgpu_device(args: &LmRuntimeArgs) -> Result<burn_wgpu::WgpuDevice> {
     Ok(device)
 }
 
-fn parse_positive_usize(text: &str) -> std::result::Result<usize, String> {
+fn parse_positive_usize(text: &str) -> anyhow::Result<usize> {
     let value: usize = text
         .parse()
-        .map_err(|_| "expected a positive integer".to_owned())?;
-    if value == 0 {
-        return Err("expected a positive integer".to_owned());
-    }
+        .map_err(|e| anyhow::anyhow!("expected a positive integer, got '{text}': {e}"))?;
+    anyhow::ensure!(value > 0, "expected a positive integer, got '{text}'");
     Ok(value)
 }
 
@@ -358,7 +362,9 @@ impl LmArchArgs {
         }
         if let Some(path) = &self.mosme_spec {
             config = config.with_mosme(
-                MosmeTrunkConfig::new(MosmeSpec::read(path)?).with_every_n_layers(self.mosme_every),
+                MosmeTrunkConfig::new(MosmeSpec::read(path)?)
+                    .with_every_n_layers(self.mosme_every)
+                    .with_shared_experts(self.shared_experts),
             );
         }
         if !self.attention.trim().is_empty() {
@@ -979,7 +985,7 @@ mod lm_cli_tests {
             cli.find_subcommand(name)
                 .and_then(|c| c.get_about())
                 .map(|a| a.to_string())
-                .unwrap_or_default()
+                .unwrap_or_default() // audit-allow: an absent Option uses its existing default value; this does not discard a Result
         };
         assert!(about("io").contains("I/O engine"), "{}", about("io"));
         assert!(
@@ -1072,7 +1078,6 @@ mod lm_cli_tests {
 // `Train` carries far more flags than the other subcommands, so the enum is
 // sized for it. Boxing the variant would mean a second struct definition and an
 // extra indirection on a type that is constructed exactly once per process.
-#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum LmAction {
     #[command(about = "Export an independent compact specialist checkpoint on CPU")]
@@ -1180,8 +1185,9 @@ enum LmAction {
         structural: bool,
         /// Include the external-analyzer dimension. Requires the
         /// `codequality-external` Cargo feature at build time and the named
-        /// tool on `PATH` at run time; otherwise the dimension is silently
-        /// skipped. `ruff` and `eslint` are run in stdin mode on the source;
+        /// tool on `PATH` at run time; without the feature the configured
+        /// analyzer is refused by name and the dimension is absent (never a
+        /// clean score). `ruff` and `eslint` are run in stdin mode on the source;
         /// `clippy` is refused (it cannot lint a single file from stdin); any
         /// other name is run as given, with the source on its stdin.
         #[arg(long)]
@@ -1206,25 +1212,7 @@ enum LmAction {
     /// flat MoE, MoE with loss-free bias balancing) and record the loss and
     /// step time per seed as experiment records (roadmap Phase 28). On CPU
     /// this measures the mechanisms' cost, not their quality.
-    Bench {
-        #[arg(long)]
-        corpus: PathBuf,
-        #[arg(long, default_value_t = 30)]
-        steps: usize,
-        #[arg(long, default_value = "1,2")]
-        seeds: String,
-        #[arg(long, default_value_t = 4)]
-        batch_size: usize,
-        /// Which axis to vary (roadmap 25.8): `trunk` (dense, flat MoE, MoE
-        /// with loss-free bias), `attention` (dense, 3:1 linear, sliding,
-        /// retrieval, linear, learned), `positions` (learned, rotary, none),
-        /// `routing` (MoE with and without a routing state).
-        #[arg(long, default_value = "trunk")]
-        axis: String,
-        /// Append one record per variant here.
-        #[arg(long)]
-        json: Option<PathBuf>,
-    },
+    Bench(Box<LmBenchArgs>),
     /// Extract a behaviour direction (roadmap 31.1): the normalized
     /// difference of the mean residual stream between target and baseline
     /// prompts, one candidate per layer, the best-separated one written out.
@@ -1456,6 +1444,14 @@ struct LmGenerateArgs {
     /// Candidate evaluations per committed token for `--lookahead`.
     #[arg(long, default_value_t = 32)]
     budget: usize,
+    /// Draft with the multi-token-prediction heads and verify with the
+    /// trunk (roadmap 27): greedy-exact decoding whose cost is two forwards
+    /// per round instead of one per token. Needs MTP heads
+    /// (`--mtp-steps` in the arch flags, or a checkpoint trained with
+    /// them); conflicts with `--lookahead`, `--cached`, `--policy`, and
+    /// non-greedy `--sampling`.
+    #[arg(long, default_value_t = false)]
+    speculative: bool,
     /// Decode with a key/value cache (roadmap 19.6).
     #[arg(long, default_value_t = false)]
     cached: bool,
@@ -1527,6 +1523,28 @@ struct LmSelectArgs {
     arch: LmArchArgs,
 }
 
+/// The flags of `LmAction::Bench`, boxed for the variant (see `LmTrainArgs`).
+#[derive(clap::Args)]
+struct LmBenchArgs {
+    #[arg(long)]
+    corpus: PathBuf,
+    #[arg(long, default_value_t = 30)]
+    steps: usize,
+    #[arg(long, default_value = "1,2")]
+    seeds: String,
+    #[arg(long, default_value_t = 4)]
+    batch_size: usize,
+    /// Which axis to vary (roadmap 25.8): `trunk` (dense, flat MoE, MoE
+    /// with loss-free bias), `attention` (dense, 3:1 linear, sliding,
+    /// retrieval, linear, learned), `positions` (learned, rotary, none),
+    /// `routing` (MoE with and without a routing state).
+    #[arg(long, default_value = "trunk")]
+    axis: String,
+    /// Append one record per variant here.
+    #[arg(long)]
+    json: Option<PathBuf>,
+}
+
 /// The flags of `LmAction::Train`, built in their own call frame so
 /// parsing any subcommand does not reserve stack for them (see
 /// `cli_parsing_fits_the_default_test_stack`).
@@ -1541,6 +1559,12 @@ struct LmTrainArgs {
     /// Weights over the corpora, e.g. `0.7,0.3`; empty is uniform.
     #[arg(long, default_value = "")]
     corpus_weights: String,
+    /// Mixture weights from `corpus mix-weights` (`{"fields", "weights"}`,
+    /// positional over `--corpus`, in the file's field order). Zero-weight
+    /// corpora are dropped from the run. Alternative to
+    /// `--corpus-weights`.
+    #[arg(long)]
+    corpus_weights_file: Option<PathBuf>,
     /// mixture | composite.
     #[arg(long, default_value = "mixture")]
     mix: String,
@@ -1638,6 +1662,19 @@ struct LmTrainArgs {
     truncate_at: Option<f64>,
     #[arg(long, default_value_t = 0.5)]
     truncate_keep: f64,
+    /// Induction-first curriculum (alien set as-08): for the first
+    /// `--induction-fraction` of the run's steps, each batch slot keeps
+    /// the most repetition-rich of `--induction-candidates` uniform
+    /// window draws (repetition scored at `--induction-span`); then
+    /// sampling is uniform. Off by default.
+    #[arg(long, default_value_t = false)]
+    induction_curriculum: bool,
+    #[arg(long, default_value_t = corpus::DEFAULT_INDUCTION_SPAN)]
+    induction_span: usize,
+    #[arg(long, default_value_t = corpus::DEFAULT_INDUCTION_FRACTION)]
+    induction_fraction: f64,
+    #[arg(long, default_value_t = corpus::DEFAULT_INDUCTION_CANDIDATES)]
+    induction_candidates: usize,
     /// Micro-batches per optimizer step. 1 takes one optimizer step per batch.
     #[arg(long, default_value_t = 1, value_parser = parse_positive_usize)]
     accumulate: usize,
@@ -1681,6 +1718,11 @@ struct LmTrainArgs {
     /// Also write a checkpoint (model + training state) every n steps.
     #[arg(long, default_value_t = 0)]
     checkpoint_every: usize,
+    /// Budget in seconds for the p95 loop-iteration wall time: over budget
+    /// by more than 10%, the run report names an alert instead of a silent
+    /// number. Unset records the percentiles without a budget.
+    #[arg(long)]
+    step_p95_budget: Option<f64>,
     /// Resume from a model written by `lm train`; its training state,
     /// when present, is restored and verified.
     #[arg(long)]
@@ -1716,6 +1758,29 @@ fn lm_lr_schedule(
 
 // Keep image-training's argument builder in a separate call frame so
 // subcommands do not reserve stack space for its flags while they parse.
+/// The flags of `Command::Bench`, boxed for the variant (see `ImageTrainArgs`).
+#[derive(clap::Args)]
+struct BenchArgs {
+    #[command(flatten)]
+    model: ModelArgs,
+    #[arg(long, default_value_t = 8)]
+    num_inference_steps: usize,
+    #[arg(long, default_value_t = 16)]
+    batch_size: usize,
+    /// Repetitions per configuration, for stable timings.
+    #[arg(long, default_value_t = 3)]
+    repeats: usize,
+    /// Untimed repetitions before the measured ones; recorded and flagged
+    /// in the JSON record, left out of the summary (roadmap Phase 28).
+    #[arg(long, default_value_t = 1)]
+    warmup: usize,
+    /// Append one experiment record per configuration (environment,
+    /// config, seed, every raw trial, summary with a 95% t-interval) to
+    /// this JSONL file. Never truncates it.
+    #[arg(long)]
+    json: Option<PathBuf>,
+}
+
 #[derive(clap::Args)]
 struct ImageTrainArgs {
     /// Dataset: synthetic | cifar100 | tiny-imagenet. Repeatable
@@ -1791,6 +1856,11 @@ struct ImageTrainArgs {
     /// Also write a checkpoint (model + training state) every n steps.
     #[arg(long, default_value_t = 0)]
     checkpoint_every: usize,
+    /// Budget in seconds for the p95 loop-iteration wall time: over budget
+    /// by more than 10%, the run summary names an alert instead of a silent
+    /// number. Unset records the percentiles without a budget.
+    #[arg(long)]
+    step_p95_budget: Option<f64>,
     /// Relabel this fraction of every batch with a wrong class and charge
     /// the model for believing it (roadmap 31.3): negative supervision
     /// for the image trunk. 0 is off.
@@ -1815,6 +1885,10 @@ struct ImageTrainArgs {
     /// Which trunk layers get expert boxes.
     #[arg(long, default_value_t = 2)]
     mosme_every: usize,
+    /// Always-on micro experts at every MoSME site, added to the routed
+    /// mixture unconditionally. 0 adds none (bit-identical).
+    #[arg(long, default_value_t = 0, requires = "mosme_spec")]
+    shared_experts: usize,
     /// Where to write the expert index; defaults to alongside the checkpoint.
     #[arg(long)]
     index_out: Option<PathBuf>,
@@ -1875,7 +1949,6 @@ struct ImageTrainArgs {
     moe_top_k: usize,
 }
 
-#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Command {
     /// Print the versioned file-channel contract built into this runtime.
@@ -1968,26 +2041,7 @@ enum Command {
     },
     /// Sweep solvers and strategies, reporting cost and agreement
     /// (roadmap 2.9 / 4.7 / 6.6 / 8.6 / 10.7 harness).
-    Bench {
-        #[command(flatten)]
-        model: ModelArgs,
-        #[arg(long, default_value_t = 8)]
-        num_inference_steps: usize,
-        #[arg(long, default_value_t = 16)]
-        batch_size: usize,
-        /// Repetitions per configuration, for stable timings.
-        #[arg(long, default_value_t = 3)]
-        repeats: usize,
-        /// Untimed repetitions before the measured ones; recorded and flagged
-        /// in the JSON record, left out of the summary (roadmap Phase 28).
-        #[arg(long, default_value_t = 1)]
-        warmup: usize,
-        /// Append one experiment record per configuration (environment,
-        /// config, seed, every raw trial, summary with a 95% t-interval) to
-        /// this JSONL file. Never truncates it.
-        #[arg(long)]
-        json: Option<PathBuf>,
-    },
+    Bench(Box<BenchArgs>),
     /// Train a grid of configurations, one run per seed, into experiment
     /// records (roadmap Phase 28; issue 1 sections 5 and 8). The protocol the
     /// GPU-blocked comparisons will run through.
@@ -2132,6 +2186,14 @@ enum Command {
     Student {
         #[command(subcommand)]
         action: StudentAction,
+    },
+    /// The agentic code refiner's data and eval surface: load a source
+    /// dataset, render prompts, generate synthetic fixtures, and score
+    /// model patches (or the gold targets) with the deterministic harness.
+    /// No model is loaded; predictions come from a file.
+    Qcoder {
+        #[command(subcommand)]
+        action: diffusionblocks::quality_coder::cli::QcAction,
     },
     /// The NINA program (PLAN-NINA.md §1, §4, §8): the name-addressable model
     /// registry, the Merkle-chained append-only log, and the MCP training
@@ -2339,6 +2401,47 @@ enum CorpusAction {
         /// bounds that load.
         #[arg(long, default_value_t = fieldnorm::DEFAULT_PAIRS_MAX_DOCS)]
         max_docs: usize,
+    },
+    /// Compute corpus mixture weights and write them as
+    /// `{"fields": [...], "weights": [...]}` for `lm train
+    /// --corpus-weights-file`, in the order the fields are listed.
+    /// Exactly one input: `--sketch` (alien set as-07; JSON
+    /// `{"fields": [...], "shards": [[[f32] per checkpoint] per shard],
+    /// "target": [[f32] per checkpoint]}` of per-shard mean gradients,
+    /// JL-sketched and EMA-cosine-scored against the target) or
+    /// `--preference` (alien idea 17; JSON array of
+    /// `{"field": name, "margins": [per-pair log-sigma scores]}`).
+    MixWeights {
+        /// Sketched-utility input JSON (as-07).
+        #[arg(long, conflicts_with = "preference")]
+        sketch: Option<PathBuf>,
+        /// Preference-excess input JSON (idea 17).
+        #[arg(long)]
+        preference: Option<PathBuf>,
+        /// Output weights JSON path.
+        #[arg(long)]
+        out: PathBuf,
+        /// Sketch width `m` (as-07; default 256).
+        #[arg(long, default_value_t = 256)]
+        sketch_m: usize,
+        /// EMA decay over checkpoints (as-07; default 0.5).
+        #[arg(long, default_value_t = 0.5)]
+        sketch_ema: f64,
+        /// Sketch seed (as-07).
+        #[arg(long, default_value_t = 0)]
+        sketch_seed: u64,
+        /// Weight temperature `tau` (as-07; default 0.25).
+        #[arg(long, default_value_t = 0.25)]
+        utility_tau: f64,
+        /// Keep only the top-k shards by utility (as-07).
+        #[arg(long)]
+        utility_top_k: Option<usize>,
+        /// Exponentiated-gradient step `eta` (idea 17; default 1.0).
+        #[arg(long, default_value_t = 1.0)]
+        preference_eta: f64,
+        /// Weight floor kept on the uniform share (idea 17; default 0).
+        #[arg(long, default_value_t = 0.0)]
+        preference_floor: f64,
     },
 }
 
@@ -3032,6 +3135,10 @@ struct StudentTrainArgs {
     /// Rescale gradients whose global norm exceeds this; 0 is off.
     #[arg(long, default_value_t = 0.0)]
     clip_norm: f32,
+    /// Always-on micro experts at every MoSME site (overrides the sidecar):
+    /// added to the routed mixture unconditionally. 0 adds none.
+    #[arg(long)]
+    shared_experts: Option<usize>,
 }
 
 /// The specialist-student subcommands.
@@ -3458,6 +3565,27 @@ enum NinaResearchAction {
         context_bytes: usize,
         #[arg(long, default_value_t = 32)]
         max_output_tokens: usize,
+    },
+    /// Export the experimental grounded reader's option and passage features.
+    ReaderFeatures {
+        #[arg(long)]
+        requests: PathBuf,
+    },
+    /// Answer from supplied passages with an experimental, digest-pinned reader.
+    GroundedReader {
+        #[arg(long)]
+        requests: PathBuf,
+        #[arg(long)]
+        weights: PathBuf,
+        #[arg(long)]
+        weights_sha256: String,
+        #[arg(long, requires = "incumbent_sha256")]
+        incumbent_weights: Option<PathBuf>,
+        #[arg(long, requires = "incumbent_weights")]
+        incumbent_sha256: Option<String>,
+        /// Verify explicit before-and-after measurements before scoring prose.
+        #[arg(long)]
+        measurement_check: bool,
     },
     /// Verify the existing byte pack and rebuild its clean and stratified development views.
     LongRecordValidation {
@@ -4333,7 +4461,7 @@ fn cmd_alien(action: AlienAction) -> Result<()> {
                 &options,
             )?;
             let dims = vector.vector.len();
-            let source = vector.source.clone().unwrap_or_default();
+            let source = vector.source.clone().unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
             let replaced = alien::upsert_vector(&args.out, vector)?;
             println!(
                 "{} specialist '{}' ({dims} dims) in {}\n  {source}",
@@ -4385,6 +4513,9 @@ fn main() -> Result<()> {
         Command::Route(args) => cmd_route(*args),
         Command::Router { action } => cmd_router(*action),
         Command::Student { action } => cmd_student(action),
+        Command::Qcoder { action } => {
+            diffusionblocks::quality_coder::cli::run_cli(action, &mut |line| println!("{line}"))
+        }
         Command::Nina { action } => cmd_nina(action),
         Command::Corpus { action } => cmd_corpus(action),
         Command::Teacher(teacher) => cmd_teacher(*teacher.action),
@@ -4439,21 +4570,24 @@ fn main() -> Result<()> {
         },
         Command::Train(args) => cmd_train(*args),
         command @ Command::Sample { .. } => cmd_sample(command),
-        Command::Bench {
-            model,
-            num_inference_steps,
-            batch_size,
-            repeats,
-            warmup,
-            json,
-        } => cmd_bench(
-            model,
-            num_inference_steps,
-            batch_size,
-            repeats,
-            warmup,
-            json,
-        ),
+        Command::Bench(args) => {
+            let BenchArgs {
+                model,
+                num_inference_steps,
+                batch_size,
+                repeats,
+                warmup,
+                json,
+            } = *args;
+            cmd_bench(
+                model,
+                num_inference_steps,
+                batch_size,
+                repeats,
+                warmup,
+                json,
+            )
+        }
         Command::Io {
             path,
             mirror,
@@ -4783,11 +4917,15 @@ fn lm_specialist_shared_hash(
         count: usize,
     }
     impl ModuleMapper<Eval> for SharedHash<'_> {
-        fn enter_module(&mut self, name: &str, _container_type: &str) {
+        fn enter_module(&mut self, name: &str, container_type: &str) {
+            _ = container_type; // path matching is by module name only
             self.path.push(name.to_string());
         }
-        fn exit_module(&mut self, _name: &str, _container_type: &str) {
-            self.path.pop();
+        fn exit_module(&mut self, name: &str, container_type: &str) {
+            _ = container_type;
+            if self.path.last().is_some_and(|last| last.as_str() == name) {
+                self.path.pop();
+            }
         }
         fn map_float<const D: usize>(
             &mut self,
@@ -6359,7 +6497,10 @@ fn cmd_ncm(action: diffusionblocks::ncm::cli::NcmAction, runtime: &LmRuntimeArgs
     runtime.validate()?;
     // Recipe and policy runs print a JSON report on stdout; their progress
     // goes to stderr so the report stays machine-readable.
-    let structured_output = matches!(&action, NcmAction::Recipe(_) | NcmAction::PolicyTrain(_));
+    let structured_output = matches!(
+        &action,
+        NcmAction::Recipe(_) | NcmAction::PolicyTrain(_) | NcmAction::Byte { .. }
+    );
     let progress = &mut |line: &str| {
         if structured_output {
             eprintln!("{line}");
@@ -6792,6 +6933,7 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
             let LmTrainArgs {
                 corpus: corpus_paths,
                 corpus_weights,
+                corpus_weights_file,
                 mix,
                 teacher,
                 teacher_weights,
@@ -6822,6 +6964,10 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
                 eval_windows,
                 truncate_at,
                 truncate_keep,
+                induction_curriculum,
+                induction_span,
+                induction_fraction,
+                induction_candidates,
                 accumulate,
                 accumulation_weighting,
                 trim_right_padding,
@@ -6836,6 +6982,7 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
                 log,
                 out_dir,
                 checkpoint_every,
+                step_p95_budget,
                 resume,
                 base_weights,
                 specialist,
@@ -6852,7 +6999,9 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
                 .as_deref()
                 .map(checkpoint::TrainState::for_model)
                 .transpose()?
-                .map(|state| state.map(|state| state.config).unwrap_or_default());
+                .map(|state| {
+                    state.map(|state| state.config).unwrap_or_default() // audit-allow: an absent Option uses its existing default value; this does not discard a Result
+                });
             let quality_profile = diffusionblocks::defaults::resolve(
                 profile,
                 saved_config
@@ -6901,6 +7050,16 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
                 } else {
                     TokenCorpus::in_memory(path)?
                 };
+                if induction_curriculum {
+                    corpus.enable_induction_curriculum(
+                        corpus::Sampling::front_loaded(
+                            induction_span,
+                            induction_fraction,
+                            induction_candidates,
+                        )?,
+                        steps,
+                    )?;
+                }
                 if corpus::mask_path(path).exists() {
                     corpus.open_mask()?;
                     println!(
@@ -6946,7 +7105,51 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
                     corpus_path.display()
                 );
             }
-            let weights = diffusionblocks::mix::MixWeights::parse(&corpus_weights, corpora.len())?;
+            let weights = match &corpus_weights_file {
+                Some(path) => {
+                    anyhow::ensure!(
+                        corpus_weights.is_empty(),
+                        "--corpus-weights and --corpus-weights-file are alternatives; set at most one"
+                    );
+                    let text = std::fs::read_to_string(path)
+                        .with_context(|| format!("read corpus weights {}", path.display()))?;
+                    let file: CorpusWeightsFile = serde_json::from_str(&text)
+                        .with_context(|| format!("parse {} as corpus weights", path.display()))?;
+                    anyhow::ensure!(
+                        file.fields.len() == file.weights.len(),
+                        "--corpus-weights-file names {} fields but holds {} weights",
+                        file.fields.len(),
+                        file.weights.len()
+                    );
+                    anyhow::ensure!(
+                        file.weights.len() == corpora.len(),
+                        "--corpus-weights-file holds {} weights for {} corpora",
+                        file.weights.len(),
+                        corpora.len()
+                    );
+                    anyhow::ensure!(
+                        file.weights.iter().all(|w| w.is_finite() && *w >= 0.0),
+                        "--corpus-weights-file weights must be finite and non-negative: {:?}",
+                        file.weights
+                    );
+                    // Zero-weight corpora (a sketch top-k cut) leave the run.
+                    let mut kept_corpora = Vec::with_capacity(corpora.len());
+                    let mut kept_weights = Vec::with_capacity(file.weights.len());
+                    for (weight, corpus) in file.weights.iter().zip(corpora) {
+                        if *weight > 0.0 {
+                            kept_weights.push(*weight);
+                            kept_corpora.push(corpus);
+                        }
+                    }
+                    anyhow::ensure!(
+                        !kept_corpora.is_empty(),
+                        "--corpus-weights-file dropped every corpus (all weights zero)"
+                    );
+                    corpora = kept_corpora;
+                    diffusionblocks::mix::MixWeights::new(&kept_weights)?
+                }
+                None => diffusionblocks::mix::MixWeights::parse(&corpus_weights, corpora.len())?,
+            };
             let mix_mode = diffusionblocks::mix::MixMode::parse(&mix)?;
             let mut mix = diffusionblocks::mix::CorpusMix::new(
                 corpora.iter_mut().collect(),
@@ -7116,6 +7319,7 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
                 },
                 quality_profile,
                 unadmitted_corpus,
+                step_p95_budget,
             };
             if let Some(d) = &config.direction {
                 println!(
@@ -7144,6 +7348,19 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
                 report.mean_loss,
                 report.steps_skipped
             );
+            if let Some(step_time) = &report.step_time {
+                if let (Some(p50), Some(p95), Some(mean)) =
+                    (step_time.p50_secs, step_time.p95_secs, step_time.mean_secs)
+                {
+                    println!(
+                        "step time: median {p50:.3}s p95 {p95:.3}s mean {mean:.3}s over {} iterations",
+                        step_time.updates
+                    );
+                }
+            }
+            if let Some(alert) = &report.step_time_alert {
+                println!("{alert}");
+            }
             if config.trim_right_padding {
                 println!(
                     "trimmed batches: {} positions processed | {} supervised targets",
@@ -7523,14 +7740,15 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
             );
             Ok(())
         }
-        LmAction::Bench {
-            corpus: corpus_path,
-            steps,
-            seeds,
-            batch_size,
-            axis,
-            json,
-        } => {
+        LmAction::Bench(args) => {
+            let LmBenchArgs {
+                corpus: corpus_path,
+                steps,
+                seeds,
+                batch_size,
+                axis,
+                json,
+            } = *args;
             use diffusionblocks::experiment::{Record, RunLog};
             type Train = train::DefaultTrainBackend;
             let device: <Train as burn::tensor::backend::BackendTypes>::Device = Default::default();
@@ -7618,6 +7836,7 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
                 lookahead,
                 beam,
                 budget,
+                speculative,
                 cached,
                 seed,
                 checkpoint: weights,
@@ -7629,6 +7848,23 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
             } = *args;
             let device = lm_device;
             B::seed(&device, seed);
+
+            anyhow::ensure!(
+                !(speculative && lookahead > 0),
+                "--speculative and --lookahead are different decoders; pick one"
+            );
+            anyhow::ensure!(
+                !(speculative && cached),
+                "--speculative verifies with full forwards; --cached does not apply to it"
+            );
+            anyhow::ensure!(
+                !(speculative && policy.is_some()),
+                "--speculative runs without a policy gate; drop --policy or use plain/cached decoding"
+            );
+            anyhow::ensure!(
+                !(speculative && sampling != "greedy"),
+                "--speculative is greedy-exact (drafts are verified by arg-max); --sampling {sampling} would change the distribution being verified against"
+            );
 
             let config = lm_config_for(&arch, weights.as_ref())?;
             let mut model = LanguageModel::<B>::new(&config, &device)?;
@@ -7700,7 +7936,19 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
             println!("{} vocab={}", config.describe(), config.vocab_size);
 
             let started = std::time::Instant::now();
-            let out = if lookahead > 0 {
+            let out = if speculative {
+                let (out, stats) = model.generate_speculative(&ids, max_new, &device)?;
+                println!(
+                    "speculative: {} tokens | {:.2} forward passes/token | acceptance {:.2} ({}/{} drafts) over {} rounds",
+                    stats.committed,
+                    stats.calls_per_token(),
+                    stats.acceptance_rate(),
+                    stats.accepted,
+                    stats.drafted,
+                    stats.rounds
+                );
+                out
+            } else if lookahead > 0 {
                 let budget = Budget {
                     max_evaluations: budget,
                     max_depth: lookahead,
@@ -7732,7 +7980,9 @@ fn cmd_lm_backend<B: burn::tensor::backend::Backend<FloatElem = f32>>(
 
             // The label names the decoder that ran: `--sampling topk` used to be
             // reported as "greedy".
-            let decoder = if lookahead > 0 {
+            let decoder = if speculative {
+                "speculative".to_string()
+            } else if lookahead > 0 {
                 "lookahead".to_string()
             } else if cached {
                 format!("{sampling}+kv-cache")
@@ -8337,7 +8587,10 @@ fn cmd_student_train(args: &StudentTrainArgs) -> Result<()> {
         train_language_specialist, GeometricStudent, LanguageBatch, SpecialistTrainConfig,
     };
     let language = parse_student_language(&args.language)?;
-    let config = load_student_config(args.config.as_deref())?;
+    let mut config = load_student_config(args.config.as_deref())?;
+    if let Some(shared_experts) = args.shared_experts {
+        config.shared_experts = shared_experts;
+    }
     let traces = &args.traces;
     let out_dir = &args.out_dir;
     anyhow::ensure!(
@@ -9030,6 +9283,7 @@ fn cmd_train(args: ImageTrainArgs) -> Result<()> {
         async_save,
         resume,
         checkpoint_every,
+        step_p95_budget,
         no_checks,
         no_preflight,
         verify_every,
@@ -9037,6 +9291,7 @@ fn cmd_train(args: ImageTrainArgs) -> Result<()> {
         negative_penalty,
         mosme_spec,
         mosme_every,
+        shared_experts,
         index_out,
         lr_schedule,
         accumulate,
@@ -9129,6 +9384,7 @@ fn cmd_train(args: ImageTrainArgs) -> Result<()> {
                 MosmeTrunkConfig::new(spec)
                     .with_every_n_layers(mosme_every)
                     .with_balance_bias(bias_balance_rate > 0.0)
+                    .with_shared_experts(shared_experts)
             }),
         lr_schedule: LrSchedule::parse(&lr_schedule, lr, steps)?,
         accumulate,
@@ -9146,6 +9402,7 @@ fn cmd_train(args: ImageTrainArgs) -> Result<()> {
         checkpoint_every,
         synthetic_negatives,
         negative_penalty,
+        step_p95_budget,
     };
 
     println!(
@@ -9254,6 +9511,19 @@ fn print_train_summary(summary: &train::TrainSummary) {
             "live model re-verified {} time(s) during the run",
             summary.periodic_verifications
         );
+    }
+    if let Some(step_time) = &summary.step_time {
+        if let (Some(p50), Some(p95), Some(mean)) =
+            (step_time.p50_secs, step_time.p95_secs, step_time.mean_secs)
+        {
+            println!(
+                "step time: median {p50:.3}s p95 {p95:.3}s mean {mean:.3}s over {} iterations",
+                step_time.updates
+            );
+        }
+    }
+    if let Some(alert) = &summary.step_time_alert {
+        println!("{alert}");
     }
     print!("\nper-block quality:\n{}", summary.health.render());
 }
@@ -9456,9 +9726,9 @@ fn cmd_sample(command: Command) -> Result<()> {
         );
         // `sample_ensemble` returns probabilities, so the normalization has
         // already been applied to each member's logits inside the members.
-        model.sample_ensemble(&batch.pixel_values, &members, kind, &mut rng)
+        model.sample_ensemble(&batch.pixel_values, &members, kind, &mut rng)?
     } else {
-        model.sample_multi_block(&batch.pixel_values, &config, &mut rng)
+        model.sample_multi_block(&batch.pixel_values, &config, &mut rng)?
     };
 
     let preds: Vec<i64> = logits
@@ -9549,7 +9819,7 @@ fn cmd_bench(
         logit_norm: LogitNorm::None,
     };
     let (reference_logits, _) =
-        model.sample_multi_block(&batch.pixel_values, &reference_cfg, &mut rng);
+        model.sample_multi_block(&batch.pixel_values, &reference_cfg, &mut rng)?;
     let reference: Vec<i64> = reference_logits
         .argmax(1)
         .squeeze_dim::<1>(1)
@@ -9606,7 +9876,7 @@ fn cmd_bench(
             for trial in 0..warmup + repeats.max(1) {
                 let is_warmup = trial < warmup;
                 let start = std::time::Instant::now();
-                let out = model.sample_multi_block(&batch.pixel_values, &config, &mut rng);
+                let out = model.sample_multi_block(&batch.pixel_values, &config, &mut rng)?;
                 let elapsed = start.elapsed();
                 record.push(elapsed.as_secs_f64() * 1e3, is_warmup);
                 if !is_warmup {
@@ -9673,7 +9943,7 @@ fn cmd_bench(
             guidance: Guidance::none(),
             logit_norm: LogitNorm::None,
         };
-        let (logits, stats) = model.sample_multi_block(&batch.pixel_values, &config, &mut rng);
+        let (logits, stats) = model.sample_multi_block(&batch.pixel_values, &config, &mut rng)?;
         let acc = diffusionblocks::accuracy::accuracy(&logits, &batch.labels);
         let mut record = Record::new(
             format!("bench/scaling/sequential/steps={steps}"),
@@ -9794,7 +10064,7 @@ fn cmd_sweep(
         seeds.len(),
         json.as_ref()
             .map(|p| format!(" -> {}", p.display()))
-            .unwrap_or_default()
+            .unwrap_or_else(|| { Default::default() })
     );
     let records = sweep::run_grid(&base, &grid, &seeds, json.as_deref())?;
     print!("\n{}", sweep::render(&records));
@@ -10443,7 +10713,7 @@ fn cmd_infer(
     );
 
     let mut profiler = Profiler::new();
-    let preds = engine.classify_profiled(batch.pixel_values, &mut rng, &mut profiler);
+    let preds = engine.classify_profiled(batch.pixel_values, &mut rng, &mut profiler)?;
     let truth: Vec<i64> = batch.labels.into_data().convert::<i64>().iter().collect();
 
     println!("top-{top_k} predictions:");
@@ -10460,6 +10730,26 @@ fn cmd_infer(
 }
 
 /// Field corpora: the per-field normalizer of PLAN-NINA §2.
+/// A corpus mixture weight file: field names and their weights, in the
+/// order the corpora are passed to a trainer. Written by
+/// `corpus mix-weights`, read by `lm train --corpus-weights-file`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpusWeightsFile {
+    fields: Vec<String>,
+    weights: Vec<f64>,
+}
+
+/// Sketched-utility input (as-07): per-shard mean gradients per proxy
+/// checkpoint, plus the target gradients at the same checkpoints.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SketchWeightsInput {
+    fields: Vec<String>,
+    shards: Vec<Vec<Vec<f32>>>,
+    target: Vec<Vec<f32>>,
+}
+
 fn cmd_corpus(action: CorpusAction) -> Result<()> {
     match action {
         CorpusAction::BuildField {
@@ -10511,6 +10801,92 @@ fn cmd_corpus(action: CorpusAction) -> Result<()> {
                 manifest.skipped_short,
                 fieldnorm::MIN_PAIR_DOC_CHARS,
                 manifest.max_docs,
+                out.display()
+            );
+            Ok(())
+        }
+        CorpusAction::MixWeights {
+            sketch,
+            preference,
+            out,
+            sketch_m,
+            sketch_ema,
+            sketch_seed,
+            utility_tau,
+            utility_top_k,
+            preference_eta,
+            preference_floor,
+        } => {
+            let (fields, weights) = match (sketch, preference) {
+                (Some(path), None) => {
+                    let text = std::fs::read_to_string(&path)
+                        .with_context(|| format!("read sketch input {}", path.display()))?;
+                    let input: SketchWeightsInput = serde_json::from_str(&text)
+                        .with_context(|| format!("parse {} as sketch input", path.display()))?;
+                    anyhow::ensure!(
+                        input.fields.len() == input.shards.len(),
+                        "sketch input names {} fields but holds {} shards",
+                        input.fields.len(),
+                        input.shards.len()
+                    );
+                    let config = diffusionblocks::mix::SketchConfig {
+                        m: sketch_m,
+                        ema: sketch_ema,
+                        seed: sketch_seed,
+                        tau: utility_tau,
+                        top_k: utility_top_k,
+                    };
+                    let weights = diffusionblocks::mix::sketched_utility(
+                        &input.shards,
+                        &input.target,
+                        &config,
+                    )?;
+                    (input.fields, weights)
+                }
+                (None, Some(path)) => {
+                    let text = std::fs::read_to_string(&path)
+                        .with_context(|| format!("read preference input {}", path.display()))?;
+                    let excesses: Vec<diffusionblocks::mix::PreferenceExcess> =
+                        serde_json::from_str(&text).with_context(|| {
+                            format!("parse {} as preference input", path.display())
+                        })?;
+                    let by_field = diffusionblocks::mix::preference_weights(
+                        &excesses,
+                        preference_eta,
+                        preference_floor,
+                    )?;
+                    let fields: Vec<String> =
+                        excesses.iter().map(|excess| excess.field.clone()).collect();
+                    let weights: Vec<f64> = fields
+                        .iter()
+                        .map(|field| {
+                            by_field.get(field).copied().ok_or_else(|| {
+                                anyhow::anyhow!("preference weights lost field {field}")
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    (fields, weights)
+                }
+                (Some(_), Some(_)) => {
+                    anyhow::bail!("--sketch and --preference are alternatives; set at most one")
+                }
+                (None, None) => {
+                    anyhow::bail!("corpus mix-weights needs --sketch or --preference")
+                }
+            };
+            anyhow::ensure!(
+                fields.len() == weights.len() && !weights.is_empty(),
+                "{} fields but {} weights",
+                fields.len(),
+                weights.len()
+            );
+            let file = CorpusWeightsFile { fields, weights };
+            let text = serde_json::to_string_pretty(&file)?;
+            std::fs::write(&out, text)
+                .with_context(|| format!("write weights {}", out.display()))?;
+            println!(
+                "mix weights for {} field(s) written to {}",
+                file.fields.len(),
                 out.display()
             );
             Ok(())
@@ -10739,6 +11115,25 @@ fn cmd_nina_research(action: NinaResearchAction) -> Result<()> {
                 max_output_tokens,
             },
         )?,
+        NinaResearchAction::ReaderFeatures { requests } => {
+            serde_json::to_value(nina_research::reader_features(&requests)?)?
+        }
+        NinaResearchAction::GroundedReader {
+            requests,
+            weights,
+            weights_sha256,
+            incumbent_weights,
+            incumbent_sha256,
+            measurement_check,
+        } => serde_json::to_value(nina_research::grounded_reader(
+            &requests,
+            &weights,
+            &weights_sha256,
+            incumbent_weights
+                .as_deref()
+                .zip(incumbent_sha256.as_deref()),
+            measurement_check,
+        )?)?,
         NinaResearchAction::LongRecordValidation {
             source,
             out_dir,
@@ -10922,6 +11317,16 @@ fn greedy_generate(
     max_new_tokens: usize,
     paths: &nina::NinaPaths,
 ) -> Result<Vec<u16>> {
+    // The cached path carries the trunk's attention state between steps, so
+    // each token costs one layer rather than a whole-sequence forward. A
+    // student whose geometric stream is not a no-op falls back to the whole
+    // forward, because an incremental stream is not implemented: the fallback
+    // is the same function, evaluated the old way, not a different answer.
+    if model.stream_is_noop() {
+        return model.generate_cached(prompt_ids, max_new_tokens, |_| {
+            nina::control::check_running(paths)
+        });
+    }
     use burn::tensor::{Int, Tensor};
     let device: <Eval as burn::tensor::backend::BackendTypes>::Device = Default::default();
     let context = model.config().context;
@@ -11288,6 +11693,7 @@ mod student_cli_tests {
             log_every: 0,
             checkpoint_every: 0,
             clip_norm: 0.0,
+            shared_experts: None,
         })
     }
 

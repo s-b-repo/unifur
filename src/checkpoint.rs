@@ -699,7 +699,9 @@ impl TrainState {
         // absolute (a copied run directory then verified the original file and
         // loaded an unverified copy).
         let model_path = if dir.extension().is_some_and(|e| e == "state") {
-            dir.with_extension(Path::new(&self.model.path).extension().unwrap_or_default())
+            dir.with_extension(
+                Path::new(&self.model.path).extension().unwrap_or_default(), // audit-allow: an absent Option uses its existing default value; this does not discard a Result
+            )
         } else {
             resolve(dir, &self.model.path)
         };

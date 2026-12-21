@@ -173,12 +173,12 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
         pixel_values: &Tensor<B, 4>,
         config: &MultiBlockConfig,
         rng: &mut impl Rng,
-    ) -> (Tensor<B, 2>, SamplingStats) {
+    ) -> anyhow::Result<(Tensor<B, 2>, SamplingStats)> {
         let num_blocks = self.num_blocks();
         let steps = config.num_steps.unwrap_or(num_blocks).max(2);
         let schedule =
             crate::sigma::discrete_sigmas_dblock(steps, SIGMA_MIN, SIGMA_MAX, P_MEAN, P_STD);
-        crate::solver::assert_descending(&schedule);
+        crate::solver::assert_descending(&schedule)?;
 
         let b = pixel_values.dims()[0];
         let h_dim = self.model().label_embedding_weight().dims()[1];
@@ -342,7 +342,7 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
         let min_sigma = schedule.last().copied().unwrap_or(SIGMA_MIN);
         let logits = self.denoise(pixel_values.clone(), z, &vec![min_sigma; b], None);
         stats.model_calls += 1;
-        (config.logit_norm.apply(logits), stats)
+        Ok((config.logit_norm.apply(logits), stats))
     }
 
     /// Sample under several configurations and combine their answers
@@ -367,8 +367,8 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
         members: &[MultiBlockConfig],
         ensemble: Ensemble,
         rng: &mut impl Rng,
-    ) -> (Tensor<B, 2>, SamplingStats) {
-        assert!(!members.is_empty(), "an ensemble needs at least one member");
+    ) -> anyhow::Result<(Tensor<B, 2>, SamplingStats)> {
+        anyhow::ensure!(!members.is_empty(), "an ensemble needs at least one member");
 
         let mut logits: Vec<Tensor<B, 2>> = Vec::with_capacity(members.len());
         let mut total = SamplingStats {
@@ -377,7 +377,7 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
         };
 
         for config in members {
-            let (member_logits, stats) = self.sample_multi_block(pixel_values, config, rng);
+            let (member_logits, stats) = self.sample_multi_block(pixel_values, config, rng)?;
             logits.push(member_logits);
 
             total.model_calls += stats.model_calls;
@@ -390,7 +390,7 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
             total.ledger.merge(&stats.ledger);
         }
 
-        (ensemble.combine(&logits), total)
+        Ok((ensemble.combine(&logits), total))
     }
 
     /// Contiguous layer span for one window under the given strategy.

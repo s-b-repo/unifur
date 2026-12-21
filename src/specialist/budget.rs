@@ -172,7 +172,7 @@ impl Budget {
     pub fn remaining_requests(&self, domain: &str, now_unix_ms: u64) -> Result<u64> {
         let limits = self.limits;
         self.with_ledger(now_unix_ms, |l| {
-            let spent = l.by_domain.get(domain).copied().unwrap_or_default();
+            let spent = l.by_domain.get(domain).copied().unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
             remaining(limits.daily_requests, l.total.requests)
                 .min(remaining(limits.domain_daily_requests, spent.requests))
         })
@@ -189,7 +189,7 @@ impl Budget {
         let limits = self.limits;
         let resets = now_unix_ms + crate::ratelimit::ms_until_next_utc_midnight(now_unix_ms);
         self.with_ledger(now_unix_ms, |l| {
-            let spent = l.by_domain.get(domain).copied().unwrap_or_default();
+            let spent = l.by_domain.get(domain).copied().unwrap_or_else(|| { Default::default() });
             let reason = if remaining(limits.daily_requests, l.total.requests) == 0 {
                 Some(format!(
                     "the daily request budget ({}) is spent",

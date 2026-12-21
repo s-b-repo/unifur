@@ -374,12 +374,12 @@ pub fn integrate<B, F>(
     mut predictor: F,
     kind: SolverKind,
     rng: &mut impl Rng,
-) -> Tensor<B, 2>
+) -> anyhow::Result<Tensor<B, 2>>
 where
     B: Backend,
     F: FnMut(f64, &Tensor<B, 2>) -> Tensor<B, 2>,
 {
-    assert_descending(schedule);
+    assert_descending(schedule)?;
 
     let mut state = SolverState::new(kind);
     let mut z = initial;
@@ -388,7 +388,7 @@ where
         let x0 = predictor(s, &z);
         z = state.step(s, s_next, z, &x0, &mut predictor, rng);
     }
-    z
+    Ok(z)
 }
 
 /// Reject schedules that are not strictly descending and positive.
@@ -396,16 +396,17 @@ where
 /// Every update rule divides by `sigma` and takes `log sigma`, so a flat,
 /// ascending or non-positive schedule is a programming error rather than a
 /// degenerate case to tolerate silently.
-pub fn assert_descending(schedule: &[f64]) {
-    assert!(schedule.len() >= 2, "need at least two schedule points");
-    assert!(
+pub fn assert_descending(schedule: &[f64]) -> anyhow::Result<()> {
+    anyhow::ensure!(schedule.len() >= 2, "need at least two schedule points");
+    anyhow::ensure!(
         schedule.windows(2).all(|w| w[0] > w[1]),
         "schedule must be strictly descending"
     );
-    assert!(
+    anyhow::ensure!(
         schedule.last().is_some_and(|&s| s > 0.0),
         "schedule sigmas must be strictly positive"
     );
+    Ok(())
 }
 
 /// Split one `s -> s_next` step into a deterministic target `sigma_down` and
@@ -510,7 +511,7 @@ mod tests {
     /// For a CONSTANT x0 oracle the ODE dz/ds = (z - c)/s has closed form
     /// z(s) = c + (z0 - c) * s / s0, which every consistent solver must
     /// reproduce to discretization error.
-    fn constant_oracle_error(kind: SolverKind) -> f32 {
+    fn constant_oracle_error(kind: SolverKind) -> anyhow::Result<f32> {
         let device = Default::default();
         let b = 4usize;
         let h_dim = 8usize;
@@ -526,11 +527,11 @@ mod tests {
             |_sigma, _z| Tensor::full([b, h_dim], c as f32, &device),
             kind,
             &mut rng,
-        );
+        )?;
 
         let expected =
             (z0 - c as f32) * (SCHEDULE[SCHEDULE.len() - 1] / SCHEDULE[0]) as f32 + c as f32;
-        (z_end - expected).abs().max().into_scalar()
+        Ok((z_end - expected).abs().max().into_scalar())
     }
 
     /// Max-abs error of `kind` on a state-independent oracle `x0(lambda)`,
@@ -539,7 +540,7 @@ mod tests {
     /// A state-independent oracle keeps the ODE linear, so the reference can
     /// be made essentially exact and the residual is pure discretization
     /// error of the solver under test.
-    fn oracle_error<F>(kind: SolverKind, grid: &[f64], x0_of_lambda: F) -> f64
+    fn oracle_error<F>(kind: SolverKind, grid: &[f64], x0_of_lambda: F) -> anyhow::Result<f64>
     where
         F: Fn(f64) -> f64 + Copy,
     {
@@ -554,9 +555,9 @@ mod tests {
             |sigma, _z| Tensor::<B, 2>::full([b, dim], x0_of_lambda(-sigma.ln()) as f32, &device),
             kind,
             &mut rng,
-        );
+        )?;
         let got: f32 = z_end.into_scalar();
-        (got as f64 - reference_linear_ode(z0, grid, x0_of_lambda)).abs()
+        Ok((got as f64 - reference_linear_ode(z0, grid, x0_of_lambda)).abs())
     }
 
     /// Reference solution of `dz/dlambda = -z + x0(lambda)` in f64, by
@@ -584,24 +585,26 @@ mod tests {
 
     /// Least-squares slope of log2(error) against log2(steps), i.e. the
     /// empirically observed order of convergence.
-    fn empirical_order<F>(kind: SolverKind, x0_of_lambda: F, step_counts: &[usize]) -> f64
+    fn empirical_order<F>(
+        kind: SolverKind,
+        x0_of_lambda: F,
+        step_counts: &[usize],
+    ) -> anyhow::Result<f64>
     where
         F: Fn(f64) -> f64 + Copy,
     {
-        let points: Vec<(f64, f64)> = step_counts
-            .iter()
-            .map(|&n| {
-                let grid = uniform_lambda_grid(SCHEDULE[0], SCHEDULE[SCHEDULE.len() - 1], n);
-                let err = oracle_error(kind, &grid, x0_of_lambda).max(1e-12);
-                ((n as f64).log2(), err.log2())
-            })
-            .collect();
+        let mut points: Vec<(f64, f64)> = Vec::with_capacity(step_counts.len());
+        for &n in step_counts {
+            let grid = uniform_lambda_grid(SCHEDULE[0], SCHEDULE[SCHEDULE.len() - 1], n);
+            let err = oracle_error(kind, &grid, x0_of_lambda)?.max(1e-12);
+            points.push(((n as f64).log2(), err.log2()));
+        }
         let m = points.len() as f64;
         let mx = points.iter().map(|p| p.0).sum::<f64>() / m;
         let my = points.iter().map(|p| p.1).sum::<f64>() / m;
         let num: f64 = points.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
         let den: f64 = points.iter().map(|p| (p.0 - mx).powi(2)).sum();
-        -num / den // error shrinks with steps, so negate to get a positive order
+        Ok(-num / den) // error shrinks with steps, so negate to get a positive order
     }
 
     #[test]
@@ -657,33 +660,32 @@ mod tests {
         let z = Tensor::<B, 2>::ones([1, 4], &device);
         let mut rng = StdRng::seed_from_u64(0);
         let mut oracle_called = false;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            integrate(
-                z,
-                &[1.0, 2.0],
-                |_, value| {
-                    oracle_called = true;
-                    value.clone()
-                },
-                SolverKind::Euler,
-                &mut rng,
-            )
-        }));
+        let result = integrate(
+            z,
+            &[1.0, 2.0],
+            |_, value| {
+                oracle_called = true;
+                value.clone()
+            },
+            SolverKind::Euler,
+            &mut rng,
+        );
         assert!(result.is_err(), "ascending schedule must be rejected");
         assert!(!oracle_called, "an ascending schedule reached the oracle");
     }
 
     #[test]
-    fn test_constant_oracle_convergence() {
+    fn test_constant_oracle_convergence() -> anyhow::Result<()> {
         // Deterministic solvers must all track the closed-form solution.
         for kind in SolverKind::deterministic() {
-            let err = constant_oracle_error(kind);
+            let err = constant_oracle_error(kind)?;
             assert!(
                 err < 1e-4,
                 "{} drifted off the closed form: {err}",
                 kind.name()
             );
         }
+        Ok(())
     }
 
     #[test]
@@ -732,28 +734,29 @@ mod tests {
     }
 
     #[test]
-    fn test_ddim_eta_is_reproducible_from_the_caller_seed() {
-        let run = |seed: u64| -> Vec<f32> {
+    fn test_ddim_eta_is_reproducible_from_the_caller_seed() -> anyhow::Result<()> {
+        let run = |seed: u64| -> anyhow::Result<Vec<f32>> {
             let device = Default::default();
             let mut rng = StdRng::seed_from_u64(seed);
-            integrate(
+            Ok(integrate(
                 Tensor::<B, 2>::ones([2, 8], &device),
                 &SCHEDULE,
                 |_, _| Tensor::zeros([2, 8], &device),
                 SolverKind::Ddim { eta: 1.0 },
                 &mut rng,
-            )
+            )?
             .into_data()
             .convert::<f32>()
             .iter::<f32>()
-            .collect()
+            .collect())
         };
-        assert_ne!(run(1), run(2), "eta > 0 should introduce stochasticity");
+        assert_ne!(run(1)?, run(2)?, "eta > 0 should introduce stochasticity");
         assert_eq!(
-            run(1),
-            run(1),
+            run(1)?,
+            run(1)?,
             "the same seed must replay the same trajectory"
         );
+        Ok(())
     }
 
     #[test]
@@ -807,7 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn test_third_order_residual_is_warmup_limited() {
+    fn test_third_order_residual_is_warmup_limited() -> anyhow::Result<()> {
         // 3M integrates the quadratic interpolant against the exact kernel, so
         // once its history is filled it adds no error at all on a quadratic
         // x0(lambda). The only residual left is the first (historyless) step,
@@ -821,36 +824,38 @@ mod tests {
             SolverKind::DpmPlusPlus3M,
             &uniform_lambda_grid(hi, lo, 8),
             quadratic,
-        );
+        )?;
         let err_16 = oracle_error(
             SolverKind::DpmPlusPlus3M,
             &uniform_lambda_grid(hi, lo, 16),
             quadratic,
-        );
+        )?;
 
         assert!(err_8 < 1e-4, "3M residual at 8 steps too large: {err_8:e}");
         assert!(
             err_16 < err_8 / 8.0,
             "residual must shrink faster than third order: {err_8:e} -> {err_16:e}"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_published_2m_is_not_an_exact_exponential_integrator() {
+    fn test_published_2m_is_not_an_exact_exponential_integrator() -> anyhow::Result<()> {
         // The published 2M weights the slope by (1 - e^-h) h / 2 instead of the
         // exact h - 1 + e^-h. Pinning that keeps the deviation intentional and
         // stops anyone "fixing" it into a different algorithm by accident.
         let grid = uniform_lambda_grid(SCHEDULE[0], SCHEDULE[SCHEDULE.len() - 1], 4);
         let affine = |lam: f64| 0.3 * lam - 0.7;
-        let err_2m = oracle_error(SolverKind::DpmPlusPlus2M, &grid, affine);
+        let err_2m = oracle_error(SolverKind::DpmPlusPlus2M, &grid, affine)?;
         assert!(
             err_2m > 1e-4,
             "2M unexpectedly exact on affine x0: {err_2m:e}"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_dpmpp2m_matches_published_update() {
+    fn test_dpmpp2m_matches_published_update() -> anyhow::Result<()> {
         // One multistep update recomputed by hand from Lu et al. (2022):
         //   z+ = (sigma_next / sigma) z + (1 - e^-h) D~,
         //   D~ = (1 + 1/2r) D_i - (1/2r) D_{i-1},  r = h_prev / h.
@@ -865,7 +870,7 @@ mod tests {
             |sigma, _z| Tensor::<B, 2>::full([1, 1], d_of(sigma) as f32, &device),
             SolverKind::DpmPlusPlus2M,
             &mut rng,
-        )
+        )?
         .into_scalar() as f64;
 
         // Step 1: warm-up (no history) is the plain first-order update.
@@ -881,16 +886,17 @@ mod tests {
             (got - z).abs() < 1e-5,
             "2M update drifted from the published formula: {got} vs {z}"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_empirical_orders_match_theory() {
+    fn test_empirical_orders_match_theory() -> anyhow::Result<()> {
         // Smooth, state-independent oracle; error must decay like steps^-order.
         let oracle = |lam: f64| (0.6 * lam).tanh();
         let counts = [8usize, 16, 32, 64];
 
         for kind in SolverKind::deterministic() {
-            let order = empirical_order(kind, oracle, &counts);
+            let order = empirical_order(kind, oracle, &counts)?;
             let expected = kind.order() as f64;
             assert!(
                 order >= expected - 0.25,
@@ -898,16 +904,17 @@ mod tests {
                 kind.name()
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_higher_order_beats_lower_order_at_equal_steps() {
+    fn test_higher_order_beats_lower_order_at_equal_steps() -> anyhow::Result<()> {
         let oracle = |lam: f64| (0.6 * lam).tanh();
         let grid = uniform_lambda_grid(SCHEDULE[0], SCHEDULE[SCHEDULE.len() - 1], 16);
 
-        let err_euler = oracle_error(SolverKind::Euler, &grid, oracle);
-        let err_2m = oracle_error(SolverKind::DpmPlusPlus2M, &grid, oracle);
-        let err_3m = oracle_error(SolverKind::DpmPlusPlus3M, &grid, oracle);
+        let err_euler = oracle_error(SolverKind::Euler, &grid, oracle)?;
+        let err_2m = oracle_error(SolverKind::DpmPlusPlus2M, &grid, oracle)?;
+        let err_3m = oracle_error(SolverKind::DpmPlusPlus3M, &grid, oracle)?;
 
         assert!(
             err_2m < err_euler,
@@ -917,5 +924,6 @@ mod tests {
             err_3m < err_2m,
             "3M ({err_3m:e}) should beat 2M ({err_2m:e})"
         );
+        Ok(())
     }
 }

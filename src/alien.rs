@@ -1613,7 +1613,7 @@ pub fn find_in_scope(
         .enumerate()
         .max_by(|a, b| a.1.total_cmp(b.1))
         .and_then(|(i, _)| names.get(i).cloned())
-        .unwrap_or_default();
+        .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
     let null_coh: Vec<f64> = null_scores.iter().map(|s| s.coherence).collect();
     let controls = ControlSummary {
         on_known: known_scores.len(),

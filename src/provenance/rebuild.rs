@@ -293,7 +293,9 @@ pub fn check_rebuild(pinned: &CorpusLock, fresh: &CorpusLock, require_pinned: bo
             if pa.map(|s| &s.sha256) == pb.map(|s| &s.sha256) {
                 continue;
             }
-            let ids = |s: Option<&IdSet>| s.map(|s| s.ids.clone()).unwrap_or_default();
+            let ids = |s: Option<&IdSet>| {
+                s.map(|s| s.ids.clone()).unwrap_or_default() // audit-allow: an absent Option uses its existing default value; this does not discard a Result
+            };
             id_diffs.push(json!({
                 "file": file,
                 "source": source,

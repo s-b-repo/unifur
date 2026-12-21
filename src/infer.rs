@@ -180,7 +180,11 @@ impl<B: Backend<FloatElem = f32>> InferenceEngine<B> {
     /// Splitting is not just a memory convenience: the sampler draws its
     /// initial latent per batch, so batching also bounds how much of a run one
     /// unlucky noise draw can affect.
-    pub fn classify(&self, pixel_values: Tensor<B, 4>, rng: &mut impl Rng) -> Predictions {
+    pub fn classify(
+        &self,
+        pixel_values: Tensor<B, 4>,
+        rng: &mut impl Rng,
+    ) -> anyhow::Result<Predictions> {
         self.classify_profiled(pixel_values, rng, &mut Profiler::new())
     }
 
@@ -190,7 +194,7 @@ impl<B: Backend<FloatElem = f32>> InferenceEngine<B> {
         pixel_values: Tensor<B, 4>,
         rng: &mut impl Rng,
         profiler: &mut Profiler,
-    ) -> Predictions {
+    ) -> anyhow::Result<Predictions> {
         let n = pixel_values.dims()[0];
         let batch_size = self.config.batch_size.max(1);
         let mb = self.config.to_multi_block();
@@ -206,7 +210,7 @@ impl<B: Backend<FloatElem = f32>> InferenceEngine<B> {
             let chunk = pixel_values.clone().narrow(0, offset, take);
 
             let start = std::time::Instant::now();
-            let (logits, batch_stats) = self.model.sample_multi_block(&chunk, &mb, rng);
+            let (logits, batch_stats) = self.model.sample_multi_block(&chunk, &mb, rng)?;
             profiler.record("sample_multi_block", start.elapsed());
 
             merge_stats(&mut stats, batch_stats);
@@ -233,12 +237,12 @@ impl<B: Backend<FloatElem = f32>> InferenceEngine<B> {
             offset += take;
         }
 
-        Predictions {
+        Ok(Predictions {
             logits: logits_out,
             labels,
             confidence,
             stats,
-        }
+        })
     }
 }
 
@@ -299,7 +303,7 @@ mod tests {
     #[test]
     fn test_shapes_and_confidence_range() -> anyhow::Result<()> {
         let e = engine(64)?;
-        let preds = e.classify(inputs(5), &mut StdRng::seed_from_u64(0));
+        let preds = e.classify(inputs(5), &mut StdRng::seed_from_u64(0))?;
         assert_eq!(preds.len(), 5);
         assert_eq!(preds.logits.len(), 5);
         assert!(preds.logits.iter().all(|r| r.len() == 10));
@@ -318,7 +322,7 @@ mod tests {
         let n = 7usize;
         for batch_size in [1usize, 2, 3, 64] {
             let e = engine(batch_size)?;
-            let preds = e.classify(inputs(n), &mut StdRng::seed_from_u64(1));
+            let preds = e.classify(inputs(n), &mut StdRng::seed_from_u64(1))?;
             assert_eq!(preds.len(), n, "batch_size {batch_size} lost results");
             // Every batch performs its own sampling run, so calls scale with
             // the number of chunks -- reported honestly rather than hidden.
@@ -425,7 +429,7 @@ mod tests {
         // Regression guard for the ledger merge: rates must remain
         // probabilities after accumulating across batches.
         let e = engine(2)?;
-        let preds = e.classify(inputs(5), &mut StdRng::seed_from_u64(4));
+        let preds = e.classify(inputs(5), &mut StdRng::seed_from_u64(4))?;
         for block in 0..preds.stats.ledger.num_blocks() {
             let rate = preds.stats.ledger.rejection_rate(block);
             assert!(
@@ -444,7 +448,8 @@ mod tests {
     fn test_profiler_records_each_batch() -> anyhow::Result<()> {
         let e = engine(2)?;
         let mut profiler = Profiler::new();
-        let _ = e.classify_profiled(inputs(5), &mut StdRng::seed_from_u64(3), &mut profiler);
+        let _preds =
+            e.classify_profiled(inputs(5), &mut StdRng::seed_from_u64(3), &mut profiler)?;
         // 5 inputs at batch size 2 => 3 sampling runs.
         assert_eq!(
             profiler

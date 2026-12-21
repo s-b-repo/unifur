@@ -99,12 +99,32 @@ impl ResponseScores {
     }
 }
 
+/// Whether a lexical window must contain EOS or may continue into another window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LexicalStop {
+    /// Preserve the fixed-answer decoder's forced final EOS.
+    Forced,
+    /// Emit EOS only when it beats content; a full content window continues.
+    Natural,
+}
+
 /// Greedy lexical decoding chooses content, then one EOS and right padding.
 /// If EOS loses at every position, use its highest margin over content.
 pub(super) fn lexical_row(
     logits: &[f32],
     vocab: usize,
     special: SpecialTokens,
+) -> Result<Vec<u32>> {
+    lexical_row_with_stop(logits, vocab, special, LexicalStop::Forced)
+}
+
+/// Decode one lexical window without inventing an end marker in continuation mode.
+pub(super) fn lexical_row_with_stop(
+    logits: &[f32],
+    vocab: usize,
+    special: SpecialTokens,
+    stopping: LexicalStop,
 ) -> Result<Vec<u32>> {
     special.validate(vocab)?;
     ensure!(
@@ -138,9 +158,11 @@ pub(super) fn lexical_row(
         }
         tokens.push(u32::try_from(best.0)?);
     }
-    let end = first_stop.unwrap_or(best_stop.0);
-    tokens[end] = u32::from(special.eos);
-    tokens[end + 1..].fill(u32::from(special.pad));
+    let end = first_stop.or_else(|| (stopping == LexicalStop::Forced).then_some(best_stop.0));
+    if let Some(end) = end {
+        tokens[end] = u32::from(special.eos);
+        tokens[end + 1..].fill(u32::from(special.pad));
+    }
     Ok(tokens)
 }
 

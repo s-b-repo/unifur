@@ -162,12 +162,12 @@ pub fn apply(config: &mut TrainConfig, key: &str, value: &str) -> anyhow::Result
             config.lr_schedule = crate::schedule::LrSchedule::parse(value, config.lr, config.steps)?
         }
         "moe_experts" => {
-            let mut moe = config.moe.unwrap_or_default();
+            let mut moe = config.moe.unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
             moe.num_experts = int(value)?;
             config.moe = Some(moe);
         }
         "moe_top_k" => {
-            let mut moe = config.moe.unwrap_or_default();
+            let mut moe = config.moe.unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
             moe.top_k = int(value)?;
             config.moe = Some(moe);
         }

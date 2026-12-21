@@ -64,6 +64,8 @@
 //!   that the mode is a performance decision and never a different program
 //! - [`cost`]: active parameters, FLOPs and resident state per token, counted
 //!   from the configuration
+//! - [`matched`]: compute-matched baselines -- `6·N·D` training-compute
+//!   accounting and a baseline row that refuses incomparable comparisons
 //! - [`schedule`]: LR schedules, EMA, gradient accumulation and clipping
 //! - [`reweight`]: per-sigma uncertainty weighting and importance sampling
 //! - [`train`]: block-wise training loop
@@ -85,9 +87,10 @@
 //! - [`qwen`]: Qwen3.8 weight inventory: architecture dims, checkpoint
 //!   tensor-name remap and per-shard audit (Phase B/C of
 //!   `docs/Frontier-27B-Plan.md`)
-//! - [`quality_coder`]: scaffolding for the agentic code refiner
-//!   described in `docs/Quality-Coder.md`. Data adapters + eval harness
-//!   only; no model is loaded or trained yet.
+//! - [`quality_coder`]: the agentic code refiner's data adapters, prompt
+//!   contract, synthetic fixtures and patch-eval harness, wired as
+//!   `dblocks qcoder` (`dataset|render|synthetic|eval`). No model is
+//!   loaded — predictions are scored from a file, gold targets included.
 //! - [`consistency`]: boundary / self / trajectory consistency losses
 //! - [`distill`]: teacher/student block distillation (KL + trajectory)
 //! - [`flow`]: rectified-flow objective and sampler
@@ -127,6 +130,20 @@
 //!   run gets (`--profile legacy|q1`; absent in a record means legacy)
 //! - [`admission`]: AntiCheat admission for text and token corpora that
 //!   reach a tokenizer outside the trace loader (AC-04)
+//! - [`batchrows`]: right-padded row batches of the specialist objective --
+//!   the per-row mean loss, its gradients, and the padding's absence from
+//!   both, certified (`student` group of [`verify`], registered centrally)
+//! - [`gates`]: the gate-threshold register (`gates-v1.json`, Q20) -- every
+//!   registered threshold checked against the public constant in force
+//! - [`ncm::byte_model`]: byte-level NCM runs — raw bytes framed as
+//!   BOS/EOS documents, sha256 at every stage boundary, and the
+//!   tamper-evident `integrity.json` a finished run is verified against
+//!   (`dblocks ncm train-bytes` / `verify-bytes`)
+//! - [`ncm::geom_reasoner`]: the byte-level geometric reasoner — a
+//!   Sophontic-inspired staged curriculum (explicit trace → latent answer)
+//!   over byte documents with counterfactual pairs, trained through the
+//!   sealed `train-bytes` pipeline and scored by strict flips
+//!   (`dblocks ncm train-geometric-bytes` / `geometric-eval`)
 //! - [`verify`]: numerical certificate suite (the quality gate)
 
 pub mod ablation;
@@ -137,7 +154,9 @@ pub mod alien;
 pub mod alienset;
 pub mod antipattern;
 pub mod audit;
+pub mod batchrows;
 pub mod blockexec;
+pub mod boxedmodule;
 pub mod bpe;
 pub mod character;
 pub mod cheat;
@@ -160,6 +179,7 @@ pub mod experiment;
 pub mod expert_index;
 pub mod expertlayout;
 pub mod flow;
+pub mod gates;
 
 pub mod geom3d;
 pub mod geomaugment;
@@ -186,6 +206,7 @@ pub mod lm;
 pub mod logging;
 pub mod loopgraph;
 pub mod lowrank;
+pub mod matched;
 pub mod merge;
 pub mod mix;
 pub mod mlcheat;

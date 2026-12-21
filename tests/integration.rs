@@ -1039,7 +1039,7 @@ fn integration_multi_block_strategies_and_solvers() -> anyhow::Result<()> {
                 ..MultiBlockConfig::default()
             };
             let (logits, stats): (_, SamplingStats) =
-                model.sample_multi_block(&pixels, &config, &mut rng);
+                model.sample_multi_block(&pixels, &config, &mut rng)?;
             assert_eq!(logits.dims(), [2, 10]);
             assert_eq!(stats.spans.len(), 2, "3 schedule points => 2 windows");
             // Heun evaluates the model twice per window; the others once.
@@ -1056,7 +1056,7 @@ fn integration_multi_block_strategies_and_solvers() -> anyhow::Result<()> {
 
     // Solver variety through the fixed-policy path too.
     for kind in SolverKind::deterministic() {
-        let logits = model.solve(&pixels, kind, 3, None, &mut rng);
+        let logits = model.solve(&pixels, kind, 3, None, &mut rng)?;
         assert_eq!(logits.dims(), [2, 10]);
     }
     Ok(())
@@ -1071,17 +1071,17 @@ fn integration_wider_spans_cost_more_layers() -> anyhow::Result<()> {
     let (pixels, _) = fixture_batch(&device);
     let mut rng = StdRng::seed_from_u64(11);
 
-    let run = |strategy: Strategy, rng: &mut StdRng| {
+    let run = |strategy: Strategy, rng: &mut StdRng| -> anyhow::Result<SamplingStats> {
         let config = MultiBlockConfig {
             strategy: Gated::uniform(strategy, QualityGateConfig::lenient()),
             num_steps: Some(3),
             ..MultiBlockConfig::default()
         };
-        model.sample_multi_block(&pixels, &config, rng).1
+        Ok(model.sample_multi_block(&pixels, &config, rng)?.1)
     };
 
-    let sequential = run(Strategy::Sequential, &mut rng);
-    let parallel = run(Strategy::Parallel { k: 2 }, &mut rng);
+    let sequential = run(Strategy::Sequential, &mut rng)?;
+    let parallel = run(Strategy::Parallel { k: 2 }, &mut rng)?;
     assert!(
         parallel.layers_executed > sequential.layers_executed,
         "k=2 must execute more layers than k=1: {} vs {}",
@@ -1113,18 +1113,18 @@ fn integration_mixed_precision_is_reported_where_it_applies() -> anyhow::Result<
         model.sample_multi_block(&pixels, &config, &mut StdRng::seed_from_u64(5))
     };
 
-    let (_, full) = run(PrecisionPolicy::default());
+    let (_, full) = run(PrecisionPolicy::default())?;
     assert_eq!(full.reduced_precision_windows, 0);
 
     // A switch above sigma_max means every window is below it, so the policy
     // must fall back to f32 everywhere.
-    let (_, never) = run(PrecisionPolicy::mixed(Precision::Bf16, 1e9));
+    let (_, never) = run(PrecisionPolicy::mixed(Precision::Bf16, 1e9))?;
     assert_eq!(
         never.reduced_precision_windows, 0,
         "switch above sigma_max must not trigger"
     );
 
-    let (_, coarse) = run(PrecisionPolicy::full(Precision::Bf16));
+    let (_, coarse) = run(PrecisionPolicy::full(Precision::Bf16))?;
     assert!(
         coarse.reduced_precision_windows > 0,
         "bf16 everywhere must be reported"
@@ -1257,7 +1257,7 @@ fn integration_inference_engine_batches_and_ranks() -> anyhow::Result<()> {
     );
 
     let pixels = Tensor::<B, 4>::random([5, 3, 32, 32], Distribution::Uniform(-0.5, 0.5), &device);
-    let preds = engine.classify(pixels, &mut StdRng::seed_from_u64(9));
+    let preds = engine.classify(pixels, &mut StdRng::seed_from_u64(9))?;
     assert_eq!(preds.len(), 5);
     for row in preds.top_k(3) {
         assert_eq!(row.len(), 3);
@@ -1615,20 +1615,20 @@ fn integration_mean_span_width_excludes_corrector_evaluations() -> anyhow::Resul
     let model = tiny_model(&device)?;
     let (pixels, _) = fixture_batch(&device);
 
-    let run = |solver: SolverKind| {
+    let run = |solver: SolverKind| -> anyhow::Result<SamplingStats> {
         let config = MultiBlockConfig {
             strategy: Gated::uniform(Strategy::Sequential, QualityGateConfig::lenient()),
             solver,
             num_steps: Some(3),
             ..MultiBlockConfig::default()
         };
-        model
-            .sample_multi_block(&pixels, &config, &mut StdRng::seed_from_u64(2))
-            .1
+        Ok(model
+            .sample_multi_block(&pixels, &config, &mut StdRng::seed_from_u64(2))?
+            .1)
     };
 
-    let euler = run(SolverKind::Euler);
-    let heun = run(SolverKind::Heun);
+    let euler = run(SolverKind::Euler)?;
+    let heun = run(SolverKind::Heun)?;
     assert!(
         heun.model_calls > euler.model_calls,
         "Heun must cost more calls"

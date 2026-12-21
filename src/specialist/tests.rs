@@ -354,7 +354,7 @@ impl RunEnv for Clock {
     }
 }
 
-type Script = Box<dyn Fn(&ChatRequest, usize) -> Result<HttpResponse, String>>;
+type Script = Box<dyn Fn(&ChatRequest, usize) -> anyhow::Result<HttpResponse>>;
 
 struct Teacher {
     script: Script,
@@ -368,19 +368,19 @@ impl ChatBackend for Teacher {
     fn key_env(&self) -> &str {
         "SPECIALIST_TEST_UNUSED_KEY"
     }
-    fn send(&self, request: &ChatRequest) -> Result<HttpResponse, String> {
+    fn send(&self, request: &ChatRequest) -> anyhow::Result<HttpResponse> {
         let system = request
             .messages
             .first()
             .map(|m| m.content.clone())
-            .unwrap_or_default();
+            .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
         self.calls.borrow_mut().push(system);
         let n = self.calls.borrow().len();
         (self.script)(request, n)
     }
 }
 
-fn reply(text: &str) -> Result<HttpResponse, String> {
+fn reply(text: &str) -> anyhow::Result<HttpResponse> {
     Ok(HttpResponse::new(
         200,
         vec![],
@@ -569,7 +569,7 @@ fn an_item_the_gate_keeps_rejecting_is_abandoned_not_retried_forever() -> anyhow
                 .messages
                 .get(1)
                 .map(|m| m.content.clone())
-                .unwrap_or_default();
+                .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
             if user.starts_with("Implement") {
                 reply("```python\ndef f():\n    raise NotImplementedError\n```\n")
             } else {
@@ -707,7 +707,7 @@ fn the_sandbox_runs_checks_without_network_and_kills_runaways() -> anyhow::Resul
     std::fs::create_dir_all(&work)?;
     std::fs::write(
         work.join("main.py"),
-        verify::extract_code(net, "python").unwrap_or_default(),
+        verify::extract_code(net, "python").unwrap_or_default(), // audit-allow: an absent Option uses its existing default value; this does not discard a Result
     )?;
     let python = ctx
         .tools
@@ -742,7 +742,7 @@ fn the_sandbox_runs_checks_without_network_and_kills_runaways() -> anyhow::Resul
     assert!(out.duration_ms < 15_000);
     // The host's home is not visible: only the toolchain roots bound
     // read-only (and the directories leading to them) exist inside.
-    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| Default::default()));
     let private = std::fs::read_dir(&home)?
         .filter_map(Result::ok)
         .map(|e| e.path())

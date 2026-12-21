@@ -1265,7 +1265,7 @@ mod tests {
     #[test]
     fn qwen_tokenizer_parity_against_reference() -> anyhow::Result<()> {
         let candidates = [
-            std::env::var("QWEN_TOKENIZER_JSON").unwrap_or_default(),
+            std::env::var("QWEN_TOKENIZER_JSON").unwrap_or_else(|_| Default::default()),
             "/srv/m-sdd/unifur/tokenizers/qwen38-source/tokenizer.json".to_string(),
         ];
         let path = candidates
@@ -1597,7 +1597,7 @@ mod tests {
     #[test]
     fn test_real_world_file_loads_and_roundtrips() -> anyhow::Result<()> {
         let candidates = [
-            std::env::var("GLM_TOKENIZER_JSON").unwrap_or_default(),
+            std::env::var("GLM_TOKENIZER_JSON").unwrap_or_else(|_| Default::default()),
             "/srv/m-sdd/GLM-5.3-Flash-peregrine/tokenizer.json".to_string(),
             "/srv/m-sda/GLM-5.2-r5/tokenizer.json".to_string(),
         ];

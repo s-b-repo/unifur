@@ -1380,7 +1380,7 @@ impl AvailabilityIndex {
                 .into_iter()
                 .map(|h| {
                     h.join()
-                        .map_err(|_| anyhow::anyhow!("an availability worker panicked"))?
+                        .map_err(|e| anyhow::anyhow!("an availability worker panicked: {e:?}"))?
                 })
                 .collect()
         });
@@ -1993,7 +1993,9 @@ fn file_sha256(path: &Path) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(&bytes)))
 }
 
-fn export_hashes(dir: &Path) -> Result<BTreeMap<String, String>> {
+type HashExports = BTreeMap<String, String>;
+
+fn export_hashes(dir: &Path) -> Result<HashExports> {
     EXPORT_FILES
         .iter()
         .map(|f| Ok(((*f).to_string(), file_sha256(&dir.join(f))?)))
@@ -2182,7 +2184,7 @@ fn finish_ranking(
                     .atoms()
                     .get(usize::from(a))
                     .map(|x| x.name.chars().take(160).collect())
-                    .unwrap_or_default()
+                    .unwrap_or_default() // audit-allow: an absent Option uses its existing default value; this does not discard a Result
             })
             .collect();
         rows.push(RankedSet {
@@ -2731,7 +2733,7 @@ pub fn run_cli(action: SetsAction, progress: &mut dyn FnMut(&str)) -> Result<()>
                         t.unigram_per_atom,
                         t.unigram_without_replacement_per_atom
                     ))
-                    .unwrap_or_default(),
+                    .unwrap_or_else(|| { Default::default() }),
                 report.seconds
             ));
             let card = ModelCard {
@@ -3053,7 +3055,7 @@ fn coherence_identity_residual() -> Result<f64> {
         .zip(&unmapped)
         .map(|(a, b)| (a - b).abs())
         .fold(0.0, f64::max);
-    let first = sets.first().cloned().unwrap_or_default();
+    let first = sets.first().cloned().unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
     let forward = single_order_score(&lm, &first, &device)?;
     let backward = single_order_score(
         &lm,

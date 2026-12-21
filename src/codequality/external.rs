@@ -1,6 +1,8 @@
-//! External-tool-backed analyzer. Compiled regardless of the
-//! `codequality-external` feature; the implementation is empty when the
-//! feature is off so the rest of the pipeline compiles unchanged.
+//! External-tool-backed analyzer. Compiled in every build: without the
+//! `codequality-external` feature the shelling-out implementation is
+//! replaced by a refusal — an unconfigured analyzer declines (`Ok(None)`),
+//! a configured one is an error naming the missing feature, so the field is
+//! read in both builds and no caller can believe a tool ran when it did not.
 
 use super::ExternalAnalyzer;
 
@@ -61,7 +63,9 @@ pub fn run(analyzer: &ExternalAnalyzer, source: &str) -> anyhow::Result<Option<f
                 // rather than scored.
                 result.with_context(|| format!("write source to external analyzer {program:?}"))?;
             }
-            Err(_) => anyhow::bail!("the stdin writer for external analyzer {program:?} panicked"),
+            Err(e) => {
+                anyhow::bail!("the stdin writer for external analyzer {program:?} panicked: {e:?}")
+            }
         }
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -151,8 +155,16 @@ fn diagnostic_or_file(value: &serde_json::Value) -> usize {
 }
 
 #[cfg(not(feature = "codequality-external"))]
-pub fn run(_analyzer: &ExternalAnalyzer, _source: &str) -> anyhow::Result<Option<f32>> {
-    Ok(None)
+pub fn run(analyzer: &ExternalAnalyzer, _source: &str) -> anyhow::Result<Option<f32>> {
+    if analyzer.command.is_empty() && analyzer.runner.is_none() {
+        return Ok(None);
+    }
+    anyhow::bail!(
+        "external analyzer {:?} is configured but this build was compiled without the \
+         `codequality-external` Cargo feature, so no tool can be run; rebuild with \
+         --features codequality-external or drop the external dimension",
+        analyzer.name
+    )
 }
 
 #[cfg(test)]

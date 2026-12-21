@@ -150,6 +150,11 @@ impl<B: Backend> TopKRouter<B> {
         }
     }
 
+    /// Only the projection belongs to the optimizer. Balance bias is control state.
+    pub(crate) fn projection_ids(&self) -> Vec<burn::module::ParamId> {
+        burn::module::list_param_ids::<_, B>(&self.linear)
+    }
+
     /// Raw logits `[T, out_features]` for an already-assembled router input.
     pub fn logits(&self, input: Tensor<B, 2>) -> Tensor<B, 2> {
         self.linear.forward(input)
@@ -214,6 +219,7 @@ impl<B: Backend> TopKRouter<B> {
             return;
         };
         let width = self.width();
+        // audit-allow: shape precondition: load/state tensors are built by the same forward pass from this module's config; mismatch is a programming error
         assert_eq!(load.len(), width, "one load fraction per expert required");
         let share = 1.0 / width as f32;
         let delta: Vec<f32> = load
@@ -493,6 +499,7 @@ impl<B: Backend> LayerRouting<B> {
     /// Record the `batch x seq_len` layout of the routed tokens, so adjacent
     /// positions can be compared within a sequence (roadmap 25.6).
     pub fn with_sequence(mut self, batch: usize, seq_len: usize) -> Self {
+        // audit-allow: shape precondition: load/state tensors are built by the same forward pass from this module's config; mismatch is a programming error
         assert_eq!(
             batch * seq_len,
             self.tokens,
@@ -520,7 +527,14 @@ impl<B: Backend> LayerRouting<B> {
             .collect();
         let entropy: f32 = self.entropy.clone().into_scalar().elem::<f32>();
         let mut stats = RoutingStats::from_load(load, entropy, self.tokens);
-        stats.stability = crate::routing::token_stability(&self.top1, self.batch, self.seq_len);
+        stats.stability =
+            match crate::routing::token_stability(&self.top1, self.batch, self.seq_len) {
+                Ok(value) => value,
+                Err(err) => {
+                    eprintln!("routing: token_stability invariant violated: {err:#}");
+                    f32::NAN
+                }
+            };
         stats.kind = self.kind;
         stats
     }
@@ -627,6 +641,7 @@ impl RoutingStats {
 
     /// Fold another measurement of the **same** layer in, weighted by tokens.
     pub fn merge(&mut self, other: &RoutingStats) {
+        // audit-allow: shape precondition: load/state tensors are built by the same forward pass from this module's config; mismatch is a programming error
         assert_eq!(
             self.load.len(),
             other.load.len(),
@@ -909,6 +924,7 @@ impl<B: Backend> MoELayer<B> {
         // there is no `Option` to be wrong about, and the width check below is
         // what guarantees the caller passed the state this router was built for.
         let s = state.dims()[2];
+        // audit-allow: shape precondition: load/state tensors are built by the same forward pass from this module's config; mismatch is a programming error
         assert_eq!(
             s, self.state_size,
             "routing state width {s} does not match the router's {}",

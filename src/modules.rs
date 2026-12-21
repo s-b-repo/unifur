@@ -411,11 +411,15 @@ fn read_params<B: Backend, M: Module<B>>(module: &M) -> Result<Vec<RawParam>> {
         out: Vec<Result<RawParam>>,
     }
     impl<B: Backend> ModuleVisitor<B> for Reader {
-        fn enter_module(&mut self, name: &str, _container_type: &str) {
+        fn enter_module(&mut self, name: &str, container_type: &str) {
+            _ = container_type; // path matching is by module name only
             self.path.push(name.to_owned());
         }
-        fn exit_module(&mut self, _name: &str, _container_type: &str) {
-            self.path.truncate(self.path.len().saturating_sub(1));
+        fn exit_module(&mut self, name: &str, container_type: &str) {
+            _ = container_type;
+            if self.path.last().is_some_and(|last| last.as_str() == name) {
+                self.path.pop();
+            }
         }
         fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
             let data = param.val().into_data();
@@ -453,11 +457,15 @@ fn param_shapes<B: Backend, M: Module<B>>(module: &M) -> Vec<(String, ParamId, V
         out: Vec<(String, ParamId, Vec<usize>)>,
     }
     impl<B: Backend> ModuleVisitor<B> for Shapes {
-        fn enter_module(&mut self, name: &str, _container_type: &str) {
+        fn enter_module(&mut self, name: &str, container_type: &str) {
+            _ = container_type; // path matching is by module name only
             self.path.push(name.to_owned());
         }
-        fn exit_module(&mut self, _name: &str, _container_type: &str) {
-            self.path.truncate(self.path.len().saturating_sub(1));
+        fn exit_module(&mut self, name: &str, container_type: &str) {
+            _ = container_type;
+            if self.path.last().is_some_and(|last| last.as_str() == name) {
+                self.path.pop();
+            }
         }
         fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
             self.out
@@ -1437,7 +1445,7 @@ impl ModuleStore {
             modules
                 .get(box_idx)
                 .map(ToString::to_string)
-                .unwrap_or_default()
+                .unwrap_or_default() // audit-allow: an absent Option uses its existing default value; this does not discard a Result
         };
         let base = self.read_base()?;
         let mut loaded: BTreeMap<usize, BTreeMap<(String, SliceKind), OwnedTensor>> =
@@ -1598,11 +1606,15 @@ struct Loader {
 }
 
 impl<B: Backend> ModuleMapper<B> for Loader {
-    fn enter_module(&mut self, name: &str, _container_type: &str) {
+    fn enter_module(&mut self, name: &str, container_type: &str) {
+        _ = container_type; // path matching is by module name only
         self.path.push(name.to_owned());
     }
-    fn exit_module(&mut self, _name: &str, _container_type: &str) {
-        self.path.truncate(self.path.len().saturating_sub(1));
+    fn exit_module(&mut self, name: &str, container_type: &str) {
+        _ = container_type;
+        if self.path.last().is_some_and(|last| last.as_str() == name) {
+            self.path.pop();
+        }
     }
     fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
         let path = self.path.join(".");

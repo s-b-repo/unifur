@@ -150,6 +150,7 @@ pub fn label_weights<B: Backend>(
     let flat: Vec<f32> = labels
         .iter()
         .flat_map(|row| {
+            // audit-allow: length precondition: rows are produced by the corpus/mix pipeline with the one configured window length; mismatch is a programming error
             assert_eq!(row.len(), n, "every label row must be the window length");
             row.iter().map(|l| table[usize::from(*l)])
         })
@@ -283,6 +284,7 @@ impl LmConfig {
 
     /// Assign an attention mode to every layer (roadmap Phase 25).
     pub fn with_attention(mut self, schedule: AttentionSchedule) -> Self {
+        // audit-allow: builder precondition: the schedule must cover this model's layers as validated at LanguageModel construction; mismatch is a programming error
         assert_eq!(
             schedule.num_layers(),
             self.num_layers,
@@ -1019,6 +1021,7 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
 
     /// Contiguous layer window owned by `block_idx`.
     pub fn layer_range(&self, block_idx: usize) -> std::ops::Range<usize> {
+        // audit-allow: index precondition: block_idx comes from iteration over this model's own blocks; out-of-range is a programming error
         assert!(
             block_idx < self.num_blocks,
             "block {block_idx} out of range"
@@ -1039,6 +1042,7 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
     fn embed_at(&self, tokens: Tensor<B, 2, Int>, offset: usize) -> Tensor<B, 3> {
         let [_, n] = tokens.dims();
         if self.bounded {
+            // audit-allow: shape precondition: dims/offset derive from this module's own configured widths and the caller's forward pass; mismatch is a programming error
             assert!(
                 offset + n <= self.context,
                 "sequence of {} exceeds the {} the position table covers",
@@ -1185,6 +1189,69 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
             },
             states,
         )
+    }
+
+    /// Index of the first hierarchical MoSME trunk layer, if any. Layers
+    /// strictly before this index belong exclusively to the shared base and
+    /// carry no expert parameters.
+    pub fn first_mosme_layer(&self) -> Option<usize> {
+        self.layers.iter().position(DbLayer::is_hierarchical)
+    }
+
+    /// Run `start_layer..num_layers` returning only the final pre-norm hidden
+    /// state and combined routing auxiliary loss — skipping both the discarded
+    /// output-head matmul and per-layer activation retention. When
+    /// `start_hidden` is `Some`, embedding and layers `0..start_layer` are
+    /// skipped entirely (e.g. from a detached/cached frozen base prefix).
+    pub(crate) fn forward_hidden_with_options(
+        &self,
+        tokens: Option<Tensor<B, 2, Int>>,
+        start_layer: usize,
+        start_hidden: Option<Tensor<B, 3>>,
+        valid_mask: Option<Tensor<B, 2>>,
+        sparse_dispatch: bool,
+    ) -> anyhow::Result<(Tensor<B, 3>, Option<crate::vit::RouterAux<B>>)> {
+        anyhow::ensure!(
+            start_layer <= self.layers.len(),
+            "layer {start_layer} is past the {} layers of the trunk",
+            self.layers.len()
+        );
+        let (mut hidden, device, b, loop_start) = match start_hidden {
+            Some(h) => {
+                anyhow::ensure!(
+                    !self.has_routing_state() || start_layer == 0,
+                    "a trunk with a routing state cannot start at layer {start_layer}"
+                );
+                let device = h.device();
+                let b = h.dims()[0];
+                (h, device, b, start_layer)
+            }
+            None => {
+                let tokens = tokens.ok_or_else(|| {
+                    anyhow::anyhow!("forward_hidden_with_options needs tokens or start_hidden")
+                })?;
+                let device = tokens.device();
+                let b = tokens.dims()[0];
+                let h = self.embed(tokens);
+                (h, device, b, 0)
+            }
+        };
+        let cond = self.conditioning(b, &device);
+        let mut balance: Option<crate::vit::RouterAux<B>> = None;
+        let mut carry = LayerCarry::at(0);
+        carry.valid_mask = valid_mask;
+        carry.sparse_dispatch = sparse_dispatch;
+        for layer in self.layers.iter().skip(loop_start) {
+            let (next, aux) = layer.forward(hidden, &cond, &mut carry);
+            hidden = next;
+            if let Some(aux) = aux {
+                balance = Some(match balance {
+                    None => aux,
+                    Some(acc) => acc.combine(aux),
+                });
+            }
+        }
+        Ok((hidden, balance))
     }
 
     /// Every layer.
@@ -1401,6 +1468,26 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
     /// covers. Truncation is the caller's decision — silently dropping the
     /// oldest positions would change the conditioning without saying so.
     pub fn forward_cached(&self, tokens: Tensor<B, 2, Int>, cache: &mut KvCache<B>) -> LmOutput<B> {
+        self.forward_cached_states(tokens, cache).1
+    }
+
+    /// [`Self::forward_cached`]'s hidden states, for a consumer that refines
+    /// them rather than reading them off the tied head.
+    ///
+    /// This is the same cached pass — same absolute positions, same layer
+    /// caches, same cache bookkeeping, same assertions (a bounded model
+    /// refuses to run past its position table, and a cache built for another
+    /// model is refused outright rather than zipped short) — returning the
+    /// post-final-norm hidden
+    /// states `[b, n, h]`. The `GeometricStudent` needs them because its
+    /// geometric stream reads the trunk's states, not its logits, and a cached
+    /// generation that dropped them would have to recompute the trunk to run
+    /// the stream, which is the whole cost being saved.
+    pub fn forward_cached_states(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        cache: &mut KvCache<B>,
+    ) -> (Tensor<B, 3>, LmOutput<B>) {
         let device = tokens.device();
         let [b, m] = tokens.dims();
         let offset = cache.position();
@@ -1445,14 +1532,15 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         let hidden = self.final_norm.forward(hidden);
         let [bb, n, h] = hidden.dims();
         let logits = hidden
+            .clone()
             .reshape([bb * n, h])
             .matmul(self.embedding_weight().transpose())
             .reshape([bb, n, self.vocab_size]);
-
-        LmOutput {
+        let out = LmOutput {
             logits,
             balance_loss: balance,
-        }
+        };
+        (hidden, out)
     }
 
     /// A cache sized for this model.
@@ -2205,6 +2293,234 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
 
         (ids, stats)
     }
+
+    /// Greedy decoding with multi-token-prediction drafts and exact
+    /// verification (roadmap 27).
+    ///
+    /// Each round commits the trunk's own greedy token, drafts the next
+    /// few from the MTP heads (`mtp_heads[k]` predicts the token `k + 1`
+    /// positions past the last hidden state, through the same tied head),
+    /// then runs one verification forward over the drafts and keeps the
+    /// longest prefix the trunk agrees with — the first disagreement is
+    /// replaced by the trunk's own arg-max, and a fully accepted round
+    /// earns the bonus token the verification forward already predicted.
+    /// The committed sequence is therefore exactly greedy decoding's,
+    /// whatever the drafts got wrong; the drafts only decide how many
+    /// tokens a round of two forwards buys. With untrained (zero-residual)
+    /// heads the drafts are the main head's picks read off one hidden
+    /// state, acceptance is poor, and the cost is honest in
+    /// [`SpeculativeStats`]: roughly two calls per committed token instead
+    /// of greedy's one.
+    ///
+    /// Greedy only: exact speculative *sampling* needs the rejection-
+    /// sampling correction, which this does not implement, so there is no
+    /// sampling parameter to misuse. Stops at `<eos>`, at `max_new`
+    /// generated tokens, or at the context edge — whichever comes first.
+    /// The edge is a stated limitation, shared with
+    /// [`Self::generate_cached`]: past it, one verification window ending
+    /// at the last draft conditions each position differently from the
+    /// sliding per-token windows [`Self::generate`] predicts from, and
+    /// the greedy equivalence would no longer hold. A prompt longer than
+    /// the context is truncated from the left first, as cached decoding
+    /// truncates it.
+    ///
+    /// # Errors
+    ///
+    /// A model built without MTP heads (`mtp_steps == 0`) has nothing to
+    /// draft with; that is refused by name rather than silently degrading
+    /// to a slower greedy loop.
+    pub fn generate_speculative(
+        &self,
+        prompt: &[u16],
+        max_new: usize,
+        device: &B::Device,
+    ) -> anyhow::Result<(Vec<u16>, SpeculativeStats)> {
+        let heads = self
+            .mtp_heads
+            .as_ref()
+            .filter(|heads| !heads.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "speculative decoding needs multi-token prediction heads: build the \
+                     model with mtp_steps >= 1 (this one has none to draft with)"
+                )
+            })?;
+        let argmax = |logits: &Tensor<B, 2>| -> anyhow::Result<u16> {
+            let idx: Vec<i64> = logits
+                .clone()
+                .argmax(1)
+                .squeeze_dim::<1>(1)
+                .into_data()
+                .convert::<i64>()
+                .iter()
+                .collect();
+            let best = idx
+                .first()
+                .copied()
+                .ok_or_else(|| anyhow::anyhow!("a logits row with no entries has no arg-max"))?;
+            u16::try_from(best)
+                .map_err(|err| anyhow::anyhow!("arg-max {best} is not a token id: {err}"))
+        };
+        let window = |seq: &[u16]| -> Vec<i64> {
+            let start = seq.len().saturating_sub(self.context);
+            seq[start..].iter().map(|t| i64::from(*t)).collect()
+        };
+
+        let mut ids: Vec<u16> = prompt.to_vec();
+        if ids.is_empty() {
+            ids.push(Special::Bos.id());
+        }
+        if ids.len() > self.context {
+            ids.drain(..ids.len() - self.context);
+        }
+        let mut stats = SpeculativeStats::default();
+        // Drafts per round beyond the trunk's own token: `heads[0]` predicts
+        // the same slot the main head already commits exactly, so the draft
+        // chain starts at `heads[1]`.
+        let draft_cap = (heads.len() - 1).min(self.context.saturating_sub(1));
+
+        while stats.committed < max_new {
+            // Stop at the context edge, like `generate_cached`: past it the
+            // verification forward's conditioning (one window ending at the
+            // last draft) is not the per-token sliding window `generate`
+            // predicts each token from, so the greedy equivalence this
+            // function promises would silently break. Inside the edge the
+            // two windows are the same sequence and the claim is exact.
+            if ids.len() >= self.context {
+                break;
+            }
+            let remaining = max_new - stats.committed;
+            let win = window(&ids);
+            let n = win.len();
+            let tokens = Tensor::<B, 1, Int>::from_ints(win.as_slice(), device).reshape([1, n]);
+            let (out, states) = self.forward_span_states(tokens, 0..self.num_layers(), None);
+            stats.model_calls += 1;
+            stats.rounds += 1;
+            let last_logits = out.logits.clone().narrow(1, n - 1, 1);
+            let [_, _, vocab] = out.logits.dims();
+            let c1 = argmax(&last_logits.reshape([1, vocab]))?;
+
+            if remaining == 1 {
+                ids.push(c1);
+                stats.committed += 1;
+                if c1 == Special::Eos.id() {
+                    break;
+                }
+                continue;
+            }
+
+            // Drafts from the last position's final-norm hidden state,
+            // exactly as the MTP loss reads them.
+            let h_last = states.last().ok_or_else(|| {
+                anyhow::anyhow!("the trunk produced no hidden states for an empty span")
+            })?;
+            let hnorm = self.final_norm.forward(h_last.clone().narrow(1, n - 1, 1));
+            let [_, _, hidden] = hnorm.dims();
+            let embed = self.embedding_weight();
+            // Keep the whole verification window inside the context: the
+            // appended block fits in the room left after the committed
+            // prefix, so nothing is truncated and every position's
+            // conditioning matches the greedy pass token for token.
+            let room = self.context - ids.len() - 1;
+            let drafts_here = draft_cap.min(remaining - 1).min(room);
+            let mut appended: Vec<u16> = vec![c1];
+            for head in heads.iter().skip(1).take(drafts_here) {
+                let pred = hnorm.clone() + head.forward(hnorm.clone());
+                let logits_k = pred.reshape([1, hidden]).matmul(embed.clone().transpose());
+                appended.push(argmax(&logits_k)?);
+            }
+            stats.drafted += appended.len() - 1;
+
+            // Verification: one forward over the committed prefix plus the
+            // appended block; position of `appended[j]` in that window
+            // predicts the slot `appended[j + 1]` was drafted for.
+            let mut combined = ids.clone();
+            combined.extend_from_slice(&appended);
+            let wstart = combined.len().saturating_sub(self.context);
+            let win2 = window(&combined);
+            let n2 = win2.len();
+            let tokens2 = Tensor::<B, 1, Int>::from_ints(win2.as_slice(), device).reshape([1, n2]);
+            let verified = self.forward(tokens2);
+            stats.model_calls += 1;
+            let predict_at = |offset_in_appended: usize| -> anyhow::Result<u16> {
+                // `ids.len() + offset - wstart` is `appended[offset]`'s
+                // position in the verification window.
+                let pos = ids.len() + offset_in_appended - wstart;
+                argmax(
+                    &verified
+                        .logits
+                        .clone()
+                        .narrow(1, pos, 1)
+                        .reshape([1, vocab]),
+                )
+            };
+
+            let mut round_tokens: Vec<u16> = vec![c1];
+            let mut rejected = false;
+            for (j, token) in appended.iter().enumerate().skip(1) {
+                let predicted = predict_at(j - 1)?;
+                if predicted == *token {
+                    round_tokens.push(predicted);
+                    stats.accepted += 1;
+                } else {
+                    round_tokens.push(predicted);
+                    rejected = true;
+                    break;
+                }
+            }
+            if !rejected {
+                round_tokens.push(predict_at(appended.len() - 1)?);
+            }
+
+            for token in round_tokens {
+                if stats.committed >= max_new {
+                    break;
+                }
+                ids.push(token);
+                stats.committed += 1;
+                if token == Special::Eos.id() {
+                    return Ok((ids, stats));
+                }
+            }
+        }
+        Ok((ids, stats))
+    }
+}
+
+/// What speculative decoding cost, and whether the drafts earned it.
+#[derive(Debug, Clone, Default)]
+pub struct SpeculativeStats {
+    /// Tokens actually emitted.
+    pub committed: usize,
+    /// Forward passes performed (two per round, one on the final token).
+    pub model_calls: usize,
+    /// Verification rounds run.
+    pub rounds: usize,
+    /// Draft tokens proposed beyond each round's trunk token.
+    pub drafted: usize,
+    /// Drafts the trunk's verification confirmed.
+    pub accepted: usize,
+}
+
+impl SpeculativeStats {
+    /// Forward passes per emitted token; 1.0 is plain greedy decoding.
+    /// Below 1.0 is the whole point of speculation — several committed
+    /// tokens per round — and above it (poor drafts) is its honest cost.
+    pub fn calls_per_token(&self) -> f64 {
+        if self.committed == 0 {
+            return 0.0;
+        }
+        self.model_calls as f64 / self.committed as f64
+    }
+
+    /// Fraction of drafts the trunk confirmed; 0.0 when nothing was drafted.
+    pub fn acceptance_rate(&self) -> f64 {
+        if self.drafted == 0 {
+            return 0.0;
+        }
+        // audit-allow: draft counts are far below 2^53
+        self.accepted as f64 / self.drafted as f64
+    }
 }
 
 /// What lookahead decoding cost, and whether it got what it paid for.
@@ -2457,12 +2773,16 @@ struct LinearCollector {
 }
 
 impl<B: Backend> burn::module::ModuleVisitor<B> for LinearCollector {
-    fn enter_module(&mut self, name: &str, _container_type: &str) {
+    fn enter_module(&mut self, name: &str, container_type: &str) {
+        _ = container_type; // path matching is by module name only
         self.path.push(name.to_string());
     }
 
-    fn exit_module(&mut self, _name: &str, _container_type: &str) {
-        self.path.pop();
+    fn exit_module(&mut self, name: &str, container_type: &str) {
+        _ = container_type;
+        if self.path.last().is_some_and(|last| last.as_str() == name) {
+            self.path.pop();
+        }
     }
 
     fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
@@ -3607,6 +3927,58 @@ mod tests {
     }
 
     #[test]
+    fn test_speculative_generation_matches_greedy() -> anyhow::Result<()> {
+        // Speculation changes cost, never output: MTP drafts (here the
+        // untrained, zero-residual heads, so poor drafts) verified by the
+        // trunk must emit exactly the greedy sequence, token for token.
+        let device = Default::default();
+        let config = LmConfig::tiny().with_mtp(3, 1.0);
+        let m = LanguageModel::<B>::new(&config, &device)?;
+        let prompt = ByteTokenizer::new().encode("once ");
+        let max_new = m.context() - prompt.len();
+        let greedy = m.generate(
+            &prompt,
+            max_new,
+            &Sampling::Greedy,
+            &mut StdRng::seed_from_u64(4),
+            &device,
+        );
+        let (speculative, stats) = m.generate_speculative(&prompt, max_new, &device)?;
+        assert_eq!(
+            speculative, greedy,
+            "speculative decoding changed the greedy output"
+        );
+        assert_eq!(
+            stats.committed,
+            greedy.len() - prompt.len(),
+            "the stats must account for every emitted token"
+        );
+        assert!(
+            stats.accepted <= stats.drafted,
+            "accepted {} drafts out of {} proposed",
+            stats.accepted,
+            stats.drafted
+        );
+        assert!(
+            stats.model_calls >= stats.rounds && stats.rounds > 0,
+            "every round costs at least the drafting forward: {stats:?}"
+        );
+
+        // A model without MTP heads refuses by name instead of silently
+        // degrading to a slower greedy loop.
+        let (plain, plain_device) = model()?;
+        let err = plain
+            .generate_speculative(&prompt, 4, &plain_device)
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("a headless model must refuse speculation"))?;
+        assert!(
+            format!("{err:#}").contains("mtp_steps"),
+            "the refusal names the missing configuration: {err:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_cached_generation_stops_at_the_context_edge() -> anyhow::Result<()> {
         // Past the window the two paths part ways by design: uncached
         // generation slides its window left and keeps going, while a cache
@@ -3648,6 +4020,7 @@ mod tests {
 
         let mut cache = m.new_cache();
         let first = m.forward_cached(tokens(&device, &a), &mut cache);
+        assert_eq!(first.logits.dims(), [1, a.len(), VOCAB_SIZE]);
         assert_eq!(cache.position(), a.len());
 
         cache.clear();
@@ -3670,7 +4043,6 @@ mod tests {
         for (x, y) in after_clear.iter().zip(&fresh) {
             assert!((x - y).abs() <= 2e-4 * y.abs().max(1.0));
         }
-        let _ = first;
         Ok(())
     }
 

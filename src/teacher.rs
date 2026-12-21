@@ -91,7 +91,7 @@ pub trait ChatBackend {
     fn key_env(&self) -> &str;
     /// One exchange, whatever its status. `Err` only when no HTTP response
     /// arrived at all.
-    fn send(&self, request: &ChatRequest) -> Result<HttpResponse, String>;
+    fn send(&self, request: &ChatRequest) -> anyhow::Result<HttpResponse>;
 }
 
 impl ChatBackend for NimClient {
@@ -103,7 +103,7 @@ impl ChatBackend for NimClient {
         &self.config().api_key_env
     }
 
-    fn send(&self, request: &ChatRequest) -> Result<HttpResponse, String> {
+    fn send(&self, request: &ChatRequest) -> anyhow::Result<HttpResponse> {
         self.send_chat(request)
     }
 }
@@ -188,14 +188,14 @@ const MODEL_GONE_MARKERS: &[&str] = &[
 /// Classify one exchange. Rate limits are checked first, so an error object
 /// inside a 200 is a [`Outcome::Limited`], never a reply.
 pub fn interpret(
-    result: Result<HttpResponse, String>,
+    result: anyhow::Result<HttpResponse>,
     requested_model: &str,
     key_env: &str,
     now_unix_ms: u64,
 ) -> Outcome {
     let response = match result {
         Ok(response) => response,
-        Err(message) => return Outcome::Retryable(format!("transport: {message}")),
+        Err(message) => return Outcome::Retryable(format!("transport: {message:#}")),
     };
     if let Some(signal) = ratelimit::classify(&response, now_unix_ms) {
         return Outcome::Limited(signal);
@@ -298,9 +298,9 @@ fn provider_status(completion: &str) -> bool {
             _ => break,
         }
     }
-    let first = lower.split_ascii_whitespace().next().unwrap_or_default();
+    let first = lower.split_ascii_whitespace().next().unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
     let code = if first == "http" || first.starts_with("http/") {
-        lower.split_ascii_whitespace().nth(1).unwrap_or_default()
+        lower.split_ascii_whitespace().nth(1).unwrap_or_default() // audit-allow: an absent Option uses its existing default value; this does not discard a Result
     } else {
         first
     };
@@ -882,7 +882,7 @@ impl<'a> Requester<'a> {
                         ),
                         None => "usable again, preferred by priority".to_string(),
                     })
-                    .unwrap_or_default();
+                    .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
                 eprintln!(
                     "[teacher] rotating {provider} model `{}` -> `{}` ({why})",
                     self.pool.id(previous),
@@ -1586,7 +1586,7 @@ pub fn generate_resumable_with(
     let mut pool = ModelPool::new(&settings.pool.models)?;
     let mut trace_file = TraceFile::open(out_path)?;
     let jpath = journal_path(out_path);
-    let mut journal = RunJournal::load(&jpath)?.unwrap_or_default();
+    let mut journal = RunJournal::load(&jpath)?.unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
     journal.completed.extend(trace_file.ids.iter().cloned());
     let provider = backend.provider().as_str();
     let now = env.now_unix_ms();
@@ -1976,7 +1976,7 @@ pub fn fetch_models(config: &NimConfig, api_key: Option<&str>) -> anyhow::Result
     if !response.is_success() {
         let limit = ratelimit::classify(&response, crate::nim::system_now_unix_ms())
             .map(|signal| format!(" ({} limit)", signal.kind.as_str()))
-            .unwrap_or_default();
+            .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
         bail!(
             "listing models at {} failed with HTTP {}{limit}: {}",
             config.base_url,
@@ -2139,7 +2139,7 @@ mod tests {
         }
     }
 
-    type Script = Box<dyn Fn(&str, usize, u64) -> Result<HttpResponse, String>>;
+    type Script = Box<dyn Fn(&str, usize, u64) -> anyhow::Result<HttpResponse>>;
 
     /// A scripted backend: `(model, 1-based call number, now)` -> response.
     struct MockBackend<'e> {
@@ -2151,7 +2151,7 @@ mod tests {
     impl<'e> MockBackend<'e> {
         fn new(
             env: &'e MockEnv,
-            script: impl Fn(&str, usize, u64) -> Result<HttpResponse, String> + 'static,
+            script: impl Fn(&str, usize, u64) -> anyhow::Result<HttpResponse> + 'static,
         ) -> Self {
             Self {
                 env,
@@ -2171,14 +2171,14 @@ mod tests {
         fn key_env(&self) -> &str {
             "TEACHER_TEST_UNUSED_KEY"
         }
-        fn send(&self, request: &ChatRequest) -> Result<HttpResponse, String> {
+        fn send(&self, request: &ChatRequest) -> anyhow::Result<HttpResponse> {
             self.calls.borrow_mut().push(request.model.clone());
             let n = self.calls.borrow().len();
             (self.script)(&request.model, n, self.env.now_unix_ms())
         }
     }
 
-    fn ok(text: &str) -> Result<HttpResponse, String> {
+    fn ok(text: &str) -> anyhow::Result<HttpResponse> {
         Ok(HttpResponse::new(
             200,
             vec![],
@@ -2190,7 +2190,7 @@ mod tests {
         ))
     }
 
-    fn per_minute(retry_secs: u64) -> Result<HttpResponse, String> {
+    fn per_minute(retry_secs: u64) -> anyhow::Result<HttpResponse> {
         Ok(HttpResponse::new(
             429,
             vec![("Retry-After".to_string(), retry_secs.to_string())],
@@ -2198,7 +2198,7 @@ mod tests {
         ))
     }
 
-    fn daily_until(reset_ms: u64) -> Result<HttpResponse, String> {
+    fn daily_until(reset_ms: u64) -> anyhow::Result<HttpResponse> {
         Ok(HttpResponse::new(
             429,
             vec![],
@@ -2326,7 +2326,7 @@ mod tests {
             Outcome::Failed(_)
         ));
         assert!(matches!(
-            interpret(Err("refused".into()), "m", "K", NOW),
+            interpret(Err(anyhow::anyhow!("refused")), "m", "K", NOW),
             Outcome::Retryable(_)
         ));
         // Null content is a reply with no content, not a parse failure.
@@ -2945,17 +2945,17 @@ mod tests {
             fn key_env(&self) -> &str {
                 "TEACHER_TEST_UNUSED_KEY"
             }
-            fn send(&self, request: &ChatRequest) -> Result<HttpResponse, String> {
+            fn send(&self, request: &ChatRequest) -> anyhow::Result<HttpResponse> {
                 let system = request
                     .messages
                     .first()
                     .map(|m| m.content.clone())
-                    .unwrap_or_default();
+                    .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
                 let user = request
                     .messages
                     .get(1)
                     .map(|m| m.content.clone())
-                    .unwrap_or_default();
+                    .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
                 self.systems.borrow_mut().push(system);
                 if user.contains("task 1") {
                     // A stub: the data-side gate refuses it.

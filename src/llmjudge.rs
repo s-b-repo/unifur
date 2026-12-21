@@ -283,8 +283,8 @@ fn request_cache_key(config: &JudgeConfig, trace: &TraceInput) -> String {
     sha256_hex(&[
         &cache_key(&config.model, trace.kind, &trace.text),
         config.provider.as_str(),
-        config.base_url.as_deref().unwrap_or_default(),
-        trace.lang_hint.as_deref().unwrap_or_default(),
+        config.base_url.as_deref().unwrap_or_default(), // audit-allow: an absent Option uses its existing default value; this does not discard a Result
+        trace.lang_hint.as_deref().unwrap_or_default(), // audit-allow: an absent Option uses its existing default value; this does not discard a Result
         &config.max_trace_chars.to_string(),
     ])
 }
@@ -865,7 +865,7 @@ mod tests {
         }
     }
 
-    type Script = Box<dyn Fn(&ChatRequest, usize) -> Result<HttpResponse, String>>;
+    type Script = Box<dyn Fn(&ChatRequest, usize) -> anyhow::Result<HttpResponse>>;
 
     /// A scripted transport: `(request, 1-based call number)` -> response.
     /// No network is touched.
@@ -876,7 +876,7 @@ mod tests {
 
     impl Mock {
         fn new(
-            script: impl Fn(&ChatRequest, usize) -> Result<HttpResponse, String> + 'static,
+            script: impl Fn(&ChatRequest, usize) -> anyhow::Result<HttpResponse> + 'static,
         ) -> Self {
             Self {
                 script: Box::new(script),
@@ -895,14 +895,14 @@ mod tests {
         fn key_env(&self) -> &str {
             "LLMJUDGE_TEST_UNUSED_KEY"
         }
-        fn send(&self, request: &ChatRequest) -> Result<HttpResponse, String> {
+        fn send(&self, request: &ChatRequest) -> anyhow::Result<HttpResponse> {
             self.calls.borrow_mut().push(request.clone());
             let n = self.calls.borrow().len();
             (self.script)(request, n)
         }
     }
 
-    fn ok(content: &str) -> Result<HttpResponse, String> {
+    fn ok(content: &str) -> anyhow::Result<HttpResponse> {
         Ok(HttpResponse::new(
             200,
             vec![],
@@ -915,16 +915,18 @@ mod tests {
     }
 
     /// The nonce a request carries, read back from its user message.
-    fn nonce_of(request: &ChatRequest) -> Result<&str, String> {
+    fn nonce_of(request: &ChatRequest) -> anyhow::Result<&str> {
         let user = &request
             .messages
             .get(1)
-            .ok_or("missing trace message")?
+            .ok_or_else(|| anyhow::anyhow!("missing trace message"))?
             .content;
-        let (_, trace) = user.split_once("<<<TRACE ").ok_or("missing trace marker")?;
+        let (_, trace) = user
+            .split_once("<<<TRACE ")
+            .ok_or_else(|| anyhow::anyhow!("missing trace marker"))?;
         trace
             .get(..16)
-            .ok_or_else(|| "missing trace nonce".to_owned())
+            .ok_or_else(|| anyhow::anyhow!("missing trace nonce"))
     }
 
     fn reply(nonce: &str, verdict: &str, injection: bool) -> String {
@@ -1195,7 +1197,7 @@ mod tests {
                 .context("expected the operation to fail")?
         );
         assert!(err.contains("third-party"), "{err}");
-        let never = Mock::new(|_, _| Err("a refused config must not send".to_owned()));
+        let never = Mock::new(|_, _| Err(anyhow::anyhow!("a refused config must not send")));
         assert!(judge_traces(&never, &clock(), &cfg, &[trace(TraceKind::Reasoning, "x")]).is_err());
         assert_eq!(never.calls(), 0, "a refused config must not send");
         assert!(dry_run(&cfg, &[]).is_err());

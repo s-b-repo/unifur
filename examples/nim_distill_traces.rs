@@ -1,5 +1,13 @@
 //! Collect NIM completions for a fixed distillation prompt set.
 
+/// The allocator `dblocks` installs, so a seeded run of this example
+/// computes the same bits in every process: without it the CPU backend's
+/// reciprocal depends on where each buffer happens to be allocated (see
+/// [`diffusionblocks::experiment::run::SimdAlignedAllocator`]).
+#[global_allocator]
+static ALLOCATOR: diffusionblocks::experiment::run::SimdAlignedAllocator =
+    diffusionblocks::experiment::run::SimdAlignedAllocator;
+
 use std::path::PathBuf;
 
 use anyhow::{ensure, Context, Result};

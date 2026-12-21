@@ -372,14 +372,41 @@ router's job (compose the module a request needs) or a later router-only pass.
 
 The default dense forward evaluates every expert of every box and gates them,
 so a forward costs every resident box's experts, enabled or not;
-`forward_sparse` (`src/mosme.rs:1200`, used by `MosmeEnsemble`) skips
-switched-off experts exactly. The minimal layout is what keeps an expert run's
-cost to the base plus one box. Above the trunk sits the hierarchical prompt
+`forward_sparse` (`src/mosme.rs`) skips switched-off boxes and experts, while
+`forward_token_sparse` (`src/mosme.rs`, certified at `0.000e0` forward+grad
+residual in `mosme::token_sparse_matches_dense_forward_and_grads`) gathers only
+routed tokens (`gate > 0`) per active expert via `select` / `select_assign`
+(default on in `specialist_step_rows` and `--train-expert`). The minimal layout
+keeps an expert run's resident memory to the base plus one box, and
+`forward_token_sparse` cuts active expert FFN FLOPs in half on 2-expert boxes
+(and up to `10×–24×` on multi-box trunks). Above the trunk sits the hierarchical
+prompt
 router (`src/hrouter.rs`, `dblocks route` / `dblocks router train`, `router`
 group) and the rotating-cohort policy (`src/cohort.rs`, `cohort` group —
 coverage/replay/gatekeeping decisions only; no trainer consumes them yet).
 The serving/selection layer is `src/routing_experts.rs` (`ModuleServing`),
 distinct from `src/modules.rs` (compose/train).
+
+### Folder-of-specialists: Layered Module Store vs. Standalone Models
+
+Two ways to keep one folder of independent coding specialists exist in this crate:
+
+| Approach | Layout on disk | Pros | Tradeoffs |
+|---|---|---|---|
+| **Layered module store** (`src/modules.rs`, recommended) | `base/layer-000..N.safetensors` + `experts/coding/<lang>/layer-NNN.safetensors` | Frozen base is stored and trained once; every coding specialist trains in isolation (`--train-expert coding/<lang> --init-expert-from field/general --freeze-degenerate-routers`) without touching sibling bytes; `LayoutPolicy::Minimal` loads only `base + selected expert(s)` so unselected specialists cost zero RAM and zero FLOPs; natively served by `peregrine-serve --nina-modules`. | All experts share the base's architecture and `base_digest`. |
+| **Standalone specialist models** (`src/nina.rs` + `src/hrouter.rs`, or `MosmeEnsemble`) | `<root>/models/coding/<lang>/<checkpoint>.mpk` indexed in `registry.json` (Merkle-chained log) | Each language is a completely independent checkpoint (can differ in width, depth, or objective); routed per prompt by `dblocks route` (L3 `MetaRouter` → L2 `CategoryRouter` → L1 `.mpk`), or mixed in probability space for classifiers via `MosmeEnsemble::forward_sparse`. | Duplicates base parameters and general syntax training `N`× across languages. |
+
+### Serving off disk with Peregrine and infinite memory with Subnext
+
+The sibling `peregrine` and `subnext` repositories connect directly to a `ModuleStore`:
+
+1. **Peregrine (`peregrine-serve --nina-modules` + `peregrine-core::module_store`):**
+   - `peregrine-core::module_store::ModuleStore` indexes `manifest.json`, `base/layer-*.safetensors`, and `experts/<group>/<key>/layer-*.safetensors`, reading requested layer slices in parallel (`io_uring` or positional `pread` thread pool) with mandatory SHA-256 verification before use.
+   - `peregrine-serve --nina-modules <store> --nina-decoder <dblocks> --nina-root <root> --nina-sessions <dir>` exposes OpenAI-compatible `/v1/models` (`nina/auto` plus every `nina/<box>/<key>`) and `/v1/chat/completions`, holding zero model weights while idle (~7.4 MiB RSS) and composing only `base + selected expert(s)` on demand per request (auto-routed by `routing_experts::classify` + `domain_files`, or explicit `nina/coding/<lang>`).
+   - **Scope note on layer-by-layer execution:** In `--nina-modules` mode, Peregrine keeps all unselected specialist folders on disk and invokes `dblocks nina chat --modules` to compose and run the active `base + 1 expert` in Burn RAM. Peregrine's native per-layer `COLI_STREAM=1` transformer streaming engine (`peregrine-engine --model`) currently executes GLM-5.2, DeepSeek-V3, Step-5, and Qwen4 checkpoints rather than Burn `GeometricStudent` modules.
+2. **Subnext (`dcr context-read` via `src/nina/context.rs`):**
+   - Pin the `subnext` `dcr` binary and its SHA-256 in `<root>/control/subnext.json` (`0600` permissions inside a `0700` `control/` directory — keep `<root>` on a local POSIX filesystem such as ext4, not an exFAT USB mount whose permissions are fixed at `0755`).
+   - Ingest long-lived memory per field (`<root>/subnext/{coding,general,field}`) with `dcr --store ... ingest`, `checkpoint`, and `verify`. Every `dblocks nina chat --modules` turn (direct or via `peregrine-serve --nina-modules`) queries `dcr context-read --budget 768` for the routed group (`coding`, `general`, or `field`), validates both state-node (`path == id`) and Evidence-span (`evid_*` → `s_*`) provenance, and injects the bounded working set alongside optional `--nina-sessions` durable conversation history.
 
 ---
 

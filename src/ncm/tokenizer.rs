@@ -70,9 +70,14 @@
 //!   the codebook loss (van den Oord et al.), stated rather than implied.
 //! - **Dead-code restart.** Every `restart_every` optimizer steps, a code
 //!   whose EMA count `N_j` is below `dead_code_threshold` times the uniform
-//!   share `Σ N / C` is re-seeded from a randomly chosen pooled encoder
-//!   vector `u_k` of the current batch (plus `1e-3`-relative noise), with
-//!   `N_j` reset to the uniform share. The same mechanism seeds every
+//!   share `Σ N / C` is re-seeded from pooled encoder vectors `u_k` of the
+//!   current batch (plus `1e-3`-relative noise), with `N_j` reset to the
+//!   uniform share. How the replacement vectors are chosen is
+//!   [`RestartInit`]: `RandomBatch` (the historical random row, the
+//!   default) or `SpanComposed` (as-13: the mean residual of the
+//!   `neighbors` spans most similar to a highest-reconstruction-error
+//!   span, seeded farthest-point across the highest-error pool so several
+//!   restarted codes do not land on one outlier). The same mechanism seeds every
 //!   codebook from data before the first step
 //!   ([`NcmTokenizer::init_codebooks_from_data`]), level by level so each
 //!   level is seeded from the residual its predecessors leave.
@@ -99,6 +104,7 @@ use burn_nn::{
 };
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 pub mod stitch;
 pub mod train;
@@ -117,6 +123,81 @@ fn default_restart_every() -> usize {
 
 fn default_layer_norm_eps() -> f64 {
     1e-5
+}
+
+/// How a restarted (or newly seeded) code's replacement vector is chosen
+/// from the current batch's pooled residuals `u_k` (as-13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RestartInit {
+    /// A uniformly random pooled row of the batch (plus the reseed noise):
+    /// the historical behaviour, and the default, so an unconfigured
+    /// tokenizer restarts exactly as it always did.
+    #[default]
+    RandomBatch,
+    /// Span-composed initialisation deterministically from the batch:
+    /// rank the pooled rows by reconstruction error at this level (squared
+    /// distance to the nearest current code), keep the `pool`
+    /// highest-error rows, seed each new code farthest-point across that
+    /// pool (first seed the highest-error row), and set the code to the
+    /// mean of the `neighbors` pool rows most similar to its seed. No host
+    /// RNG is drawn, so the result is a function of the batch alone.
+    SpanComposed {
+        /// Highest-error pooled rows kept as candidates, `>= 1`.
+        pool: usize,
+        /// Most similar pool rows averaged into each new code, `>= 1`.
+        neighbors: usize,
+    },
+}
+
+impl RestartInit {
+    /// Pool size [`Self::span_composed_default`] uses.
+    pub const DEFAULT_POOL: usize = 64;
+    /// Neighbour count [`Self::span_composed_default`] uses.
+    pub const DEFAULT_NEIGHBORS: usize = 4;
+
+    /// A validated span-composed choice.
+    pub fn span_composed(pool: usize, neighbors: usize) -> Result<Self> {
+        let init = Self::SpanComposed { pool, neighbors };
+        init.validate()?;
+        Ok(init)
+    }
+
+    /// Span-composed with the default pool and neighbour count.
+    pub fn span_composed_default() -> Self {
+        Self::SpanComposed {
+            pool: Self::DEFAULT_POOL,
+            neighbors: Self::DEFAULT_NEIGHBORS,
+        }
+    }
+
+    /// Check the parameters, naming the field at fault.
+    pub fn validate(&self) -> Result<()> {
+        if let Self::SpanComposed { pool, neighbors } = self {
+            ensure!(*pool >= 1, "restart pool must be at least 1, got {pool}");
+            ensure!(
+                *neighbors >= 1,
+                "restart neighbors must be at least 1, got {neighbors}"
+            );
+        }
+        Ok(())
+    }
+
+    /// `"random-batch"` or `"span-composed"` (underscores also accepted);
+    /// the span-composed arm takes the default pool and neighbours.
+    pub fn parse(name: &str) -> Result<Self> {
+        match name {
+            "random-batch" | "random_batch" => Ok(Self::RandomBatch),
+            "span-composed" | "span_composed" => Ok(Self::span_composed_default()),
+            other => bail!("unknown restart init {other:?}; expected random-batch | span-composed"),
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::RandomBatch => "random-batch",
+            Self::SpanComposed { .. } => "span-composed",
+        }
+    }
 }
 
 /// Architecture and quantizer settings of the tokenizer.
@@ -148,6 +229,21 @@ pub struct NcmTokenizerConfig {
     /// Laplace smoothing `ε` of the EMA cluster sizes.
     #[serde(default = "default_ema_epsilon")]
     pub ema_epsilon: f64,
+    /// Per-level EMA decay overrides, `[K]`. An empty vector — every config
+    /// written before this field existed — means "use [`Self::ema_decay`] for
+    /// every level", which is what the decoupling-off certificate checks bit
+    /// for bit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub level_ema_decay: Vec<f64>,
+    /// Per-level commitment weights `β_k`, `[K]`. Empty means
+    /// [`Self::commitment_beta`] for every level.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub level_commitment_beta: Vec<f64>,
+    /// Levels whose codebook is **frozen**: their EMA state does not move, so
+    /// a coarse level's geometry is fixed while a finer one is still training.
+    /// Empty means nothing is frozen.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub level_frozen: Vec<bool>,
     /// Commitment weight `β` on `MSE(z, sg[ẑ])`.
     pub commitment_beta: f64,
     /// Probability that a sample's cutoff is drawn uniformly from `1..=K`
@@ -159,6 +255,11 @@ pub struct NcmTokenizerConfig {
     /// Optimizer steps between dead-code sweeps.
     #[serde(default = "default_restart_every")]
     pub restart_every: usize,
+    /// How dead codes are re-seeded at a sweep ([`RestartInit`]). Absent
+    /// from sidecars written before it existed, hence the serde default:
+    /// `RandomBatch`, the historical behaviour.
+    #[serde(default)]
+    pub restart_init: RestartInit,
     #[serde(default = "default_layer_norm_eps")]
     pub layer_norm_eps: f64,
     /// Set by lexical conversion, which preserves learned coarse levels and ties
@@ -218,7 +319,11 @@ impl NcmTokenizerConfig {
             nested_dropout: 0.5,
             dead_code_threshold: 0.03,
             restart_every: 20,
+            restart_init: RestartInit::RandomBatch,
             layer_norm_eps: 1e-5,
+            level_ema_decay: Vec::new(),
+            level_commitment_beta: Vec::new(),
+            level_frozen: Vec::new(),
             lexical: None,
         })
     }
@@ -245,7 +350,11 @@ impl NcmTokenizerConfig {
             nested_dropout: 0.5,
             dead_code_threshold: 0.03,
             restart_every: 100,
+            restart_init: RestartInit::RandomBatch,
             layer_norm_eps: 1e-5,
+            level_ema_decay: Vec::new(),
+            level_commitment_beta: Vec::new(),
+            level_frozen: Vec::new(),
             lexical: None,
         })
     }
@@ -283,6 +392,28 @@ impl NcmTokenizerConfig {
     /// Sequence length `L`.
     pub fn seq_len(&self) -> usize {
         self.schedule.seq_len()
+    }
+
+    /// The EMA decay of 0-based `level`: its override when one is configured,
+    /// the global value otherwise.
+    pub fn ema_decay_of(&self, level: usize) -> f64 {
+        self.level_ema_decay
+            .get(level)
+            .copied()
+            .unwrap_or(self.ema_decay)
+    }
+
+    /// The commitment weight of 0-based `level`.
+    pub fn commitment_beta_of(&self, level: usize) -> f64 {
+        self.level_commitment_beta
+            .get(level)
+            .copied()
+            .unwrap_or(self.commitment_beta)
+    }
+
+    /// Whether 0-based `level`'s codebook is frozen.
+    pub fn frozen_level(&self, level: usize) -> bool {
+        self.level_frozen.get(level).copied().unwrap_or(false)
     }
 
     /// Check every field, naming the one at fault.
@@ -336,7 +467,31 @@ impl NcmTokenizerConfig {
             "dead_code_threshold must be non-negative and finite, got {}",
             self.dead_code_threshold
         );
+        let levels = self.schedule.levels();
+        for (name, len) in [
+            ("level_ema_decay", self.level_ema_decay.len()),
+            ("level_commitment_beta", self.level_commitment_beta.len()),
+            ("level_frozen", self.level_frozen.len()),
+        ] {
+            ensure!(
+                len <= levels,
+                "{name} lists {len} entries but the schedule has {levels} levels"
+            );
+        }
+        for (level, &decay) in self.level_ema_decay.iter().enumerate() {
+            ensure!(
+                decay > 0.0 && decay < 1.0,
+                "level_ema_decay[{level}] must be in (0, 1), got {decay}"
+            );
+        }
+        for (level, &beta) in self.level_commitment_beta.iter().enumerate() {
+            ensure!(
+                beta >= 0.0 && beta.is_finite(),
+                "level_commitment_beta[{level}] must be non-negative and finite, got {beta}"
+            );
+        }
         ensure!(self.restart_every >= 1, "restart_every must be at least 1");
+        self.restart_init.validate()?;
         ensure!(
             self.layer_norm_eps > 0.0 && self.layer_norm_eps.is_finite(),
             "layer_norm_eps must be positive and finite"
@@ -422,6 +577,225 @@ pub fn nearest_codes<B: Backend>(rows: Tensor<B, 2>, codebook: Tensor<B, 2>) -> 
         .reshape([1, c]);
     let cross = rows.matmul(codebook.transpose());
     (norms - cross.mul_scalar(2.0)).argmin(1).reshape([n])
+}
+
+/// Squared distance of each row of `rows` `[N, d]` to its nearest code of
+/// `codebook` `[C, d]`: the per-span reconstruction error at a level under
+/// the current codebook. Computed with the same expanded form as
+/// [`nearest_codes`], then kept whole (`min_dim`) instead of argmin-ed;
+/// tiny negatives from the expansion are clamped to 0.
+pub fn nearest_code_errors<B: Backend>(
+    rows: Tensor<B, 2>,
+    codebook: Tensor<B, 2>,
+) -> Result<Vec<f64>> {
+    let [n, d] = rows.dims();
+    let [c, code_d] = codebook.dims();
+    ensure!(
+        d == code_d,
+        "span rows of width {d} against a codebook of width {code_d}"
+    );
+    ensure!(n >= 1, "no span rows to score");
+    ensure!(c >= 1, "no codes to score spans against");
+    let row_norms = (rows.clone() * rows.clone()).sum_dim(1).reshape([n, 1]);
+    let code_norms = (codebook.clone() * codebook.clone())
+        .sum_dim(1)
+        .reshape([1, c]);
+    let cross = rows.matmul(codebook.transpose());
+    let distances = row_norms - cross.mul_scalar(2.0) + code_norms;
+    let errors: Vec<f64> = distances
+        .min_dim(1)
+        .reshape([n])
+        .into_data()
+        .iter::<f64>()
+        .map(|e| e.max(0.0))
+        .collect();
+    ensure!(
+        errors.iter().all(|e| e.is_finite()),
+        "a span reconstruction error is not finite"
+    );
+    Ok(errors)
+}
+
+/// Span-composed code means from host rows (as-13) — the deterministic core
+/// of [`RestartInit::SpanComposed`], with the reconstruction errors supplied
+/// by the caller (see [`nearest_code_errors`]).
+///
+/// `rows` holds `errors.len()` rows of width `dim`; `allowed`, when given,
+/// restricts the candidate spans to those row indices (the targeted-restart
+/// sample filter). The `pool` highest-error allowed rows form the
+/// candidate pool (ties to the lower row index). Seeds are chosen
+/// farthest-point across the pool — first the highest-error row, then the
+/// row maximising its minimum distance to the seeds chosen (ties to higher
+/// error, then lower index) — so `count` new codes do not all land on one
+/// outlier span. Each new code is the mean of the `neighbors` pool rows
+/// most similar to its seed (ties to higher error, then lower index);
+/// seeds cycle when `count` exceeds the pool. Returns `count * dim`
+/// values, row-major. Every tie is broken by index, so the result is a
+/// pure function of the inputs.
+///
+/// # Errors
+///
+/// A zero `dim`/`count`/`pool`/`neighbors`, ragged or non-finite rows or
+/// errors, an empty `allowed`, or an allowed index past the rows — each
+/// naming the field at fault.
+pub fn span_composed_means(
+    rows: &[f64],
+    errors: &[f64],
+    dim: usize,
+    count: usize,
+    pool: usize,
+    neighbors: usize,
+    allowed: Option<&[usize]>,
+) -> Result<Vec<f64>> {
+    ensure!(dim >= 1, "span dim must be at least 1, got {dim}");
+    ensure!(
+        rows.len().is_multiple_of(dim),
+        "span rows hold {} values, not a whole number of rows of width {dim}",
+        rows.len()
+    );
+    let n = rows.len() / dim;
+    ensure!(
+        errors.len() == n,
+        "span errors hold {} values for {n} rows",
+        errors.len()
+    );
+    ensure!(count >= 1, "span count must be at least 1, got {count}");
+    ensure!(pool >= 1, "span pool must be at least 1, got {pool}");
+    ensure!(
+        neighbors >= 1,
+        "span neighbors must be at least 1, got {neighbors}"
+    );
+    for (i, &row) in rows.iter().enumerate() {
+        ensure!(
+            row.is_finite(),
+            "span row value {i} must be finite, got {row}"
+        );
+    }
+    for (i, &error) in errors.iter().enumerate() {
+        ensure!(
+            error.is_finite(),
+            "span error {i} must be finite, got {error}"
+        );
+    }
+    let mut allowed_rows: BTreeSet<usize> = BTreeSet::new();
+    match allowed {
+        None => allowed_rows.extend(0..n),
+        Some(indices) => {
+            ensure!(
+                !indices.is_empty(),
+                "span-composed allowed rows must be non-empty"
+            );
+            for &index in indices {
+                ensure!(
+                    index < n,
+                    "span-composed allowed row {index} is past the {n} rows"
+                );
+                allowed_rows.insert(index);
+            }
+        }
+    }
+    let row_of = |index: usize| -> &[f64] { &rows[index * dim..(index + 1) * dim] };
+    let dist2 = |a: &[f64], b: &[f64]| -> f64 {
+        a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f64>()
+    };
+    // The pool: highest error first, ties to the lower row index.
+    let mut candidates: Vec<usize> = allowed_rows.into_iter().collect();
+    candidates.sort_by(|&a, &b| {
+        errors[b]
+            .partial_cmp(&errors[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.cmp(&b))
+    });
+    candidates.truncate(pool);
+    let pool_len = candidates.len();
+    ensure!(pool_len >= 1, "span-composed pool is empty");
+    // Pairwise squared distances inside the pool, pool index space.
+    let mut pairwise = vec![0.0f64; pool_len * pool_len];
+    for (i, &row_i) in candidates.iter().enumerate() {
+        for (j, &row_j) in candidates.iter().enumerate().skip(i + 1) {
+            let distance = dist2(row_of(row_i), row_of(row_j));
+            if let Some(slot) = pairwise.get_mut(i * pool_len + j) {
+                *slot = distance;
+            }
+            if let Some(slot) = pairwise.get_mut(j * pool_len + i) {
+                *slot = distance;
+            }
+        }
+    }
+    let pool_dist =
+        |a: usize, b: usize| -> f64 { pairwise.get(a * pool_len + b).copied().unwrap_or(f64::NAN) };
+    // Farthest-point seeds over the pool.
+    let mut seeds: Vec<usize> = Vec::with_capacity(count.min(pool_len));
+    if let Some(&first) = candidates.first() {
+        let first_pos = candidates
+            .iter()
+            .position(|&row| row == first)
+            .context("the highest-error span left the pool")?;
+        seeds.push(first_pos);
+    }
+    while seeds.len() < count.min(pool_len) {
+        let mut best: Option<(usize, f64, f64)> = None;
+        for pos in 0..pool_len {
+            if seeds.contains(&pos) {
+                continue;
+            }
+            let min_dist = seeds
+                .iter()
+                .map(|&seed| pool_dist(pos, seed))
+                .fold(f64::INFINITY, f64::min);
+            let error = candidates
+                .get(pos)
+                .and_then(|&row| errors.get(row))
+                .copied()
+                .unwrap_or(f64::NEG_INFINITY);
+            let better = match best {
+                None => true,
+                Some((_, best_dist, best_error)) => {
+                    min_dist > best_dist || (min_dist == best_dist && error > best_error)
+                }
+            };
+            if better {
+                best = Some((pos, min_dist, error));
+            }
+        }
+        let (pos, _, _) = best.context("no further span remains to seed a code")?;
+        seeds.push(pos);
+    }
+    ensure!(!seeds.is_empty(), "span-composed seeding chose no seeds");
+    let mut out = Vec::with_capacity(count * dim);
+    for slot in 0..count {
+        let seed_pos = seeds
+            .get(slot % seeds.len())
+            .copied()
+            .context("a span-composed seed vanished")?;
+        let mut neighbours: Vec<usize> = (0..pool_len).collect();
+        neighbours.sort_by(|&a, &b| {
+            pool_dist(seed_pos, a)
+                .total_cmp(&pool_dist(seed_pos, b))
+                .then_with(|| {
+                    let error = |pos: usize| {
+                        candidates
+                            .get(pos)
+                            .and_then(|&row| errors.get(row))
+                            .copied()
+                            .unwrap_or(f64::NEG_INFINITY)
+                    };
+                    error(b).total_cmp(&error(a))
+                })
+                .then(a.cmp(&b))
+        });
+        neighbours.truncate(neighbors);
+        let mut mean = vec![0.0f64; dim];
+        for &pos in &neighbours {
+            let row = candidates.get(pos).context("a pool neighbour vanished")?;
+            for (value, &component) in mean.iter_mut().zip(row_of(*row)) {
+                *value += component;
+            }
+        }
+        let divisor = neighbours.len().max(1) as f64;
+        out.extend(mean.into_iter().map(|value| value / divisor));
+    }
+    Ok(out)
 }
 
 /// The straight-through estimator `ẑ + (z − sg[z])`: the value of `ẑ`, the
@@ -566,6 +940,28 @@ impl<B: Backend> LevelStats<B> {
 }
 
 /// What residual quantization of a batch produced.
+///
+/// # The commitment shares
+///
+/// One weight per residual level, summing to 1, saying how much of each
+/// level's own assignment error the level is responsible for.
+///
+/// The shares exist so the commitment term can be weighted **per level**
+/// without changing the undecoupled loss: the commitment
+/// `MSE(z, sg[ẑ])` is one scalar, and `Σ_k share_k · MSE = MSE` exactly because
+/// the mean is linear in the weight. A per-level `β_k` therefore scales its own
+/// level's slice of the commitment pressure, and with every `β_k` equal the
+/// weighted term is the unweighted one — bit for bit.
+/// The commitment shares of one quantization: one weight per residual level,
+/// summing to 1, saying how much of that level's own assignment error the level
+/// is responsible for.
+///
+/// The shares exist so the commitment term can be weighted **per level**
+/// without changing the undecoupled loss: the commitment
+/// `MSE(z, sg[ẑ])` is one scalar, and `Σ_k share_k · MSE = MSE` exactly because
+/// the mean is linear in the weight. A per-level `β_k` therefore scales its own
+/// level's slice of the commitment pressure, and with every `β_k` equal the
+/// weighted term is the unweighted one — bit for bit.
 #[derive(Debug, Clone)]
 pub struct Quantized<B: Backend> {
     /// `r_k`, `[b, ℓ_k]` per level.
@@ -581,6 +977,8 @@ pub struct Quantized<B: Backend> {
     pub selected: Tensor<B, 3>,
     /// Per-level EMA statistics, when requested.
     pub stats: Vec<LevelStats<B>>,
+    /// One commitment share per residual level, summing to 1.
+    commitment_shares: Vec<f64>,
 }
 
 /// The multiscale residual-VQ tokenizer.
@@ -850,6 +1248,7 @@ impl<B: Backend> NcmTokenizer<B> {
         let mut selected = Tensor::<B, 3>::zeros([b, l, d], &device);
         let mut codes = Vec::with_capacity(levels);
         let mut pooled = Vec::with_capacity(levels);
+        let mut assignment: Vec<f64> = Vec::with_capacity(levels);
         let mut stats = Vec::with_capacity(if with_stats { levels } else { 0 });
         for k in 0..levels {
             let geometry = self.geometry(k)?;
@@ -890,9 +1289,31 @@ impl<B: Backend> NcmTokenizer<B> {
                 }
                 None => selected + contribution,
             };
+            // This level's own assignment error: the mean squared distance of
+            // its pooled rows to the codes they chose. The shares below turn
+            // these into a partition of the commitment, so a level that
+            // quantizes badly carries more of the commitment pressure.
+            let chosen = self.code_vectors(k, level_codes.clone())?;
+            let error = (u.clone() - chosen).powf_scalar(2.0).mean();
+            assignment.push(
+                error
+                    .into_data()
+                    .convert::<f64>()
+                    .iter::<f64>()
+                    .next()
+                    .unwrap_or(0.0),
+            );
             codes.push(level_codes);
             pooled.push(u);
         }
+        // A partition of unity over the levels: uniform when every level's
+        // assignment error is zero (a lexical codec has no residual to carry).
+        let total: f64 = assignment.iter().sum();
+        let shares: Vec<f64> = if total.is_finite() && total > 0.0 {
+            assignment.iter().map(|&e| e / total).collect()
+        } else {
+            vec![1.0 / levels as f64; levels]
+        };
         Ok(Quantized {
             codes,
             pooled,
@@ -900,7 +1321,24 @@ impl<B: Backend> NcmTokenizer<B> {
             zhat,
             selected,
             stats,
+            commitment_shares: shares,
         })
+    }
+
+    /// A clone whose per-level commitment weights are replaced.
+    ///
+    /// The weights do not change any tensor — `level_commitment_beta` is a
+    /// training knob, not a shape — so the clone is the *same* tokenizer, which
+    /// is what a "only this level's β changed" comparison needs. Building a
+    /// second tokenizer from a modified config instead would draw different
+    /// weights, and every difference measured would be the draw rather than the
+    /// knob (the crate's documented clone-before-compare rule).
+    pub fn with_level_commitment_beta(&self, betas: Vec<f64>) -> Self {
+        let mut config = self.config.clone();
+        config.level_commitment_beta = betas;
+        let mut clone = self.clone();
+        clone.config = config;
+        clone
     }
 
     /// Fold one step's statistics into every level's EMA state.
@@ -911,7 +1349,18 @@ impl<B: Backend> NcmTokenizer<B> {
             stats.len(),
             self.levels.len()
         );
-        let decay = self.config.ema_decay;
+        let per_level: Vec<(f64, bool)> = (0..self.levels.len())
+            .map(|index| {
+                (
+                    if self.config.frozen_level(index) {
+                        1.0
+                    } else {
+                        self.config.ema_decay_of(index)
+                    },
+                    self.config.frozen_level(index),
+                )
+            })
+            .collect();
         let Self {
             token_embedding,
             encoder_positions,
@@ -926,7 +1375,14 @@ impl<B: Backend> NcmTokenizer<B> {
         let levels = levels
             .into_iter()
             .zip(stats)
-            .map(|(level, step)| {
+            .enumerate()
+            .map(|(index, (level, step))| {
+                // A frozen level's codebook does not move at all: decay 1 is
+                // the identity `state ← state`, which is also exactly what a
+                // level with no configured override does when the global decay
+                // is 1 — the two are the same arithmetic, so freezing is a
+                // special case of the per-level knob rather than a branch.
+                let (decay, _frozen) = per_level[index];
                 let (n, m) = ema_step(
                     level.cluster_size.val(),
                     level.embed_sum.val(),
@@ -1076,8 +1532,62 @@ impl<B: Backend> NcmTokenizer<B> {
         Ok(this)
     }
 
+    /// Span-composed new codes for one `level` from token windows (as-13):
+    /// encode `windows` with the real encoder, peel off the contributions
+    /// of levels `1..level` under the current codebooks exactly as
+    /// [`Self::init_codebooks_from_data`] does, and compose `count` new
+    /// codes from the level's pooled residuals — the `pool` spans with the
+    /// highest reconstruction error at this level, farthest-point seeded,
+    /// each code the mean residual of its `neighbors` most similar pool
+    /// spans (see [`span_composed_means`]). Deterministic in the windows:
+    /// no RNG is drawn. This is the vector-valued form of a restart; the
+    /// restart sweep itself ([`Self::restart_dead_codes`]) composes from
+    /// the pooled tensors the training loop already computed.
+    pub fn compose_new_codes(
+        &self,
+        windows: Tensor<B, 2, Int>,
+        level: usize,
+        count: usize,
+        pool: usize,
+        neighbors: usize,
+    ) -> Result<Tensor<B, 2>> {
+        self.level(level).with_context(|| {
+            format!(
+                "level {level} does not exist; this tokenizer has {} levels",
+                self.levels.len()
+            )
+        })?;
+        ensure!(count >= 1, "span count must be at least 1, got {count}");
+        ensure!(pool >= 1, "span pool must be at least 1, got {pool}");
+        ensure!(
+            neighbors >= 1,
+            "span neighbors must be at least 1, got {neighbors}"
+        );
+        let z = self.latents(windows)?.detach();
+        let [b, _, d] = z.dims();
+        let device = z.device();
+        let mut residual = z;
+        for k in 0..level {
+            let geometry = self.geometry(k)?;
+            let len = geometry.sizes.len();
+            let rows = pool_windows(residual.clone(), &geometry).reshape([b * len, d]);
+            let codes = nearest_codes(rows, self.codebook(k)?).reshape([b, len]);
+            residual = residual - self.level_contribution(k, codes)?.detach();
+        }
+        let geometry = self.geometry(level)?;
+        let len = geometry.sizes.len();
+        let rows = pool_windows(residual, &geometry).reshape([b * len, d]);
+        let errors = nearest_code_errors(rows.clone(), self.codebook(level)?)?;
+        let host_rows: Vec<f64> = rows.into_data().iter::<f64>().collect();
+        let composed = span_composed_means(&host_rows, &errors, d, count, pool, neighbors, None)?;
+        Ok(Tensor::<B, 1>::from_floats(composed.as_slice(), &device).reshape([count, d]))
+    }
+
     /// Restart the dead codes of every level from the pooled vectors of the
-    /// current batch. Returns the number restarted per level.
+    /// current batch, by the configured [`RestartInit`]: a random pooled
+    /// row per code (`RandomBatch`, the default), or a span-composed mean
+    /// over the highest-error spans of the batch (`SpanComposed`).
+    /// Returns the number restarted per level.
     pub fn restart_dead_codes<R: Rng>(
         self,
         pooled: &[Tensor<B, 3>],
@@ -1091,6 +1601,12 @@ impl<B: Backend> NcmTokenizer<B> {
     /// uniformly from the list, then one of its rows uniformly. `None` draws
     /// from every row and makes exactly the host-RNG draws of the untargeted
     /// sweep. An empty or out-of-range list is refused.
+    ///
+    /// Under [`RestartInit::SpanComposed`] the same sample restriction
+    /// bounds the candidate spans (their rows, deduplicated, are the
+    /// `allowed` set of [`span_composed_means`]) and no host RNG is drawn:
+    /// the sweep is deterministic given the pooled batch. Under
+    /// `RandomBatch` the draws above are unchanged, bit for bit.
     pub fn restart_dead_codes_from<R: Rng>(
         self,
         pooled: &[Tensor<B, 3>],
@@ -1128,22 +1644,60 @@ impl<B: Backend> NcmTokenizer<B> {
             }
             let [b, len, d] = u.dims();
             let rows = u.clone().reshape([b * len, d]);
-            let picks: Vec<usize> = match samples {
-                None => dead.iter().map(|_| rng.random_range(0..b * len)).collect(),
-                Some(samples) => {
-                    ensure!(
-                        !samples.is_empty() && samples.iter().all(|&s| s < b),
-                        "targeted restarts need sample indices in 0..{b}, got {samples:?}"
-                    );
-                    let mut picks = Vec::with_capacity(dead.len());
-                    for _ in &dead {
-                        let sample = samples
-                            .get(rng.random_range(0..samples.len()))
-                            .copied()
-                            .context("a drawn sample index is past the list")?;
-                        picks.push(sample * len + rng.random_range(0..len));
-                    }
-                    picks
+            let (rows, picks): (Tensor<B, 2>, Vec<usize>) = match this.config.restart_init {
+                RestartInit::RandomBatch => {
+                    let picks: Vec<usize> = match samples {
+                        None => dead.iter().map(|_| rng.random_range(0..b * len)).collect(),
+                        Some(samples) => {
+                            ensure!(
+                                !samples.is_empty() && samples.iter().all(|&s| s < b),
+                                "targeted restarts need sample indices in 0..{b}, got {samples:?}"
+                            );
+                            let mut picks = Vec::with_capacity(dead.len());
+                            for _ in &dead {
+                                let sample = samples
+                                    .get(rng.random_range(0..samples.len()))
+                                    .copied()
+                                    .context("a drawn sample index is past the list")?;
+                                picks.push(sample * len + rng.random_range(0..len));
+                            }
+                            picks
+                        }
+                    };
+                    (rows, picks)
+                }
+                RestartInit::SpanComposed { pool, neighbors } => {
+                    let allowed: Option<Vec<usize>> = match samples {
+                        None => None,
+                        Some(samples) => {
+                            ensure!(
+                                !samples.is_empty() && samples.iter().all(|&s| s < b),
+                                "targeted restarts need sample indices in 0..{b}, got {samples:?}"
+                            );
+                            let mut allowed = Vec::with_capacity(samples.len() * len);
+                            for &sample in samples {
+                                let start = sample * len;
+                                allowed.extend(start..start + len);
+                            }
+                            Some(allowed)
+                        }
+                    };
+                    let errors = nearest_code_errors(rows.clone(), this.codebook(k)?)?;
+                    let host_rows: Vec<f64> = rows.clone().into_data().iter::<f64>().collect();
+                    let composed = span_composed_means(
+                        &host_rows,
+                        &errors,
+                        d,
+                        dead.len(),
+                        pool,
+                        neighbors,
+                        allowed.as_deref(),
+                    )?;
+                    let device = rows.device();
+                    let composed = Tensor::<B, 1>::from_floats(composed.as_slice(), &device)
+                        .reshape([dead.len(), d]);
+                    let picks: Vec<usize> = (0..dead.len()).collect();
+                    (composed, picks)
                 }
             };
             this = this.reseed(k, rows, &dead, &picks, share as f32, 1e-3)?;
@@ -1210,9 +1764,20 @@ impl<B: Backend> ConceptCodec<B> for NcmTokenizer<B> {
     }
 
     fn encoding_matmul_flops(&self) -> Option<f64> {
+        let assigned = self.levels.len() - usize::from(self.config.lexical.is_some());
+        let assignments = 2.0
+            * self.config.latent_dim as f64
+            * self.config.codebook_size as f64
+            * self
+                .config
+                .schedule
+                .lengths()
+                .iter()
+                .take(assigned)
+                .sum::<usize>() as f64;
         Some(
             self.config.transformer_matmul_flops() * self.config.encoder_blocks as f64
-                + self.config.assignment_matmul_flops()
+                + assignments
                 + self.config.lift_matmul_flops(self.levels.len()),
         )
     }
@@ -1362,6 +1927,25 @@ impl<B: Backend<FloatElem = f32>> NcmTokenizer<B> {
 }
 
 impl<B: Backend> SoftConceptCodec<B> for NcmTokenizer<B> {
+    fn decoded_loss_matmul_flops(&self, level: usize) -> Option<f64> {
+        let lift = self.levels.get(level)?;
+        if self.config.lexical.is_none()
+            || level + 1 != self.levels.len()
+            || lift.lift.weight.val().is_require_grad()
+            || self.head.weight.val().is_require_grad()
+        {
+            return None;
+        }
+        let len = self.config.schedule.len_of(level)? as f64;
+        let width = self.config.latent_dim as f64;
+        let mixture = 2.0 * len * self.config.codebook_size as f64 * width;
+        let lift = 2.0 * len * width * width;
+        let head = 2.0 * self.config.seq_len() as f64 * width * self.config.vocab as f64;
+        // The codebook, lift, and head weights are frozen. Each matmul has
+        // one forward and one input-gradient matmul; no weight gradient.
+        Some(2.0 * (mixture + lift + head))
+    }
+
     fn level_codebook(&self, level: usize) -> Result<Tensor<B, 2>> {
         self.codebook(level)
     }
@@ -1393,6 +1977,7 @@ pub fn code_usage(histogram: &[u64]) -> (usize, f64) {
 // ------------------------------------------------------------ certificates --
 
 type CertBackend = burn_ndarray::NdArray<f32>;
+type CertDevice = burn_ndarray::NdArrayDevice;
 type CertAutodiff = burn_autodiff::Autodiff<CertBackend>;
 
 fn ncm_cert(
@@ -1443,12 +2028,16 @@ pub(crate) fn micro_config() -> Result<NcmTokenizerConfig> {
         decoder_blocks: 1,
         heads: 2,
         mlp_ratio: 2,
+        level_ema_decay: Vec::new(),
+        level_commitment_beta: Vec::new(),
+        level_frozen: Vec::new(),
         ema_decay: 0.9,
         ema_epsilon: 1e-5,
         commitment_beta: 0.25,
         nested_dropout: 0.5,
         dead_code_threshold: 0.03,
         restart_every: 1,
+        restart_init: RestartInit::RandomBatch,
         layer_norm_eps: 1e-5,
         lexical: None,
     })
@@ -1543,32 +2132,30 @@ fn schedule_and_weights_residual() -> f64 {
         (64, 6),
         (12, 3),
     ] {
-        match LevelSchedule::geometric(l, k) {
-            Ok(s) => {
-                let ok = s.levels() == k
-                    && s.seq_len() == l
-                    && s.lengths().first().is_some_and(|&f| f >= 1)
-                    && s.lengths().windows(2).all(|w| matches!(w, [a, b] if a < b));
-                if !ok {
-                    residual = worst(residual, 1.0);
-                }
-                let (Ok(w0), Ok(w1)) = (s.loss_weights(0.0), s.loss_weights(1.0)) else {
-                    return f64::INFINITY;
-                };
-                let total: f64 = s.lengths().iter().map(|&x| x as f64).sum();
-                for ((a, b), &len) in w0.iter().zip(&w1).zip(s.lengths()) {
-                    residual = worst(residual, (a - 1.0 / total).abs());
-                    residual = worst(residual, (b * len as f64 - 1.0 / k as f64).abs());
-                }
-                let mass: f64 = w0
-                    .iter()
-                    .zip(s.lengths())
-                    .map(|(w, &len)| w * len as f64)
-                    .sum();
-                residual = worst(residual, (mass - 1.0).abs());
-            }
-            Err(_) => return f64::INFINITY,
+        let Ok(s) = LevelSchedule::geometric(l, k) else {
+            return f64::INFINITY;
+        };
+        let ok = s.levels() == k
+            && s.seq_len() == l
+            && s.lengths().first().is_some_and(|&f| f >= 1)
+            && s.lengths().windows(2).all(|w| matches!(w, [a, b] if a < b));
+        if !ok {
+            residual = worst(residual, 1.0);
         }
+        let (Ok(w0), Ok(w1)) = (s.loss_weights(0.0), s.loss_weights(1.0)) else {
+            return f64::INFINITY;
+        };
+        let total: f64 = s.lengths().iter().map(|&x| x as f64).sum();
+        for ((a, b), &len) in w0.iter().zip(&w1).zip(s.lengths()) {
+            residual = worst(residual, (a - 1.0 / total).abs());
+            residual = worst(residual, (b * len as f64 - 1.0 / k as f64).abs());
+        }
+        let mass: f64 = w0
+            .iter()
+            .zip(s.lengths())
+            .map(|(w, &len)| w * len as f64)
+            .sum();
+        residual = worst(residual, (mass - 1.0).abs());
     }
     // The refusals are part of the contract: a schedule that cannot be
     // strictly increasing, or a weight exponent outside [0, 1], is an error.
@@ -1726,6 +2313,124 @@ fn telescoping_residual() -> Result<f64> {
 /// After `steps` updates with the same assignment statistics, the EMA state
 /// against `N_n = γⁿN_0 + (1−γⁿ)n̄`, `m_n = γⁿm_0 + (1−γⁿ)s̄`, and the
 /// codebook against `m_n / Ñ_n`, all in f64 on the host. Relative error.
+/// The decoupled knobs are off by default, and off means the old arithmetic.
+fn cert_decoupling_defaults_off() -> Result<f64> {
+    let global = micro_config()?;
+    let per_level = NcmTokenizerConfig {
+        level_ema_decay: Vec::new(),
+        level_commitment_beta: Vec::new(),
+        level_frozen: Vec::new(),
+        ..global.clone()
+    };
+    let levels = global.schedule.levels();
+    let mut residual = 0.0f64;
+    for level in 0..levels {
+        // A configured-but-empty vector and no vector at all agree.
+        residual = residual.max((per_level.ema_decay_of(level) - global.ema_decay).abs());
+        residual =
+            residual.max((per_level.commitment_beta_of(level) - global.commitment_beta).abs());
+        anyhow::ensure!(
+            !per_level.frozen_level(level),
+            "an empty freeze list must freeze nothing, level {level} was frozen"
+        );
+    }
+    // The identity a frozen level computes: decay 1 leaves the state alone.
+    let device = CertDevice::default();
+    let n0 = Tensor::<CertBackend, 1>::from_floats([2.0, 3.0, 4.0], &device);
+    let m0 = Tensor::<CertBackend, 2>::from_floats(
+        [
+            [1.0, 2.0, 3.0, 4.0],
+            [5.0, 6.0, 7.0, 8.0],
+            [9.0, 10.0, 11.0, 12.0],
+        ],
+        &device,
+    );
+    let counts = Tensor::<CertBackend, 1>::from_floats([1.0, 1.0, 1.0], &device);
+    let sums = Tensor::<CertBackend, 2>::from_floats(
+        [
+            [1.0, 1.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0, 1.0],
+        ],
+        &device,
+    );
+    let (n1, m1) = ema_step::<CertBackend>(n0.clone(), m0.clone(), counts, sums, 1.0);
+    residual = residual
+        .max((n1 - n0).abs().max().into_scalar() as f64)
+        .max((m1 - m0).abs().max().into_scalar() as f64);
+    Ok(residual)
+}
+
+/// A frozen level's state survives a step with real statistics.
+fn cert_frozen_level_is_fixed() -> Result<f64> {
+    let device = CertDevice::default();
+    let counts = Tensor::<CertBackend, 1>::from_floats([1.0, 2.0, 3.0], &device);
+    let sums = Tensor::<CertBackend, 2>::from_floats([[0.5; 4], [1.0; 4], [2.0; 4]], &device);
+    let mut residual = 0.0f64;
+    for level in 0..3usize {
+        let frozen = level == 1;
+        let decay = if frozen { 1.0 } else { 0.9 };
+        let n0 = Tensor::<CertBackend, 1>::from_floats([4.0, 5.0, 6.0], &device);
+        let m0 = Tensor::<CertBackend, 2>::from_floats(
+            [
+                [1.0, 2.0, 3.0, 4.0],
+                [5.0, 6.0, 7.0, 8.0],
+                [9.0, 10.0, 11.0, 12.0],
+            ],
+            &device,
+        );
+        let (n1, m1) =
+            ema_step::<CertBackend>(n0.clone(), m0.clone(), counts.clone(), sums.clone(), decay);
+        if frozen {
+            residual = residual.max((n1 - n0).abs().max().into_scalar() as f64);
+            residual = residual.max((m1 - m0).abs().max().into_scalar() as f64);
+        } else {
+            // The unfrozen control must actually move, or the check is vacuous.
+            let moved = (n1 - n0).abs().max().into_scalar() as f64;
+            anyhow::ensure!(
+                moved > 1e-6,
+                "an unfrozen level's count must move (it moved by {moved})"
+            );
+        }
+    }
+    Ok(residual)
+}
+
+/// Each level's EMA state follows its own decay's closed form.
+fn cert_per_level_decay_closed_form() -> Result<f64> {
+    let device = CertDevice::default();
+    let decays = [0.999f64, 0.99, 0.9];
+    let counts = Tensor::<CertBackend, 1>::from_floats([1.0, 1.0, 1.0], &device);
+    let sums = Tensor::<CertBackend, 2>::from_floats([[1.0; 4], [2.0; 4], [4.0; 4]], &device);
+    let steps = 6usize;
+    let mut residual = 0.0f64;
+    for &decay in &decays {
+        // Each level runs with its own decay for every step.
+        let mut n = 10.0f64;
+        for _ in 0..steps {
+            n = n * decay + (1.0 - decay) * 1.0;
+        }
+        let n0 = Tensor::<CertBackend, 1>::from_floats([10.0, 10.0, 10.0], &device);
+        let m0 = Tensor::<CertBackend, 2>::from_floats([[1.0; 4], [1.0; 4], [1.0; 4]], &device);
+        let mut state_n = n0;
+        let mut state_m = m0;
+        for _ in 0..steps {
+            let (nn, mm) = ema_step::<CertBackend>(
+                state_n.clone(),
+                state_m.clone(),
+                counts.clone(),
+                sums.clone(),
+                decay,
+            );
+            state_n = nn;
+            state_m = mm;
+        }
+        let got: Vec<f32> = state_n.into_data().iter::<f32>().collect();
+        residual = residual.max((f64::from(got[0]) - n).abs() / n.abs().max(1.0));
+    }
+    Ok(residual)
+}
+
 pub(crate) fn ema_closed_form_residual(
     update: impl Fn(
         Tensor<CertBackend, 1>,
@@ -1957,6 +2662,36 @@ pub fn certificate_checks() -> Result<Vec<crate::verify::Certificate>> {
              reconstruct(codes[..k]) = sum_{j<k} R_j(e_j(r_j)) recomputed on the host from codebook \
              rows, lift weights and the window map, for every k (relative to max|z|).",
             telescoping_residual()?,
+            1e-5,
+        ),
+        ncm_cert(
+            "per_level_commitment_is_the_global_term_by_default",
+            "With every level's commitment weight at the global value, the weighted commitment term the trainer adds to the loss equals the unweighted commitment exactly: the per-level shares partition the commitment and the global β factors out. This is the identity that makes the decoupling safe to switch on in an existing run.",
+            train::per_level_commitment_check()?.default_residual,
+            0.0,
+        ),
+        ncm_cert(
+            "a_per_level_beta_moves_only_its_own_level",
+            "Raising one level's commitment weight changes the total loss by exactly (β'_k − β) times that level's slice of the commitment, and leaves every other level's contribution untouched — measured by re-running the same micro-batch with one β changed and differencing against the analytic prediction.",
+            train::per_level_commitment_check()?.isolation_residual,
+            1e-6,
+        ),
+        ncm_cert(
+            "per_level_decoupling_defaults_to_the_global_knobs",
+            "With every per-level vector empty — a config written before the fields existed — the per-level decay, commitment weight and freeze of every level equal the global ones, and the identity decay of 1 reproduces an EMA state exactly. Adding the ability must not change the behaviour of anything that does not use it.",
+            cert_decoupling_defaults_off()?,
+            0.0,
+        ),
+        ncm_cert(
+            "a_frozen_level_codebook_does_not_move",
+            "A level listed in `level_frozen` keeps its EMA state exactly across a step with non-zero statistics, while an unfrozen level with the same statistics moves. Freezing is therefore a real per-level schedule, not a documented intention.",
+            cert_frozen_level_is_fixed()?,
+            0.0,
+        ),
+        ncm_cert(
+            "per_level_ema_decay_reaches_its_own_closed_form",
+            "Each level's EMA state follows its own geometric closed form under its own decay, so a coarse level held at a slower schedule than a fine one is a per-level fact rather than an average; the residual is the worst relative error over three levels with three different decays.",
+            cert_per_level_decay_closed_form()?,
             1e-5,
         ),
         ncm_cert(
@@ -2231,10 +2966,278 @@ mod tests {
     }
 
     #[test]
+    fn test_span_composed_means_land_on_the_highest_error_cluster() -> anyhow::Result<()> {
+        // Sixteen spans hug the origin (error ~0 under a code at the
+        // origin); eight sit near [10, 0] (error ~100). Span composition
+        // must seed from the far cluster, not from a typical row.
+        let mut rows: Vec<f64> = Vec::new();
+        for i in 0..16 {
+            rows.push((i % 4) as f64 * 0.01);
+            rows.push(0.0);
+        }
+        for i in 0..8 {
+            rows.push(10.0 + i as f64 * 0.01);
+            rows.push((i % 3) as f64 * 0.01);
+        }
+        let errors: Vec<f64> = rows
+            .chunks_exact(2)
+            .map(|row| {
+                row.first().copied().unwrap_or(0.0).powi(2)
+                    + row.get(1).copied().unwrap_or(0.0).powi(2)
+            })
+            .collect();
+        let composed = span_composed_means(&rows, &errors, 2, 1, 8, 4, None)?;
+        assert_eq!(composed.len(), 2);
+        let to_target = ((composed.first().copied().unwrap_or(f64::NAN) - 10.0).powi(2)
+            + composed.get(1).copied().unwrap_or(f64::NAN).powi(2))
+        .sqrt();
+        let low_row = (rows.first().copied().unwrap_or(f64::NAN) - 10.0).powi(2)
+            + rows.get(1).copied().unwrap_or(f64::NAN).powi(2);
+        assert!(
+            to_target < 0.1,
+            "composed code is {to_target} from the high-error target"
+        );
+        assert!(
+            to_target * to_target < low_row,
+            "composed code lands closer than a low-error (typical) row"
+        );
+        // Deterministic: the same inputs compose the same code.
+        let repeated = span_composed_means(&rows, &errors, 2, 3, 8, 4, None)?;
+        assert_eq!(&repeated[..2], composed.as_slice());
+        // The validated refusals name their field.
+        assert!(span_composed_means(&rows, &errors, 2, 0, 8, 4, None)
+            .err()
+            .context("count 0 must fail")?
+            .to_string()
+            .contains("count"));
+        assert!(
+            span_composed_means(&rows, &errors, 2, 1, 0, 4, None).is_err(),
+            "pool 0 refused"
+        );
+        assert!(
+            span_composed_means(&rows, &errors, 2, 1, 8, 0, None).is_err(),
+            "neighbors 0 refused"
+        );
+        assert!(
+            span_composed_means(&rows, &errors, 2, 1, 8, 4, Some(&[999])).is_err(),
+            "an allowed row past the batch refused"
+        );
+        assert!(
+            span_composed_means(&rows, &errors[..3], 2, 1, 8, 4, None).is_err(),
+            "ragged errors refused"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_span_composed_restart_seeds_dead_codes_from_highest_error_spans() -> anyhow::Result<()>
+    {
+        let device = Default::default();
+        let mut config = micro_config()?;
+        config.restart_init = RestartInit::span_composed(8, 2)?;
+        config.validate()?;
+        <B as Backend>::seed(&device, 9);
+        let seeded = NcmTokenizer::<B>::new(&config, &device)?.randomize_lifts(0.2, &device);
+        crate::tensor_ext::force_initialization(&seeded);
+        let mut host_rng = <rand_chacha::ChaCha12Rng as rand::SeedableRng>::seed_from_u64(9);
+        let l = config.seq_len();
+        let ids: Vec<i64> = (0..2 * l)
+            .map(|_| i64::from(host_rng.random_range(0u16..259)))
+            .collect();
+        let tokens = Tensor::<B, 1, Int>::from_ints(ids.as_slice(), &device).reshape([2, l]);
+        let mut model = seeded.init_codebooks_from_data(tokens, &mut host_rng)?;
+        // Decay every count towards zero except code 0's, as the
+        // random-batch restart test does, so codes 1..16 are dead.
+        for _ in 0..200 {
+            let stats: Vec<LevelStats<B>> = (0..3)
+                .map(|_| {
+                    let mut counts = vec![0.0f32; 16];
+                    counts[0] = 50.0;
+                    let mut sums = vec![0.0f32; 16 * 8];
+                    for (i, slot) in sums.iter_mut().take(8).enumerate() {
+                        *slot = 50.0 * (i as f32 + 1.0) / 8.0;
+                    }
+                    LevelStats {
+                        counts: Tensor::from_floats(counts.as_slice(), &device),
+                        sums: Tensor::<B, 1>::from_floats(sums.as_slice(), &device)
+                            .reshape([16, 8]),
+                    }
+                })
+                .collect();
+            model = model.apply_codebook_ema(&stats)?;
+        }
+        // Crafted pooled residuals: the live pattern plus a far cluster
+        // near [10.25, 0, ...] at level 1 (length 5, batch 2 = 10 rows).
+        let pattern: Vec<f32> = (0..8).map(|i| (i as f32 + 1.0) / 8.0).collect();
+        let pooled_for = |len: usize, far: bool| -> anyhow::Result<Tensor<B, 3>> {
+            let mut flat: Vec<f32> = Vec::new();
+            for row in 0..2 * len {
+                if far && row >= 2 * len - 4 {
+                    let mut target = vec![0.0f32; 8];
+                    if let Some(first) = target.first_mut() {
+                        *first = 10.0 + (row - (2 * len - 4)) as f32 * 0.1;
+                    }
+                    flat.extend_from_slice(&target);
+                } else {
+                    flat.extend_from_slice(&pattern);
+                }
+            }
+            Ok(Tensor::<B, 1>::from_floats(flat.as_slice(), &device).reshape([2, len, 8]))
+        };
+        let pooled = vec![
+            pooled_for(2, false)?,
+            pooled_for(5, true)?,
+            pooled_for(12, false)?,
+        ];
+        let mut rng = <rand_chacha::ChaCha12Rng as rand::SeedableRng>::seed_from_u64(1);
+        let (model, restarted) = model.restart_dead_codes(&pooled, &mut rng)?;
+        assert_eq!(restarted, vec![15, 15, 15]);
+        let after = host(model.codebook(1)?);
+        let code1 = after.get(8..16).context("code 1 of level 1")?;
+        // Highest-error seed is the 10.3 row; its two nearest pool rows are
+        // itself and 10.2, so code 1 sits at their mean 10.25 (plus the
+        // reseed's 1e-3-relative jitter).
+        let distance = ((code1.first().copied().unwrap_or(f64::NAN) - 10.25).powi(2)
+            + code1.iter().skip(1).map(|v| v * v).sum::<f64>())
+        .sqrt();
+        assert!(
+            distance < 0.1,
+            "first span-composed code {code1:?} is {distance} from the composed mean"
+        );
+        assert!(
+            code1.first().copied().unwrap_or(0.0) > 10.0,
+            "the seed came from the high-error cluster, not the live pattern: {code1:?}"
+        );
+        // compose_new_codes over token windows composes the same way,
+        // through the encoder: shape [count, d], finite, deterministic.
+        let (fresh, windows) = micro_tokenizer::<B>(9, 2, &device)?;
+        let composed = fresh.compose_new_codes(windows.clone(), 1, 3, 8, 2)?;
+        assert_eq!(composed.dims(), [3, 8]);
+        assert!(host(composed.clone()).iter().all(|v| v.is_finite()));
+        let again = fresh.compose_new_codes(windows, 1, 3, 8, 2)?;
+        assert_eq!(host(composed), host(again));
+        assert!(fresh
+            .compose_new_codes(
+                Tensor::<B, 1, Int>::from_ints([1i64; 12].as_slice(), &device).reshape([1, 12]),
+                99,
+                1,
+                8,
+                2,
+            )
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_restart_init_defaults_to_random_batch_and_parses() -> anyhow::Result<()> {
+        let micro = micro_config()?;
+        assert_eq!(micro.restart_init, RestartInit::RandomBatch);
+        assert_eq!(
+            NcmTokenizerConfig::tiny()?.restart_init,
+            RestartInit::RandomBatch
+        );
+        assert_eq!(
+            RestartInit::parse("random-batch")?,
+            RestartInit::RandomBatch
+        );
+        assert_eq!(
+            RestartInit::parse("span-composed")?,
+            RestartInit::span_composed_default()
+        );
+        assert_eq!(RestartInit::span_composed_default().name(), "span-composed");
+        assert!(RestartInit::parse("sideways").is_err());
+        assert!(RestartInit::span_composed(0, 4).is_err(), "pool 0 refused");
+        assert!(
+            RestartInit::span_composed(8, 0).is_err(),
+            "neighbors 0 refused"
+        );
+        // A sidecar written before restart_init existed still parses, with
+        // the historical default.
+        let mut value = serde_json::to_value(NcmTokenizerConfig::tiny()?)?;
+        if let Some(object) = value.as_object_mut() {
+            object.remove("restart_init");
+        }
+        let parsed: NcmTokenizerConfig = serde_json::from_value(value)?;
+        assert_eq!(parsed.restart_init, RestartInit::RandomBatch);
+        assert_eq!(parsed, NcmTokenizerConfig::tiny()?);
+        Ok(())
+    }
+
+    #[test]
     fn test_code_usage() {
         assert_eq!(code_usage(&[0, 0]), (0, 0.0));
         let (used, ppl) = code_usage(&[5, 5, 0, 5, 5]);
         assert_eq!(used, 4);
         assert!((ppl - 4.0).abs() < 1e-12);
+    }
+    /// The per-level decoupling: an empty vector is the global knob, a frozen
+    /// level does not move, and a per-level decay moves that level alone.
+    #[test]
+    fn per_level_decoupling_controls_each_level_alone() -> Result<()> {
+        let global = micro_config()?;
+        let levels = global.schedule.levels();
+        // Off by default.
+        for level in 0..levels {
+            assert_eq!(global.ema_decay_of(level), global.ema_decay);
+            assert_eq!(global.commitment_beta_of(level), global.commitment_beta);
+            assert!(!global.frozen_level(level));
+        }
+        // A frozen level is fixed; the others are not.
+        let mut frozen = micro_config()?;
+        frozen.level_frozen = vec![false, true, false];
+        assert!(frozen.frozen_level(1));
+        assert!(!frozen.frozen_level(0) && !frozen.frozen_level(2));
+        // A per-level decay overrides only its own level.
+        let mut split = micro_config()?;
+        split.level_ema_decay = vec![0.5, 0.9, 0.5];
+        assert_eq!(split.ema_decay_of(1), 0.9);
+        assert_eq!(split.ema_decay_of(0), 0.5);
+        assert_eq!(split.ema_decay_of(2), 0.5);
+        // A commitment override behaves the same way.
+        split.level_commitment_beta = vec![0.0, 0.25, 1.0];
+        assert_eq!(split.commitment_beta_of(1), 0.25);
+        assert_eq!(split.commitment_beta_of(0), 0.0);
+        // A vector longer than the schedule is refused, naming itself.
+        let mut too_long = micro_config()?;
+        too_long.level_ema_decay = vec![0.9; levels + 1];
+        let Err(error) = too_long.validate() else {
+            anyhow::bail!("a level vector longer than the schedule must be refused")
+        };
+        assert!(error.to_string().contains("level_ema_decay"), "{error}");
+        // An out-of-range decay is refused by level.
+        let mut bad = micro_config()?;
+        bad.level_ema_decay = vec![1.5];
+        let Err(error) = bad.validate() else {
+            anyhow::bail!("an out-of-range decay must be refused")
+        };
+        assert!(error.to_string().contains("level_ema_decay[0]"), "{error}");
+        Ok(())
+    }
+
+    /// A frozen level's codebook survives an EMA step on a real tokenizer.
+    #[test]
+    fn a_frozen_level_codebook_survives_an_ema_step() -> Result<()> {
+        let mut config = micro_config()?;
+        config.level_frozen = vec![true, false, false];
+        let device = Default::default();
+        let tokenizer = NcmTokenizer::new(&config, &device)?;
+        let before = tokenizer.level_state(0)?;
+        let stats: Vec<LevelStats<B>> = tokenizer
+            .levels
+            .iter()
+            .map(|level| LevelStats {
+                counts: level.cluster_size.val().ones_like(),
+                sums: level.embed_sum.val().ones_like(),
+            })
+            .collect();
+        let after = tokenizer.apply_codebook_ema(&stats)?;
+        let moved = after.level_state(0)?;
+        let count_before: Vec<f32> = before.0.clone().into_data().iter::<f32>().collect();
+        let count_after: Vec<f32> = moved.0.clone().into_data().iter::<f32>().collect();
+        assert_eq!(
+            count_before, count_after,
+            "a frozen level's EMA counts must not move"
+        );
+        Ok(())
     }
 }

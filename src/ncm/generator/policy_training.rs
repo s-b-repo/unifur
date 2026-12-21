@@ -166,7 +166,7 @@ pub(in crate::ncm) fn run(
         (1..=options.steps).contains(&end),
         "policy stop-after is outside the configured rounds"
     );
-    let _lock = lock_run(&args.out)?;
+    let lock = lock_run(&args.out)?;
     let pack = Pack::load(&args.pack)?;
     let corpus_path = pack.corpus("train.aligned.bin", pack.span())?;
     let mut corpus = TokenCorpus::streaming(&corpus_path)?;
@@ -368,6 +368,7 @@ pub(in crate::ncm) fn run(
                         spec: spec.clone(),
                         level_importance: None,
                         level_mix: None,
+                        aux_optimizer: None,
                     })?;
                     extras["policy_report"] = serde_json::to_value(&report)?;
                     let slots = checkpoint::save_record::<Train, _>(
@@ -397,6 +398,7 @@ pub(in crate::ncm) fn run(
             report.checkpoint = Some(path);
         }
     }
+    drop(lock);
     Ok(report)
 }
 

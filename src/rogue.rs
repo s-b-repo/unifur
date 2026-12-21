@@ -936,7 +936,7 @@ impl<'a> Src<'a> {
         self.indent.get(i).copied().unwrap_or(0)
     }
     fn flags(&self, i: usize) -> Flags {
-        self.flags.get(i).copied().unwrap_or_default()
+        self.flags.get(i).copied().unwrap_or_default() // audit-allow: an absent Option uses its existing default value; this does not discard a Result
     }
     /// Whether the (lowercased, comment-free) code contains `needle`.
     fn has(&self, needle: &str) -> bool {

@@ -243,6 +243,7 @@ impl Beam {
                 }
 
                 for (step, delta) in options {
+                    // audit-allow: invariant: the truncation above bounds total spend to the budget, so can_spend holds here by construction
                     debug_assert!(spend.can_spend(), "truncation should have prevented this");
                     spend.spend();
                     next.push(path.extended(step, delta));

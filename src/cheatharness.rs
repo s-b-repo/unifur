@@ -231,7 +231,7 @@ impl HarnessProfile {
         self.gates
             .get(class_key(class))
             .copied()
-            .unwrap_or_default()
+            .unwrap_or_default() // audit-allow: an absent Option uses its existing default value; this does not discard a Result
     }
 
     /// Rewrite `report`'s severities under this profile.

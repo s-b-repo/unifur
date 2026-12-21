@@ -253,7 +253,7 @@ impl NimConfig {
             base_url: provider
                 .default_base_url()
                 .map(str::to_string)
-                .unwrap_or_default(),
+                .unwrap_or_default(), // audit-allow: an absent Option uses its existing default value; this does not discard a Result
             api_key_env: provider.default_api_key_env().to_string(),
             provider,
             ..Self::default()
@@ -553,19 +553,29 @@ impl NimClient {
     /// fix it.
     pub fn from_env() -> anyhow::Result<Self> {
         let mut config = NimConfig::default();
-        if let Ok(base) = std::env::var(BASE_URL_ENV) {
-            if !base.trim().is_empty() {
-                config.base_url = base;
+        // Optional overrides: an unset variable keeps the default, but a
+        // non-Unicode value is a real error and is reported, not ignored.
+        match std::env::var(BASE_URL_ENV) {
+            Ok(base) => {
+                if !base.trim().is_empty() {
+                    config.base_url = base;
+                }
             }
+            Err(std::env::VarError::NotPresent) => {}
+            Err(e) => return Err(e).context(format!("reading {BASE_URL_ENV}")),
         }
-        if let Ok(model) = std::env::var(MODEL_ENV) {
-            if !model.trim().is_empty() {
-                config.model = model;
+        match std::env::var(MODEL_ENV) {
+            Ok(model) => {
+                if !model.trim().is_empty() {
+                    config.model = model;
+                }
             }
+            Err(std::env::VarError::NotPresent) => {}
+            Err(e) => return Err(e).context(format!("reading {MODEL_ENV}")),
         }
-        let api_key = std::env::var(&config.api_key_env).map_err(|_| {
+        let api_key = std::env::var(&config.api_key_env).map_err(|e| {
             anyhow!(
-                "environment variable `{}` is not set: the NVIDIA NIM teacher client needs an API \
+                "environment variable `{}` is not set ({e}): the NVIDIA NIM teacher client needs an API \
                  key. Create one at https://build.nvidia.com (free tier is enough for trace \
                  generation), then run `export {}=nvapi-...` and retry",
                 config.api_key_env,
@@ -811,10 +821,10 @@ impl NimClient {
     /// classification; `Err` only when no HTTP response arrived (curl could
     /// not run, the connection failed, the output was not HTTP). This is the
     /// transport [`crate::teacher`] builds its pause/rotate loop on.
-    pub fn send_chat(&self, request: &ChatRequest) -> Result<HttpResponse, String> {
+    pub fn send_chat(&self, request: &ChatRequest) -> anyhow::Result<HttpResponse> {
         let body = self
             .request_body(request)
-            .map_err(|err| format!("failed to serialize the chat request: {err}"))?;
+            .map_err(|err| anyhow::anyhow!("failed to serialize the chat request: {err}"))?;
         curl_exchange(
             &self.config,
             Some(&self.api_key),
@@ -859,7 +869,7 @@ impl NimClient {
             &self.completions_url(),
             Some(body),
         )
-        .map_err(AttemptError::Transport)?;
+        .map_err(|e| AttemptError::Transport(format!("{e:#}")))?;
         if response.is_success()
             && crate::ratelimit::classify(&response, system_now_unix_ms()).is_none()
         {
@@ -917,8 +927,7 @@ pub fn http_get(
         config.base_url.trim_end_matches('/'),
         path.trim_start_matches('/')
     );
-    curl_exchange(config, api_key, "GET", &url, None)
-        .map_err(|message| anyhow!("GET {url} failed: {message}"))
+    curl_exchange(config, api_key, "GET", &url, None).with_context(|| format!("GET {url} failed"))
 }
 
 /// One HTTP exchange through curl.
@@ -935,11 +944,10 @@ fn curl_exchange(
     method: &str,
     url: &str,
     body: Option<&[u8]>,
-) -> Result<HttpResponse, String> {
+) -> anyhow::Result<HttpResponse> {
     let body_file = match body {
         Some(bytes) => Some(
-            BodyFile::create(bytes)
-                .map_err(|err| format!("failed to stage the request body for curl: {err}"))?,
+            BodyFile::create(bytes).with_context(|| "failed to stage the request body for curl")?,
         ),
         None => None,
     };
@@ -979,7 +987,7 @@ fn curl_exchange(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|err| format!("failed to spawn curl: {err}"))?;
+        .with_context(|| "failed to spawn curl")?;
     let piped = match (api_key, child.stdin.as_mut()) {
         (Some(key), Some(stdin)) => {
             stdin.write_all(format!("Authorization: Bearer {key}\n").as_bytes())
@@ -991,18 +999,17 @@ fn curl_exchange(
     // header list is complete.
     let output = child
         .wait_with_output()
-        .map_err(|err| format!("failed to wait for curl: {err}"))?;
-    piped.map_err(|err| format!("failed to pipe the auth header to curl: {err}"))?;
+        .with_context(|| "failed to wait for curl")?;
+    piped.with_context(|| "failed to pipe the auth header to curl")?;
     drop(body_file);
     if !output.status.success() {
-        return Err(format!(
+        return Err(anyhow::anyhow!(
             "curl exited with {}: {}",
             output.status,
             excerpt(&String::from_utf8_lossy(&output.stderr))
         ));
     }
-    let text = String::from_utf8(output.stdout)
-        .map_err(|err| format!("curl output was not UTF-8: {err}"))?;
+    let text = String::from_utf8(output.stdout).with_context(|| "curl output was not UTF-8")?;
     let (status, header_block, body) = split_response(&text)?;
     Ok(HttpResponse::new(
         status,
@@ -1204,17 +1211,17 @@ fn parse_reply(raw: &str, request: &ChatRequest) -> anyhow::Result<ChatReply> {
 /// header block and the body. Redirects and `100 Continue` each leave their
 /// own header block in the output, so blocks are stripped while the next one
 /// still starts with `HTTP/`.
-fn split_response(raw: &str) -> Result<(u16, &str, &str), String> {
+fn split_response(raw: &str) -> anyhow::Result<(u16, &str, &str)> {
     let mut rest = raw;
     loop {
         if !rest.starts_with("HTTP/") {
-            return Err(format!(
+            return Err(anyhow!(
                 "curl output did not start with an HTTP status line: {}",
                 excerpt(rest)
             ));
         }
         let Some((delim_at, delim_len)) = find_header_end(rest) else {
-            return Err("curl output ended inside the HTTP headers".to_string());
+            return Err(anyhow!("curl output ended inside the HTTP headers"));
         };
         let header_block = &rest[..delim_at];
         let status = parse_status(header_block)?;
@@ -1239,12 +1246,12 @@ fn find_header_end(raw: &str) -> Option<(usize, usize)> {
 }
 
 /// The status code of a header block's first line (`HTTP/1.1 200 OK`).
-fn parse_status(header_block: &str) -> Result<u16, String> {
+fn parse_status(header_block: &str) -> anyhow::Result<u16> {
     let line = header_block.lines().next().unwrap_or("");
     line.split_whitespace()
         .nth(1)
         .and_then(|token| token.parse::<u16>().ok())
-        .ok_or_else(|| format!("could not parse an HTTP status from {line:?}"))
+        .ok_or_else(|| anyhow!("could not parse an HTTP status from {line:?}"))
 }
 
 /// A single-line, length-bounded excerpt of a server response for error

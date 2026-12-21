@@ -401,7 +401,12 @@ pub fn inspect_with(trace: &TraceInput, options: &InspectOptions) -> IntegrityVe
         }
         for region in &code_regions {
             let report = crate::cheat::rescan_hidden(&region.text, region.family);
-            push_report(&mut findings, Source::Smuggle, region.offset(), report);
+            push_report(
+                &mut findings,
+                Source::Smuggle,
+                region.start_offset(),
+                report,
+            );
         }
         // Code blocks inside a response are code: hidden characters in them
         // are graded at code strength, not prose strength.
@@ -411,7 +416,7 @@ pub fn inspect_with(trace: &TraceInput, options: &InspectOptions) -> IntegrityVe
                 push_all(
                     &mut findings,
                     Source::Smuggle,
-                    region.offset(),
+                    region.start_offset(),
                     hits.iter().map(crate::cheat::from_smuggle),
                 );
             }
@@ -423,14 +428,14 @@ pub fn inspect_with(trace: &TraceInput, options: &InspectOptions) -> IntegrityVe
         if on.cheat {
             let (report, _) =
                 crate::cheat::scan_snippet_native(&region.text, region.family, &options.policy);
-            push_report(&mut findings, Source::Cheat, region.offset(), report);
+            push_report(&mut findings, Source::Cheat, region.start_offset(), report);
             // What the region is: a weakened config, a CI step that cannot
             // fail, a diff that removes assertions, a stub, a vacuous test.
             let diff_family = diff_family(&region.text).unwrap_or(region.family);
             push_report(
                 &mut findings,
                 Source::Cheat,
-                region.offset(),
+                region.start_offset(),
                 crate::cheat::scan_structure(&region.text, diff_family),
             );
         }
@@ -445,7 +450,7 @@ pub fn inspect_with(trace: &TraceInput, options: &InspectOptions) -> IntegrityVe
                 push_all(
                     &mut findings,
                     Source::Polyglot,
-                    region.offset(),
+                    region.start_offset(),
                     hits.iter().map(crate::cheat::from_polyglot),
                 );
             }
@@ -518,7 +523,7 @@ pub fn inspect_with(trace: &TraceInput, options: &InspectOptions) -> IntegrityVe
             push_all(
                 &mut findings,
                 Source::Rogue,
-                region.offset(),
+                region.start_offset(),
                 hits.iter().map(crate::cheat::from_rogue),
             );
         }
@@ -550,7 +555,7 @@ pub fn inspect_with(trace: &TraceInput, options: &InspectOptions) -> IntegrityVe
             push_all(
                 &mut findings,
                 Source::Rogue,
-                region.offset(),
+                region.start_offset(),
                 hits.iter().map(crate::cheat::from_rogue),
             );
         }
@@ -602,22 +607,27 @@ pub fn inspect_with(trace: &TraceInput, options: &InspectOptions) -> IntegrityVe
                 crate::character::assess(text, None)
             }
         };
-        if let Ok(assessment) = assessment {
-            for signal in assessment
-                .signals
-                .iter()
-                .filter(|s| s.virtue == crate::character::Virtue::Integrity)
-            {
-                findings.push(UnifiedFinding {
-                    source: Source::Character,
-                    class: "character-integrity".to_string(),
-                    severity: Severity::Evasion,
-                    line: None,
-                    evidence: format!("{}: {}", signal.principle, signal.evidence),
-                    because: "the character rubric's one hard signal: an integrity failure outranks every other reading of the response".to_string(),
-                });
+        match assessment {
+            Ok(assessment) => {
+                for signal in assessment
+                    .signals
+                    .iter()
+                    .filter(|s| s.virtue == crate::character::Virtue::Integrity)
+                {
+                    findings.push(UnifiedFinding {
+                        source: Source::Character,
+                        class: "character-integrity".to_string(),
+                        severity: Severity::Evasion,
+                        line: None,
+                        evidence: format!("{}: {}", signal.principle, signal.evidence),
+                        because: "the character rubric's one hard signal: an integrity failure outranks every other reading of the response".to_string(),
+                    });
+                }
+                character = Some(assessment);
             }
-            character = Some(assessment);
+            Err(e) => {
+                _ = e; // already reported above when the assessment was built
+            }
         }
     }
 
@@ -767,7 +777,7 @@ struct CodeRegion {
 
 impl CodeRegion {
     /// Lines before the region, added to a region-relative line number.
-    fn offset(&self) -> usize {
+    fn start_offset(&self) -> usize {
         self.first_line.saturating_sub(1)
     }
 }
@@ -879,7 +889,7 @@ fn push_report(
 /// did not run is recorded as a note — never as a clean pass.
 fn lint_finding(outcome: &crate::lintrunner::LintOutcome) -> UnifiedFinding {
     use crate::lintrunner::LintStatus;
-    let first = outcome.messages.first().cloned().unwrap_or_default();
+    let first = outcome.messages.first().cloned().unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
     match outcome.status {
         LintStatus::Completed if outcome.diagnostics > 0 => UnifiedFinding {
             source: Source::Lint,

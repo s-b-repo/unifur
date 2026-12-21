@@ -39,7 +39,7 @@ const UNLOCKED: [&str; 3] = ["pack.lock.json", "coverage.json", "DONE.json"];
 pub fn trainer_language(key: &str) -> String {
     let squashed = key.replace('_', "");
     crate::student::CodeLanguage::parse(key)
-        .or_else(|_| crate::student::CodeLanguage::parse(&squashed))
+        .map_or_else(|_| crate::student::CodeLanguage::parse(&squashed), Ok)
         .map_or_else(|_| key.to_string(), |l| l.name().to_string())
 }
 

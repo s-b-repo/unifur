@@ -85,15 +85,15 @@ pub struct RoutingState<B: Backend> {
 }
 
 impl<B: Backend> RoutingState<B> {
-    pub fn new(hidden_size: usize, size: usize, device: &B::Device) -> Self {
-        assert!(size > 0, "a routing state needs a positive size");
-        Self {
+    pub fn new(hidden_size: usize, size: usize, device: &B::Device) -> anyhow::Result<Self> {
+        anyhow::ensure!(size > 0, "a routing state needs a positive size");
+        Ok(Self {
             norm: LayerNormConfig::new(hidden_size).init(device),
             update: LinearConfig::new(hidden_size + size, size)
                 .with_bias(true)
                 .init(device),
             size,
-        }
+        })
     }
 
     pub fn size(&self) -> usize {
@@ -117,9 +117,13 @@ impl<B: Backend> RoutingState<B> {
 /// Fraction of adjacent positions (within each of `batch` sequences of
 /// `seq_len` positions) whose top-1 choice is the same. `top1` is `[T, 1]`
 /// in row-major `[batch, seq_len]` order. `1.0` for sequences of length 1.
-pub fn token_stability<B: Backend>(top1: &Tensor<B, 2, Int>, batch: usize, seq_len: usize) -> f32 {
+pub fn token_stability<B: Backend>(
+    top1: &Tensor<B, 2, Int>,
+    batch: usize,
+    seq_len: usize,
+) -> anyhow::Result<f32> {
     if seq_len < 2 || batch == 0 {
-        return 1.0;
+        return Ok(1.0);
     }
     let ids: Vec<i64> = top1
         .clone()
@@ -127,9 +131,8 @@ pub fn token_stability<B: Backend>(top1: &Tensor<B, 2, Int>, batch: usize, seq_l
         .convert::<i64>()
         .iter::<i64>()
         .collect();
-    assert_eq!(
-        ids.len(),
-        batch * seq_len,
+    anyhow::ensure!(
+        ids.len() == batch * seq_len,
         "top1 must cover batch x seq_len positions"
     );
     let mut same = 0usize;
@@ -143,7 +146,7 @@ pub fn token_stability<B: Backend>(top1: &Tensor<B, 2, Int>, batch: usize, seq_l
             }
         }
     }
-    same as f32 / pairs.max(1) as f32
+    Ok(same as f32 / pairs.max(1) as f32)
 }
 
 /// Fraction of positions whose top-1 choice agrees between two routed layers
@@ -175,9 +178,9 @@ mod tests {
     type B = NdArray<f32>;
 
     #[test]
-    fn test_routing_state_is_bounded_and_carries_history() {
+    fn test_routing_state_is_bounded_and_carries_history() -> anyhow::Result<()> {
         let device = Default::default();
-        let state = RoutingState::<B>::new(8, 4, &device);
+        let state = RoutingState::<B>::new(8, 4, &device)?;
         let h = Tensor::<B, 3>::random([2, 3, 8], Distribution::Normal(0.0, 5.0), &device);
         let r0 = state.step(&h, None);
         assert_eq!(r0.dims(), [2, 3, 4]);
@@ -191,23 +194,24 @@ mod tests {
         let moved: f32 = (r1 - r0).abs().max().into_scalar();
         assert!(moved > 1e-4, "history must influence the state: {moved}");
         assert_eq!(state.size(), 4);
+        Ok(())
     }
 
     #[test]
-    fn test_stability_and_agreement_read_as_specified() {
+    fn test_stability_and_agreement_read_as_specified() -> anyhow::Result<()> {
         let device = Default::default();
         let ids = |v: &[i64]| Tensor::<B, 1, Int>::from_ints(v, &device).reshape([v.len(), 1]);
         // Two sequences of four: [0,0,0,0] is perfectly stable, [0,1,0,1] never.
         let top1 = ids(&[0, 0, 0, 0, 0, 1, 0, 1]);
-        assert!((token_stability(&top1, 2, 4) - 0.5).abs() < 1e-6);
+        assert!((token_stability(&top1, 2, 4)? - 0.5).abs() < 1e-6);
         assert_eq!(
-            token_stability(&ids(&[0, 1]), 2, 1),
+            token_stability(&ids(&[0, 1]), 2, 1)?,
             1.0,
             "length-1 sequences are trivially stable"
         );
         // A boundary between sequences is not a pair: [..,0] then [1,..] must not count.
         let boundary = ids(&[0, 0, 1, 1]);
-        assert_eq!(token_stability(&boundary, 2, 2), 1.0);
+        assert_eq!(token_stability(&boundary, 2, 2)?, 1.0);
 
         assert_eq!(
             layer_agreement(&[0, 1, 2], &[0, 1, 0], 3, 3),
@@ -221,5 +225,6 @@ mod tests {
         assert_eq!(layer_agreement(&[], &[], 2, 2), None);
         assert_eq!(top1_to_host(&ids(&[3, 1])), vec![3, 1]);
         assert_eq!(RouterKind::Value.name(), "value");
+        Ok(())
     }
 }

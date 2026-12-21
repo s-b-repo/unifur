@@ -6,6 +6,7 @@
 //! restricted to the `time_conditioning = true` configuration used by
 //! DiffusionBlocks.
 
+use crate::boxedmodule::BoxedModule;
 use crate::hybrid::{AttentionMode, AttentionSchedule, LayerState};
 use crate::routing::RoutingState;
 use crate::tensor_ext::{exact_gelu, l2_normalize_rows, silu};
@@ -161,7 +162,14 @@ pub struct MosmeTrunkConfig {
     /// Replace the feed-forward of every `every_n_layers`-th layer.
     pub every_n_layers: usize,
     /// Loss-free selection biases on every router (roadmap 23.5).
+    #[serde(default)]
     pub balance_bias: bool,
+    /// Always-on micro experts at every site (`0` disables; see
+    /// [`crate::mosme::MosmeConfig::shared_experts`]). A sidecar written
+    /// before the field existed reads as `0` — no shared expert, the model
+    /// it recorded unchanged.
+    #[serde(default)]
+    pub shared_experts: usize,
 }
 
 impl MosmeTrunkConfig {
@@ -170,11 +178,18 @@ impl MosmeTrunkConfig {
             spec,
             every_n_layers: 2,
             balance_bias: false,
+            shared_experts: 0,
         }
     }
 
     pub fn with_every_n_layers(mut self, n: usize) -> Self {
         self.every_n_layers = n;
+        self
+    }
+
+    /// Give every MoSME site `count` always-on micro experts.
+    pub fn with_shared_experts(mut self, count: usize) -> Self {
+        self.shared_experts = count;
         self
     }
 
@@ -338,6 +353,7 @@ impl ViTDiTConfig {
 
     /// Shared preset logic from `load_vit`.
     pub fn with_image_size(image_size: usize, num_labels: usize) -> Self {
+        // audit-allow: constructor precondition: image_size/num_labels come from ViTDiTConfig (validated by ViTDiTModel::new); a zero here is a programming error
         assert!(
             image_size == 32 || image_size == 64,
             "invalid image size: {image_size} (expected 32 or 64)"
@@ -774,6 +790,7 @@ impl<B: Backend> Attention<B> {
             gated,
             qk_norm,
         } = cfg;
+        // audit-allow: constructor precondition on AttentionConfig fields validated by ViTDiTModel::new; violation is a programming error
         assert!(
             num_heads > 0
                 && num_kv_heads > 0
@@ -805,10 +822,12 @@ impl<B: Backend> Attention<B> {
         // carries them and only `Learned` reads them.
         let mix = Param::from_tensor(Tensor::<B, 1>::zeros([2], device));
         if rotary {
+            // audit-allow: constructor precondition on AttentionConfig fields validated by ViTDiTModel::new; violation is a programming error
             assert!(
                 head_dim % 2 == 0,
                 "rotary positions need an even head dimension, got {head_dim}"
             );
+            // audit-allow: constructor precondition on AttentionConfig fields validated by ViTDiTModel::new; violation is a programming error
             assert!(
                 rotary_dim <= head_dim && rotary_dim % 2 == 0,
                 "rotary cover {rotary_dim} must be an even number of columns of {head_dim}"
@@ -968,6 +987,7 @@ impl<B: Backend> Attention<B> {
         if self.mode == AttentionMode::Linear {
             return None;
         }
+        // audit-allow: shape precondition: dims/offset derive from this module's own configured widths and the caller's forward pass; mismatch is a programming error
         assert!(
             causal || self.mode == AttentionMode::Dense,
             "only dense attention is defined bidirectionally; this layer is {:?}",
@@ -1058,6 +1078,7 @@ impl<B: Backend> Attention<B> {
         let v = self.repeat_kv(v);
         let device = q.device();
         let mode = self.mode;
+        // audit-allow: shape precondition: dims/offset derive from this module's own configured widths and the caller's forward pass; mismatch is a programming error
         assert!(
             causal || mode == AttentionMode::Dense,
             "only dense attention is defined bidirectionally; this layer is {:?}",
@@ -1273,19 +1294,17 @@ impl<B: Backend> SwiGluMlp<B> {
 /// Modelled as an enum rather than a boxed trait so the record round-trips
 /// through Burn's serialization unchanged and a checkpoint carries its own
 /// dense/sparse layout.
-// The variants cannot be boxed: Burn's `Module` is not implemented for
-// `Box<T>`, so a module enum has to hold them inline.
+// Variants are boxed through `BoxedModule`: Burn implements `Module` for
+// concrete types but not `Box<T>`, and inline variants trip
+// `clippy::large_enum_variant` on their size skew.
 #[derive(Module, Debug)]
-// audit-allow: variants cannot be boxed — burn-core 0.21 implements Module for
-// no Box<T>, so an enum deriving Module has to hold them inline.
-#[allow(clippy::large_enum_variant)]
 enum FeedForward<B: Backend> {
-    Dense(Mlp<B>),
-    Sparse(crate::moe::MoELayer<B>),
+    Dense(BoxedModule<Mlp<B>>),
+    Sparse(BoxedModule<crate::moe::MoELayer<B>>),
     /// Boxes of specialized micro experts, routed two-level
     /// (see [`crate::mosme`]).
-    Hierarchical(crate::mosme::MosmeFeedForward<B>),
-    DenseSwiGlu(SwiGluMlp<B>),
+    Hierarchical(BoxedModule<crate::mosme::MosmeFeedForward<B>>),
+    DenseSwiGlu(BoxedModule<SwiGluMlp<B>>),
 }
 
 /// The auxiliary losses a sparse layer produces.
@@ -1385,6 +1404,8 @@ impl<B: Backend> FeedForward<B> {
         conditioning: &Tensor<B, 2>,
         state: &Tensor<B, 3>,
         specialist: Option<(usize, usize)>,
+        valid_mask: Option<&Tensor<B, 2>>,
+        sparse_dispatch: bool,
     ) -> (Tensor<B, 3>, Option<RouterAux<B>>) {
         let [b, n, _] = x.dims();
         match self {
@@ -1406,7 +1427,13 @@ impl<B: Backend> FeedForward<B> {
                 if let Some((bi, ei)) = specialist {
                     return (mosme.forward_specialist(x, bi, ei), None);
                 }
-                let out = mosme.forward_with_state(x, conditioning.clone(), state);
+                let out = mosme.forward_with_state_options(
+                    x,
+                    conditioning.clone(),
+                    state,
+                    valid_mask,
+                    sparse_dispatch,
+                );
                 let z = out
                     .balance
                     .z_loss
@@ -1437,6 +1464,12 @@ pub(crate) struct LayerCarry<B: Backend> {
     /// Absolute position of the first token of this pass.
     pub offset: usize,
     pub specialist: Option<(usize, usize)>,
+    /// Optional `[b, n]` valid-token mask (1.0 real, 0.0 padding) for
+    /// single-pass batched specialist training.
+    pub valid_mask: Option<Tensor<B, 2>>,
+    /// When `true`, hierarchical MoSME layers gather only routed tokens per
+    /// active expert instead of evaluating every expert on every token.
+    pub sparse_dispatch: bool,
 }
 
 impl<B: Backend> Default for LayerCarry<B> {
@@ -1445,6 +1478,8 @@ impl<B: Backend> Default for LayerCarry<B> {
             routing_state: None,
             offset: 0,
             specialist: None,
+            valid_mask: None,
+            sparse_dispatch: false,
         }
     }
 }
@@ -1455,6 +1490,8 @@ impl<B: Backend> LayerCarry<B> {
             routing_state: None,
             offset,
             specialist: None,
+            valid_mask: None,
+            sparse_dispatch: false,
         }
     }
 }
@@ -1504,7 +1541,9 @@ impl<B: Backend> DbLayer<B> {
                         .with_intermediate_size(config.intermediate_size)
                         .with_balance_bias(mosme.balance_bias)
                         .with_state_size(config.routing_state);
-                FeedForward::Hierarchical(crate::mosme::MosmeFeedForward::new(&cfg, device))
+                FeedForward::Hierarchical(BoxedModule::new(crate::mosme::MosmeFeedForward::new(
+                    &cfg, device,
+                )))
             }
             (_, Some(moe)) if moe.applies_to(layer_idx) => {
                 let cfg = crate::moe::MoEConfig::new(h, config.cond_hidden_size, moe.num_experts)
@@ -1513,20 +1552,22 @@ impl<B: Backend> DbLayer<B> {
                     .with_intermediate_size(config.intermediate_size)
                     .with_balance_bias(moe.balance_bias)
                     .with_state_size(config.routing_state);
-                FeedForward::Sparse(crate::moe::MoELayer::new(&cfg, device))
+                FeedForward::Sparse(BoxedModule::new(crate::moe::MoELayer::new(&cfg, device)))
             }
-            _ if config.ffn_kind == FfnKind::SwiGlu => FeedForward::DenseSwiGlu(SwiGluMlp::new(
+            _ if config.ffn_kind == FfnKind::SwiGlu => {
+                FeedForward::DenseSwiGlu(BoxedModule::new(SwiGluMlp::new(
+                    h,
+                    config.intermediate_size,
+                    config.hidden_dropout_prob,
+                    device,
+                )))
+            }
+            _ => FeedForward::Dense(BoxedModule::new(Mlp::new(
                 h,
                 config.intermediate_size,
                 config.hidden_dropout_prob,
                 device,
-            )),
-            _ => FeedForward::Dense(Mlp::new(
-                h,
-                config.intermediate_size,
-                config.hidden_dropout_prob,
-                device,
-            )),
+            ))),
         };
         let mode = config.attention_mode(layer_idx);
         // A config error, so it is reported rather than raised: this
@@ -1561,7 +1602,8 @@ impl<B: Backend> DbLayer<B> {
             ada_ln: AdaLN::new(config.cond_hidden_size, 6 * h, device),
             causal: config.causal,
             routing: (config.routing_state > 0)
-                .then(|| RoutingState::new(h, config.routing_state, device)),
+                .then(|| RoutingState::new(h, config.routing_state, device))
+                .transpose()?,
         })
     }
 
@@ -1655,7 +1697,8 @@ impl<B: Backend> DbLayer<B> {
                 site.validate_specialist_config(
                     &crate::mosme::MosmeConfig::new(h, c, mosme.spec.clone())
                         .with_intermediate_size(i)
-                        .with_balance_bias(mosme.balance_bias),
+                        .with_balance_bias(mosme.balance_bias)
+                        .with_shared_experts(mosme.shared_experts),
                 )?;
             }
             FeedForward::Dense(mlp) if !mosme.applies_to(idx) => {
@@ -1678,7 +1721,9 @@ impl<B: Backend> DbLayer<B> {
         crate::tensor_ext::force_initialization(self);
         let mut result = self.clone();
         if let FeedForward::Hierarchical(site) = &self.mlp {
-            result.mlp = FeedForward::Hierarchical(site.compact_specialist(position, config)?);
+            result.mlp = FeedForward::Hierarchical(BoxedModule::new(
+                site.compact_specialist(position, config)?,
+            ));
         }
         Ok(result)
     }
@@ -1692,7 +1737,9 @@ impl<B: Backend> DbLayer<B> {
         let mut result = self.clone();
         match (&self.mlp, &specialist.mlp) {
             (FeedForward::Hierarchical(target), FeedForward::Hierarchical(source)) => {
-                result.mlp = FeedForward::Hierarchical(target.apply_specialist(source, position)?);
+                result.mlp = FeedForward::Hierarchical(BoxedModule::new(
+                    target.apply_specialist(source, position)?,
+                ));
             }
             (FeedForward::Dense(_), FeedForward::Dense(_)) => {}
             _ => anyhow::bail!("specialist FFN site mismatch"),
@@ -1808,6 +1855,11 @@ impl<B: Backend> DbLayer<B> {
         (mods.clone().narrow(1, 2 * h, h), mods.narrow(1, 5 * h, h))
     }
 
+    /// Whether this layer carries a hierarchical MoSME feed-forward.
+    pub(crate) fn is_hierarchical(&self) -> bool {
+        matches!(self.mlp, FeedForward::Hierarchical(_))
+    }
+
     /// The sparse feed-forward, if this layer has one.
     pub(crate) fn sparse_mut(&mut self) -> Option<SparseLayerMut<'_, B>> {
         match &mut self.mlp {
@@ -1850,6 +1902,7 @@ impl<B: Backend> DbLayer<B> {
         cache: &mut LayerKvCache<B>,
         carry: &mut LayerCarry<B>,
     ) -> (Tensor<B, 3>, Option<RouterAux<B>>) {
+        // audit-allow: shape precondition: dims/offset derive from this module's own configured widths and the caller's forward pass; mismatch is a programming error
         assert!(
             self.causal,
             "a KV cache is only sound for causal attention: with bidirectional \
@@ -1911,9 +1964,14 @@ impl<B: Backend> DbLayer<B> {
             shift_mlp,
             scale_mlp,
         );
-        let (layer_output, balance_loss) =
-            self.mlp
-                .forward(layer_output, conditioning, &routing_state, carry.specialist);
+        let (layer_output, balance_loss) = self.mlp.forward(
+            layer_output,
+            conditioning,
+            &routing_state,
+            carry.specialist,
+            carry.valid_mask.as_ref(),
+            carry.sparse_dispatch,
+        );
         (layer_output * gate_mlp + hidden_states, balance_loss)
     }
 }

@@ -44,9 +44,9 @@
 
 use burn::{
     module::{Module, Param},
-    tensor::{activation::softmax, backend::Backend, Int, Tensor},
+    tensor::{activation::softmax, backend::Backend, IndexingUpdateOp, Int, Tensor},
 };
-use burn_nn::Linear;
+use burn_nn::{LayerNorm, LayerNormConfig, Linear, LinearConfig};
 
 use crate::{
     dblock::DblockClassifier,
@@ -61,6 +61,11 @@ use crate::{
     quantize::{LoraAdapter, LoraConfig},
 };
 
+/// LayerNorm epsilon of a [`SharedMicroExpert`]. The routed [`ExpertMlp`]s
+/// carry no norm at all, so the shared expert's is this constant: 1e-5, the
+/// value the rest of the crate's transformer norms use.
+const SHARED_NORM_EPS: f64 = 1e-5;
+
 /// Configuration of a hierarchical expert site.
 #[derive(Debug, Clone)]
 pub struct MosmeConfig {
@@ -71,6 +76,13 @@ pub struct MosmeConfig {
     pub spec: MosmeSpec,
     /// Attach loss-free selection biases to every router (roadmap 23.5).
     pub balance_bias: bool,
+    /// Always-on micro experts at this site, added to the routed mixture
+    /// unconditionally (Step-5 style: one shared expert plus the routed
+    /// sparse ones). `0` is every checkpoint written before the option
+    /// existed — no expert, no parameter, and the output is bit-identical to
+    /// a site without one. The gate starts at 1, so a fresh site with the
+    /// option on is `shared(x) + routed(x)`, not `routed(x)`.
+    pub shared_experts: usize,
     /// Width of the per-token routing state appended to every router's
     /// input (roadmap 25.4); `0` appends nothing.
     pub state_size: usize,
@@ -85,6 +97,7 @@ impl MosmeConfig {
             route_on_tokens: spec.route_on_tokens,
             spec,
             balance_bias: false,
+            shared_experts: 0,
             state_size: 0,
         }
     }
@@ -97,6 +110,12 @@ impl MosmeConfig {
     /// Give every router a loss-free selection bias (roadmap 23.5).
     pub fn with_balance_bias(mut self, enabled: bool) -> Self {
         self.balance_bias = enabled;
+        self
+    }
+
+    /// Give this site `count` always-on micro experts. `0` removes them.
+    pub fn with_shared_experts(mut self, count: usize) -> Self {
+        self.shared_experts = count;
         self
     }
 
@@ -383,6 +402,7 @@ impl<B: Backend> HierarchicalRouter<B> {
     /// router sees its own slice, renormalized to the traffic that box
     /// received; the box router sees the per-box totals.
     pub fn nudge_balance_bias(&mut self, load_flat: &[f32], rate: f32) {
+        // audit-allow: shape precondition: load/state tensors are built by the same forward pass from this module's config; mismatch is a programming error
         assert_eq!(
             load_flat.len(),
             self.total_experts(),
@@ -430,7 +450,18 @@ impl<B: Backend> HierarchicalRouter<B> {
         self.top_expert
     }
 
-    /// Read the enabled flags back out of the masks.
+    fn trainable_projections(&self) -> TrainableSet {
+        TrainableSet::from_ids(
+            std::iter::once(&self.box_router)
+                .chain(&self.expert_routers)
+                .flat_map(TopKRouter::projection_ids)
+                .collect(),
+        )
+    }
+
+    /// Older trainers could update enabled masks. A finite additive offset
+    /// still participates in the dense softmax. Preserve that offset and
+    /// dispatch the same experts on both sparse paths.
     pub fn layout(&self) -> BoxLayout {
         BoxLayout::new(
             self.masks
@@ -440,7 +471,7 @@ impl<B: Backend> HierarchicalRouter<B> {
                         .into_data()
                         .convert::<f32>()
                         .iter::<f32>()
-                        .map(|v| v == 0.0)
+                        .map(f32::is_finite)
                         .collect()
                 })
                 .collect(),
@@ -469,6 +500,7 @@ impl<B: Backend> HierarchicalRouter<B> {
         // no `Option` here to be wrong about. The width check is what rejects a
         // state belonging to a differently sized router.
         let s = state.dims()[2];
+        // audit-allow: shape precondition: load/state tensors are built by the same forward pass from this module's config; mismatch is a programming error
         assert_eq!(
             s, self.state_size,
             "routing state width {s} does not match the router's {}",
@@ -593,7 +625,7 @@ impl<B: Backend> HierarchicalRouter<B> {
                 .into_data()
                 .convert::<f32>()
                 .iter::<f32>()
-                .map(|v| v == 0.0)
+                .map(f32::is_finite)
                 .collect(),
         }
     }
@@ -765,13 +797,106 @@ pub struct MosmeOutput<B: Backend> {
     pub gates: HierarchicalGates<B>,
 }
 
-/// A transformer block's feed-forward, replaced by boxes of MLP experts.
+/// An **always-on** micro expert: a gated feed-forward that every token goes
+/// through, added to the routed mixture unconditionally.
+///
+/// This is the shape of Step-5's dispatch (one shared expert plus the routed
+/// sparse ones), and the reason it exists is architectural rather than
+/// cosmetic: a purely routed site can send *no* expert to a token whose
+/// input no box was confident about, so the site's contribution collapses to
+/// whatever the residual stream carried. A shared expert guarantees a learned
+/// transformation is always applied, which is what lets the routed experts be
+/// sparse without the site going quiet.
+///
+/// The gate is a learned scalar initialised to 1, so the expert is live from
+/// the first step rather than having to be grown into. A gate of 0 makes the
+/// expert an exact no-op, which the reduction certificate checks bit for bit
+/// — and which is how a site whose shared expert turned out to be a liability
+/// can be switched off without retraining the rest.
+#[derive(Module, Debug)]
+pub struct SharedMicroExpert<B: Backend> {
+    norm: LayerNorm<B>,
+    up: Linear<B>,
+    down: Linear<B>,
+    /// The scalar this expert's contribution is scaled by.
+    gate: Param<Tensor<B, 1>>,
+}
+
+impl<B: Backend> SharedMicroExpert<B> {
+    /// Build `count` shared experts of `hidden` width. The intermediate width
+    /// matches the routed experts' so a site's parameter budget is stated once.
+    pub fn new(
+        count: usize,
+        hidden: usize,
+        intermediate: usize,
+        eps: f64,
+        device: &B::Device,
+    ) -> Vec<Self> {
+        (0..count)
+            .map(|_| Self {
+                norm: LayerNormConfig::new(hidden).with_epsilon(eps).init(device),
+                up: LinearConfig::new(hidden, intermediate).init(device),
+                down: LinearConfig::new(intermediate, hidden).init(device),
+                gate: Param::from_tensor(Tensor::<B, 1>::ones([1], device)),
+            })
+            .collect()
+    }
+
+    /// The expert's scalar gate, on the host. `None` when it cannot be read.
+    pub fn gate(&self) -> Option<f32> {
+        let values: Vec<f32> = self
+            .gate
+            .val()
+            .into_data()
+            .convert::<f32>()
+            .iter::<f32>()
+            .collect();
+        values.first().copied()
+    }
+
+    /// Set the expert's gate, for a reduction that must hold bit for bit.
+    pub fn set_gate(&mut self, value: f32) {
+        let device = self.gate.val().device();
+        self.gate = Param::from_tensor(Tensor::<B, 1>::from_floats([value], &device));
+    }
+
+    /// `[T, hidden] -> [T, hidden]`, scaled by the gate.
+    ///
+    /// The activation is the crate's `exact_gelu`, the same one
+    /// [`ExpertMlp::forward`] uses: a shared expert that silently used a
+    /// different activation would not be comparable with the routed ones, and
+    /// every "the shared expert is worth its parameters" measurement would be
+    /// confounded by it.
+    pub fn forward(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
+        // The same idiom `ExpertMlp::forward` uses, rank for rank: a rank-2
+        // input, the rank-3 detour `exact_gelu` is typed for, and back to
+        // rank 2 — so a shared expert is directly comparable with a routed
+        // one instead of merely similar.
+        let normed = self.norm.forward(x);
+        let hidden = crate::tensor_ext::exact_gelu(self.up.forward(normed).unsqueeze_dim::<3>(1))
+            .squeeze_dim::<2>(1);
+        self.down.forward(hidden) * self.gate.val().reshape([1, 1])
+    }
+}
+
+/// A transformer block's feed-forward, replaced by boxes of MLP experts —
+/// plus, when configured, the always-on [`SharedMicroExpert`]s every token
+/// goes through.
 #[derive(Module, Debug)]
 pub struct MosmeFeedForward<B: Backend> {
     router: HierarchicalRouter<B>,
     /// `boxes[i]` holds `E_i` experts. Ragged box sizes are supported because
     /// `Vec<T>` is itself a Burn `Module`.
     boxes: Vec<Vec<ExpertMlp<B>>>,
+    /// The always-on micro experts, present iff `shared_experts > 0`.
+    ///
+    /// An `Option`, deliberately: Burn zips an `Option` field with its
+    /// record, so a checkpoint written before shared experts existed — whose
+    /// record has no `shared` entry at all — loads back as `None` (no shared
+    /// expert, the site it recorded unchanged) instead of failing the load
+    /// the way a bare `Vec` field would. The same reasoning the balance-bias
+    /// field records at roadmap 23.5.
+    shared: Option<Vec<SharedMicroExpert<B>>>,
     balance: BalanceWeights,
 }
 
@@ -785,11 +910,28 @@ impl<B: Backend> MosmeFeedForward<B> {
                     .collect()
             })
             .collect();
-        Self {
+        let shared = (config.shared_experts > 0).then(|| {
+            SharedMicroExpert::new(
+                config.shared_experts,
+                config.hidden_size,
+                config.intermediate_size,
+                SHARED_NORM_EPS,
+                device,
+            )
+        });
+        let layer = Self {
             router: HierarchicalRouter::new(config, device),
             boxes,
+            shared,
             balance: config.balance(),
-        }
+        };
+        // Burn initialises lazily, and cloning an unforced parameter draws a
+        // *different* value while keeping the same id — so a reduction that
+        // clones this layer (the shared-expert identity, and any
+        // checkpoint-then-compare) would otherwise measure the draw rather
+        // than the identity. Materialise everything once, here.
+        crate::tensor_ext::force_initialization(&layer);
+        layer
     }
 
     pub fn router(&self) -> &HierarchicalRouter<B> {
@@ -850,6 +992,26 @@ impl<B: Backend> MosmeFeedForward<B> {
         // what makes that true, and its message names the layout it checked.
         let expert = &self.boxes[box_idx][expert_idx];
         expert.forward(flat).reshape([b, n, h])
+    }
+
+    /// The always-on micro experts, for inspection and tests.
+    pub fn shared_experts(&self) -> &[SharedMicroExpert<B>] {
+        self.shared.as_deref().unwrap_or(&[])
+    }
+
+    /// The always-on micro experts, mutably, for a gate that must be set.
+    pub fn shared_experts_mut(&mut self) -> &mut [SharedMicroExpert<B>] {
+        match &mut self.shared {
+            Some(shared) => shared.as_mut_slice(),
+            None => &mut [],
+        }
+    }
+
+    /// Drop every always-on micro expert, leaving the routed path untouched.
+    /// The reduction a "the shared expert is off" identity needs: same routed
+    /// weights, no shared parameters, no re-draw.
+    pub fn without_shared_experts(&mut self) {
+        self.shared = None;
     }
 
     pub fn expert(&self, box_idx: usize, expert_idx: usize) -> Option<&ExpertMlp<B>> {
@@ -933,6 +1095,10 @@ impl<B: Backend> MosmeFeedForward<B> {
         Ok(Self {
             router: HierarchicalRouter::new(singleton, &device),
             boxes: vec![vec![expert.clone()]],
+            // A single-expert site is the flat-MoE reduction, and a shared
+            // expert would break that reduction: this constructor builds the
+            // reduction, so it carries none.
+            shared: None,
             balance: self.balance,
         })
     }
@@ -1002,6 +1168,34 @@ impl<B: Backend> MosmeFeedForward<B> {
         cond: Tensor<B, 2>,
         state: &Tensor<B, 3>,
     ) -> MosmeOutput<B> {
+        self.forward_with_state_options(x, cond, state, None, false)
+    }
+
+    /// True token-gather/scatter sparse forward: skips disabled boxes/experts
+    /// and evaluates each active expert MLP **only** on the subset of tokens
+    /// routed to it (`gate > 0`), scattering results back by index.
+    ///
+    /// Reduces expert FFN FLOPs by `enabled_experts / (top_box * top_expert)`
+    /// (up to `2x` on a single 2-expert box and `10x-24x` on multi-box trunks)
+    /// while matching [`Self::forward`] in both outputs and autodiff gradients
+    /// up to f32 GEMM blocking order.
+    pub fn forward_token_sparse(&self, x: Tensor<B, 3>, cond: Tensor<B, 2>) -> MosmeOutput<B> {
+        let state = Tensor::<B, 3>::zeros([1, 1, 0], &x.device());
+        self.forward_with_state_options(x, cond, &state, None, true)
+    }
+
+    /// Unified hierarchical forward supporting an optional per-row valid token
+    /// mask (`valid`: `[b, n]`, 1.0 on real tokens and 0.0 on padding, routed
+    /// through [`HierarchicalGates::balance_loss_rows`]) and optional
+    /// token-gather/scatter sparse expert dispatch (`token_sparse`).
+    pub(crate) fn forward_with_state_options(
+        &self,
+        x: Tensor<B, 3>,
+        cond: Tensor<B, 2>,
+        state: &Tensor<B, 3>,
+        valid: Option<&Tensor<B, 2>>,
+        token_sparse: bool,
+    ) -> MosmeOutput<B> {
         let device = x.device();
         let [b, n, h] = x.dims();
         let t = b * n;
@@ -1012,8 +1206,176 @@ impl<B: Backend> MosmeFeedForward<B> {
 
         let x_flat = x.reshape([t, h]);
         let mut out = Tensor::zeros(x_flat.shape(), &device);
+        if let Some(shared) = &self.shared {
+            for expert in shared {
+                out = out + expert.forward(x_flat.clone());
+            }
+        }
+
+        if token_sparse {
+            let box_enabled = self.router.box_enabled();
+            let layout = self.router.layout();
+            let expert_enabled = layout.enabled();
+            let valid_vals: Option<Vec<f32>> = valid.map(|mask| {
+                mask.clone()
+                    .into_data()
+                    .convert::<f32>()
+                    .iter::<f32>()
+                    .collect()
+            });
+            let total_enabled: usize = self
+                .boxes
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| box_enabled.get(*i).copied().unwrap_or(false))
+                .map(|(i, experts)| {
+                    (0..experts.len())
+                        .filter(|&j| {
+                            expert_enabled
+                                .get(i)
+                                .and_then(|row| row.get(j))
+                                .copied()
+                                .unwrap_or(false)
+                        })
+                        .count()
+                })
+                .sum();
+            let active_per_token = self
+                .router
+                .top_box()
+                .saturating_mul(self.router.top_expert());
+            let use_gather = total_enabled > active_per_token || valid_vals.is_some();
+
+            for (i, experts) in self.boxes.iter().enumerate() {
+                if !box_enabled.get(i).copied().unwrap_or(false) {
+                    continue;
+                }
+                if !use_gather {
+                    for (j, expert) in experts.iter().enumerate() {
+                        let used = expert_enabled
+                            .get(i)
+                            .and_then(|row| row.get(j))
+                            .copied()
+                            .unwrap_or(false);
+                        if !used {
+                            continue;
+                        }
+                        let gate = composed[i].clone().narrow(1, j, 1); // [T, 1]
+                        out = out + expert.forward(x_flat.clone()) * gate;
+                    }
+                    continue;
+                }
+
+                let width = experts.len();
+                let mut per_expert: Vec<Vec<i64>> = (0..width).map(|_| Vec::new()).collect();
+                let box_vals: Vec<f32> = composed[i]
+                    .clone()
+                    .into_data()
+                    .convert::<f32>()
+                    .iter::<f32>()
+                    .collect();
+                for (row_i64, (row_idx, row)) in
+                    (0i64..).zip(box_vals.chunks_exact(width).enumerate())
+                {
+                    let row_valid = valid_vals
+                        .as_ref()
+                        .and_then(|vals| vals.get(row_idx).copied())
+                        .is_none_or(|v| v > 0.0);
+                    if row_valid {
+                        for (bucket, &weight) in per_expert.iter_mut().zip(row.iter()) {
+                            if weight > 0.0 {
+                                bucket.push(row_i64);
+                            }
+                        }
+                    }
+                }
+
+                for (j, (expert, active_rows)) in experts.iter().zip(per_expert).enumerate() {
+                    let used = expert_enabled
+                        .get(i)
+                        .and_then(|row| row.get(j))
+                        .copied()
+                        .unwrap_or(false);
+                    if !used || active_rows.is_empty() {
+                        continue;
+                    }
+                    let gate = composed[i].clone().narrow(1, j, 1); // [T, 1]
+                    if active_rows.len() == t {
+                        out = out + expert.forward(x_flat.clone()) * gate;
+                    } else {
+                        let idx = Tensor::<B, 1, Int>::from_ints(active_rows.as_slice(), &device);
+                        let x_sel = x_flat.clone().select(0, idx.clone());
+                        let g_sel = gate.select(0, idx.clone());
+                        let delta = expert.forward(x_sel) * g_sel;
+                        out = out.select_assign(0, idx, delta, IndexingUpdateOp::Add);
+                    }
+                }
+            }
+        } else {
+            for (i, experts) in self.boxes.iter().enumerate() {
+                for (j, expert) in experts.iter().enumerate() {
+                    let gate = composed[i].clone().narrow(1, j, 1); // [T, 1]
+                    out = out + expert.forward(x_flat.clone()) * gate;
+                }
+            }
+        }
+
+        let balance = match valid {
+            Some(mask) => gates.balance_loss_rows(self.balance, mask),
+            None => gates.balance_loss(self.balance),
+        };
+        MosmeOutput {
+            output: out.reshape([b, n, h]),
+            balance,
+            gates,
+        }
+    }
+
+    /// The sparse forward: every expert of every routed box is still
+    /// evaluated (the gate is a device tensor, so which rows selected which
+    /// expert is not a host fact), **except** the switched-off ones, which are
+    /// skipped rather than computed and multiplied by an exactly-zero gate.
+    ///
+    /// A masked expert's gate is `exp(-inf - max) == 0` exactly, so its
+    /// contribution is `0 * expert(x)`, which is exactly zero for a finite
+    /// output — and would be `NaN` for an infinite one, so skipping is not
+    /// merely cheaper, it is the safer arithmetic. This is the sparse
+    /// execution the composed-module path actually gets: a composition that
+    /// leaves a box out switches its experts off, and this path does not pay
+    /// for them.
+    pub fn forward_sparse(&self, x: Tensor<B, 3>, cond: Tensor<B, 2>) -> MosmeOutput<B> {
+        let state = Tensor::<B, 3>::zeros([1, 1, 0], &x.device());
+        let device = x.device();
+        let [b, n, h] = x.dims();
+        let t = b * n;
+
+        let input = self.router.router_input_with(&x, &cond, &state);
+        let gates = self.router.route(input);
+        let composed = gates.composed();
+        let box_enabled = self.router.box_enabled();
+        let layout = self.router.layout();
+        let enabled = layout.enabled();
+
+        let x_flat = x.reshape([t, h]);
+        let mut out = Tensor::zeros(x_flat.shape(), &device);
+        if let Some(shared) = &self.shared {
+            for expert in shared {
+                out = out + expert.forward(x_flat.clone());
+            }
+        }
         for (i, experts) in self.boxes.iter().enumerate() {
+            if !box_enabled.get(i).copied().unwrap_or(false) {
+                continue;
+            }
             for (j, expert) in experts.iter().enumerate() {
+                let used = enabled
+                    .get(i)
+                    .and_then(|row| row.get(j))
+                    .copied()
+                    .unwrap_or(false);
+                if !used {
+                    continue;
+                }
                 let gate = composed[i].clone().narrow(1, j, 1); // [T, 1]
                 out = out + expert.forward(x_flat.clone()) * gate;
             }
@@ -1438,7 +1800,7 @@ impl<B: Backend> MosmeAdapterBank<B> {
 
         Ok(match mode {
             TrainingMode::Joint => TrainableSet::all(),
-            TrainingMode::Router => TrainableSet::from_ids(list_param_ids::<_, B>(&self.router)),
+            TrainingMode::Router => self.router.trainable_projections(),
             TrainingMode::Experts => TrainableSet::from_ids(
                 self.adapters
                     .iter()
@@ -1898,12 +2260,7 @@ impl<B: Backend> MosmeFeedForward<B> {
 
         Ok(match mode {
             TrainingMode::Joint => TrainableSet::all(),
-            TrainingMode::Router => {
-                // The routing masks are non-trainable by construction, so they
-                // never appear in a gradient set; listing them is harmless but
-                // pointless, and excluding them keeps the intent explicit.
-                TrainableSet::from_ids(list_param_ids::<_, B>(&self.router))
-            }
+            TrainingMode::Router => self.router.trainable_projections(),
             TrainingMode::Experts => TrainableSet::from_ids(
                 self.boxes
                     .iter()
@@ -2908,6 +3265,39 @@ mod tests {
         assert_eq!(layout, spec.layout());
     }
 
+    #[test]
+    fn finite_legacy_offsets_keep_sparse_experts_active() -> anyhow::Result<()> {
+        let device = Default::default();
+        let spec = ragged_spec();
+        let mut layer = MosmeFeedForward::<B>::new(&config(spec.clone()), &device);
+        let router = &mut layer.router;
+        router.box_mask = Some(
+            Param::from_tensor(Tensor::from_floats([[-0.001, f32::NEG_INFINITY]], &device))
+                .set_require_grad(false),
+        );
+        router.masks[0] = Param::from_tensor(Tensor::from_floats(
+            [[-0.0008, 0.001, f32::NEG_INFINITY]],
+            &device,
+        ))
+        .set_require_grad(false);
+        router.box_router.ensure_balance_bias();
+        assert_eq!(router.box_enabled(), [true, false]);
+        assert_eq!(router.layout().enabled()[0], [true, true, false]);
+        // Three router projections, each with a weight and bias.
+        assert_eq!(
+            layer.trainable(&TrainingMode::Router, &spec)?.len(),
+            Some(6)
+        );
+        let (x, cond) = inputs(&device);
+        let dense = layer.forward(x.clone(), cond.clone()).output;
+        let sparse = layer.forward_sparse(x.clone(), cond.clone()).output;
+        let gathered = layer.forward_token_sparse(x, cond).output;
+        assert!(dense.clone().abs().max().into_scalar() > 0.0);
+        assert_eq!((dense.clone() - sparse).abs().max().into_scalar(), 0.0);
+        assert!((dense - gathered).abs().max().into_scalar() < 1e-5);
+        Ok(())
+    }
+
     /// The router as it was before box masking existed: every field of
     /// [`HierarchicalRouter`] but `box_mask`.
     #[derive(Module, Debug)]
@@ -2986,5 +3376,73 @@ mod tests {
         let disabled_box = serde_json::to_value(&spec.boxes[1])?;
         assert_eq!(disabled_box["enabled"], serde_json::json!(false));
         Ok(())
+    }
+    /// The shared expert is a real, live path: with its gate at 1 it changes
+    /// the output, and at 0 the site is bit-for-bit the site without it.
+    #[test]
+    fn the_shared_expert_is_switchable_without_retraining_the_rest() {
+        let device = Default::default();
+        let spec = ragged_spec();
+        let with_shared = MosmeFeedForward::<B>::new(
+            &MosmeConfig::new(16, 8, spec.clone()).with_shared_experts(2),
+            &device,
+        );
+        let mut without = with_shared.clone();
+        without.without_shared_experts();
+        let live = with_shared.forward(
+            Tensor::<B, 3>::random([2, 3, 16], Distribution::Normal(0.0, 1.0), &device),
+            Tensor::<B, 2>::random([2, 8], Distribution::Normal(0.0, 1.0), &device),
+        );
+        // The gates start at 1, so the shared path is live from the first step.
+        assert_eq!(with_shared.shared_experts().len(), 2);
+        assert_eq!(
+            with_shared.shared_experts()[0].gate(),
+            Some(1.0),
+            "a fresh shared expert must be live, not needing to be grown into"
+        );
+        // Turning the gate off is exact.
+        let mut off = with_shared.clone();
+        for expert in off.shared_experts_mut() {
+            expert.set_gate(0.0);
+        }
+        let x = Tensor::<B, 3>::random([2, 3, 16], Distribution::Normal(0.0, 1.0), &device);
+        let cond = Tensor::<B, 2>::random([2, 8], Distribution::Normal(0.0, 1.0), &device);
+        let expected = without.forward(x.clone(), cond.clone()).output;
+        let got = off.forward(x.clone(), cond.clone()).output;
+        assert_eq!(
+            (expected.clone() - got).abs().max().into_scalar(),
+            0.0,
+            "a zero-gated shared expert must be an exact no-op"
+        );
+        // The live path is not the routed path: the expert does something.
+        assert!(
+            (live.output.clone() - expected).abs().max().into_scalar() > 0.0,
+            "a gate-1 shared expert must change the site's output"
+        );
+    }
+
+    /// The sparse forward skips switched-off experts and matches the dense
+    /// one exactly, which is what a composition leaving a box out relies on.
+    #[test]
+    fn the_sparse_forward_matches_the_dense_one_when_a_box_is_disabled() {
+        let device = Default::default();
+        let mut spec = ragged_spec();
+        spec.boxes.push(BoxSpec {
+            enabled: false,
+            ..BoxSpec::new(
+                "field:new",
+                "New",
+                vec![ExpertSpec::new("field:new/0", "New 0")],
+            )
+        });
+        let layer = MosmeFeedForward::<B>::new(
+            &MosmeConfig::new(16, 8, spec).with_shared_experts(1),
+            &device,
+        );
+        let x = Tensor::<B, 3>::random([2, 3, 16], Distribution::Normal(0.0, 1.0), &device);
+        let cond = Tensor::<B, 2>::random([2, 8], Distribution::Normal(0.0, 1.0), &device);
+        let dense = layer.forward(x.clone(), cond.clone()).output;
+        let sparse = layer.forward_sparse(x.clone(), cond.clone()).output;
+        assert_eq!((dense - sparse).abs().max().into_scalar(), 0.0);
     }
 }

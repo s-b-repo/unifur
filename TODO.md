@@ -15,7 +15,7 @@ Phase 26 MoVA/Engram modules and 22.2 self-conditioning in the ViT trunk,
 which are not hardware gaps). What cannot be done here is listed under
 [Remaining](#remaining-requires-external-resources) with the specific blocker.
 
-## Roadmap (updated 2026-12-15)
+## Roadmap (updated 2026-12-16)
 
 Phases 1–25 and 28–33 have landed on the integrated branch
 (`local/integrated-20261129`); Phases 26, 27 and 32 are tracked in the table
@@ -65,7 +65,11 @@ loading, long-context evaluation.
 - [ ] **1.8** Reproduce Tiny ImageNet results — *blocked: GPU hours*
 
 **Status**: Core port complete, both datasets loadable; reproduction runs
-pending hardware.
+pending hardware. Measured at CPU smoke scale (2026-12-16): 800 steps at
+batch 64 with uncertainty weighting on the official CIFAR-100 train split
+reaches **2.0%** test accuracy on the first 1000 test records (20 steps:
+1.1%, chance 1.0%) — above chance, far from reproduction quality. The
+convergence-length runs (1.6–1.8) remain GPU-blocked.
 
 ## Phase 2: Parallel Depth Denoising
 
@@ -249,7 +253,7 @@ invariants, not assumptions.
 
 - [x] **14.1–14.5** Every load-bearing identity is stated as a theorem and
       checked as a residual against a tolerance in `verify.rs`
-- [x] **14.6** Numerical verification — 445 certificates across 43 groups at the last recorded gate (2026-12-02, `build/gate.json`; source has since added groups, and `nina-reader` is emitted without being listed in `GROUPS` yet — recount after `make gate`), run by
+- [x] **14.6** Numerical verification — 504 / 504 certificates across 46 emitted groups at the 2026-12-16 green gate (`build/gate.json`), run by
       `dblocks verify` (non-zero exit on failure) and by the test suite
 
 **Status**: See [Quality gate](#quality-gate) below.
@@ -326,7 +330,7 @@ route **without loading weights**.
 - [x] **18.9** Index emission from a live module, written next to the
       content-addressed checkpoint and keyed by its hash
 - [x] **18.10** CLI — `dblocks experts init | list | validate`
-- [x] **18.11** Certificates (`mosme` group, 19 at the 2026-12-02 gate)
+- [x] **18.11** Certificates (`mosme` group, 20 at the 2026-12-16 gate)
 - [x] **18.12** Selective freezing and training modes (`TrainingMode`,
       `TrainableSet`): specialist (one expert trainable), router (experts
       frozen), experts (routers frozen), joint. Built on
@@ -400,7 +404,12 @@ end by `integration_a_language_model_trains_on_a_corpus`: tokenize, stream
 windows, take AdamW steps, loss falls), streams a corpus, generates with a KV
 cache, and decodes with lookahead — reachable from `dblocks lm`. Loading pretrained Llama/Mistral-class weights stays out of scope — it needs safetensors/GGUF
 parsing and a real tokenizer, i.e. dependencies this crate has deliberately
-avoided.
+avoided. **Measured convergence (2026-12-16)**: the 1.32M-param trunk above
+trained on the 361M-token scale corpus (streaming, admission waived and
+recorded) reaches held-out NLL **0.754** (1.087 bits/token) after 6000 steps
+≈ 6.1M tokens seen once — from 5.53 untrained — with the full curve in
+`docs/Claims.md`. Convergence-length quality-per-FLOP comparisons remain
+the GPU harness items below.
 
 ## Phase 20: Loss Reduction and Convergence
 
@@ -1146,6 +1155,13 @@ generalization at this scale (0.2949 cross-evaluated vs 0.2920). The
 pre-rewire demo numbers were trained on the corpus before the
 inside/collinear label fix (bug table) and are superseded; their checkpoints
 no longer load. The kernel proves regardless of the weights.
+**CPU replication (2026-12-16)**: identical protocol (8192 scenes seed 7,
+3000 steps, defaults) on CPU with a fully held-out eval corpus (seed 99,
+1024 scenes): reasoner **0.2695** at depth 2 (**0.3047** at depths 3–4 on
+the refine sweep) vs baseline **0.2949** — same direction as the GPU run on
+an independent split, so the REJECTED-at-this-scale verdict now has two
+replications; depths 3–4 match the baseline within noise at 1.5–2× the
+refine compute.
 
 
 ## Mutation testing the gate
@@ -1365,21 +1381,24 @@ the phase list is a decision, not an oversight:
 
 ## Test inventory
 
-Last recorded green gate (2026-12-02, dirty tree): 2,046 tests passed / 7
-ignored in aggregate across all targets, `cargo clippy --all-targets` clean,
-`cargo doc` warning-free, 445/445 numerical certificates in 43 groups (see
-`build/gate.json`; per-target splits are not recorded there — do not
-hand-split). Current source is ahead of that gate: it adds the `qcoder` CLI
-and further certificate sources (`ncm` byte/geodesic, `defaults` guard, the
-gate register), while `nina-reader` is emitted by `run_all` but absent from
-`verify::GROUPS` and the `student`/batch-rows checks in
-`src/batchrows.rs` are not yet wired into `run_all` — reconcile those, then
-re-run `make gate` before quoting a current total. Fresh-build check
-(2026-12-15, debug binary, dirty tree): **465 certificates, 463 passed** —
-`lm::right_padding_requires_gradient_qualification` and
-`codequality::qcoder_gold_diff_applies_byte_for_byte` fail (residual 1.0 vs
-tolerance 0.0), so the gate is not green on current source until those two
-are fixed. Plus five-phase
+Latest green gate (2026-12-16, dirty tree, `matches_commit: true`,
+`build/gate.json`): **2,163** tests passed / **7** ignored in aggregate across
+all targets, `cargo clippy --all-targets -- -D warnings` and
+`make all-features` clean, `cargo doc --no-deps --all-features` warning-free,
+**504 / 504** numerical certificates across 46 emitted groups (per-target test
+splits are not recorded in `gate.json` — do not hand-split). Recent additions
+verified on 2026-12-16: byte-NCM `--include-code` Python/Rust oracle curriculum
+(`ncm-byte::byte_code_oracle_executes_rendered_python_and_rust`), `Normalized`
+attractor scale + `alpha = 1.0` recipes, progressive `stage_thinking_steps`,
+Subnext `evid_* -> s_*` span-provenance validation (`src/nina/context.rs`),
+live `peregrine-serve --nina-modules` + Subnext `dcr` serving over a 5-expert
+coding `ModuleStore`, rate-limit-aware `stepfun-ai/step-5-preview` NIM
+distillation job flags in `examples/specialist_data.rs`, and exact training
+FLOP optimizations (token-gather/scatter sparse MoSME dispatch, single-pass
+batched `specialist_step_rows`, zero-sync detached `spectral_norm` + fast
+`geometric_pass_with`, frozen Layer-0 inner-backend `PrefixCache` giving a
+measured `3.42×` speedup on the 7.95M coding specialist store, and exact
+chunkwise WY parallel Gated DeltaNet `gated_delta_chunkwise`). Plus five-phase
 verification inside every training run and a bit-identity test for resumed
 training.
 

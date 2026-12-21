@@ -19,6 +19,14 @@
 //! or a custom OpenAI-compatible endpoint. Anthropic/Claude endpoints and
 //! models are refused: the contract's `data_policy.teachers`.
 
+/// The allocator `dblocks` installs, so a seeded run of this example
+/// computes the same bits in every process: without it the CPU backend's
+/// reciprocal depends on where each buffer happens to be allocated (see
+/// [`diffusionblocks::experiment::run::SimdAlignedAllocator`]).
+#[global_allocator]
+static ALLOCATOR: diffusionblocks::experiment::run::SimdAlignedAllocator =
+    diffusionblocks::experiment::run::SimdAlignedAllocator;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -151,6 +159,12 @@ struct GenerateArgs {
     /// Ask reasoning models for direct answers (`enable_thinking: false`).
     #[arg(long)]
     direct_answers: bool,
+    /// Lock the trace file to a single teacher model rather than rotating on pause.
+    #[arg(long)]
+    forbid_mixing: bool,
+    /// Override per-item completion token cap (useful for reasoning models).
+    #[arg(long)]
+    max_tokens: Option<u32>,
     /// Requests per UTC day, all domains (0 = uncapped).
     #[arg(long, default_value_t = budget::DEFAULT_DAILY_REQUESTS)]
     daily_requests: u64,
@@ -205,9 +219,48 @@ struct JobsArgs {
     /// The unifur checkout the jobs run in (default: this crate's directory).
     #[arg(long)]
     unifur: Option<PathBuf>,
+    /// Compiled `specialist_data` binary to invoke directly (default: `cargo run`).
+    #[arg(long)]
+    binary: Option<PathBuf>,
     /// Eval sets passed to every generate and verify job. Repeatable.
     #[arg(long)]
     eval: Vec<PathBuf>,
+    /// Teacher provider passed to generate jobs (`nim`, `openrouter`, `custom`).
+    #[arg(long)]
+    provider: Option<String>,
+    /// Teacher model ids passed to generate jobs (comma-separated, priority order).
+    #[arg(long, value_delimiter = ',')]
+    models: Vec<String>,
+    /// Pass `--forbid-mixing` to generate jobs.
+    #[arg(long)]
+    forbid_mixing: bool,
+    /// Pass `--direct-answers` to generate jobs.
+    #[arg(long)]
+    direct_answers: bool,
+    /// Pass `--items-per-kind` to generate jobs.
+    #[arg(long)]
+    items_per_kind: Option<usize>,
+    /// Pass `--max-tokens` to generate jobs.
+    #[arg(long)]
+    max_tokens: Option<u32>,
+    /// Pass `--interval-ms` to generate jobs (proactive RPM pacing).
+    #[arg(long)]
+    interval_ms: Option<u64>,
+    /// Pass `--max-idle-secs` to generate jobs.
+    #[arg(long)]
+    max_idle_secs: Option<u64>,
+    /// Pass `--daily-requests` to generate jobs.
+    #[arg(long)]
+    daily_requests: Option<u64>,
+    /// Pass `--daily-tokens` to generate jobs.
+    #[arg(long)]
+    daily_tokens: Option<u64>,
+    /// Pass `--domain-daily-requests` to generate jobs.
+    #[arg(long)]
+    domain_daily_requests: Option<u64>,
+    /// Pass `--domain-daily-tokens` to generate jobs.
+    #[arg(long)]
+    domain_daily_tokens: Option<u64>,
 }
 
 fn main() -> ExitCode {
@@ -423,7 +476,13 @@ fn generate_with(
     args: &GenerateArgs,
     models: &[String],
 ) -> Result<(ExitCode, Vec<String>)> {
-    let (items, _) = ensure_curriculum(&args.domain, &args.opts, false)?;
+    let (mut items, _) = ensure_curriculum(&args.domain, &args.opts, false)?;
+    if let Some(cap) = args.max_tokens {
+        ensure!(cap > 0, "--max-tokens must be positive");
+        for item in &mut items {
+            item.max_tokens = cap;
+        }
+    }
     let contract = args.domain.run.contract()?;
     let (dref, _, _) = contract.find(&args.domain.domain)?;
     let budget = Budget::new(
@@ -442,7 +501,7 @@ fn generate_with(
             max_idle_secs: args.max_idle_secs,
             ..PausePolicy::default()
         },
-        forbid_mixing: false,
+        forbid_mixing: args.forbid_mixing,
     };
     let gate = CheatGate::patterns_only();
     let summary = generate::generate_domain(
@@ -517,35 +576,89 @@ fn verify_cmd(args: &VerifyArgs) -> Result<ExitCode> {
 // ---------------------------------------------------------------------------
 
 /// The job files for one domain: generate, verify and pack.
-fn domain_jobs(
-    dref: &DomainRef,
-    verify_level: &str,
-    unifur: &Path,
-    eval: &[PathBuf],
-) -> Vec<Value> {
+fn domain_jobs(dref: &DomainRef, verify_level: &str, unifur: &Path, args: &JobsArgs) -> Vec<Value> {
     let suffix = dref.job_suffix();
-    let base = |sub: &str| -> Vec<String> {
-        let mut argv: Vec<String> = [
-            "cargo",
-            "run",
-            "--offline",
-            "--quiet",
-            "--example",
-            "specialist_data",
-            "--",
-            sub,
-            "--run-dir",
-            "{run_dir}",
-            "--domain",
-            "{domain}",
-        ]
+    let models: Vec<String> = args
+        .models
         .iter()
-        .map(|s| (*s).to_string())
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
         .collect();
+    let base = |sub: &str| -> Vec<String> {
+        let mut argv: Vec<String> = match &args.binary {
+            Some(bin) => vec![bin.display().to_string(), sub.to_string()],
+            None => [
+                "cargo",
+                "run",
+                "--offline",
+                "--quiet",
+                "--example",
+                "specialist_data",
+                "--",
+                sub,
+            ]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        };
+        argv.extend([
+            "--run-dir".to_string(),
+            "{run_dir}".to_string(),
+            "--domain".to_string(),
+            "{domain}".to_string(),
+        ]);
         if sub != "pack" {
-            for path in eval {
+            for path in &args.eval {
                 argv.push("--eval".to_string());
                 argv.push(path.display().to_string());
+            }
+        }
+        if sub == "generate" {
+            if let Some(provider) = &args.provider {
+                argv.push("--provider".to_string());
+                argv.push(provider.clone());
+            }
+            if !models.is_empty() {
+                argv.push("--models".to_string());
+                argv.push(models.join(","));
+            }
+            if args.forbid_mixing {
+                argv.push("--forbid-mixing".to_string());
+            }
+            if args.direct_answers {
+                argv.push("--direct-answers".to_string());
+            }
+            if let Some(n) = args.items_per_kind {
+                argv.push("--items-per-kind".to_string());
+                argv.push(n.to_string());
+            }
+            if let Some(n) = args.max_tokens {
+                argv.push("--max-tokens".to_string());
+                argv.push(n.to_string());
+            }
+            if let Some(ms) = args.interval_ms {
+                argv.push("--interval-ms".to_string());
+                argv.push(ms.to_string());
+            }
+            if let Some(s) = args.max_idle_secs {
+                argv.push("--max-idle-secs".to_string());
+                argv.push(s.to_string());
+            }
+            if let Some(n) = args.daily_requests {
+                argv.push("--daily-requests".to_string());
+                argv.push(n.to_string());
+            }
+            if let Some(n) = args.daily_tokens {
+                argv.push("--daily-tokens".to_string());
+                argv.push(n.to_string());
+            }
+            if let Some(n) = args.domain_daily_requests {
+                argv.push("--domain-daily-requests".to_string());
+                argv.push(n.to_string());
+            }
+            if let Some(n) = args.domain_daily_tokens {
+                argv.push("--domain-daily-tokens".to_string());
+                argv.push(n.to_string());
             }
         }
         argv
@@ -601,6 +714,13 @@ fn domain_jobs(
 
 fn write_jobs(args: &JobsArgs) -> Result<usize> {
     let contract = args.run.contract()?;
+    if let Some(provider) = &args.provider {
+        Provider::parse(provider)?;
+    }
+    if let Some(cap) = args.max_tokens {
+        ensure!(cap > 0, "--max-tokens must be positive");
+    }
+    refuse_restricted_teacher("", &args.models)?;
     let unifur = match &args.unifur {
         Some(dir) => dir.clone(),
         None => PathBuf::from(env!("CARGO_MANIFEST_DIR")),
@@ -620,7 +740,7 @@ fn write_jobs(args: &JobsArgs) -> Result<usize> {
             continue;
         }
         let level = Contract::verify_level(domain)?;
-        for job in domain_jobs(&dref, level.as_str(), &unifur, &args.eval) {
+        for job in domain_jobs(&dref, level.as_str(), &unifur, args) {
             let name = job
                 .get("name")
                 .and_then(Value::as_str)
@@ -695,7 +815,20 @@ mod tests {
             },
             domain: None,
             unifur: Some(PathBuf::from("/opt/unifur")),
+            binary: None,
             eval: vec![],
+            provider: None,
+            models: vec![],
+            forbid_mixing: false,
+            direct_answers: false,
+            items_per_kind: None,
+            max_tokens: None,
+            interval_ms: None,
+            max_idle_secs: None,
+            daily_requests: None,
+            daily_tokens: None,
+            domain_daily_requests: None,
+            domain_daily_tokens: None,
         })?;
         assert_eq!(written, 6);
         let read = |name: &str| -> Result<Value> {
@@ -828,6 +961,8 @@ mod tests {
             base_url: None,
             api_key_env: None,
             direct_answers: false,
+            forbid_mixing: false,
+            max_tokens: None,
             daily_requests: 100,
             daily_tokens: 0,
             domain_daily_requests: 100,
@@ -859,6 +994,170 @@ mod tests {
             .join("traces.jsonl"),
         )?;
         assert_eq!(traces.len(), 2, "what was served before the pause is kept");
+        Ok(())
+    }
+
+    #[test]
+    fn step5_jobs_embed_teacher_and_rate_limit_controls_and_refuse_claude() -> Result<()> {
+        let dir = run_dir("step5-jobs")?;
+        let claude_err = write_jobs(&JobsArgs {
+            run: RunArgs {
+                run_dir: dir.clone(),
+                contract: None,
+            },
+            domain: Some("coding/ruby".to_string()),
+            unifur: Some(PathBuf::from("/opt/unifur")),
+            binary: None,
+            eval: vec![],
+            provider: Some("nim".to_string()),
+            models: vec!["anthropic/claude-opus".to_string()],
+            forbid_mixing: true,
+            direct_answers: false,
+            items_per_kind: None,
+            max_tokens: None,
+            interval_ms: None,
+            max_idle_secs: None,
+            daily_requests: None,
+            daily_tokens: None,
+            domain_daily_requests: None,
+            domain_daily_tokens: None,
+        });
+        assert!(claude_err.is_err());
+
+        let written = write_jobs(&JobsArgs {
+            run: RunArgs {
+                run_dir: dir.clone(),
+                contract: None,
+            },
+            domain: Some("coding/ruby".to_string()),
+            unifur: Some(PathBuf::from("/opt/unifur")),
+            binary: Some(PathBuf::from(
+                "/opt/unifur/target/release/examples/specialist_data",
+            )),
+            eval: vec![],
+            provider: Some("nim".to_string()),
+            models: vec!["stepfun-ai/step-5-preview".to_string()],
+            forbid_mixing: true,
+            direct_answers: true,
+            items_per_kind: Some(40),
+            max_tokens: Some(2048),
+            interval_ms: Some(2_000),
+            max_idle_secs: Some(900),
+            daily_requests: Some(4_000),
+            daily_tokens: Some(8_000_000),
+            domain_daily_requests: Some(400),
+            domain_daily_tokens: Some(800_000),
+        })?;
+        assert_eq!(written, 3);
+        let gen: Value = serde_json::from_str(&std::fs::read_to_string(
+            dir.join("jobs/generate-coding-ruby.json"),
+        )?)?;
+        let argv: Vec<String> =
+            serde_json::from_value(gen.get("command").cloned().unwrap_or_default())?;
+        assert_eq!(
+            argv.first().map(String::as_str),
+            Some("/opt/unifur/target/release/examples/specialist_data")
+        );
+        assert!(argv
+            .windows(2)
+            .any(|w| w == ["--models", "stepfun-ai/step-5-preview"]));
+        assert!(argv.iter().any(|s| s == "--forbid-mixing"));
+        assert!(argv.iter().any(|s| s == "--direct-answers"));
+        assert!(argv.windows(2).any(|w| w == ["--interval-ms", "2000"]));
+        assert!(argv.windows(2).any(|w| w == ["--max-tokens", "2048"]));
+        Ok(())
+    }
+
+    #[test]
+    fn generate_with_step5_recovers_from_nim_429_problem_doc_without_dropping_traces() -> Result<()>
+    {
+        let dir = run_dir("step5-429")?;
+        let prose = "Restrict SSH to key authentication, disable root login, and audit configuration changes weekly.";
+        let step5_ok = |text: &str| {
+            json!({
+                "model": "stepfun-ai/step-5-preview",
+                "choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 18, "completion_tokens": 22, "total_tokens": 40}
+            })
+            .to_string()
+        };
+        let mut responses: Vec<CannedResponse> = vec![(
+            429,
+            vec![("retry-after".to_string(), "0".to_string())],
+            json!({
+                "status": 429,
+                "title": "Too Many Requests",
+                "detail": "Rate limit exceeded per minute on stepfun-ai/step-5-preview"
+            })
+            .to_string(),
+        )];
+        for _ in 0..6 {
+            responses.push((200, vec![], step5_ok(prose)));
+        }
+        let url = serve(responses)?;
+        let config = NimConfig {
+            base_url: url,
+            model: "stepfun-ai/step-5-preview".to_string(),
+            timeout_secs: 10,
+            ..NimConfig::default()
+        };
+        let client = NimClient::new(config, "dummy-test-key")?.with_direct_answers();
+        let args = GenerateArgs {
+            domain: DomainArgs {
+                run: RunArgs {
+                    run_dir: dir.clone(),
+                    contract: None,
+                },
+                domain: "cybersecurity/hardening".to_string(),
+            },
+            opts: CurriculumOpts {
+                items_per_kind: 1,
+                seed: curriculum::DEFAULT_SEED,
+                val_permille: curriculum::DEFAULT_VAL_PERMILLE,
+                eval: vec![],
+            },
+            provider: "nim".to_string(),
+            models: vec!["stepfun-ai/step-5-preview".to_string()],
+            base_url: None,
+            api_key_env: None,
+            direct_answers: true,
+            forbid_mixing: true,
+            max_tokens: Some(2048),
+            daily_requests: 100,
+            daily_tokens: 100_000,
+            domain_daily_requests: 100,
+            domain_daily_tokens: 100_000,
+            interval_ms: 0,
+            max_idle_secs: 60,
+            max_attempts: 3,
+            timeout_secs: 10,
+        };
+        let (code, lines) = generate_with(&client, &SystemEnv, &args, &args.models)?;
+        assert_eq!(code, ExitCode::SUCCESS);
+        let summary: Value =
+            serde_json::from_str(lines.first().map(String::as_str).unwrap_or("{}"))?;
+        assert_eq!(summary.get("state").and_then(Value::as_str), Some("done"));
+        assert!(
+            summary
+                .get("rate_limit_events_this_run")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                >= 1
+        );
+        let traces = specialist::read_jsonl_values(
+            &specialist::teacher_dir(
+                &dir,
+                &DomainRef {
+                    box_name: "cybersecurity".into(),
+                    key: "hardening".into(),
+                },
+            )
+            .join("traces.jsonl"),
+        )?;
+        assert_eq!(traces.len(), 6);
+        assert!(traces
+            .iter()
+            .all(|t| t.get("model").and_then(Value::as_str) == Some("stepfun-ai/step-5-preview")));
         Ok(())
     }
 }

@@ -66,6 +66,27 @@
 //!   `<out>/diverged.json`. Checkpoints also at `--guard-early-checkpoints`.
 //!   Saved in the recipe and, with each rollback, in the checkpoint extras and
 //!   the run record; a recipe without it resumes without it.
+//! - `--backend ndarray|wgpu|cuda` with `--device`: the compute backend
+//!   (ndarray is the CPU default and the historical path, bit-identical).
+//!   `wgpu`/`cuda` are cfg-gated on their Cargo features exactly as
+//!   `dblocks lm`'s backend is; a GPU run builds the model on the CPU
+//!   backend with the run's seed and moves it over by record, and names
+//!   the backend in the checkpoint host record (a cross-backend resume
+//!   is a refused host change unless `--allow-host-change`).
+//! - `--batch-rows N`: each update trains on the next N sampler slots
+//!   (`slot(step,j)=step*N+j`), right-padded, on the mean of the rows'
+//!   batch-1 objectives (`diffusionblocks::batchrows`). The default 1 is the
+//!   historical batch-1 step op for op. Saved in the recipe when above 1.
+//! - `--disk-guard` (q1 default): before each checkpoint write, the `--out`
+//!   filesystem must hold 3x the last checkpoint plus
+//!   `--disk-guard-reserve-mib` (default 1024) MiB free (`statvfs`); below
+//!   that the run prints `paused_until_unix` and exits 75 with nothing
+//!   staged. Saved in the recipe; a resume keeps the recorded rule.
+//! - `--ema-decay D`: shadow EMA of the weights (`schedule::Ema`), updated
+//!   after every update and scored beside the raw weights at held-out
+//!   windows. The shadow and its update count are checkpointed with the
+//!   run (a resume of an older checkpoint without them restarts the shadow
+//!   from the resumed weights). Saved in the recipe.
 //!
 //! Quality profiles (`--profile legacy|q1`, `diffusionblocks::defaults`): the
 //! controls above that `defaults(profile).low_memory_trainer` names get their
@@ -95,15 +116,17 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use burn::{
     module::{AutodiffModule, Module, ModuleVisitor, Param, ParamId},
-    record::Record,
-    tensor::{backend::Backend, Int, Tensor},
+    record::{FullPrecisionSettings, NamedMpkBytesRecorder, Record, Recorder},
+    tensor::{
+        backend::{AutodiffBackend, Backend},
+        Int, Tensor,
+    },
 };
 use burn_autodiff::Autodiff;
 use burn_ndarray::NdArray;
 use burn_optim::{adaptor::OptimizerAdaptor, Optimizer, SimpleOptimizer};
 use clap::Parser;
 use diffusionblocks::{
-    cheat::{CheatGate, GateVersion},
     checkpoint::{self, BuildProvenance, TrainState},
     defaults::{self, QualityProfile},
     experiment::guard::{Divergence, GuardRules, GuardState},
@@ -115,8 +138,9 @@ use diffusionblocks::{
     modules::{self, ComposeRequest, ExpertTrainingPlan, LayoutPolicy, ModuleId, ModuleStore},
     mosme::TrainableSet,
     quality,
-    schedule::Wsd,
-    student::{GeometricStudent, LanguageBatch, LoadOptions, StudentConfig},
+    schedule::{Ema, Wsd},
+    student::{FastStepOptions, GeometricStudent, LanguageBatch, StudentConfig},
+    tokenizer::Special,
     train::step_seed,
 };
 use serde_json::{json, Value};
@@ -124,6 +148,9 @@ use sha2::{Digest, Sha256};
 
 type Cpu = NdArray<f32>;
 type Training = Autodiff<Cpu>;
+/// The CPU student the tests build; production code names
+/// `GeometricStudent<Training>` for its own backend parameter instead.
+#[cfg(test)]
 type Student = GeometricStudent<Training>;
 
 /// Makes two runs with the same seed, inputs and thread count compute the
@@ -379,11 +406,31 @@ struct Args {
     /// so the gradient-norm rule fires on a real update.
     #[arg(long, hide = true)]
     divergence_drill: Option<String>,
+    /// Wall-clock budget for the p95 step time, in seconds. A run whose p95
+    /// exceeds it by more than 10% records `step_time_alert` in its run record,
+    /// prints the alert and emits it as a `step_time_alert` line; the run
+    /// itself keeps going, because a slow step is a fact to report rather than
+    /// a reason to abandon a 200,000-step run. Absent: no budget, no alert.
+    #[arg(long)]
+    step_p95_budget: Option<f64>,
     /// Gate the traces with this AntiCheat gate version (`v1`, `v2`, ...),
-    /// routed by each row's language label. Absent: the historical
-    /// patterns-only gate by scanner family. Saved in the recipe.
+    /// routed by each row's language label. Absent: the profile's gate
+    /// (Q1: V2 by label with calibrated mixing; legacy: V1 patterns-only).
+    /// Saved in the recipe when by-label routing is on.
     #[arg(long)]
     gate_version: Option<String>,
+    /// An [`MlCheatModel`](diffusionblocks::mlcheat::MlCheatModel) JSON
+    /// artifact stacked behind the pattern gate as a learned second
+    /// opinion: a trace the patterns pass whose learned score reaches
+    /// `--learned-threshold` is dropped anyway. Opt-in: no artifact ships
+    /// with the repo, and the threshold is the operator's calibrated
+    /// operating point, recorded with the model's sha256 in the recipe.
+    #[arg(long)]
+    learned_model: Option<PathBuf>,
+    /// The learned layer's operating point in [0, 1]. Required with
+    /// `--learned-model`.
+    #[arg(long)]
+    learned_threshold: Option<f64>,
     /// The loader also runs AntiCheat's secret scan over every prompt and
     /// drops rows whose prompt holds a credential. Saved in the recipe.
     #[arg(long)]
@@ -408,6 +455,64 @@ struct Args {
     /// run record.
     #[arg(long, requires = "resume")]
     allow_host_change: bool,
+    /// Compute backend: `ndarray` (the CPU backend, every recipe so far) or,
+    /// behind their Cargo features, `wgpu` and `cuda`.
+    #[arg(long, value_enum, default_value = "ndarray")]
+    backend: TrainerBackend,
+    /// The GPU of `--backend wgpu` (`discrete:N`, the default, or
+    /// `integrated:N`/`virtual:N`) or `--backend cuda` (the CUDA ordinal,
+    /// default 0). `--backend ndarray` accepts only `cpu` or none.
+    #[arg(long)]
+    device: Option<String>,
+    /// Rows per update: sampler slots `step*N .. step*N+N-1`, right-padded
+    /// with `<pad>`, trained on the mean of the rows' batch-1 objectives.
+    /// The default 1 is the historical batch-1 step.
+    #[arg(long, default_value_t = 1)]
+    batch_rows: usize,
+    /// Before each checkpoint write, refuse to stage it unless the `--out`
+    /// filesystem holds three times the last checkpoint's size plus
+    /// `--disk-guard-reserve-mib` free; below that, print
+    /// `{"paused_until_unix": ...}` and exit 75 (the job queue's pause)
+    /// instead of writing (`--disk-guard false` turns the q1 default off).
+    /// Saved in the recipe. Unset: a resume keeps what its recipe recorded
+    /// (absent = off); a new run takes the profile's.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    disk_guard: Option<bool>,
+    /// With the disk guard: the fixed reserve, MiB (default 1024).
+    #[arg(long)]
+    disk_guard_reserve_mib: Option<u64>,
+    /// Shadow EMA decay in (0, 1): an exponential moving average of the
+    /// weights, updated after every update and scored beside the raw weights
+    /// at held-out windows. Checkpointed with the run (shadow record plus
+    /// update count in the checkpoint extras; a resume of a checkpoint
+    /// saved without them restarts the shadow from the resumed weights),
+    /// and saved in the recipe. Unset: the recorded value on a resume
+    /// (absent = off), otherwise off.
+    #[arg(long)]
+    ema_decay: Option<f64>,
+    /// Gather only routed tokens per active expert in hierarchical MoSME
+    /// layers instead of evaluating every expert on every token. Unset:
+    /// enabled for `--train-expert` and `--batch-rows > 1`, disabled on
+    /// historical single-row dense runs.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    sparse_dispatch: Option<bool>,
+    /// Bounded FIFO cache (MiB) for the frozen base prefix (`embed +
+    /// layers[0..first_mosme_layer]`) during `--train-expert`. Unset: 128 MiB
+    /// for `--train-expert`, 0 otherwise. Set to 0 to disable caching while
+    /// still running the frozen prefix on the inner non-autodiff backend.
+    #[arg(long)]
+    prefix_cache_mib: Option<usize>,
+}
+
+/// The compute backend `--backend` names, as `dblocks lm`'s does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum TrainerBackend {
+    /// Burn's NdArray CPU backend: every recipe so far.
+    Ndarray,
+    /// Burn's WGPU backend; needs `--features wgpu`.
+    Wgpu,
+    /// Burn's CUDA backend; needs `--features cuda`.
+    Cuda,
 }
 
 /// Every control a quality profile can default, resolved: an explicit flag,
@@ -425,6 +530,10 @@ struct Settings {
     relative_step: bool,
     /// `--divergence-guard`: the rules, when on.
     guard: Option<GuardRules>,
+    /// `--disk-guard`: the free-space rule, when on.
+    disk_guard: Option<DiskGuard>,
+    /// `--ema-decay`: the shadow EMA's decay, when on.
+    ema_decay: Option<f64>,
     freeze_degenerate_routers: bool,
     heldout_bits_per_byte: bool,
     heldout_rows: usize,
@@ -535,6 +644,44 @@ impl Settings {
         let guard = guard
             .map(|rules| guard_with_overrides(rules, args))
             .transpose()?;
+        // The disk guard's default is the profile table's
+        // (`LowMemoryTrainerDefaults::disk_guard`, Q1 on / legacy off); a
+        // resume keeps the rule its recipe recorded instead.
+        let recorded_disk = saved_recipe
+            .and_then(|recipe| recipe.get("disk_guard"))
+            .map(DiskGuard::of_record)
+            .transpose()?;
+        let profile_disk_guard = || DiskGuard {
+            reserve_mib: table.disk_guard_reserve_mib,
+            ..DiskGuard::default()
+        };
+        let disk_guard = match (args.disk_guard, saved_recipe.is_some()) {
+            (Some(false), _) => None,
+            // A resume keeps the recorded rule; asking for one on a recipe
+            // without it is refused by the recipe comparison.
+            (on, true) => recorded_disk.or_else(|| on.is_some().then(DiskGuard::default)),
+            (Some(true), false) => Some(profile_disk_guard()),
+            (None, false) => table.disk_guard.then(profile_disk_guard),
+        };
+        let disk_guard = match (disk_guard, args.disk_guard_reserve_mib) {
+            (Some(rule), Some(reserve_mib)) => Some(DiskGuard {
+                reserve_mib,
+                ..rule
+            }),
+            (None, Some(_)) => anyhow::bail!("--disk-guard-reserve-mib needs --disk-guard"),
+            (rule, None) => rule,
+        };
+        let ema_decay = match (args.ema_decay, saved_recipe) {
+            (Some(decay), _) => Some(decay),
+            (None, Some(recipe)) => recipe.get("ema_decay").and_then(Value::as_f64),
+            (None, None) => None,
+        };
+        if let Some(decay) = ema_decay {
+            ensure!(
+                decay.is_finite() && (0.0..1.0).contains(&decay),
+                "--ema-decay must lie in (0, 1), got {decay}"
+            );
+        }
         Ok(Self {
             profile,
             resumed: args.resume.is_some(),
@@ -546,6 +693,8 @@ impl Settings {
             warmup_steps,
             relative_step,
             guard,
+            disk_guard,
+            ema_decay,
             freeze_degenerate_routers,
             heldout_bits_per_byte: args.heldout_traces.is_some()
                 && args
@@ -603,6 +752,12 @@ impl Settings {
         if self.freeze_degenerate_routers {
             resolved["freeze_degenerate_routers"] = json!(true);
         }
+        if let Some(rule) = &self.disk_guard {
+            resolved["disk_guard"] = rule.json();
+        }
+        if let Some(decay) = self.ema_decay {
+            resolved["ema_decay"] = json!(decay);
+        }
         resolved
     }
 }
@@ -638,11 +793,66 @@ fn value_name<T: clap::ValueEnum>(value: &T) -> String {
 /// `--allow-host-change`.
 const BACKEND: &str = "ndarray-cpu";
 
+/// What a run computes on, as its checkpoint `extras.host.backend` names
+/// it (`ndarray-cpu`, `wgpu-<api>` or `cuda`): a resume on a different
+/// backend is a host change, refused like a CPU-class change.
+#[derive(Clone, Debug)]
+struct Compute {
+    backend: String,
+    device_name: Option<String>,
+}
+
+impl Compute {
+    fn ndarray() -> Self {
+        Self {
+            backend: BACKEND.to_string(),
+            device_name: None,
+        }
+    }
+
+    /// Whether the model is built on the CPU backend and moved over by
+    /// record (every GPU backend), so a fresh run starts from exactly the
+    /// weights the CPU run with the same seed would.
+    fn builds_on_cpu(&self) -> bool {
+        self.backend != BACKEND
+    }
+}
+
+/// Move a CPU-built student onto another backend's device by record: the
+/// same values, forced first (a lazy parameter would otherwise draw a
+/// different value on the target backend while keeping its id).
+fn transfer_student<B: Backend<FloatElem = f32>>(
+    model: GeometricStudent<Autodiff<Cpu>>,
+    config: &StudentConfig,
+    device: &B::Device,
+) -> Result<GeometricStudent<B>> {
+    diffusionblocks::tensor_ext::force_initialization::<Autodiff<Cpu>, _>(&model);
+    let recorder = NamedMpkBytesRecorder::<FullPrecisionSettings>::new();
+    let bytes = recorder
+        .record(model.into_record(), ())
+        .map_err(|err| anyhow::anyhow!("serialize the student record: {err}"))?;
+    let record = recorder
+        .load(bytes, device)
+        .map_err(|err| anyhow::anyhow!("load the student record on the device: {err}"))?;
+    Ok(GeometricStudent::<B>::new(config, device)?.load_record(record))
+}
+
+#[cfg(any(feature = "wgpu", feature = "cuda"))]
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
 /// This process's host, as a checkpoint records it.
-fn host_json(host: &HostRecord) -> Result<Value> {
+fn host_json(host: &HostRecord, backend: &str) -> Result<Value> {
     let mut value = serde_json::to_value(host)?;
     if let Some(fields) = value.as_object_mut() {
-        fields.insert("backend".into(), json!(BACKEND));
+        fields.insert("backend".into(), json!(backend));
     }
     Ok(value)
 }
@@ -656,18 +866,19 @@ fn host_change(
     here: &HostRecord,
     at_step: usize,
     allow: bool,
+    backend: &str,
 ) -> Result<Option<Value>> {
     let Some(recorded) = recorded else {
         return Ok(None);
     };
-    let backend = recorded
+    let recorded_backend = recorded
         .get("backend")
         .and_then(Value::as_str)
-        .unwrap_or(BACKEND);
+        .unwrap_or(backend);
     let previous: HostRecord = serde_json::from_value(recorded.clone())
         .context("the checkpoint's extras.host is not a host record")?;
     let mut differences = previous.determinism_differences(here);
-    if backend != BACKEND {
+    if recorded_backend != backend {
         differences.insert(0, "backend");
     }
     if differences.is_empty() {
@@ -676,7 +887,7 @@ fn host_change(
     let class_change = differences.iter().any(|field| *field != "compute_threads");
     ensure!(
         !class_change || allow,
-        "refusing to resume on a different {} ({backend} {} -> {BACKEND} {}): the run is          bit-reproducible only on the class it was computed on. Pass --allow-host-change to          continue anyway (recorded in the checkpoints and the run record)",
+        "refusing to resume on a different {} ({recorded_backend} {} -> {backend} {}): the run is bit-reproducible only on the class it was computed on. Pass --allow-host-change to continue anyway (recorded in the checkpoints and the run record)",
         differences.join(", "),
         previous.cpu_model,
         here.cpu_model,
@@ -684,7 +895,7 @@ fn host_change(
     Ok(Some(json!({
         "at_step": at_step,
         "from": recorded,
-        "to": host_json(here)?,
+        "to": host_json(here, backend)?,
         "differences": differences,
         "allowed_by": class_change.then_some("--allow-host-change"),
     })))
@@ -725,6 +936,59 @@ fn file_sha256(path: &Path) -> Result<String> {
     Ok(format!("{:x}", sha.finalize()))
 }
 
+/// Bytes an unprivileged process can still write on the filesystem that
+/// holds `path` (`statvfs`: available blocks times the fragment size). The
+/// branch kept this in `experiment::run` behind a `libc` dependency; this
+/// trainer declares the two C entry points it needs itself, so no new
+/// dependency edge is added here.
+#[cfg(unix)]
+fn disk_available_bytes(path: &Path) -> Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    #[repr(C)]
+    struct Statvfs {
+        f_bsize: std::os::raw::c_ulong,
+        f_frsize: std::os::raw::c_ulong,
+        f_blocks: std::os::raw::c_ulong,
+        f_bfree: std::os::raw::c_ulong,
+        f_bavail: std::os::raw::c_ulong,
+        f_files: std::os::raw::c_ulong,
+        f_ffree: std::os::raw::c_ulong,
+        f_favail: std::os::raw::c_ulong,
+        f_fsid: std::os::raw::c_ulong,
+        f_flag: std::os::raw::c_ulong,
+        f_namemax: std::os::raw::c_ulong,
+        f_spare: [std::os::raw::c_ulong; 6],
+    }
+    extern "C" {
+        fn statvfs(path: *const std::os::raw::c_char, buf: *mut Statvfs) -> std::os::raw::c_int;
+    }
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .with_context(|| format!("{} contains a NUL byte", path.display()))?;
+    let mut stat = std::mem::MaybeUninit::<Statvfs>::uninit();
+    // SAFETY: `c_path` is NUL-terminated and outlives the call; `stat` points
+    // to writable memory of the struct's size, which statvfs fills when it
+    // returns 0 and which is not read otherwise.
+    let code = unsafe { statvfs(c_path.as_ptr(), stat.as_mut_ptr()) };
+    if code != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("statvfs {}", path.display()));
+    }
+    // SAFETY: statvfs returned 0, so it initialized `stat`.
+    let stat = unsafe { stat.assume_init() };
+    let available = stat.f_bavail;
+    let fragment = stat.f_frsize;
+    Ok(available.saturating_mul(fragment))
+}
+
+/// No free-space query off Unix: the caller is told so, not misled.
+#[cfg(not(unix))]
+fn disk_available_bytes(path: &Path) -> Result<u64> {
+    anyhow::bail!(
+        "free disk space of {} is only measured on Unix",
+        path.display()
+    )
+}
+
 /// How an update picks its training row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 enum Sampler {
@@ -738,6 +1002,11 @@ enum LrSchedule {
     Constant,
     Wsd,
 }
+
+/// How `--batch-rows N` reads the sampler: update `step` trains on the rows
+/// in slots `step*N .. step*N+N-1`, so the epoch order is consumed in groups
+/// of N and a resume draws exactly what the uninterrupted run would.
+const BATCH_SLOTS: &str = "slot(step,j)=step*batch_rows+j";
 
 /// The epoch-permutation sampler's contract, recorded wherever the historical
 /// `runs::SAMPLER_VERSION` is.
@@ -770,6 +1039,174 @@ fn epoch_row(
         .as_ref()
         .and_then(|(_, order)| order.get(step % rows).copied())
         .context("the epoch order has no row for this step")
+}
+
+/// The rows of one update, right-padded with `<pad>` to the longest. Row `r`
+/// holds exactly the tokens and mask the batch-1 step would train on (the
+/// row up to its last supervised position), so a batch of one row is that
+/// step's input.
+struct RowBatch {
+    /// `[rows, width]`, row-major.
+    ids: Vec<i64>,
+    /// `[rows, width]`; zero on padding.
+    mask: Vec<f32>,
+    /// Each row's real length (the batch-1 step's sequence length).
+    lengths: Vec<usize>,
+    width: usize,
+    /// Each row's supervised mask positions (the exposure ledger's target
+    /// bytes, as the batch-1 step counts them).
+    target_bytes: Vec<usize>,
+    /// Each row's supervised next-token targets (mask set, target not
+    /// `<pad>`): what its loss averages over.
+    supervised: Vec<usize>,
+}
+
+impl RowBatch {
+    fn gather(data: &LanguageBatch, rows: &[usize]) -> Result<Self> {
+        ensure!(!rows.is_empty(), "an update needs at least one row");
+        let pad = Special::Pad.id();
+        let mut lengths = Vec::with_capacity(rows.len());
+        let mut target_bytes = Vec::with_capacity(rows.len());
+        let mut supervised = Vec::with_capacity(rows.len());
+        for &row in rows {
+            let mask = data.mask(row);
+            let tokens = data.tokens(row);
+            let end = mask
+                .iter()
+                .rposition(|&keep| keep > 0.0)
+                .context("empty completion mask")?
+                + 1;
+            ensure!(
+                end >= 2 && end <= tokens.len(),
+                "row {row} has {end} positions"
+            );
+            lengths.push(end);
+            target_bytes.push(mask.iter().filter(|&&keep| keep > 0.0).count());
+            supervised.push(
+                (1..end)
+                    .filter(|&i| mask[i] > 0.0 && tokens[i] != pad)
+                    .count(),
+            );
+        }
+        let width = lengths.iter().copied().max().unwrap_or(0);
+        let mut ids = Vec::with_capacity(rows.len() * width);
+        let mut masks = Vec::with_capacity(rows.len() * width);
+        for (&row, &end) in rows.iter().zip(&lengths) {
+            ids.extend(data.tokens(row)[..end].iter().copied().map(i64::from));
+            ids.extend(std::iter::repeat_n(i64::from(pad), width - end));
+            masks.extend_from_slice(&data.mask(row)[..end]);
+            masks.extend(std::iter::repeat_n(0.0f32, width - end));
+        }
+        Ok(Self {
+            ids,
+            mask: masks,
+            lengths,
+            width,
+            target_bytes,
+            supervised,
+        })
+    }
+
+    fn rows(&self) -> usize {
+        self.lengths.len()
+    }
+}
+
+/// Bounded FIFO cache for the frozen base prefix hidden states
+/// (`embed + layers[0..first_mosme_layer]`) during `--train-expert`.
+///
+/// Each entry holds one trace row's exact inner-backend hidden tensor at its
+/// true unpadded length `[1, len, hidden]` so repeat visits across epochs pay
+/// zero FLOPs and zero autodiff graph nodes for the frozen prefix.
+struct PrefixCache {
+    max_bytes: usize,
+    used_bytes: usize,
+    entries: std::collections::HashMap<(usize, usize), Vec<f32>>,
+    order: std::collections::VecDeque<(usize, usize)>,
+}
+
+impl PrefixCache {
+    fn new(max_mib: usize) -> Self {
+        Self {
+            max_bytes: max_mib.saturating_mul(1024 * 1024),
+            used_bytes: 0,
+            entries: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn row_hidden<B: Backend<FloatElem = f32>>(
+        &mut self,
+        inner_model: &GeometricStudent<B>,
+        data: &LanguageBatch,
+        row_idx: usize,
+        len: usize,
+        upto_layer: usize,
+        device: &B::Device,
+    ) -> Result<Vec<f32>> {
+        let key = (row_idx, len);
+        if let Some(cached) = self.entries.get(&key) {
+            return Ok(cached.clone());
+        }
+        let ids: Vec<i64> = data.tokens(row_idx)[..len]
+            .iter()
+            .copied()
+            .map(i64::from)
+            .collect();
+        let tokens = Tensor::<B, 1, Int>::from_ints(ids.as_slice(), device).reshape([1, len]);
+        let hidden = inner_model.prefix_hidden(tokens, upto_layer)?;
+        let values: Vec<f32> = hidden.into_data().convert::<f32>().iter::<f32>().collect();
+        let entry_bytes = values.len().saturating_mul(std::mem::size_of::<f32>());
+        if self.max_bytes > 0 && entry_bytes <= self.max_bytes {
+            while self.used_bytes.saturating_add(entry_bytes) > self.max_bytes {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                if let Some(removed) = self.entries.remove(&oldest) {
+                    self.used_bytes = self
+                        .used_bytes
+                        .saturating_sub(removed.len().saturating_mul(std::mem::size_of::<f32>()));
+                }
+            }
+            self.used_bytes = self.used_bytes.saturating_add(entry_bytes);
+            self.order.push_back(key);
+            self.entries.insert(key, values.clone());
+        }
+        Ok(values)
+    }
+
+    fn batch_prefix<Training: AutodiffBackend<FloatElem = f32>>(
+        &mut self,
+        model: &GeometricStudent<Training>,
+        data: &LanguageBatch,
+        picked: &[usize],
+        batch: &RowBatch,
+        upto_layer: usize,
+        device: &Training::Device,
+    ) -> Result<Tensor<Training, 3>> {
+        let inner_model = model.valid();
+        let hidden = model.config().hidden_size;
+        let rows = picked.len();
+        let width = batch.width;
+        if rows == 1 && batch.lengths[0] == width {
+            let values =
+                self.row_hidden(&inner_model, data, picked[0], width, upto_layer, device)?;
+            let inner = Tensor::<Training::InnerBackend, 1>::from_floats(values.as_slice(), device)
+                .reshape([1, width, hidden]);
+            return Ok(Tensor::<Training, 3>::from_inner(inner));
+        }
+        let mut flat = Vec::with_capacity(rows * width * hidden);
+        for (&row_idx, &len) in picked.iter().zip(batch.lengths.iter()) {
+            let values = self.row_hidden(&inner_model, data, row_idx, len, upto_layer, device)?;
+            flat.extend_from_slice(&values);
+            if width > len {
+                flat.extend(std::iter::repeat_n(0.0f32, (width - len) * hidden));
+            }
+        }
+        let inner = Tensor::<Training::InnerBackend, 1>::from_floats(flat.as_slice(), device)
+            .reshape([rows, width, hidden]);
+        Ok(Tensor::<Training, 3>::from_inner(inner))
+    }
 }
 
 /// The WSD schedule of `--lr-schedule wsd` over `steps` updates: no warmup,
@@ -859,7 +1296,12 @@ struct ExpertRun {
 /// assumed: the base must still digest to the store's base, and the expert
 /// must digest to the source's stored module (module digests are over
 /// box-relative tensor names, so an exact copy digests the same).
-fn upcycle(model: Student, run: &ExpertRun, source: &ModuleId) -> Result<Student> {
+fn upcycle<B: Backend<FloatElem = f32>>(
+    model: GeometricStudent<B>,
+    run: &ExpertRun,
+    source: &ModuleId,
+    device: &B::Device,
+) -> Result<GeometricStudent<B>> {
     let part =
         run.store.experts.get(source).with_context(|| {
             format!("--init-expert-from {source}: the store holds no such module")
@@ -869,8 +1311,7 @@ fn upcycle(model: Student, run: &ExpertRun, source: &ModuleId) -> Result<Student
         grow: None,
         layout: LayoutPolicy::Minimal,
     };
-    let device = Default::default();
-    let (donor, donor_config) = run.store.compose::<Training>(&request, &device)?;
+    let (donor, donor_config) = run.store.compose::<B>(&request, device)?;
     let config = model.config().clone();
     ensure!(
         config.box_ids().len() == 1 && donor_config.box_ids().len() == 1,
@@ -1114,7 +1555,7 @@ fn verified_extension(
     Ok(prefix.ends_with(b"\n") && fs::read(traces)?.starts_with(&prefix))
 }
 
-impl ModuleVisitor<Training> for Groups {
+impl<B: Backend> ModuleVisitor<B> for Groups {
     fn enter_module(&mut self, name: &str, _container_type: &str) {
         self.path.push(name.to_owned());
     }
@@ -1123,7 +1564,17 @@ impl ModuleVisitor<Training> for Groups {
         self.path.truncate(self.path.len().saturating_sub(1));
     }
 
-    fn visit_float<const D: usize>(&mut self, parameter: &Param<Tensor<Training, D>>) {
+    fn visit_float<const D: usize>(&mut self, parameter: &Param<Tensor<B, D>>) {
+        // TrainableSet::freeze re-enables gradients for every selected ID.
+        // Keep additive routing masks and load-balancing state out of every
+        // group, including --all-groups and single-option router ablations.
+        if self
+            .path
+            .iter()
+            .any(|name| matches!(name.as_str(), "masks" | "box_mask" | "balance_bias"))
+        {
+            return;
+        }
         let group = match self.path.as_slice() {
             [trunk, layers, index, ..] if trunk == "trunk" && layers == "layers" => {
                 match index.parse() {
@@ -1153,7 +1604,7 @@ struct DegenerateRouters {
     found: Vec<(ParamId, String, usize, usize)>,
 }
 
-impl ModuleVisitor<Training> for DegenerateRouters {
+impl<B: Backend> ModuleVisitor<B> for DegenerateRouters {
     fn enter_module(&mut self, name: &str, _container_type: &str) {
         self.path.push(name.to_owned());
     }
@@ -1162,7 +1613,7 @@ impl ModuleVisitor<Training> for DegenerateRouters {
         self.path.truncate(self.path.len().saturating_sub(1));
     }
 
-    fn visit_float<const D: usize>(&mut self, parameter: &Param<Tensor<Training, D>>) {
+    fn visit_float<const D: usize>(&mut self, parameter: &Param<Tensor<B, D>>) {
         let shape = parameter.lazy_shape();
         let columns = shape.as_slice().last().copied().unwrap_or(1);
         let router = self.path.iter().any(|part| part.contains("router"));
@@ -1215,7 +1666,7 @@ struct TensorProbe<'a> {
     unreadable: usize,
 }
 
-impl ModuleVisitor<Training> for TensorProbe<'_> {
+impl<B: AutodiffBackend<FloatElem = f32>> ModuleVisitor<B> for TensorProbe<'_> {
     fn enter_module(&mut self, name: &str, _container_type: &str) {
         self.path.push(name.to_owned());
     }
@@ -1224,11 +1675,11 @@ impl ModuleVisitor<Training> for TensorProbe<'_> {
         self.path.truncate(self.path.len().saturating_sub(1));
     }
 
-    fn visit_float<const D: usize>(&mut self, parameter: &Param<Tensor<Training, D>>) {
-        let Some(gradient) = self.grads.get::<Cpu, D>(parameter.id) else {
+    fn visit_float<const D: usize>(&mut self, parameter: &Param<Tensor<B, D>>) {
+        let Some(gradient) = self.grads.get::<B::InnerBackend, D>(parameter.id) else {
             return;
         };
-        let read = |tensor: Tensor<Cpu, D>| tensor.into_data().to_vec::<f32>();
+        let read = |tensor: Tensor<B::InnerBackend, D>| tensor.into_data().to_vec::<f32>();
         match (read(parameter.val().inner()), read(gradient)) {
             (Ok(weights), Ok(gradient)) => {
                 let (parameter_rms, parameter_absmax, subnormal_parameters) = value_stats(&weights);
@@ -1307,6 +1758,78 @@ const DIVERGED_FILE: &str = "diverged.json";
 
 /// The loss multiplier of `--divergence-drill`.
 const DRILL_LOSS_SCALE: f64 = 1e6;
+
+/// `--disk-guard`: before each checkpoint write, the `--out` filesystem must
+/// hold `checkpoint_factor` times the last checkpoint's size plus the
+/// reserve free, or the run pauses (exit 75) instead of writing (Q08).
+#[derive(Debug, Clone)]
+struct DiskGuard {
+    checkpoint_factor: u64,
+    reserve_mib: u64,
+}
+
+impl Default for DiskGuard {
+    fn default() -> Self {
+        Self {
+            checkpoint_factor: 3,
+            reserve_mib: 1024,
+        }
+    }
+}
+
+/// The disk guard's rule, as the recipe records it.
+const DISK_GUARD_RULE: &str =
+    "statvfs(out).available >= checkpoint_factor x last checkpoint bytes + reserve_mib MiB \
+     before each checkpoint write, else exit 75 with paused_until_unix";
+
+/// Seconds the queue waits before retrying a run the disk guard paused.
+const DISK_WAIT_SECS: u64 = 1800;
+
+impl DiskGuard {
+    fn json(&self) -> Value {
+        json!({
+            "rule": DISK_GUARD_RULE,
+            "checkpoint_factor": self.checkpoint_factor,
+            "reserve_mib": self.reserve_mib,
+        })
+    }
+
+    fn of_record(value: &Value) -> Result<Self> {
+        let field = |name: &str| {
+            value
+                .get(name)
+                .and_then(Value::as_u64)
+                .with_context(|| format!("the recorded disk_guard has no {name}"))
+        };
+        Ok(Self {
+            checkpoint_factor: field("checkpoint_factor")?,
+            reserve_mib: field("reserve_mib")?,
+        })
+    }
+
+    /// Free bytes the next checkpoint needs, given the last one's size.
+    fn needed_bytes(&self, checkpoint_bytes: u64) -> u64 {
+        checkpoint_bytes
+            .saturating_mul(self.checkpoint_factor)
+            .saturating_add(self.reserve_mib.saturating_mul(1 << 20))
+    }
+}
+
+/// The disk guard stopped the run before a checkpoint write: the queue's
+/// pause (exit 75), not a failure.
+#[derive(Debug)]
+struct DiskLow {
+    paused_until_unix: u64,
+    message: String,
+}
+
+impl std::fmt::Display for DiskLow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "disk guard: {}", self.message)
+    }
+}
+
+impl std::error::Error for DiskLow {}
 
 /// The error a guarded run stops with once its rollbacks are spent.
 #[derive(Debug)]
@@ -1472,6 +1995,10 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 /// The `--run-dir` files of one run.
 struct Lifecycle {
+    /// The run's emitted lines. Held here so a `finish`-time event — the
+    /// step-time alert above all — is emitted on the same stream the caller
+    /// reads, rather than on a private one it cannot see.
+    lines: Vec<String>,
     dir: PathBuf,
     heartbeat: Heartbeat,
     record: RunRecord,
@@ -1479,16 +2006,51 @@ struct Lifecycle {
     tally: ExposureTally,
     sampler_version: &'static str,
     started: Instant,
+    /// Exact step-time percentiles, so the record carries a p95 over every
+    /// update this process timed (not a mean over the first window), and the
+    /// budget the p95 is checked against when the record is written.
+    step_times: diffusionblocks::experiment::timing::StepTimes,
+    step_p95_budget: Option<f64>,
+    /// The p95 alert, once one has been raised: the run keeps going, but the
+    /// record says so exactly once rather than on every later checkpoint.
+    step_time_alert: Option<String>,
+    /// The last update whose step time was folded, so an emitted alert can
+    /// name the step it fired on.
+    last_step: Option<usize>,
 }
 
 impl Lifecycle {
+    /// Fold one update's step time and the tensors its update statistics
+    /// RMS-capped into what the record will carry.
+    fn timed_update(&mut self, secs: f64, rms_capped_tensors: usize) -> Result<()> {
+        self.step_times.push(secs)?;
+        self.last_step = Some(self.step_times.updates());
+        self.record.resources.time_step(secs, rms_capped_tensors);
+        Ok(())
+    }
+
+    /// The percentiles, cap counts and p95 alert, written when the record is:
+    /// a percentile over the run is a summary, so it is computed at a
+    /// checkpoint or at the end, never per update.
+    fn record_step_time(&mut self) {
+        self.record.resources.step_time = Some(self.step_times.summary());
+        if self.step_time_alert.is_none() {
+            if let Some(alert) = self.step_times.alert(self.step_p95_budget.unwrap_or(0.0)) {
+                self.step_time_alert = Some(alert.message());
+                self.record.resources.step_time_alert = self.step_time_alert.clone();
+                let _ = self.last_step;
+            }
+        }
+    }
     /// Claim `dir` for this run: refuse it while another live process holds
     /// it, archive an earlier run record, and write `running` state.
     fn start(
+        lines: Vec<String>,
         dir: &Path,
         mut record: RunRecord,
         tally: ExposureTally,
         sampler_version: &'static str,
+        step_p95_budget: Option<f64>,
     ) -> Result<Self> {
         fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         let heartbeat_path = Heartbeat::path(dir);
@@ -1543,6 +2105,11 @@ impl Lifecycle {
             ledger,
             tally,
             sampler_version,
+            lines,
+            step_times: diffusionblocks::experiment::timing::StepTimes::default(),
+            step_p95_budget,
+            step_time_alert: None,
+            last_step: None,
             started: Instant::now(),
         })
     }
@@ -1577,6 +2144,7 @@ impl Lifecycle {
         self.record.resources.checkpoint_write_secs += entry.write_secs;
         self.record.resources.storage_written_bytes += entry.bytes;
         self.record.checkpoints.push(entry);
+        self.record_step_time();
         self.record.write(&RunRecord::path(&self.dir))?;
         self.heartbeat.write(&Heartbeat::path(&self.dir))
     }
@@ -1585,6 +2153,20 @@ impl Lifecycle {
         let mut summary = self.tally.summary();
         summary.sampler_version = self.sampler_version.into();
         runs::write_json_atomic(&self.dir.join("exposure-summary.json"), &summary)?;
+        self.record_step_time();
+        if let Some(alert) = &self.step_time_alert {
+            eprintln!("step-time: {alert}");
+            // Emitted on the run's own stream, so the caller reading the lines
+            // sees it: a tail regression is the one resource event a watcher is
+            // meant to act on while the run is still going.
+            let line = json!({
+                "step_time_alert": alert,
+                "step": self.last_step,
+                "budget_secs": self.step_p95_budget.unwrap_or(0.0),
+            });
+            println!("{}", line);
+            self.lines.push(line.to_string());
+        }
         let now = checkpoint::unix_now();
         self.record.state = state;
         self.record.stop_reason = reason.clone();
@@ -1614,17 +2196,16 @@ enum MetricSource {
 
 /// Token-weighted completion CE of the first `rows` held-out rows, on the
 /// inner backend (no gradient graph) and a reseeded RNG.
-fn heldout_ce(
-    model: &Student,
+fn heldout_ce<B: Backend<FloatElem = f32>>(
+    model: &GeometricStudent<B>,
     data: &LanguageBatch,
     rows: usize,
     seed: u64,
     step: usize,
     bits_per_byte: bool,
+    device: &B::Device,
 ) -> Result<f64> {
-    let model = model.valid();
-    let device = Default::default();
-    Cpu::seed(&device, step_seed(seed ^ HELDOUT_SEED_SALT, step));
+    B::seed(device, step_seed(seed ^ HELDOUT_SEED_SALT, step));
     let mut total = 0.0f64;
     let mut weight = 0usize;
     let mut bytes = 0usize;
@@ -1644,8 +2225,8 @@ fn heldout_ce(
             .copied()
             .map(i64::from)
             .collect();
-        let input = Tensor::<Cpu, 1, Int>::from_ints(ids.as_slice(), &device).reshape([1, end]);
-        let mask = Tensor::<Cpu, 1>::from_floats(&mask[..end], &device).reshape([1, end]);
+        let input = Tensor::<B, 1, Int>::from_ints(ids.as_slice(), device).reshape([1, end]);
+        let mask = Tensor::<B, 1>::from_floats(&mask[..end], device).reshape([1, end]);
         let output = model.specialist_step_boxes(input, mask, &[None], 0.0)?;
         total += f64::from(output.completion_ce) * output.tokens_counted as f64; // audit-allow: token counts are far below 2^53
         weight += output.tokens_counted;
@@ -1690,8 +2271,160 @@ fn main() -> Result<std::process::ExitCode> {
                 eprintln!("Error: {err:#}");
                 Ok(std::process::ExitCode::from(DIVERGED_EXIT))
             }
-            None => Err(err),
+            None => match err.downcast_ref::<DiskLow>() {
+                Some(low) => {
+                    println!("{}", json!({ "paused_until_unix": low.paused_until_unix }));
+                    Ok(std::process::ExitCode::from(75))
+                }
+                None => Err(err),
+            },
         },
+    }
+}
+
+/// Train on the backend `--backend` names. The device selector is checked
+/// first, then the Cargo feature, as in `dblocks lm`'s runtime validation.
+/// A GPU backend builds the model on the CPU backend with the run's seed
+/// and moves it over by record (see [`Compute::builds_on_cpu`]), so a fresh
+/// GPU run starts from exactly the weights the CPU run would.
+///
+/// The body runs on a worker thread with a large stack: checkpoint record
+/// deserialization nests serde visitors tens of frames deep, which in a
+/// debug build can exceed a test harness thread's stack (the same reason
+/// `cli_stack_tests` in `dblocks` spawns a sized thread). Results and
+/// panics propagate unchanged.
+fn run(args: Args) -> Result<Vec<String>> {
+    let worker = std::thread::Builder::new()
+        .name("nim-distill-low-memory".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || run_dispatch(args))
+        .context("spawn the training thread")?;
+    match worker.join() {
+        Ok(result) => result,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+fn run_dispatch(args: Args) -> Result<Vec<String>> {
+    match args.backend {
+        TrainerBackend::Ndarray => {
+            if let Some(device) = args.device.as_deref() {
+                ensure!(
+                    device == "cpu",
+                    "--backend ndarray takes no --device (or `cpu`), got {device}"
+                );
+            }
+            run_on::<Training>(args, Default::default(), Compute::ndarray())
+        }
+        TrainerBackend::Wgpu => run_wgpu(args),
+        TrainerBackend::Cuda => run_cuda(args),
+    }
+}
+
+/// Parse `--device` for WGPU: `discrete:N`, `integrated:N` or `virtual:N`
+/// (default `discrete:0`), the index a `u16`.
+fn parse_wgpu_selector(device: Option<&str>) -> Result<(String, usize)> {
+    let selector = device.unwrap_or("discrete:0");
+    let (kind, index) = selector.split_once(':').with_context(|| {
+        "WGPU device must be discrete:N, integrated:N or virtual:N (zero-based index)"
+    })?;
+    ensure!(
+        matches!(kind, "discrete" | "integrated" | "virtual"),
+        "WGPU device must be discrete:N, integrated:N or virtual:N; CPU adapters are not accepted"
+    );
+    let index: usize = index
+        .parse()
+        .context("WGPU device index must be a non-negative integer")?;
+    ensure!(
+        index <= u16::MAX as usize,
+        "WGPU device index must be at most {}",
+        u16::MAX
+    );
+    Ok((kind.to_string(), index))
+}
+
+/// Train on the WGPU adapter `--device` names, refusing any fallback
+/// adapter: the selected device type must match the requested class.
+fn run_wgpu(args: Args) -> Result<Vec<String>> {
+    let (kind, index) = parse_wgpu_selector(args.device.as_deref())?;
+    #[cfg(feature = "wgpu")]
+    {
+        use burn_wgpu::{graphics::AutoGraphicsApi, init_setup, WgpuDevice};
+        use wgpu_types::DeviceType;
+        let (device, expected) = match kind.as_str() {
+            "discrete" => (WgpuDevice::DiscreteGpu(index), DeviceType::DiscreteGpu),
+            "integrated" => (WgpuDevice::IntegratedGpu(index), DeviceType::IntegratedGpu),
+            _ => (WgpuDevice::VirtualGpu(index), DeviceType::VirtualGpu),
+        };
+        let setup =
+            std::panic::catch_unwind(|| init_setup::<AutoGraphicsApi>(&device, Default::default()))
+                .map_err(|err| {
+                    anyhow::anyhow!(
+                        "WGPU initialization failed for {kind}:{index}: {}",
+                        panic_message(err.as_ref())
+                    )
+                })?;
+        let info = setup.adapter.get_info();
+        ensure!(
+            info.device_type == expected,
+            "WGPU requested {kind}:{index}, but selected {:?} adapter '{}'; refusing fallback",
+            info.device_type,
+            info.name
+        );
+        let api = format!("{:?}", info.backend).to_lowercase();
+        let compute = Compute {
+            backend: format!("wgpu-{api}"),
+            device_name: Some(info.name.clone()),
+        };
+        run_on::<Autodiff<burn_wgpu::Wgpu<f32, i32>>>(args, device, compute)
+    }
+    #[cfg(not(feature = "wgpu"))]
+    {
+        let _ = (kind, index);
+        anyhow::bail!(
+            "WGPU support is not compiled in; rebuild with cargo build --features wgpu --example nim_distill_low_memory"
+        )
+    }
+}
+
+/// Train on CUDA device `--device N` (default 0), checked usable (driver
+/// and NVRTC) with a probe sum before anything is trained.
+fn run_cuda(args: Args) -> Result<Vec<String>> {
+    let selector = args.device.clone().unwrap_or_else(|| "0".to_string());
+    let index: usize = selector
+        .trim_start_matches("cuda:")
+        .parse()
+        .with_context(|| format!("--device {selector}: a CUDA ordinal is a number"))?;
+    #[cfg(feature = "cuda")]
+    {
+        use burn_cuda::{Cuda, CudaDevice};
+        let device = CudaDevice { index };
+        let probe = std::panic::catch_unwind(|| {
+            let values = Tensor::<Cuda<f32, i32>, 1>::from_floats([1.0f32, 2.0, 3.0], &device);
+            values.sum().into_scalar()
+        })
+        .map_err(|err| {
+            anyhow::anyhow!(
+                "CUDA device {index} is not usable (driver, libcuda or NVRTC): {}",
+                panic_message(err.as_ref())
+            )
+        })?;
+        ensure!(
+            (probe - 6.0).abs() < 1e-6,
+            "CUDA device {index} computed 1 + 2 + 3 = {probe}"
+        );
+        let compute = Compute {
+            backend: "cuda".to_string(),
+            device_name: Some(format!("cuda:{index}")),
+        };
+        run_on::<Autodiff<burn_cuda::Cuda<f32, i32>>>(args, device, compute)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = index;
+        anyhow::bail!(
+            "CUDA support is not compiled in; rebuild with cargo build --features cuda --example nim_distill_low_memory"
+        )
     }
 }
 
@@ -1702,12 +2435,21 @@ fn base_pause(args: &Args, now: u64) -> Option<u64> {
     (args.wait_for_base && !modules::has_base(dir)).then_some(now + BASE_WAIT_SECS)
 }
 
-fn run(args: Args) -> Result<Vec<String>> {
+/// The trainer body on `device` of the autodiff backend `Training` (which
+/// shadows the module's ndarray alias of that name; on the CPU backend the
+/// two are the same type). `compute` names the backend for the checkpoint
+/// host record and whether the model is built on the CPU and transferred.
+fn run_on<Training: AutodiffBackend<FloatElem = f32>>(
+    args: Args,
+    device: Training::Device,
+    compute: Compute,
+) -> Result<Vec<String>> {
     let mut out = Emitter::default();
     ensure!(
         args.steps > 0 && args.steps_per_group > 0,
         "step counts must be positive"
     );
+    ensure!(args.batch_rows > 0, "--batch-rows must be positive");
     ensure!(
         args.checkpoint_every != Some(0),
         "checkpoint interval must be positive"
@@ -1832,13 +2574,36 @@ fn run(args: Args) -> Result<Vec<String>> {
         Some(run) => run.store.composed_config(&run.request)?,
         None => config,
     };
-    let load_options = LoadOptions {
-        scan_prompt_secrets: args.scan_prompt_secrets,
-        route_by_label: args.gate_version.is_some(),
-    };
-    let gate = match &args.gate_version {
-        Some(name) => CheatGate::versioned(GateVersion::from_record(Some(name))?),
-        None => CheatGate::patterns_only(),
+    // The gate the profile names (Q1: V2 by label with calibrated mixing;
+    // legacy: V1 patterns-only), with an explicit --gate-version winning.
+    let (mut gate, load_options) = LanguageBatch::gate_for_profile(
+        settings.profile,
+        args.gate_version.as_deref(),
+        args.scan_prompt_secrets,
+    )?;
+    let learned_record = match &args.learned_model {
+        Some(path) => {
+            let threshold = args.learned_threshold.context(
+                "--learned-model needs --learned-threshold, the calibrated operating point",
+            )?;
+            ensure!(
+                threshold.is_finite() && (0.0..=1.0).contains(&threshold),
+                "--learned-threshold {threshold} is not a probability in [0, 1]"
+            );
+            let model = diffusionblocks::mlcheat::MlCheatModel::load(path)?;
+            gate.learned = Some((model, threshold));
+            Some(json!({
+                "model_sha256": file_sha256(path)?,
+                "threshold": threshold,
+            }))
+        }
+        None => {
+            ensure!(
+                args.learned_threshold.is_none(),
+                "--learned-threshold needs --learned-model"
+            );
+            None
+        }
     };
     let load = |path: &Path| {
         LanguageBatch::load_gated_with(path, None, config.context, args.seed, &gate, load_options)
@@ -1966,8 +2731,11 @@ fn run(args: Args) -> Result<Vec<String>> {
     if args.scan_prompt_secrets {
         recipe["prompt_scan"] = json!("secrets");
     }
-    if args.gate_version.is_some() {
+    if load_options.route_by_label {
         recipe["gate"] = json!({"version": gate.version().as_str(), "routing": "label"});
+    }
+    if let Some(record) = &learned_record {
+        recipe["learned_gate"] = record.clone();
     }
     if let Some(run) = &expert {
         recipe["training_mode"] = json!("causal-ncm-expert-factored-v1");
@@ -1982,17 +2750,40 @@ fn run(args: Args) -> Result<Vec<String>> {
     if args.all_groups {
         recipe["all_groups"] = json!(true);
     }
+    if args.batch_rows > 1 {
+        recipe["batch_rows"] = json!(args.batch_rows);
+    }
+    if let Some(rule) = &settings.disk_guard {
+        recipe["disk_guard"] = rule.json();
+    }
+    if let Some(decay) = settings.ema_decay {
+        recipe["ema_decay"] = json!(decay);
+    }
+    if compute.backend != BACKEND {
+        recipe["compute"] = json!({
+            "backend": compute.backend,
+            "device": compute.device_name,
+        });
+    }
 
-    let device = Default::default();
-    Training::seed(&device, args.seed);
-    let mut model = Student::new(&config, &device)?;
+    // A GPU backend builds on the CPU backend with this run's seed and
+    // moves over by record, so the initial weights are the CPU run's.
+    let mut model = if compute.builds_on_cpu() {
+        let cpu_device = burn_ndarray::NdArrayDevice::Cpu;
+        Autodiff::<Cpu>::seed(&cpu_device, args.seed);
+        let cpu_model = GeometricStudent::<Autodiff<Cpu>>::new(&config, &cpu_device)?;
+        transfer_student::<Training>(cpu_model, &config, &device)?
+    } else {
+        Training::seed(&device, args.seed);
+        GeometricStudent::<Training>::new(&config, &device)?
+    };
     if let (Some(run), None) = (&expert, &args.resume) {
         // The base (and a stored expert) from the module files; a grown
         // expert keeps the seeded constructor's weights unless it is
         // upcycled from another stored module.
         model = run.store.load_into(model, &run.request)?;
         if let (Some(source), Some(_)) = (&run.init_from, &run.request.grow) {
-            model = upcycle(model, run, source)?;
+            model = upcycle(model, run, source, &device)?;
         }
     }
     // Single-option routers to leave out of training; named in the recipe
@@ -2008,10 +2799,11 @@ fn run(args: Args) -> Result<Vec<String>> {
         || settings.check_finite_updates
         || args.tensor_telemetry.is_some())
     .then(Arc::default);
-    let mut optimizer = OptimizerAdaptor::<Factored, Student, Training>::from(Factored {
-        stats: stats.clone(),
-        moment_stats: args.tensor_telemetry.is_some(),
-    });
+    let mut optimizer =
+        OptimizerAdaptor::<Factored, GeometricStudent<Training>, Training>::from(Factored {
+            stats: stats.clone(),
+            moment_stats: args.tensor_telemetry.is_some(),
+        });
     let mut start = 0;
     let group_count = config.num_layers + 1;
     let mut group_offset = args.group_offset.unwrap_or(0);
@@ -2020,6 +2812,16 @@ fn run(args: Args) -> Result<Vec<String>> {
     let host = HostRecord::current();
     let mut host_changes: Vec<Value> = Vec::new();
     let mut resumed_host_change = None;
+    // Supervised tokens counted over every accepted update, resumes and
+    // rollbacks included (a rollback restores its checkpoint's count);
+    // recorded in each checkpoint's extras as its training compute, so a
+    // later evaluation can spend the same budget on a baseline.
+    let active_params = diffusionblocks::matched::student_active_params(&config)?;
+    let mut supervised_tokens_seen: u64 = 0;
+    // A resumed run's checkpointed EMA shadow and its update count, when
+    // the checkpoint recorded them.
+    let mut resumed_shadow: Option<GeometricStudent<Training>> = None;
+    let mut resumed_ema_updates: u64 = 0;
     // The guard's statistics and rollbacks so far (a resume continues them).
     let mut guard_state = settings.guard.as_ref().map(|_| GuardState::default());
     let mut rollbacks: Vec<Value> = Vec::new();
@@ -2063,6 +2865,9 @@ fn run(args: Args) -> Result<Vec<String>> {
             if let Some(Value::Array(changes)) = state.extras.get("host_changes") {
                 host_changes.clone_from(changes);
             }
+            supervised_tokens_seen =
+                diffusionblocks::matched::student_training_compute(&state, &config)
+                    .map_or(0, |compute| compute.tokens);
             if let (Some(_), Some((saved, saved_rollbacks))) =
                 (&settings.guard, saved_guard(&state.extras)?)
             {
@@ -2074,6 +2879,7 @@ fn run(args: Args) -> Result<Vec<String>> {
                 &host,
                 state.step,
                 args.allow_host_change,
+                &compute.backend,
             )?;
             if let Some(change) = &resumed_host_change {
                 out.emit(json!({ "host_change": change }));
@@ -2121,6 +2927,12 @@ fn run(args: Args) -> Result<Vec<String>> {
                 .as_ref()
                 .context("checkpoint has no optimizer state")?;
             optimizer = optimizer.load_record(checkpoint::load_record(&state_dir, page, &device)?);
+            if let Some(ema_file) = &state.ema {
+                let shadow = checkpoint::load_record(&state_dir, ema_file, &device)?;
+                resumed_shadow =
+                    Some(GeometricStudent::<Training>::new(&config, &device)?.load_record(shadow));
+                resumed_ema_updates = state.extras["ema_updates"].as_u64().unwrap_or(0);
+            }
             start = state.step;
         } else {
             if args.continue_group_cursor {
@@ -2165,6 +2977,22 @@ fn run(args: Args) -> Result<Vec<String>> {
         start < args.steps || export_only || marker_only,
         "checkpoint already reached the requested step count"
     );
+
+    // The shadow EMA starts from the checkpointed shadow when the resumed
+    // checkpoint recorded one, else from the loaded weights (forced first:
+    // cloning a lazy parameter would draw different values under the same
+    // id). It is checkpointed with the run from here on.
+    let mut ema_model = settings.ema_decay.map(|decay| match resumed_shadow.take() {
+        Some(shadow) => Ema::from_parts(
+            shadow,
+            decay,
+            usize::try_from(resumed_ema_updates).unwrap_or(0),
+        ),
+        None => {
+            diffusionblocks::tensor_ext::force_initialization(&model);
+            Ema::new(&model, decay)
+        }
+    });
 
     // The expert plan is built from the live model, after every load: Burn's
     // load adopts the record's parameter ids.
@@ -2282,6 +3110,12 @@ fn run(args: Args) -> Result<Vec<String>> {
         .max()
         .context("no groups")?;
     let moments: usize = groups.iter().map(|group| group.moment_values).sum();
+    // The disk guard's measure of a checkpoint: the resumed one's size, else
+    // the f32 bytes of the parameters and their factored moments.
+    let mut last_checkpoint_bytes = match args.resume.as_deref().and_then(Path::parent) {
+        Some(dir) => runs::dir_bytes(dir)?,
+        None => u64::try_from(4 * (values + moments))?,
+    };
     out.emit(json!({
         "parameters": values, "selected_parameters_at_most": peak_group,
         "fp32_resident_weight_bytes": 4 * values,
@@ -2411,7 +3245,14 @@ fn run(args: Args) -> Result<Vec<String>> {
                 }),
             };
             let tally = ExposureTally::new(groups.len(), data.len());
-            let life = Lifecycle::start(dir, record, tally, sampler_version)?;
+            let life = Lifecycle::start(
+                Vec::new(),
+                dir,
+                record,
+                tally,
+                sampler_version,
+                args.step_p95_budget,
+            )?;
             out.emit(json!({"run": {"run_id": life.record.run_id, "dir": dir}}));
             Some(life)
         }
@@ -2425,12 +3266,13 @@ fn run(args: Args) -> Result<Vec<String>> {
         if let (Some(stop), Some(source)) = (early_stop.as_mut(), metric_source.as_ref()) {
             let incumbent = match source {
                 MetricSource::Heldout(heldout) => Some(heldout_ce(
-                    &model,
+                    &model.valid(),
                     heldout,
                     settings.heldout_rows,
                     args.seed,
                     start,
                     settings.heldout_bits_per_byte,
+                    &device,
                 )?),
                 MetricSource::File(path) => runs::metric_at_step(path, start)?,
             };
@@ -2466,6 +3308,7 @@ fn run(args: Args) -> Result<Vec<String>> {
             .guard
             .as_ref()
             .is_none_or(|rules| start_guard.healthy(rules));
+        let initial_tokens = supervised_tokens_seen;
         let initial_model = match (&settings.guard, &args.resume) {
             (Some(_), None) => {
                 diffusionblocks::tensor_ext::force_initialization(&model);
@@ -2479,10 +3322,22 @@ fn run(args: Args) -> Result<Vec<String>> {
             early_snapshots.insert(start, early_stop.clone());
         }
         let mut stopped_early: Option<String> = None;
+        let sparse_dispatch = args
+            .sparse_dispatch
+            .unwrap_or(expert_plan.is_some() || args.batch_rows > 1);
+        let prefix_layer = if expert_plan.is_some() && !model.trunk().has_routing_state() {
+            model.first_mosme_layer().filter(|&layer| layer > 0)
+        } else {
+            None
+        };
+        let prefix_cache_mib =
+            args.prefix_cache_mib
+                .unwrap_or(if prefix_layer.is_some() { 128 } else { 0 });
+        let mut prefix_cache = PrefixCache::new(prefix_cache_mib);
+        let mut cached_geom_eta: Option<f32> = None;
         let mut active = None;
         let rows = u64::try_from(data.len())?;
         let mut epoch_order = None;
-        let mut resources = ResourceRecord::default();
         let mut tensor_file = match &args.tensor_telemetry {
             Some(path) => Some(
                 fs::OpenOptions::new()
@@ -2502,31 +3357,100 @@ fn run(args: Args) -> Result<Vec<String>> {
             if active != Some(index) {
                 model = trainable.freeze(model);
                 active = Some(index);
+                // When the geometric stream is frozen (every `--train-expert`
+                // step, and every rotating trunk-layer group before `shared`),
+                // the metric's Lipschitz step size `eta` is constant across
+                // the whole group — compute it once instead of 24 power
+                // iterations on every step.
+                let geom_frozen =
+                    expert_plan.is_some() || (!args.all_groups && index + 1 < groups.len());
+                cached_geom_eta = geom_frozen.then(|| model.geom_step_size());
             }
             let seed = step_seed(args.seed, step);
             Training::seed(&device, seed);
-            let row = match settings.sampler {
-                Sampler::WithReplacement => usize::try_from(seed % rows)?,
-                Sampler::EpochPermutation => {
-                    epoch_row(args.seed, step, data.len(), &mut epoch_order)?
-                }
-            };
-            let mask = data.mask(row);
-            let target_bytes = mask.iter().filter(|&&keep| keep > 0.0).count();
-            let end = mask
-                .iter()
-                .rposition(|&keep| keep > 0.0)
-                .context("empty completion mask")?
-                + 1;
-            let ids: Vec<_> = data.tokens(row)[..end]
-                .iter()
-                .copied()
-                .map(i64::from)
-                .collect();
+            // The update's rows are sampler slots `step * N .. step * N + N`;
+            // with one row the slot is the step, the historical draw.
+            let picked = (0..args.batch_rows)
+                .map(|j| {
+                    let slot = step * args.batch_rows + j;
+                    Ok(match settings.sampler {
+                        Sampler::WithReplacement => {
+                            usize::try_from(step_seed(args.seed, slot) % rows)?
+                        }
+                        Sampler::EpochPermutation => {
+                            epoch_row(args.seed, slot, data.len(), &mut epoch_order)?
+                        }
+                    })
+                })
+                .collect::<Result<Vec<usize>>>()?;
+            let batch = RowBatch::gather(&data, &picked)?;
+            let shape = [batch.rows(), batch.width];
             let input =
-                Tensor::<Training, 1, Int>::from_ints(ids.as_slice(), &device).reshape([1, end]);
-            let mask = Tensor::<Training, 1>::from_floats(&mask[..end], &device).reshape([1, end]);
-            let output = model.specialist_step_boxes(input, mask, &[None], 0.0)?;
+                Tensor::<Training, 1, Int>::from_ints(batch.ids.as_slice(), &device).reshape(shape);
+            let mask =
+                Tensor::<Training, 1>::from_floats(batch.mask.as_slice(), &device).reshape(shape);
+            let prefix = match prefix_layer {
+                Some(upto_layer) => Some((
+                    upto_layer,
+                    prefix_cache
+                        .batch_prefix(&model, &data, &picked, &batch, upto_layer, &device)?,
+                )),
+                None => None,
+            };
+            let fast_opts = FastStepOptions {
+                sparse_dispatch,
+                skip_refine_trace: true,
+                skip_frozen_noop_geom: true,
+                cached_geom_eta,
+            };
+            // The update's loss, its completion CE (with several rows, the
+            // mean of theirs), each row's CE, and whether every row
+            // supervised a target.
+            let (output_loss, completion_ce, row_ce, supervised, step_tokens) = if batch.rows() == 1
+            {
+                let output = model.specialist_step_boxes_with(
+                    input,
+                    mask,
+                    &[None],
+                    0.0,
+                    prefix,
+                    fast_opts,
+                )?;
+                let ce = output.completion_ce;
+                (
+                    output.loss,
+                    ce,
+                    vec![ce],
+                    output.tokens_counted > 0,
+                    u64::try_from(output.tokens_counted)?,
+                )
+            } else {
+                let output = model.specialist_step_rows_with(
+                    input,
+                    mask,
+                    &batch.lengths,
+                    prefix,
+                    fast_opts,
+                )?;
+                let row_ce: Vec<f32> = output
+                    .row_ce
+                    .into_data()
+                    .convert::<f32>()
+                    .iter::<f32>()
+                    .collect();
+                // audit-allow: a batch holds far fewer than 2^24 rows
+                let mean =
+                    row_ce.iter().map(|&ce| f64::from(ce)).sum::<f64>() / row_ce.len() as f64;
+                let supervised = batch.supervised.iter().all(|&targets| targets > 0);
+                let counted: usize = batch.supervised.iter().sum();
+                (
+                    output.loss,
+                    mean as f32, // audit-allow: a CE is far inside f32
+                    row_ce,
+                    supervised,
+                    u64::try_from(counted)?,
+                )
+            };
             let completed = step + 1;
             let lr_scale = settings
                 .guard
@@ -2535,8 +3459,7 @@ fn run(args: Args) -> Result<Vec<String>> {
             // Every way an update can go wrong under the guard ends this block
             // with the divergence; without the guard it is an error, as before.
             let diverged: Option<Divergence> = 'update: {
-                let completion_ce = output.completion_ce;
-                if !(completion_ce.is_finite() && output.tokens_counted > 0) {
+                if !(completion_ce.is_finite() && supervised) {
                     ensure!(
                         settings.guard.is_some(),
                         "step {} has no finite completion loss",
@@ -2550,9 +3473,9 @@ fn run(args: Args) -> Result<Vec<String>> {
                 }
                 let loss = match drill {
                     Some((at, passes)) if completed >= at && rollbacks.len() < passes => {
-                        output.loss * DRILL_LOSS_SCALE
+                        output_loss.clone() * DRILL_LOSS_SCALE
                     }
-                    _ => output.loss,
+                    _ => output_loss.clone(),
                 };
                 let mut grads = trainable.gradients::<Training, _>(&mut loss.backward(), &model);
                 if let Some(plan) = &expert_plan {
@@ -2604,6 +3527,12 @@ fn run(args: Args) -> Result<Vec<String>> {
                 if let (Some(plan), Some(frozen)) = (&expert_plan, &frozen) {
                     model = plan.restore_frozen(model, frozen)?;
                 }
+                if let Some(ema) = ema_model.as_mut() {
+                    ema.update::<Training>(&model);
+                }
+                supervised_tokens_seen = supervised_tokens_seen
+                    .checked_add(step_tokens)
+                    .context("the supervised token count overflowed u64")?;
                 progress.0 = completed;
                 let update = match &stats {
                     Some(stats) => Some(UpdateTelemetry::of(&stats.lock().map_err(|_| {
@@ -2635,12 +3564,21 @@ fn run(args: Args) -> Result<Vec<String>> {
                     writeln!(file, "{line}").context("append to --tensor-telemetry")?;
                 }
                 let step_secs = timer.elapsed().as_secs_f64();
-                resources.time_step(step_secs);
+                let capped_now = update.as_ref().map_or(0, |u| u.rms_capped_tensors);
                 let memory = runs::process_memory();
                 let mut line = json!({
                     "step": completed, "group": index, "completion_ce": completion_ce,
-                    "gradient_norm": norm, "sequence_bytes_and_markers": end,
+                    "gradient_norm": norm,
+                    "sequence_bytes_and_markers": batch.lengths.iter().sum::<usize>(),
                 });
+                if let (true, Some(fields)) = (batch.rows() > 1, line.as_object_mut()) {
+                    fields.insert("rows".into(), json!(batch.rows()));
+                    fields.insert("padded_length".into(), json!(batch.width));
+                    fields.insert(
+                        "supervised_targets".into(),
+                        json!(batch.supervised.iter().sum::<usize>()),
+                    );
+                }
                 if let (true, Some(fields)) = (
                     lr_schedule.is_some() || settings.relative_step || settings.guard.is_some(),
                     line.as_object_mut(),
@@ -2661,18 +3599,33 @@ fn run(args: Args) -> Result<Vec<String>> {
                 }
                 out.emit(line);
                 if let Some(life) = life.as_mut() {
-                    let mut exposure =
-                        Exposure::new(completed, row, table_row(row)?, target_bytes, index);
-                    exposure.sampler_version = sampler_version.into();
                     if let Some(fields) = telemetry.as_object_mut() {
                         fields.insert("completion_ce".into(), json!(completion_ce));
                         fields.insert("gradient_norm".into(), json!(norm));
                     }
-                    exposure.telemetry = telemetry.clone();
-                    life.exposure(&exposure)?;
-                    life.record.resources.updates_timed = resources.updates_timed;
-                    life.record.resources.step_secs_mean = resources.step_secs_mean;
-                    life.record.resources.step_secs_max = resources.step_secs_max;
+                    // One exposure per row; a row of a batch carries its own CE.
+                    for (j, &row) in picked.iter().enumerate() {
+                        let mut exposure = Exposure::new(
+                            completed,
+                            row,
+                            table_row(row)?,
+                            batch.target_bytes[j],
+                            index,
+                        );
+                        exposure.sampler_version = sampler_version.into();
+                        exposure.telemetry = telemetry.clone();
+                        if let (true, Some(fields)) =
+                            (batch.rows() > 1, exposure.telemetry.as_object_mut())
+                        {
+                            fields.insert("row_completion_ce".into(), json!(row_ce[j]));
+                            fields.insert("batch_slot".into(), json!(j));
+                        }
+                        life.exposure(&exposure)?;
+                    }
+                    life.timed_update(step_secs, capped_now)?;
+                    if let Some(alert) = &life.step_time_alert {
+                        out.emit(json!({ "step_time_alert": alert }));
+                    }
                     life.step(completed, telemetry)?;
                 }
                 match (&settings.guard, guard_state.as_mut()) {
@@ -2733,6 +3686,8 @@ fn run(args: Args) -> Result<Vec<String>> {
                     Some(dir) => move_diverged_checkpoints(dir, to_step, number)?,
                     None => Vec::new(),
                 };
+                let mut rollback_shadow: Option<GeometricStudent<Training>> = None;
+                let mut rollback_ema_updates: u64 = 0;
                 match to_path.as_ref().or(args.resume.as_ref()) {
                     Some(path) => {
                         let state = TrainState::for_model(path)?
@@ -2749,16 +3704,43 @@ fn run(args: Args) -> Result<Vec<String>> {
                             moment_stats: args.tensor_telemetry.is_some(),
                         })
                         .load_record(checkpoint::load_record(&state_dir, page, &device)?);
+                        supervised_tokens_seen =
+                            diffusionblocks::matched::student_training_compute(&state, &config)
+                                .map_or(0, |compute| compute.tokens);
+                        if let Some(ema_file) = &state.ema {
+                            let shadow = checkpoint::load_record(&state_dir, ema_file, &device)?;
+                            rollback_shadow = Some(
+                                GeometricStudent::<Training>::new(&config, &device)?
+                                    .load_record(shadow),
+                            );
+                            rollback_ema_updates =
+                                state.extras["ema_updates"].as_u64().unwrap_or(0);
+                        }
                     }
                     None => {
                         model = initial_model
                             .clone()
                             .context("the guard kept no start state to roll back to")?;
+                        supervised_tokens_seen = initial_tokens;
                         optimizer = OptimizerAdaptor::from(Factored {
                             stats: stats.clone(),
                             moment_stats: args.tensor_telemetry.is_some(),
                         });
                     }
+                }
+                // The shadow follows the weights a rollback restored: the
+                // checkpointed shadow and its update count when the target
+                // recorded them, else a fresh shadow of the restored
+                // weights keeping the current update count (and its ramp).
+                if let (Some(ema), Some(decay)) = (ema_model.as_mut(), settings.ema_decay) {
+                    *ema = match rollback_shadow.take() {
+                        Some(shadow) => Ema::from_parts(
+                            shadow,
+                            decay,
+                            usize::try_from(rollback_ema_updates).unwrap_or(0),
+                        ),
+                        None => Ema::from_parts(model.clone(), decay, ema.updates()),
+                    };
                 }
                 guard_state = Some(restored);
                 let record = json!({
@@ -2822,6 +3804,29 @@ fn run(args: Args) -> Result<Vec<String>> {
                     wrote_checkpoint = true;
                     let write_timer = Instant::now();
                     fs::create_dir_all(out_dir)?;
+                    if let Some(rule) = &settings.disk_guard {
+                        let needed = rule.needed_bytes(last_checkpoint_bytes);
+                        let free = disk_available_bytes(out_dir)?;
+                        if free < needed {
+                            let paused_until_unix = checkpoint::unix_now() + DISK_WAIT_SECS;
+                            out.emit(json!({"disk_guard": {
+                                "step": completed,
+                                "out": out_dir,
+                                "free_bytes": free,
+                                "needed_bytes": needed,
+                                "last_checkpoint_bytes": last_checkpoint_bytes,
+                                "paused_until_unix": paused_until_unix,
+                            }}));
+                            return Err(anyhow::Error::new(DiskLow {
+                                paused_until_unix,
+                                message: format!(
+                                    "{} has {free} bytes free, the step {completed} checkpoint \
+                                     needs {needed}; pausing instead of writing",
+                                    out_dir.display()
+                                ),
+                            }));
+                        }
+                    }
                     let final_dir = out_dir.join(format!("step-{completed:08}"));
                     ensure!(
                         !final_dir.exists(),
@@ -2841,8 +3846,22 @@ fn run(args: Args) -> Result<Vec<String>> {
                         &staging.join("student.state"),
                         "optimizer",
                     )?;
+                    let ema_file = match &ema_model {
+                        Some(ema) => Some(checkpoint::save_record::<Training, _>(
+                            ema.shadow().clone().into_record(),
+                            &staging.join("student.state"),
+                            "ema",
+                        )?),
+                        None => None,
+                    };
                     let cursor = schedule.cursor_after(completed);
+                    let training_compute =
+                        serde_json::to_value(diffusionblocks::matched::TrainingCompute::six_nd(
+                            active_params,
+                            supervised_tokens_seen,
+                        ))?;
                     let mut extras = json!({
+                        "training_compute": training_compute,
                         "group_cursor": {
                             "schedule": runs::GROUP_SCHEDULE,
                             "groups": schedule.groups,
@@ -2859,10 +3878,13 @@ fn run(args: Args) -> Result<Vec<String>> {
                         "dataset_events": dataset_events,
                         "build_provenance": build,
                         "trainer_source_sha256": trainer_source_sha256,
-                        "host": host_json(&host)?,
+                        "host": host_json(&host, &compute.backend)?,
                     });
                     if !host_changes.is_empty() {
                         extras["host_changes"] = json!(host_changes);
+                    }
+                    if let Some(ema) = &ema_model {
+                        extras["ema_updates"] = json!(ema.updates());
                     }
                     if let (Some(rules), Some(state)) = (&settings.guard, &guard_state) {
                         extras["divergence_guard"] = json!({
@@ -2871,6 +3893,10 @@ fn run(args: Args) -> Result<Vec<String>> {
                             "rollbacks": rollbacks,
                             "lr_scale": rules.lr_scale(rollbacks.len()),
                         });
+                    }
+                    if args.batch_rows > 1 {
+                        extras["sampler"]["batch_rows"] = json!(args.batch_rows);
+                        extras["sampler"]["slots"] = json!(BATCH_SLOTS);
                     }
                     let release_id =
                         runs::release_id(&model_file.sha256, parent_digest.as_deref(), &label);
@@ -2894,7 +3920,7 @@ fn run(args: Args) -> Result<Vec<String>> {
                         datasets: datasets.clone(),
                         model: model_file,
                         optimizer: Some(optimizer_file),
-                        ema: None,
+                        ema: ema_file,
                         head: None,
                         head_optimizer: None,
                         extras,
@@ -2912,6 +3938,7 @@ fn run(args: Args) -> Result<Vec<String>> {
                     let mut line = json!({"checkpoint": final_dir.join("student.mpk")});
                     let write_secs = write_timer.elapsed().as_secs_f64();
                     let bytes = runs::dir_bytes(&final_dir)?;
+                    last_checkpoint_bytes = bytes;
                     let mem_available_kib = runs::mem_available_kib().ok();
                     if args.telemetry {
                         if let Some(fields) = line.as_object_mut() {
@@ -2956,12 +3983,13 @@ fn run(args: Args) -> Result<Vec<String>> {
                 if completed % window == 0 || final_heldout {
                     let value = match source {
                         MetricSource::Heldout(heldout) => heldout_ce(
-                            &model,
+                            &model.valid(),
                             heldout,
                             settings.heldout_rows,
                             args.seed,
                             completed,
                             settings.heldout_bits_per_byte,
+                            &device,
                         )?,
                         MetricSource::File(path) => {
                             wait_for_metric(path, completed, args.early_stop_wait_secs)?
@@ -2974,6 +4002,24 @@ fn run(args: Args) -> Result<Vec<String>> {
                         "stale_windows": stop.stale_windows,
                         "best_step": stop.best.map(|(at, _)| at),
                     }}));
+                    // The shadow EMA scored beside the raw weights (diagnostic
+                    // only: the verdict above is the raw weights').
+                    if let (Some(ema), MetricSource::Heldout(heldout)) = (&ema_model, &source) {
+                        let shadow = heldout_ce(
+                            &ema.shadow().valid(),
+                            heldout,
+                            settings.heldout_rows,
+                            args.seed,
+                            completed,
+                            settings.heldout_bits_per_byte,
+                            &device,
+                        )?;
+                        out.emit(json!({"ema_heldout": {
+                            "step": completed,
+                            "value": shadow.is_finite().then_some(shadow),
+                            "ema_updates": ema.updates(),
+                        }}));
+                    }
                     // Pin this window's checkpoint when it is the new best.
                     let published = args
                         .out
@@ -3012,7 +4058,11 @@ fn run(args: Args) -> Result<Vec<String>> {
         if let (Some(run), Some(dir)) = (&expert, &args.export_expert) {
             let (export_model, exported_step) = match &best {
                 Some((at, _, path)) => (
-                    checkpoint::load(Student::new(&config, &device)?, path, &device)?,
+                    checkpoint::load(
+                        GeometricStudent::<Training>::new(&config, &device)?,
+                        path,
+                        &device,
+                    )?,
                     *at,
                 ),
                 None => (model.clone(), progress.0),
@@ -3117,20 +4167,93 @@ fn run(args: Args) -> Result<Vec<String>> {
         Ok(reason)
     });
 
+    // A run the divergence guard stopped is a *recorded* stop, not a failure that
+    // left no trace: the done marker names the rule, the rollback ledger and the
+    // exit status (86) the job queue sees, so a caller that reads the marker
+    // learns the run diverged instead of inferring it from a missing file.
+    // `rollbacks`' last entry is the rollback that preceded the stop, which
+    // carries the rule and the checkpoint it went back to.
+    if let Some(message) = outcome
+        .as_ref()
+        .err()
+        .and_then(|err| err.downcast_ref::<Diverged>())
+        .map(|diverged| diverged.0.clone())
+    {
+        if let (None, Some(marker)) = (&args.export_expert, &args.done_marker) {
+            let last_rollback = rollbacks.last().cloned();
+            let field = |name: &str| {
+                last_rollback
+                    .as_ref()
+                    .and_then(|record| record.get(name))
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            };
+            // The divergence itself, not only its message: a caller reading the
+            // marker learns *where* the run was called divergent, which is the
+            // step a resubmission starts from.
+            let divergence = || {
+                let mut value = json!({
+                    "rule": field("rule"),
+                    "detail": field("detail"),
+                });
+                let step = last_rollback
+                    .as_ref()
+                    .and_then(|record| record.get("detected_at_step"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                if let (Some(object), Some(step)) = (value.as_object_mut(), Some(step)) {
+                    object.insert("step".into(), step);
+                }
+                value
+            };
+            // The divergence itself, not only its message: a caller reading the
+            // marker learns *where* the run was called divergent, which is the
+            // step a resubmission starts from.
+            modules::write_json(
+                marker,
+                &json!({
+                    "schema": "specialist-done/1",
+                    "step": progress.0,
+                    "target_step": args.steps,
+                    "stop_reason": "diverged",
+                    "message": message,
+                    "rule": field("rule"),
+                    "divergence": divergence(),
+                    "rollbacks": rollbacks,
+                    "rollback_checkpoint": field("to_checkpoint"),
+                    "rollback_count": rollbacks.len(),
+                    "last_checkpoint": progress.1,
+                    "exit_status": DIVERGED_EXIT,
+                    "finished_unix_secs": checkpoint::unix_now(),
+                }),
+            )?;
+            out.emit(json!({ "done_marker": marker }));
+        }
+    }
+
     let early_report = early_stop.as_ref().map(EarlyStop::report);
     match (outcome, life.as_mut()) {
         (Ok(reason), Some(life)) => {
             let summary = life.finish(RunState::Complete, reason, early_report)?;
+            out.lines.extend(std::mem::take(&mut life.lines));
             out.emit(json!({ "run": summary }));
         }
         (Ok(_), None) => {}
         (Err(err), Some(life)) => {
             let reason = format!("error: {err:#}");
-            if let Err(record_err) = life.finish(RunState::Failed, reason, early_report) {
+            // A disk-guard pause is an interruption the queue retries, not a
+            // failure: the record says `interrupted`.
+            let state = if err.downcast_ref::<DiskLow>().is_some() {
+                RunState::Interrupted
+            } else {
+                RunState::Failed
+            };
+            if let Err(record_err) = life.finish(state, reason, early_report) {
                 return Err(err.context(format!(
                     "the run record could not be updated either: {record_err:#}"
                 )));
             }
+            out.lines.extend(std::mem::take(&mut life.lines));
             return Err(err);
         }
         (Err(err), None) => return Err(err),
@@ -3527,6 +4650,22 @@ mod tests {
             Some(weights_digest(&config, Path::new(&checkpoint.path))?.as_str())
         );
         assert!(record.resources.step_secs_mean.is_some());
+        // The record carries percentiles over every timed update, not a mean
+        // over a window: the p95 is what a wall-clock budget is checked against.
+        let step_time = record.resources.step_time.as_ref().context("step time")?;
+        assert_eq!(step_time.updates, 5);
+        assert!(step_time.p50_secs.is_some_and(|secs| secs > 0.0));
+        assert!(step_time
+            .p95_secs
+            .is_some_and(|secs| secs >= step_time.p50_secs.unwrap_or(0.0)));
+        assert!(step_time
+            .max_secs
+            .is_some_and(|secs| secs >= step_time.p95_secs.unwrap_or(0.0)));
+        assert!(
+            record.resources.step_time_alert.is_none(),
+            "no budget, no alert"
+        );
+        assert!(record.resources.rms_capped_tensors_max.is_some());
         assert!(record.build.source_diff_digest.len() > 4);
         assert_eq!(
             record.trainer_source_sha256.as_deref(),
@@ -4233,6 +5372,63 @@ mod tests {
         Ok(())
     }
 
+    /// `--step-p95-budget`: a run whose p95 step time is over its budget
+    /// records the alert and emits it, and keeps going -- a slow step is a
+    /// fact to report, not a reason to abandon a long run. Without a budget
+    /// the same run records none.
+    #[test]
+    fn test_a_step_time_over_budget_is_recorded_and_emitted() -> Result<()> {
+        let _guard = serial();
+        let dir = scratch("step-time")?;
+        let config = tiny_config(&dir)?;
+        let traces = traces(&dir, "t.jsonl", 12, false)?;
+        let run_dir = dir.join("run").display().to_string();
+        let extra = [
+            "--steps",
+            "5",
+            "--run-dir",
+            &run_dir,
+            "--step-p95-budget",
+            "1e-9",
+        ];
+        let lines = parsed(&run(args(&config, &traces, &extra)?)?)?;
+        // The record is not called `run`: that name is the function this
+        // example calls, and a local of the same name shadows it — which is
+        // exactly what broke the gate's `test-examples` step here.
+        let budgeted = RunRecord::read(&RunRecord::path(&dir.join("run")))?;
+        let alert = budgeted
+            .resources
+            .step_time_alert
+            .as_ref()
+            .context("a 1e-9 s budget is always over")?;
+        assert!(alert.contains("p95"), "{alert}");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.get("step_time_alert").is_some()),
+            "the alert is emitted, not only recorded"
+        );
+        // The same run without a budget records no alert, and the percentiles
+        // are there either way.
+        let free = dir.join("free").display().to_string();
+        run(args(
+            &config,
+            &traces,
+            &["--steps", "5", "--run-dir", &free],
+        )?)?;
+        let free_record = RunRecord::read(&RunRecord::path(&dir.join("free")))?;
+        assert!(free_record.resources.step_time_alert.is_none());
+        assert_eq!(
+            free_record
+                .resources
+                .step_time
+                .as_ref()
+                .map(|summary| summary.updates),
+            Some(5)
+        );
+        Ok(())
+    }
+
     /// `--done-marker` without an export: written when the run stops, with
     /// the step and the last checkpoint; a resume on the final checkpoint
     /// only rewrites it.
@@ -4347,7 +5543,7 @@ mod tests {
         let train_config = store.composed_config(&request)?;
         Training::seed(&device, 9);
         let grown = store.load_into(Student::new(&train_config, &device)?, &request)?;
-        let upcycled = upcycle(grown, &expert_run, &general)?;
+        let upcycled = upcycle(grown, &expert_run, &general, &device)?;
         let (donor, _) = store.compose::<Training>(
             &ComposeRequest {
                 modules: vec![general.clone()],
@@ -5328,6 +6524,7 @@ mod tests {
         let traces = traces(&dir, "t.jsonl", 12, false)?;
         let out = dir.join("out").display().to_string();
         let run_dir = dir.join("run").display().to_string();
+        let done_marker = dir.join("done.json").display().to_string();
         let flags = |extra: &[&str]| -> Result<Args> {
             let mut all = vec![
                 "--steps",
@@ -5344,6 +6541,8 @@ mod tests {
                 "4",
                 "--divergence-drill",
                 "14:9",
+                "--done-marker",
+                &done_marker,
             ];
             all.extend_from_slice(extra);
             args(&config, &traces, &all)
@@ -5354,6 +6553,16 @@ mod tests {
             format!("{err:#}").contains("after 2 rollback(s)"),
             "{err:#}"
         );
+        // The done marker names the stop: a caller reading the marker learns
+        // the run diverged, from which rule, and where it rolled back to,
+        // instead of finding no marker and re-submitting the run.
+        let done: Value = serde_json::from_slice(&fs::read(dir.join("done.json"))?)?;
+        assert_eq!(done["stop_reason"], "diverged");
+        assert_eq!(done["rule"], "gradient-norm");
+        assert_eq!(done["rollback_count"], 2);
+        assert!(done["rollbacks"].as_array().map(Vec::len) == Some(2));
+        assert!(done["divergence"]["step"].as_u64().is_some());
+        assert!(done["exit_status"] == json!(u8::from(DIVERGED_EXIT)));
         let marker: Value =
             serde_json::from_slice(&fs::read(dir.join("out").join(DIVERGED_FILE))?)?;
         assert_eq!(marker["rollbacks"].as_array().map(Vec::len), Some(2));
@@ -5559,6 +6768,16 @@ mod tests {
                 .any(|(path, values)| path.contains("box_router") && a.get(path) != Some(values)),
             "unfrozen, a box router should move"
         );
+        for values in [&one, &four, &a, &b] {
+            let masks: Vec<_> = values
+                .iter()
+                .filter(|(path, _)| path.contains(".masks."))
+                .collect();
+            assert!(!masks.is_empty(), "the fixture must exercise expert masks");
+            for (path, mask) in masks {
+                assert!(mask.iter().all(|value| *value == 0.0), "{path} moved");
+            }
+        }
         // A resume keeps the freeze from the recipe and continues exactly.
         let resumed = train(
             "resumed",
@@ -5606,6 +6825,398 @@ mod tests {
             .find_map(|l| l.get("frozen_degenerate_routers"))
             .context("the expert run's frozen routers line")?;
         assert!(frozen["values"].as_u64().is_some_and(|v| v > 0), "{frozen}");
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_batch_rows_read_the_sampler_in_groups_and_resume_exactly() -> Result<()> {
+        let _guard = serial();
+        let dir = scratch("batch-rows")?;
+        let config = tiny_config(&dir)?;
+        let traces = traces(&dir, "t.jsonl", 8, false)?;
+        let train = |name: &str, steps: &str, extra: &[&str]| -> Result<Vec<Value>> {
+            let out = dir.join(name).display().to_string();
+            let mut all = vec!["--steps", steps, "--out", &out, "--checkpoint-every", "1"];
+            all.extend_from_slice(extra);
+            Ok(parsed(&run(args(&config, &traces, &all)?)?)?)
+        };
+        let lines = train("grouped", "4", &["--batch-rows", "2"])?;
+        assert_eq!(steps_of(&lines).len(), 4);
+        for step in steps_of(&lines) {
+            assert_eq!(step["rows"], 2, "{step}");
+            assert!(
+                step["padded_length"].as_u64().is_some_and(|v| v > 0),
+                "{step}"
+            );
+        }
+        let grouped = dir.join("grouped/step-00000004/student.mpk");
+        let state = TrainState::for_model(&grouped)?.context("state")?;
+        assert_eq!(state.config["batch_rows"], 2);
+        assert_eq!(state.extras["sampler"]["batch_rows"], 2);
+        assert_eq!(state.extras["sampler"]["slots"], BATCH_SLOTS);
+        // The default records neither field.
+        train("plain", "1", &[])?;
+        let plain_state = TrainState::for_model(&dir.join("plain/step-00000001/student.mpk"))?
+            .context("state")?;
+        assert!(plain_state.config.get("batch_rows").is_none());
+        assert!(plain_state.extras["sampler"].get("batch_rows").is_none());
+        // A resume draws the same slots, to the bit.
+        train("whole", "6", &["--batch-rows", "2"])?;
+        let resumed_from = grouped.display().to_string();
+        let resumed_out = dir.join("resumed").display().to_string();
+        run(args(
+            &config,
+            &traces,
+            &[
+                "--steps",
+                "6",
+                "--out",
+                &resumed_out,
+                "--checkpoint-every",
+                "1",
+                "--batch-rows",
+                "2",
+                "--resume",
+                &resumed_from,
+            ],
+        )?)?;
+        assert_eq!(
+            weights_digest(&config, &dir.join("whole/step-00000006/student.mpk"))?,
+            weights_digest(&config, &dir.join("resumed/step-00000006/student.mpk"))?
+        );
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// The training-compute record counts supervised tokens over every
+    /// accepted update, resumes included: a resumed run's total at step 5
+    /// equals the uninterrupted run's, and the record validates against
+    /// the config through `matched::student_training_compute`.
+    #[test]
+    fn test_training_compute_counts_supervised_targets_across_resumes() -> Result<()> {
+        let _guard = serial();
+        let dir = scratch("training-compute")?;
+        let config_path = tiny_config(&dir)?;
+        let traces = traces(&dir, "t.jsonl", 8, false)?;
+        let config: StudentConfig = serde_json::from_slice(&fs::read(&config_path)?)?;
+        let train = |name: &str, steps: &str, extra: &[&str]| -> Result<Vec<Value>> {
+            let out = dir.join(name).display().to_string();
+            let mut all = vec!["--steps", steps, "--out", &out, "--checkpoint-every", "1"];
+            all.extend_from_slice(extra);
+            Ok(parsed(&run(args(&config_path, &traces, &all)?)?)?)
+        };
+        train("part", "3", &[])?;
+        let part =
+            TrainState::for_model(&dir.join("part/step-00000003/student.mpk"))?.context("state")?;
+        let part_compute = diffusionblocks::matched::student_training_compute(&part, &config)?;
+        assert!(part_compute.tokens > 0, "{part_compute:?}");
+        let expected_flops = 6.0 * part_compute.active_params as f64 * part_compute.tokens as f64;
+        assert!((part_compute.flops - expected_flops).abs() <= 1e-9 * expected_flops);
+        train("whole", "5", &[])?;
+        let whole = TrainState::for_model(&dir.join("whole/step-00000005/student.mpk"))?
+            .context("state")?;
+        let whole_compute = diffusionblocks::matched::student_training_compute(&whole, &config)?;
+        let resumed_from = dir
+            .join("part/step-00000003/student.mpk")
+            .display()
+            .to_string();
+        let resumed_out = dir.join("resumed").display().to_string();
+        run(args(
+            &config_path,
+            &traces,
+            &[
+                "--steps",
+                "5",
+                "--out",
+                &resumed_out,
+                "--checkpoint-every",
+                "1",
+                "--resume",
+                &resumed_from,
+            ],
+        )?)?;
+        let resumed = TrainState::for_model(&dir.join("resumed/step-00000005/student.mpk"))?
+            .context("state")?;
+        let resumed_compute =
+            diffusionblocks::matched::student_training_compute(&resumed, &config)?;
+        assert_eq!(resumed_compute.tokens, whole_compute.tokens);
+        assert!(resumed_compute.tokens > part_compute.tokens);
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// `--batch-rows 1` is the default step op for op: identical updates and
+    /// identical weights, and the library certifies the one-row objective
+    /// equals the batch-1 objective (`student/one_row_is_the_batch_one_step`).
+    #[test]
+    fn test_batch_rows_one_is_bit_identical_to_the_default() -> Result<()> {
+        let _guard = serial();
+        let dir = scratch("batch-rows-one")?;
+        let config = tiny_config(&dir)?;
+        let traces = traces(&dir, "t.jsonl", 8, false)?;
+        let train = |name: &str, extra: &[&str]| -> Result<Vec<Value>> {
+            let out = dir.join(name).display().to_string();
+            let mut all = vec!["--steps", "3", "--out", &out, "--checkpoint-every", "3"];
+            all.extend_from_slice(extra);
+            Ok(steps_of(&parsed(&run(args(&config, &traces, &all)?)?)?))
+        };
+        let default = train("default", &[])?;
+        let one = train("one", &["--batch-rows", "1"])?;
+        assert_same_updates(&default, &one);
+        assert_eq!(
+            weights_digest(&config, &dir.join("default/step-00000003/student.mpk"))?,
+            weights_digest(&config, &dir.join("one/step-00000003/student.mpk"))?
+        );
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_batch_rows_zero_is_refused() -> Result<()> {
+        let _guard = serial();
+        let dir = scratch("batch-rows-zero")?;
+        let config = tiny_config(&dir)?;
+        let traces = traces(&dir, "t.jsonl", 8, false)?;
+        let err = run(args(
+            &config,
+            &traces,
+            &["--steps", "1", "--batch-rows", "0"],
+        )?)
+        .err()
+        .context("zero batch rows must be refused")?
+        .to_string();
+        assert!(err.contains("--batch-rows must be positive"), "{err}");
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_disk_guard_pauses_instead_of_writing_a_checkpoint_the_disk_cannot_hold() -> Result<()> {
+        let _guard = serial();
+        let dir = scratch("disk-guard")?;
+        let config = tiny_config(&dir)?;
+        let traces = traces(&dir, "t.jsonl", 8, false)?;
+        let out = dir.join("out");
+        let out_text = out.display().to_string();
+        let run_dir = dir.join("run");
+        let run_text = run_dir.display().to_string();
+        // A reserve no disk holds: the first checkpoint pauses the run.
+        let err = run(args(
+            &config,
+            &traces,
+            &[
+                "--steps",
+                "2",
+                "--out",
+                &out_text,
+                "--checkpoint-every",
+                "1",
+                "--run-dir",
+                &run_text,
+                "--disk-guard",
+                "--disk-guard-reserve-mib",
+                "1000000000000",
+            ],
+        )?)
+        .err()
+        .context("the disk guard pauses the run")?;
+        let low = err.downcast_ref::<DiskLow>().context("a disk pause")?;
+        assert!(low.paused_until_unix > checkpoint::unix_now());
+        assert!(
+            fs::read_dir(&out)?.next().is_none(),
+            "nothing is staged or published"
+        );
+        let record = RunRecord::read(&RunRecord::path(&run_dir))?;
+        assert_eq!(record.state, RunState::Interrupted);
+        // The default reserve fits; the recipe records the rule.
+        let out2 = dir.join("out2").display().to_string();
+        run(args(
+            &config,
+            &traces,
+            &[
+                "--steps",
+                "1",
+                "--out",
+                &out2,
+                "--checkpoint-every",
+                "1",
+                "--disk-guard",
+            ],
+        )?)?;
+        let state =
+            TrainState::for_model(&dir.join("out2/step-00000001/student.mpk"))?.context("state")?;
+        assert_eq!(state.config["disk_guard"]["reserve_mib"], 1024);
+        assert_eq!(state.config["disk_guard"]["checkpoint_factor"], 3);
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_disk_available_bytes_reads_the_filesystem() -> Result<()> {
+        let here = disk_available_bytes(Path::new("."))?;
+        assert!(
+            here > 0,
+            "the working directory's filesystem reports no space"
+        );
+        assert!(disk_available_bytes(Path::new("/no/such/dir/for/statvfs")).is_err());
+        assert!(disk_available_bytes(Path::new("bad\0path")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_gpu_backend_flags_are_validated_and_refused() -> Result<()> {
+        let _guard = serial();
+        let dir = scratch("backend-flags")?;
+        let config = tiny_config(&dir)?;
+        let traces = traces(&dir, "t.jsonl", 8, false)?;
+        // The dispatch validates the selector before the feature, exactly
+        // as `dblocks lm`'s runtime validation does; without the feature
+        // compiled in, a well-formed GPU request is refused as not
+        // compiled in (with it, the same call would train).
+        let refusal = |extra: &[&str]| -> Result<String> {
+            let parsed = args(&config, &traces, extra)?;
+            Ok(run(parsed)
+                .err()
+                .context("the GPU backend request must be refused")?
+                .to_string())
+        };
+        // Device selectors are checked before the feature, as in `dblocks lm`'s.
+        assert!(
+            refusal(&["--steps", "1", "--backend", "wgpu", "--device", "bogus"])?
+                .contains("discrete:N")
+        );
+        assert!(
+            refusal(&["--steps", "1", "--backend", "cuda", "--device", "bogus"])?
+                .contains("CUDA ordinal")
+        );
+        if !cfg!(feature = "wgpu") {
+            assert!(refusal(&["--steps", "1", "--backend", "wgpu"])?.contains("not compiled in"));
+        }
+        if !cfg!(feature = "cuda") {
+            assert!(refusal(&["--steps", "1", "--backend", "cuda"])?.contains("not compiled in"));
+        }
+        // The ndarray backend takes no device but `cpu`.
+        let err = run(args(
+            &config,
+            &traces,
+            &[
+                "--steps",
+                "1",
+                "--backend",
+                "ndarray",
+                "--device",
+                "discrete:0",
+            ],
+        )?)
+        .err()
+        .context("ndarray with a GPU device must be refused")?
+        .to_string();
+        assert!(err.contains("--backend ndarray takes no --device"), "{err}");
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_learned_gate_flags_are_validated() -> Result<()> {
+        let _guard = serial();
+        let dir = scratch("learned-flags")?;
+        let config = tiny_config(&dir)?;
+        let traces = traces(&dir, "t.jsonl", 8, false)?;
+        let model = dir.join("model.json");
+        fs::write(&model, "{}")?;
+        let model_arg = model.display().to_string();
+        let refusal = |extra: &[&str]| -> Result<String> {
+            let mut all = vec!["--steps", "1", "--learned-model", &model_arg];
+            all.extend_from_slice(extra);
+            Ok(run(args(&config, &traces, &all)?)
+                .err()
+                .context("the learned-gate request must be refused")?
+                .to_string())
+        };
+        assert!(refusal(&[])?.contains("needs --learned-threshold"));
+        assert!(refusal(&["--learned-threshold", "1.5"])?.contains("not a probability"));
+        assert!(refusal(&["--learned-threshold=-0.1"])?.contains("not a probability"));
+        // A threshold with no model is refused too.
+        let err = run(args(
+            &config,
+            &traces,
+            &["--steps", "1", "--learned-threshold", "0.5"],
+        )?)
+        .err()
+        .context("a threshold with no model must be refused")?
+        .to_string();
+        assert!(err.contains("needs --learned-model"), "{err}");
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_ema_decay_is_recorded_and_validated() -> Result<()> {
+        let _guard = serial();
+        let dir = scratch("ema-decay")?;
+        let config = tiny_config(&dir)?;
+        let traces = traces(&dir, "t.jsonl", 8, false)?;
+        let out = dir.join("out").display().to_string();
+        run(args(
+            &config,
+            &traces,
+            &[
+                "--steps",
+                "2",
+                "--out",
+                &out,
+                "--checkpoint-every",
+                "2",
+                "--ema-decay",
+                "0.5",
+            ],
+        )?)?;
+        let state =
+            TrainState::for_model(&dir.join("out/step-00000002/student.mpk"))?.context("state")?;
+        assert_eq!(state.config["ema_decay"], 0.5);
+        assert!(
+            state.ema.is_some(),
+            "the shadow EMA is checkpointed with the run"
+        );
+        assert_eq!(state.extras["ema_updates"], 2);
+        // A resume restores the shadow and its count: two more updates land
+        // on 4, not on a restarted shadow's 2.
+        let resumed_out = dir.join("resumed").display().to_string();
+        let resumed_from = dir
+            .join("out/step-00000002/student.mpk")
+            .display()
+            .to_string();
+        run(args(
+            &config,
+            &traces,
+            &[
+                "--steps",
+                "4",
+                "--out",
+                &resumed_out,
+                "--checkpoint-every",
+                "4",
+                "--ema-decay",
+                "0.5",
+                "--resume",
+                &resumed_from,
+            ],
+        )?)?;
+        let resumed = TrainState::for_model(&dir.join("resumed/step-00000004/student.mpk"))?
+            .context("state")?;
+        assert!(resumed.ema.is_some());
+        assert_eq!(resumed.extras["ema_updates"], 4);
+        let err = run(args(
+            &config,
+            &traces,
+            &["--steps", "1", "--ema-decay", "1.5"],
+        )?)
+        .err()
+        .context("an out-of-range decay must be refused")?
+        .to_string();
+        assert!(err.contains("--ema-decay must lie in (0, 1)"), "{err}");
         fs::remove_dir_all(&dir)?;
         Ok(())
     }

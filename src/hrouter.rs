@@ -1818,7 +1818,10 @@ impl Catalogue {
                     out.unmapped.push((entry.name.clone(), reason));
                 }
                 mapping => {
-                    let category = mapping.category().unwrap_or_default().to_string();
+                    let category = mapping
+                        .category()
+                        .unwrap_or_default() // audit-allow: an absent Option uses its existing default value; this does not discard a Result
+                        .to_string();
                     out.push(Specialist {
                         id: entry.name.clone(),
                         category,
@@ -1882,7 +1885,10 @@ impl Catalogue {
                     out.unmapped.push((line.entry.name, reason));
                 }
                 mapping => {
-                    let category = mapping.category().unwrap_or_default().to_string();
+                    let category = mapping
+                        .category()
+                        .unwrap_or_default() // audit-allow: an absent Option uses its existing default value; this does not discard a Result
+                        .to_string();
                     out.push(Specialist {
                         id: line.entry.name,
                         category,
@@ -2643,7 +2649,7 @@ impl LayeredRouter {
                 .filter_map(|i| candidates.get(i).map(|c| (i, c.2)))
                 .collect()
         });
-        let selected: Vec<usize> = plan.best.map(|p| p.steps).unwrap_or_default();
+        let selected: Vec<usize> = plan.best.map(|p| p.steps).unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
         trace.push(LayerDecision {
             layer: RouteLayer::PlannerBudget,
             decided_by: "planner::Beam".to_string(),

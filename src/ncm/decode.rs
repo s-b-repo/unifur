@@ -16,6 +16,12 @@
 //! | immune repair | [`DecodeConfig::repair`] | re-encode the text so far, rewrite coarse codes the tokenizer disagrees with and the target was unsure of, regenerate what depended on them |
 //! | particles | [`DecodeConfig::particles`] | `N` sequences per prompt, resampled between levels, final pick by minimum Bayes risk |
 //! | outline cache | [`DecodeConfig::outline_cache`] | reuse the coarse levels decoded earlier for the same prompt and model, with a seeded bypass |
+//! | copy bypass | [`DecodeConfig::copy_bypass`] | induction-match copy candidate blended into plain-step codes (θ = 0 is plain) |
+//! | energy tilt / MBR | [`DecodeConfig::energy_tilt`], [`DecodeConfig::energy_mbr`] | attractor-energy SMC potential at resampling; final pick by energy plus consensus |
+//! | latent particles | [`DecodeConfig::latent_particles`] | soft-state previews per row, resampled by soft-mixture weight before codes commit |
+//! | Jacobi decoding | [`DecodeConfig::jacobi`] | all remaining levels refined in parallel to the sequential greedy fixed point |
+//! | datastore draft | [`DecodeConfig::datastore`] | a JL-keyed kNN datastore ([`datastore::DatastoreDraft`]) as the speculation draft |
+//! | draft knobs | [`DecodeConfig::draft_knobs`] | per-level draft temperature/bias, tunable by [`spsa_tune_draft`] |
 //!
 //! # Order of operations
 //!
@@ -67,7 +73,9 @@ use serde::{Deserialize, Serialize};
 use super::{ConceptCodec, LevelModel};
 
 mod certify;
+pub mod code_pool;
 pub mod conformal;
+pub mod datastore;
 mod doubles;
 
 pub(crate) use certify::certificate_checks;
@@ -304,6 +312,203 @@ pub struct OutlineCacheUse {
     pub model_id: String,
 }
 
+/// Induction copy bypass ("skip the expensive path when a prefix match
+/// predicts the output").
+///
+/// In a plain step, codes are drawn left to right within the level. When
+/// the last `n` codes already drawn in this row occurred earlier in the
+/// same row with a known continuation `c`, `theta` of the probability mass
+/// is moved to `c`: the sampled distribution becomes
+/// `(1 − θ)·p + θ·e_c`, where `p` is the sampler's distribution (the
+/// one-hot argmax when greedy). `theta = 0` moves no mass and takes the
+/// plain path exactly — no candidate is blended and no extra draw is made,
+/// so the output is bit-identical to plain decoding with the same seed.
+/// Hits are counted in [`DecodeReport::copy_hits`]. The bypass applies to
+/// plain steps only; speculative verification, repair regeneration and
+/// Jacobi iteration draw their codes without it (Jacobi with `theta > 0`
+/// is refused at decode start).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CopyBypass {
+    /// Prefix length `n` of the induction match, at least 1.
+    pub n: usize,
+    /// Probability mass moved to the copy candidate, in `[0, 1]`.
+    pub theta: f64,
+}
+
+/// The continuation code of the most recent earlier occurrence of the last
+/// `n` codes of `prefix`: the code following that occurrence, when the
+/// occurrence is complete inside `prefix`. `None` when there is no match,
+/// when `n` is 0, or when fewer than `n` codes precede.
+pub fn copy_candidate(prefix: &[usize], n: usize) -> Option<usize> {
+    if n == 0 || prefix.len() <= n {
+        return None;
+    }
+    let suffix_start = prefix.len() - n;
+    let suffix = prefix.get(suffix_start..)?;
+    // The continuation index `j` is the end of an earlier occurrence; it
+    // is itself inside the prefix, so the candidate code is already drawn.
+    // The most recent occurrence wins.
+    let mut end = prefix.len() - 1;
+    loop {
+        let start = end.checked_sub(n)?;
+        if prefix.get(start..end) == Some(suffix) {
+            return prefix.get(end).copied();
+        }
+        if end == 0 {
+            return None;
+        }
+        end -= 1;
+    }
+}
+
+/// For every position of `codes`, the copy candidate from the codes before
+/// it (see [`copy_candidate`]).
+pub fn copy_candidates(codes: &[usize], n: usize) -> Vec<Option<usize>> {
+    (0..codes.len())
+        .map(|i| codes.get(..i).and_then(|prefix| copy_candidate(prefix, n)))
+        .collect()
+}
+
+/// Energy tilt for particle resampling (idea 22): a particle's weight is
+/// also multiplied by `exp(−β·E)`, where `E` is its accumulated per-level
+/// mean attractor energy ([`LevelModel::level_attractor_energy`]). The
+/// tilt enters the effective log-weight used at resampling and at the
+/// final MBR weighting; `β = 0` probes the energy but moves no weight.
+/// Enabled against a target that returns no energy is an error naming
+/// `energy_tilt`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct EnergyTilt {
+    /// Inverse-temperature `β` on the energy, finite and `>= 0`.
+    pub beta: f64,
+}
+
+/// Latent particles (idea 23): SMC over soft concept states.
+///
+/// Per plain level, each row's soft state `ẑ` is tiled `previews` times,
+/// perturbed by seeded Gaussian noise of scale `sigma`, and previewed
+/// through [`LevelModel::preview_level_logits`]. Preview `n` of a row is
+/// weighted `w_n ∝ exp(Σ_i log Σ_j q_n(i,j)·p̄(i,j))`, where `q_n` is the
+/// preview's own softmax distribution at position `i` and `p̄` is the
+/// mean of the previews' distributions at that position (the soft
+/// concept mixture); one preview per row is resampled from those weights
+/// (seeded) and its logits are sampled as in plain decoding. With
+/// `previews = 1` and `sigma = 0` the single preview must reproduce plain
+/// logits, nothing is drawn for the pick, and the result is plain
+/// decoding bit for bit. Enabled against a target returning no preview is
+/// an error naming `latent_particles`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LatentParticles {
+    /// Soft-state previews per row, at least 1.
+    pub previews: usize,
+    /// Gaussian perturbation scale `σ` on the soft state, finite and `>= 0`.
+    pub sigma: f64,
+}
+
+/// Jacobi level decoding (idea 01): greedy fixed-point iteration over
+/// levels.
+///
+/// All remaining levels are refined together: guesses for every level are
+/// iterated, each round making one batched
+/// [`LevelModel::levels_logits`] call conditioned on the current guesses
+/// of the coarser levels and setting every guess to its argmax, until the
+/// guesses stop changing. By induction on the level, round `r` fixes the
+/// first `r` remaining levels, so the iteration reaches the sequential
+/// greedy output in at most as many rounds as there are remaining levels;
+/// codes and their log-probabilities are committed from the final round's
+/// logits. Guesses are seeded from the speculation/datastore draft's
+/// argmaxes when one is configured, else from zeros.
+///
+/// Jacobi decoding is greedy and sampler-independent by construction: the
+/// configured sampler is ignored on this path, and combining it with a
+/// positive copy bypass or with latent particles is refused at decode
+/// start. It requires a target that [`LevelModel::batches_levels`];
+/// against any other target decoding fails naming `jacobi`. Iterations
+/// are counted in [`DecodeReport::jacobi_iterations`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JacobiDecode {}
+
+/// JL-keyed level datastore used as the speculation draft (as-12):
+/// the draft model attached with [`Decoder::with_draft`] is expected to
+/// be a [`datastore::DatastoreDraft`]. This is the draft-only form of the
+/// datastore — the target's distribution is unchanged. (The interpolating
+/// form `p = (1−λ_k)p_gen + λ_k p_kNN` exists on
+/// [`datastore::LevelDatastore`] for callers who want it in their own
+/// loop; it changes the distribution and is not applied here.) Setting
+/// both `datastore` and [`DecodeConfig::speculation`] is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DatastoreUse {
+    /// Levels the datastore draft proposes per verification, at least 1.
+    pub draft_levels: usize,
+}
+
+/// Per-level knobs applied to draft logits in speculative verification
+/// (as-10): the drafted distribution at level `k` is
+/// `softmax(logits_k / temperature_k + bias_k)`. The identity knobs
+/// (`temperature = 1`, `bias = 0` at every level) leave the draft logits
+/// untouched — the transform is skipped, so a decode with identity knobs
+/// is bit-identical to one without knobs. Knobs are tuned forward-only
+/// by [`spsa_tune_draft`], which maximises measured expected acceptance;
+/// whatever the knobs, verification still emits target-distributed codes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DraftKnobs {
+    /// Per-level temperature, one finite positive value per level.
+    pub temperature: Vec<f64>,
+    /// Per-level logit bias, `[level][code]`, finite values.
+    pub bias: Vec<Vec<f32>>,
+}
+
+impl DraftKnobs {
+    /// Knobs that change nothing, for a schedule of `levels` levels and a
+    /// codebook of `codebook` codes. Shape errors against the real
+    /// schedule/codebook are reported by [`DraftKnobs::validate`], which a
+    /// decode runs before drawing anything.
+    pub fn identity(levels: usize, codebook: usize) -> Self {
+        Self {
+            temperature: vec![1.0; levels],
+            bias: vec![vec![0.0; codebook]; levels],
+        }
+    }
+
+    /// Whether every level's transform would be skipped.
+    pub fn is_identity(&self) -> bool {
+        self.temperature.iter().all(|&t| t == 1.0)
+            && self.bias.iter().all(|row| row.iter().all(|&b| b == 0.0))
+    }
+
+    /// Check shapes against a schedule of `levels` levels and a codebook
+    /// of `codebook` codes, naming the field at fault.
+    pub fn validate(&self, levels: usize, codebook: usize) -> Result<()> {
+        ensure!(
+            self.temperature.len() == levels,
+            "draft_knobs.temperature must hold one value per level ({levels}), got {}",
+            self.temperature.len()
+        );
+        ensure!(
+            self.bias.len() == levels,
+            "draft_knobs.bias must hold one row per level ({levels}), got {}",
+            self.bias.len()
+        );
+        for (level, &temperature) in self.temperature.iter().enumerate() {
+            ensure!(
+                temperature.is_finite() && temperature > 0.0,
+                "draft_knobs.temperature[{level}] must be finite and > 0, got {temperature}"
+            );
+        }
+        for (level, row) in self.bias.iter().enumerate() {
+            ensure!(
+                row.len() == codebook,
+                "draft_knobs.bias[{level}] must hold one value per code ({codebook}), got {}",
+                row.len()
+            );
+            ensure!(
+                row.iter().all(|b| b.is_finite()),
+                "draft_knobs.bias[{level}] holds a non-finite value"
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Which strategies run, and with what settings. The default is plain greedy
 /// decoding with every strategy off.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -323,6 +528,29 @@ pub struct DecodeConfig {
     pub particles: Option<Particles>,
     /// Outline cache; needs an [`OutlineCache`] passed to [`Decoder::decode`].
     pub outline_cache: Option<OutlineCacheUse>,
+    /// Induction copy bypass in plain steps; `theta = 0` is plain decoding.
+    #[serde(default)]
+    pub copy_bypass: Option<CopyBypass>,
+    /// Attractor-energy tilt of particle weights at resampling.
+    #[serde(default)]
+    pub energy_tilt: Option<EnergyTilt>,
+    /// Energy-MBR final pick: minimise `E_total + λ · mean Hamming`.
+    #[serde(default)]
+    pub energy_mbr: Option<f64>,
+    /// Soft-state latent previews per plain level.
+    #[serde(default)]
+    pub latent_particles: Option<LatentParticles>,
+    /// Jacobi fixed-point decoding over all remaining levels; needs a
+    /// target that batches levels.
+    #[serde(default)]
+    pub jacobi: Option<JacobiDecode>,
+    /// Datastore draft ([`datastore::DatastoreDraft`]) for speculation;
+    /// needs a draft model. Mutually exclusive with `speculation`.
+    #[serde(default)]
+    pub datastore: Option<DatastoreUse>,
+    /// Per-level draft temperature/bias applied inside verification.
+    #[serde(default)]
+    pub draft_knobs: Option<DraftKnobs>,
 }
 
 impl DecodeConfig {
@@ -403,6 +631,78 @@ impl DecodeConfig {
                 !cache.model_id.is_empty(),
                 "outline_cache.model_id must not be empty"
             );
+        }
+        if let Some(copy) = &self.copy_bypass {
+            ensure!(
+                copy.n >= 1,
+                "copy_bypass.n must be at least 1, got {}",
+                copy.n
+            );
+            ensure!(
+                copy.theta.is_finite() && (0.0..=1.0).contains(&copy.theta),
+                "copy_bypass.theta must be in [0, 1], got {}",
+                copy.theta
+            );
+        }
+        if let Some(tilt) = &self.energy_tilt {
+            ensure!(
+                tilt.beta.is_finite() && tilt.beta >= 0.0,
+                "energy_tilt.beta must be finite and >= 0, got {}",
+                tilt.beta
+            );
+        }
+        if let Some(lambda) = self.energy_mbr {
+            ensure!(
+                lambda.is_finite() && lambda >= 0.0,
+                "energy_mbr must be finite and >= 0 (it is the MBR weight λ), got {lambda}"
+            );
+        }
+        if let Some(latent) = &self.latent_particles {
+            ensure!(
+                latent.previews >= 1,
+                "latent_particles.previews must be at least 1, got {}",
+                latent.previews
+            );
+            ensure!(
+                latent.sigma.is_finite() && latent.sigma >= 0.0,
+                "latent_particles.sigma must be finite and >= 0, got {}",
+                latent.sigma
+            );
+        }
+        if let Some(use_) = &self.datastore {
+            ensure!(
+                use_.draft_levels >= 1,
+                "datastore.draft_levels must be at least 1, got {}",
+                use_.draft_levels
+            );
+        }
+        ensure!(
+            !(self.speculation.is_some() && self.datastore.is_some()),
+            "speculation and datastore are both set; configure one draft strategy, not both"
+        );
+        if let Some(knobs) = &self.draft_knobs {
+            ensure!(
+                knobs.temperature.len() == levels,
+                "draft_knobs.temperature must hold one value per level ({levels}), got {}",
+                knobs.temperature.len()
+            );
+            ensure!(
+                knobs.bias.len() == levels,
+                "draft_knobs.bias must hold one row per level ({levels}), got {}",
+                knobs.bias.len()
+            );
+            for (level, &temperature) in knobs.temperature.iter().enumerate() {
+                ensure!(
+                    temperature.is_finite() && temperature > 0.0,
+                    "draft_knobs.temperature[{level}] must be finite and > 0, got {temperature}"
+                );
+            }
+            for (level, row) in knobs.bias.iter().enumerate() {
+                ensure!(
+                    row.iter().all(|b| b.is_finite()),
+                    "draft_knobs.bias[{level}] holds a non-finite value"
+                );
+            }
         }
         Ok(())
     }
@@ -528,6 +828,25 @@ pub struct DecodeReport {
     pub cache_bypassed: bool,
     /// Levels taken from the cache instead of the target.
     pub cached_levels: usize,
+    /// Positions whose code was blended toward an induction copy
+    /// candidate (`copy_bypass.theta > 0` only; theta 0 never blends).
+    #[serde(default)]
+    pub copy_hits: usize,
+    /// Target energy probes made (one per level probed for the energy
+    /// tilt / energy MBR). Probes are not level calls; they are counted
+    /// here and nowhere else.
+    #[serde(default)]
+    pub energy_probes: usize,
+    /// Latent preview rows evaluated (`previews × rows` per plain level,
+    /// counted when latent particles are on).
+    #[serde(default)]
+    pub latent_previews: usize,
+    /// Draft level calls made for the datastore draft.
+    #[serde(default)]
+    pub datastore_calls: usize,
+    /// Jacobi fixed-point rounds made (one batched level call each).
+    #[serde(default)]
+    pub jacobi_iterations: usize,
 }
 
 /// A decoded batch and what it cost.
@@ -708,12 +1027,32 @@ impl<'a, B: Backend> Decoder<'a, B> {
         let vocab = self.codec.vocab_size();
         ensure!(codebook >= 1, "the codec reports codebook_size 0");
         ensure!(vocab >= 1, "the codec reports vocab_size 0");
-        let draft = match (&config.speculation, self.draft) {
-            (Some(_), None) => {
-                bail!("config.speculation is set but the decoder has no draft model (use Decoder::with_draft)")
+        if let Some(knobs) = &config.draft_knobs {
+            knobs.validate(lengths.len(), codebook)?;
+        }
+        if config.jacobi.is_some() {
+            ensure!(
+                self.target.batches_levels(),
+                "config.jacobi needs a target whose levels_logits batches levels (batches_levels() is false)"
+            );
+            if let Some(copy) = &config.copy_bypass {
+                ensure!(
+                    copy.theta == 0.0,
+                    "config.jacobi is greedy fixed-point decoding and cannot combine with copy_bypass.theta > 0; set copy_bypass.theta to 0 or drop jacobi"
+                );
             }
-            (Some(_), Some(draft)) => Some(draft),
-            (None, _) => None,
+            ensure!(
+                config.latent_particles.is_none(),
+                "config.jacobi is greedy fixed-point decoding and cannot combine with config.latent_particles; drop one"
+            );
+        }
+        let wants_draft = config.speculation.is_some() || config.datastore.is_some();
+        let draft = match (wants_draft, self.draft) {
+            (true, None) => {
+                bail!("config.speculation/config.datastore is set but the decoder has no draft model (use Decoder::with_draft)")
+            }
+            (true, Some(draft)) => Some(draft),
+            (false, _) => None,
         };
         ensure!(
             config.outline_cache.is_none() || cache.is_some(),
@@ -787,6 +1126,9 @@ impl<'a, B: Backend> Decoder<'a, B> {
             codes: Vec::new(),
             conf: Vec::new(),
             logp: Vec::new(),
+            energies: Vec::new(),
+            energy_sum: vec![0.0; rows],
+            energy_weight_sum: vec![0.0; rows],
             log_weight: vec![0.0; rows],
             version: 0,
             zhat: None,
@@ -851,6 +1193,7 @@ struct Streams {
     resample: ChaCha8Rng,
     repair: ChaCha8Rng,
     cache: ChaCha8Rng,
+    latent: ChaCha8Rng,
 }
 
 impl Streams {
@@ -867,8 +1210,24 @@ impl Streams {
             resample: stream(4),
             repair: stream(5),
             cache: stream(6),
+            latent: stream(7),
         }
     }
+}
+
+/// The positions of a length-`seq_len` sequence that segment `seg` (of
+/// `len` segments) covers: those with `⌊pos · len / seq_len⌋` rounding up
+/// at the boundaries, i.e. `[ceil(seg·seq_len/len), ceil((seg+1)·seq_len/len))`.
+/// Non-empty for every `seg < len` when `len <= seq_len`.
+pub(super) fn segment_span(seg: usize, len: usize, seq_len: usize) -> std::ops::Range<usize> {
+    (seg * seq_len).div_ceil(len)..((seg + 1) * seq_len).div_ceil(len)
+}
+
+/// One standard-normal draw (Box-Muller; `1 - u` keeps the logarithm finite).
+pub(super) fn standard_normal(rng: &mut ChaCha8Rng) -> f64 {
+    let u1 = 1.0 - rng.random::<f64>();
+    let u2 = rng.random::<f64>();
+    (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
 }
 
 /// Index of the largest value, ties to the lowest index.
@@ -1031,6 +1390,247 @@ fn mbr_index(candidates: &[&[usize]], weights: &[f64]) -> usize {
     best
 }
 
+/// A calibration level, its coarse concept state, and an optional prompt.
+pub type DraftCalibration<B> = (usize, Tensor<B, 3>, Option<Tensor<B, 2, Int>>);
+
+/// Expected speculative acceptance of `knobs` on calibration items
+/// `(level, ẑ, prompt)`: the mean over positions of
+/// `Σ_c min(p(c), q(c))` at temperature 1, with `p` the target's and `q`
+/// the knobs-adjusted draft's distributions. This is the exact
+/// per-code acceptance probability of speculative sampling (no sampling
+/// noise), for the draft [`apply_draft_knobs`] would propose with.
+/// Knob shapes are validated against each item's level and codebook.
+fn expected_acceptance<B: Backend>(
+    target: &dyn LevelModel<B>,
+    draft: &dyn LevelModel<B>,
+    calibration: &[DraftCalibration<B>],
+    knobs: &DraftKnobs,
+) -> Result<f64> {
+    ensure!(
+        !calibration.is_empty(),
+        "draft tuning needs at least one calibration item"
+    );
+    let sampler = CodeSampler::with_temperature(1.0);
+    let mut p_dist = Vec::new();
+    let mut q_dist = Vec::new();
+    let (mut total, mut positions) = (0.0f64, 0usize);
+    for (level, zhat, prompt) in calibration {
+        let p_tensor = target
+            .level_logits(*level, zhat.clone(), prompt.clone())
+            .with_context(|| format!("draft tuning: target level {level}"))?;
+        let dims = p_tensor.dims();
+        let [rows, len, codebook] = dims;
+        ensure!(
+            rows >= 1 && len >= 1 && codebook >= 1,
+            "draft tuning: target level {level} logits have shape {dims:?}"
+        );
+        knobs
+            .validate(knobs.temperature.len(), codebook)
+            .with_context(|| format!("draft_knobs against calibration level {level}"))?;
+        let p_logits: Vec<f32> = p_tensor
+            .into_data()
+            .convert::<f32>()
+            .iter::<f32>()
+            .collect();
+        let q_tensor = draft
+            .level_logits(*level, zhat.clone(), prompt.clone())
+            .with_context(|| format!("draft tuning: draft level {level}"))?;
+        ensure!(
+            q_tensor.dims() == dims,
+            "draft tuning: draft level {level} logits have shape {:?}, target has {dims:?}",
+            q_tensor.dims()
+        );
+        let q_raw: Vec<f32> = q_tensor
+            .into_data()
+            .convert::<f32>()
+            .iter::<f32>()
+            .collect();
+        ensure!(
+            p_logits.iter().all(|v| v.is_finite()) && q_raw.iter().all(|v| v.is_finite()),
+            "draft tuning: level {level} logits hold a non-finite value"
+        );
+        let q_logits = apply_draft_knobs(&q_raw, Some(knobs), *level, codebook)?;
+        for (pl, ql) in p_logits
+            .chunks_exact(codebook)
+            .zip(q_logits.chunks_exact(codebook))
+        {
+            sampler.distribution(pl, &mut p_dist);
+            sampler.distribution(ql, &mut q_dist);
+            total += p_dist
+                .iter()
+                .zip(&q_dist)
+                .map(|(&p, &q)| p.min(q))
+                .sum::<f64>();
+            positions += 1;
+        }
+    }
+    ensure!(
+        positions >= 1,
+        "draft tuning: calibration held no positions"
+    );
+    Ok(total / positions as f64)
+}
+
+/// SPSA hyper-parameters for [`spsa_tune_draft`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SpsaTuning {
+    /// SPSA steps (two calibration evaluations each), at least 1.
+    pub steps: usize,
+    /// Seed of the Rademacher perturbation stream.
+    pub seed: u64,
+    /// Base step size `a₀` of the gain sequence `a_t = a₀/(1+t)^0.602`.
+    pub step_size: f64,
+    /// Base perturbation `c₀` of `c_t = c₀/(1+t)^0.101`, in parameter units
+    /// (log-temperature and bias share it; both are O(1) quantities).
+    pub perturbation: f64,
+}
+
+/// Tune [`DraftKnobs`] for measured acceptance, forward-only (as-10).
+///
+/// SPSA (Spall 1992) over the parameter vector
+/// `φ = (log temperature_k, bias_kc)`: each step draws one Rademacher
+/// perturbation `Δ`, evaluates the expected acceptance
+/// (`expected_acceptance`) at `φ ± c_t·Δ`, estimates
+/// `ĝ = (A(φ + c_tΔ) − A(φ − c_tΔ)) / (2c_t) · Δ`, and steps
+/// `φ ← φ + a_t·ĝ` with the standard gain sequences
+/// `a_t = a₀ / (1 + t)^0.602`, `c_t = c₀ / (1 + t)^0.101`.
+/// Updates are projected: `log temperature` to `[−4, 4]` and bias to
+/// `[−20, 20]`. The best knobs actually evaluated (the starting knobs
+/// included) are returned, so tuning never worsens measured acceptance
+/// on the calibration items. `calibration` items are
+/// `(level, ẑ, prompt)` triples, one target and one draft forward pass
+/// each per evaluation. Whatever the knobs, speculative verification
+/// still emits target-distributed codes.
+pub fn spsa_tune_draft<B: Backend>(
+    target: &dyn LevelModel<B>,
+    draft: &dyn LevelModel<B>,
+    calibration: &[DraftCalibration<B>],
+    knobs: DraftKnobs,
+    tuning: SpsaTuning,
+) -> Result<DraftKnobs> {
+    let (steps, seed, step_size, perturbation) = (
+        tuning.steps,
+        tuning.seed,
+        tuning.step_size,
+        tuning.perturbation,
+    );
+    ensure!(
+        steps >= 1,
+        "spsa_tuning.steps must be at least 1, got {steps}"
+    );
+    ensure!(
+        step_size.is_finite() && step_size > 0.0,
+        "spsa_tuning.step_size must be finite and > 0, got {step_size}"
+    );
+    ensure!(
+        perturbation.is_finite() && perturbation > 0.0,
+        "spsa_tuning.perturbation must be finite and > 0, got {perturbation}"
+    );
+    let levels = knobs.temperature.len();
+    ensure!(
+        levels >= 1,
+        "draft_knobs.temperature must hold one value per level, got 0"
+    );
+    let codebook = knobs.bias.first().map_or(0, Vec::len);
+    ensure!(
+        codebook >= 1,
+        "draft_knobs.bias must hold one row per level with at least one code"
+    );
+    knobs.validate(levels, codebook)?;
+    let baseline = expected_acceptance(target, draft, calibration, &knobs)?;
+    let mut best = knobs.clone();
+    let mut best_acceptance = baseline;
+
+    let params_of = |k: &DraftKnobs| -> Result<Vec<f64>> {
+        let mut params: Vec<f64> = k.temperature.iter().map(|&t| t.ln()).collect();
+        for row in &k.bias {
+            params.extend(row.iter().map(|&b| f64::from(b)));
+        }
+        Ok(params)
+    };
+    let knobs_of = |params: &[f64]| -> Result<DraftKnobs> {
+        ensure!(
+            params.len() == levels + levels * codebook,
+            "spsa parameter vector holds {} values, expected {}",
+            params.len(),
+            levels + levels * codebook
+        );
+        let mut temperature = Vec::with_capacity(levels);
+        for level in 0..levels {
+            let log_t = params.get(level).copied().unwrap_or(0.0).clamp(-4.0, 4.0);
+            temperature.push(log_t.exp());
+        }
+        let mut bias = Vec::with_capacity(levels);
+        for level in 0..levels {
+            let mut row = Vec::with_capacity(codebook);
+            for code in 0..codebook {
+                let index = levels + level * codebook + code;
+                let value = params.get(index).copied().unwrap_or(0.0).clamp(-20.0, 20.0);
+                row.push(value as f32);
+            }
+            bias.push(row);
+        }
+        Ok(DraftKnobs { temperature, bias })
+    };
+
+    let mut params = params_of(&knobs)?;
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    for step in 0..steps {
+        let t = step as f64;
+        let a_t = step_size / (1.0 + t).powf(0.602);
+        let c_t = perturbation / (1.0 + t).powf(0.101);
+        let deltas: Vec<f64> = params
+            .iter()
+            .map(|_| if rng.random_bool(0.5) { 1.0 } else { -1.0 })
+            .collect();
+        let plus: Vec<f64> = params
+            .iter()
+            .zip(&deltas)
+            .map(|(&p, &d)| p + c_t * d)
+            .collect();
+        let minus: Vec<f64> = params
+            .iter()
+            .zip(&deltas)
+            .map(|(&p, &d)| p - c_t * d)
+            .collect();
+        let plus_knobs = knobs_of(&plus)?;
+        let minus_knobs = knobs_of(&minus)?;
+        let a_plus = expected_acceptance(target, draft, calibration, &plus_knobs)?;
+        if a_plus > best_acceptance {
+            best_acceptance = a_plus;
+            best = plus_knobs.clone();
+        }
+        let a_minus = expected_acceptance(target, draft, calibration, &minus_knobs)?;
+        if a_minus > best_acceptance {
+            best_acceptance = a_minus;
+            best = minus_knobs.clone();
+        }
+        let gradient_scale = (a_plus - a_minus) / (2.0 * c_t);
+        ensure!(
+            gradient_scale.is_finite(),
+            "spsa step {step} produced a non-finite acceptance gradient"
+        );
+        params = params
+            .iter()
+            .zip(&deltas)
+            .map(|(&p, &d)| {
+                let next = p + a_t * gradient_scale * d;
+                next.clamp(-20.0, 20.0)
+            })
+            .collect();
+        // Re-project temperatures into log space bounds through knobs_of
+        // for the next evaluation point.
+        params = params_of(&knobs_of(&params)?)?;
+    }
+    let tuned = knobs_of(&params)?;
+    let tuned_acceptance = expected_acceptance(target, draft, calibration, &tuned)?;
+    if tuned_acceptance > best_acceptance {
+        best = tuned;
+    }
+    best.validate(levels, codebook)?;
+    Ok(best)
+}
+
 fn row_slice<T>(values: &[T], row: usize, len: usize) -> Result<&[T]> {
     values.get(row * len..(row + 1) * len).ok_or_else(|| {
         anyhow!(
@@ -1087,6 +1687,109 @@ fn sample_level(
         draw.record(index / len, code, log_prob(position, code));
     }
     draw
+}
+
+/// Draw a level left to right, moving `theta` of the probability mass to
+/// the induction copy candidate of each position that has one (see
+/// [`copy_candidate`]). Only called with `theta > 0`; `theta = 0` takes
+/// [`sample_level`] exactly. Hits are added to `hits`. The recorded
+/// confidence/log-probability is always the target's own `logits`
+/// probability of the emitted code.
+fn sample_level_with_copy(
+    logits: &[f32],
+    shape: (usize, usize, usize),
+    sampler: &CodeSampler,
+    rng: &mut ChaCha8Rng,
+    copy: CopyBypass,
+    hits: &mut usize,
+) -> LevelDraw {
+    let (len, codebook, rows) = shape;
+    let CopyBypass { n, theta } = copy;
+    let mut draw = LevelDraw::new(rows, len);
+    let mut dist = Vec::with_capacity(codebook);
+    for (index, position) in logits.chunks_exact(codebook).enumerate() {
+        let row = index / len;
+        sampler.distribution(position, &mut dist);
+        let prefix: &[usize] = draw.codes.get(row * len..index).unwrap_or(&[]);
+        let candidate = copy_candidate(prefix, n);
+        let code = match candidate {
+            Some(c) if c < codebook => {
+                *hits += 1;
+                for slot in dist.iter_mut() {
+                    *slot *= 1.0 - theta;
+                }
+                if let Some(slot) = dist.get_mut(c) {
+                    *slot += theta;
+                }
+                draw_index(&dist, rng.random::<f64>())
+            }
+            _ => {
+                if sampler.is_greedy() {
+                    argmax(position)
+                } else {
+                    draw_index(&dist, rng.random::<f64>())
+                }
+            }
+        };
+        draw.record(row, code, log_prob(position, code));
+    }
+    draw
+}
+
+/// Draft logits at `level` with [`DraftKnobs`] applied:
+/// `logit / temperature_level + bias_level[code]` per position. No knobs,
+/// or identity knobs at this level, return the logits unchanged — the
+/// arithmetic is skipped rather than performed, so the identity path is
+/// bit-identical to having no knobs at all.
+fn apply_draft_knobs(
+    logits: &[f32],
+    knobs: Option<&DraftKnobs>,
+    level: usize,
+    codebook: usize,
+) -> Result<Vec<f32>> {
+    let Some(knobs) = knobs else {
+        return Ok(logits.to_vec());
+    };
+    let temperature = knobs
+        .temperature
+        .get(level)
+        .copied()
+        .ok_or_else(|| anyhow!("draft_knobs.temperature has no level {level}"))?;
+    let bias = knobs
+        .bias
+        .get(level)
+        .ok_or_else(|| anyhow!("draft_knobs.bias has no level {level}"))?;
+    ensure!(
+        bias.len() == codebook,
+        "draft_knobs.bias[{level}] must hold one value per code ({codebook}), got {}",
+        bias.len()
+    );
+    if temperature == 1.0 && bias.iter().all(|&b| b == 0.0) {
+        return Ok(logits.to_vec());
+    }
+    let mut out = Vec::with_capacity(logits.len());
+    for position in logits.chunks_exact(codebook) {
+        for (code, &logit) in position.iter().enumerate() {
+            let b = bias
+                .get(code)
+                .copied()
+                .ok_or_else(|| anyhow!("draft_knobs.bias[{level}] has no code {code}"))?;
+            let value = f64::from(logit) / temperature + f64::from(b);
+            let value = value as f32;
+            ensure!(
+                value.is_finite(),
+                "draft_knobs at level {level} made a non-finite draft logit at code {code}"
+            );
+            out.push(value);
+        }
+    }
+    ensure!(
+        out.len() == logits.len(),
+        "draft_knobs at level {level}: {} transformed logits for {} draft logits",
+        out.len(),
+        logits.len()
+    );
+    Ok(out)
 }
 
 /// The argmax tokens of a reconstruction and the least confident position.
@@ -1242,6 +1945,14 @@ struct Run<'r, B: Backend> {
     conf: Vec<Vec<f64>>,
     /// `logp[level][row]`: the row's summed target log-probability.
     logp: Vec<Vec<f64>>,
+    /// `energies[level][row]`: the row's probed mean attractor energy at
+    /// that level (zeros on levels pushed while energy probing is off).
+    energies: Vec<Vec<f32>>,
+    /// Per-row sum of `energies` over the levels pushed so far.
+    energy_sum: Vec<f64>,
+    /// Per-row sum of `energies` since the row's last resample: the energy
+    /// term of the effective log-weight, reset with the weight itself.
+    energy_weight_sum: Vec<f64>,
     log_weight: Vec<f64>,
     /// Bumped on every change to the codes; keys the two caches below.
     version: u64,
@@ -1366,7 +2077,101 @@ impl<B: Backend> Run<'_, B> {
         Ok(logits)
     }
 
-    fn push_level(&mut self, draw: LevelDraw) {
+    /// Whether either energy strategy is on, so this level must be probed.
+    fn energy_enabled(&self) -> bool {
+        self.ctx.config.energy_tilt.is_some() || self.ctx.config.energy_mbr.is_some()
+    }
+
+    /// Probe one level's per-row mean attractor energy from the target.
+    /// One probe is counted in [`DecodeReport::energy_probes`]; a target
+    /// that returns no energy (or a wrong-shaped or non-finite one) is an
+    /// error naming the field that enabled probing. `field` is
+    /// `"energy_tilt"` or `"energy_mbr"`.
+    fn probe_energy(&mut self, level: usize, zhat: Tensor<B, 3>, field: &str) -> Result<Vec<f32>> {
+        self.report.energy_probes += 1;
+        let energies = self
+            .ctx
+            .target
+            .level_attractor_energy(level, zhat, self.ctx.prompt.clone())
+            .with_context(|| {
+                format!("{field}: target level_attractor_energy for level {level}")
+            })?
+            .ok_or_else(|| {
+                anyhow!(
+                    "{field} is enabled but the target returned no level_attractor_energy for level {level}"
+                )
+            })?;
+        ensure!(
+            energies.len() == self.ctx.rows,
+            "{field}: target returned {} energies for level {level}, one per row ({}) expected",
+            energies.len(),
+            self.ctx.rows
+        );
+        ensure!(
+            energies.iter().all(|e| e.is_finite()),
+            "{field}: target returned a non-finite energy for level {level}"
+        );
+        Ok(energies)
+    }
+
+    /// The field naming the enabled energy strategy, for probe errors.
+    fn energy_field(&self) -> &'static str {
+        if self.ctx.config.energy_tilt.is_some() {
+            "energy_tilt"
+        } else {
+            "energy_mbr"
+        }
+    }
+
+    /// The effective log-weight of a row: the likelihood tilt weight, plus
+    /// `−β·E` when the energy tilt is on, where `E` is the energy probed
+    /// since the row's last resample (both weights reset there). Probing
+    /// off means the tilt term is absent and this is the stored weight
+    /// exactly.
+    fn effective_log_weight(&self, row: usize) -> f64 {
+        let base = self.log_weight.get(row).copied().unwrap_or(0.0);
+        match self.ctx.config.energy_tilt {
+            Some(tilt) => {
+                base - tilt.beta * self.energy_weight_sum.get(row).copied().unwrap_or(0.0)
+            }
+            None => base,
+        }
+    }
+
+    fn push_level(&mut self, draw: LevelDraw, energy: Option<Vec<f32>>) -> Result<()> {
+        let level = self.levels_done();
+        let energies = match (self.energy_enabled(), energy) {
+            (true, Some(probed)) => {
+                ensure!(
+                    probed.len() == self.ctx.rows,
+                    "level {level}: {} probed energies for {} rows",
+                    probed.len(),
+                    self.ctx.rows
+                );
+                for ((sum, weighted), &e) in self
+                    .energy_sum
+                    .iter_mut()
+                    .zip(self.energy_weight_sum.iter_mut())
+                    .zip(&probed)
+                {
+                    *sum += f64::from(e);
+                    *weighted += f64::from(e);
+                }
+                probed
+            }
+            (true, None) => {
+                bail!(
+                    "{} is enabled but level {level} was pushed without an energy probe",
+                    self.energy_field()
+                )
+            }
+            (false, Some(_)) => {
+                bail!(
+                    "level {level} carries a probed energy while energy_tilt and energy_mbr are both off"
+                )
+            }
+            (false, None) => vec![0.0; self.ctx.rows],
+        };
         let tilt = self.ctx.tilt;
         for (weight, lp) in self.log_weight.iter_mut().zip(&draw.logp) {
             *weight += tilt * lp;
@@ -1374,7 +2179,25 @@ impl<B: Backend> Run<'_, B> {
         self.codes.push(draw.codes);
         self.conf.push(draw.conf);
         self.logp.push(draw.logp);
+        self.energies.push(energies);
         self.version += 1;
+        Ok(())
+    }
+
+    /// Drafted levels per span from whichever draft strategy is on.
+    fn draft_span(&self) -> Option<usize> {
+        let config = self.ctx.config;
+        let levels = self.ctx.lengths.len();
+        let wanted = match (&config.speculation, &config.datastore) {
+            (Some(spec), _) => Some(spec.draft_levels),
+            (_, Some(use_)) => Some(use_.draft_levels),
+            _ => None,
+        };
+        wanted.map(|draft_levels| {
+            draft_levels
+                .min(levels - self.levels_done())
+                .min(self.draft_calls_left())
+        })
     }
 
     fn decode_levels(&mut self) -> Result<()> {
@@ -1385,19 +2208,17 @@ impl<B: Backend> Run<'_, B> {
                 self.report.stopped_by_budget = true;
                 break;
             }
-            let span = match (config.speculation.as_ref(), self.draft) {
-                (Some(spec), Some(draft)) => {
-                    let m = spec
-                        .draft_levels
-                        .min(levels - self.levels_done())
-                        .min(self.draft_calls_left());
-                    (m >= 1).then_some((draft, m))
+            if config.jacobi.is_some() {
+                self.jacobi_step()?;
+            } else {
+                let span = match (self.draft_span(), self.draft) {
+                    (Some(m), Some(draft)) if m >= 1 => Some((draft, m)),
+                    _ => None,
+                };
+                match span {
+                    Some((draft, m)) => self.speculative_step(draft, m)?,
+                    None => self.plain_step()?,
                 }
-                _ => None,
-            };
-            match span {
-                Some((draft, m)) => self.speculative_step(draft, m)?,
-                None => self.plain_step()?,
             }
             if let Some(repair) = config.repair.as_ref() {
                 self.repair_round(repair)?;
@@ -1419,21 +2240,325 @@ impl<B: Backend> Run<'_, B> {
         Ok(())
     }
 
+    /// One Jacobi step: refine guesses for every remaining level to the
+    /// sequential greedy fixed point and commit them (see
+    /// [`JacobiDecode`]). Each round is one batched target call; if the
+    /// call budget runs out mid-iteration, exactly the levels the
+    /// completed rounds have fixed (round `r` fixes the first `r`
+    /// remaining levels) are committed and the decode reports
+    /// `stopped_by_budget`.
+    fn jacobi_step(&mut self) -> Result<()> {
+        let start = self.levels_done();
+        let total = self.ctx.lengths.len();
+        let remaining: Vec<usize> = (start..total).collect();
+        ensure!(
+            !remaining.is_empty(),
+            "jacobi: no remaining levels at level {start}"
+        );
+        let rows = self.ctx.rows;
+        let codebook = self.ctx.codebook;
+        let mut guesses: Vec<Vec<usize>> = remaining
+            .iter()
+            .map(|&level| Ok(vec![0usize; rows * self.ctx.len_of(level)?]))
+            .collect::<Result<_>>()?;
+
+        if let Some(draft) = self.draft {
+            for (t, &level) in remaining.iter().enumerate() {
+                if self.draft_calls_left() == 0 {
+                    break;
+                }
+                let refs: Vec<&[usize]> = self
+                    .codes
+                    .iter()
+                    .chain(guesses.iter().take(t))
+                    .map(Vec::as_slice)
+                    .collect();
+                let zhat = self.ctx.reconstruct(&refs)?;
+                self.report.reconstructs += 1;
+                let q_raw = self
+                    .ctx
+                    .level_logits(draft, level, zhat, "jacobi seed draft")?;
+                self.report.draft_calls += 1;
+                if self.ctx.config.datastore.is_some() {
+                    self.report.datastore_calls += 1;
+                }
+                let q = apply_draft_knobs(
+                    &q_raw,
+                    self.ctx.config.draft_knobs.as_ref(),
+                    level,
+                    codebook,
+                )?;
+                let len = self.ctx.len_of(level)?;
+                let seeded: Vec<usize> = q.chunks_exact(codebook).map(argmax).collect();
+                ensure!(
+                    seeded.len() == rows * len,
+                    "jacobi seed draft for level {level} gave {} codes, expected {}",
+                    seeded.len(),
+                    rows * len
+                );
+                if let Some(slot) = guesses.get_mut(t) {
+                    *slot = seeded;
+                }
+            }
+        }
+
+        let max_iterations = remaining.len();
+        let mut final_logits: Vec<Vec<f32>> = Vec::new();
+        let mut completed = 0usize;
+        let mut converged = false;
+        while completed < max_iterations {
+            if self.calls_left() == 0 {
+                break;
+            }
+            let mut requests: Vec<(usize, Tensor<B, 3>)> = Vec::with_capacity(remaining.len());
+            for (t, &level) in remaining.iter().enumerate() {
+                let refs: Vec<&[usize]> = self
+                    .codes
+                    .iter()
+                    .chain(guesses.iter().take(t))
+                    .map(Vec::as_slice)
+                    .collect();
+                let zhat = self.ctx.reconstruct(&refs)?;
+                self.report.reconstructs += 1;
+                requests.push((level, zhat));
+            }
+            let outputs = self
+                .ctx
+                .target
+                .levels_logits(requests, self.ctx.prompt.clone())
+                .with_context(|| {
+                    format!(
+                        "jacobi target levels_logits for levels {start}..{total} (round {})",
+                        completed + 1
+                    )
+                })?;
+            self.report.level_calls += 1;
+            self.report.batched_calls += 1;
+            self.report.level_evaluations += remaining.len();
+            self.report.jacobi_iterations += 1;
+            ensure!(
+                outputs.len() == remaining.len(),
+                "jacobi target answered {} of {} level requests",
+                outputs.len(),
+                remaining.len()
+            );
+            let mut new_guesses: Vec<Vec<usize>> = Vec::with_capacity(remaining.len());
+            let mut logits_all: Vec<Vec<f32>> = Vec::with_capacity(remaining.len());
+            for (output, &level) in outputs.into_iter().zip(&remaining) {
+                let p = self.ctx.host_level(output, level, "target")?;
+                let len = self.ctx.len_of(level)?;
+                let guess: Vec<usize> = p.chunks_exact(codebook).map(argmax).collect();
+                ensure!(
+                    guess.len() == rows * len,
+                    "jacobi level {level} gave {} codes, expected {}",
+                    guess.len(),
+                    rows * len
+                );
+                new_guesses.push(guess);
+                logits_all.push(p);
+            }
+            completed += 1;
+            final_logits = logits_all;
+            if new_guesses == guesses {
+                converged = true;
+                break;
+            }
+            guesses = new_guesses;
+        }
+
+        // Round `r` fixes the first `r` remaining levels, so after
+        // `completed` rounds that many levels are exact (their guesses
+        // and their final-round logits, which were conditioned on exact
+        // coarser guesses). Convergence, or reaching the remaining-level
+        // bound, fixes them all.
+        let commit = if converged || completed == max_iterations {
+            remaining.len()
+        } else {
+            completed
+        };
+        if commit == 0 {
+            self.report.stopped_by_budget = true;
+            return Ok(());
+        }
+        let greedy = CodeSampler::greedy();
+        for t in 0..commit {
+            let level = remaining
+                .get(t)
+                .copied()
+                .ok_or_else(|| anyhow!("jacobi level slot {t} is missing"))?;
+            let len = self.ctx.len_of(level)?;
+            let logits = final_logits
+                .get(t)
+                .ok_or_else(|| anyhow!("jacobi round gave no logits for level {level}"))?;
+            let draw = sample_level(logits, len, codebook, rows, &greedy, &mut self.rng.code);
+            let energy = if self.energy_enabled() {
+                let zhat = self.reconstruct_prefix(self.levels_done())?;
+                let field = self.energy_field();
+                Some(self.probe_energy(level, zhat, field)?)
+            } else {
+                None
+            };
+            self.push_level(draw, energy)?;
+        }
+        if commit < remaining.len() {
+            self.report.stopped_by_budget = true;
+        }
+        Ok(())
+    }
+
+    /// Latent-particle logits for one plain level: tile `zhat` per
+    /// preview (`repeat_dim` tiles, so preview `p` of row `r` is flat row
+    /// `p·rows + r`), perturb each tile with seeded Gaussian noise, phone
+    /// the target's preview, weight previews by the soft-mixture formula
+    /// in [`LatentParticles`], resample one preview per row, and gather
+    /// its logits. With one preview nothing is drawn for the pick.
+    fn latent_logits(&mut self, level: usize, zhat: Tensor<B, 3>) -> Result<Vec<f32>> {
+        let plan = self
+            .ctx
+            .config
+            .latent_particles
+            .ok_or_else(|| anyhow!("latent_logits called without latent_particles"))?;
+        let len = self.ctx.len_of(level)?;
+        let rows = self.ctx.rows;
+        let previews = plan.previews;
+        ensure!(
+            self.calls_left() >= 1,
+            "no target call left for level {level} (budget.max_level_calls = {})",
+            self.ctx.budget.max_level_calls
+        );
+        let [_, seq_len, latent] = zhat.dims();
+        let tiled_len = rows.checked_mul(previews).ok_or_else(|| {
+            anyhow!("rows {rows} × latent_particles.previews {previews} overflows")
+        })?;
+        let tiled = if previews > 1 {
+            zhat.clone().repeat_dim(0, previews)
+        } else {
+            zhat.clone()
+        };
+        let prompt = match &self.ctx.prompt {
+            Some(p) if previews > 1 => Some(p.clone().repeat_dim(0, previews)),
+            other => other.clone(),
+        };
+        let noise: Vec<f32> = (0..tiled_len * seq_len * latent)
+            .map(|_| (standard_normal(&mut self.rng.latent) * plan.sigma) as f32)
+            .collect();
+        let perturb = Tensor::<B, 1>::from_floats(noise.as_slice(), self.ctx.device)
+            .reshape([tiled_len, seq_len, latent]);
+        let previewed = self
+            .ctx
+            .target
+            .preview_level_logits(level, tiled, prompt, &perturb)
+            .with_context(|| {
+                format!("latent_particles: target preview_level_logits for level {level}")
+            })?
+            .ok_or_else(|| {
+                anyhow!(
+                    "latent_particles is enabled but the target returned no preview_level_logits for level {level}"
+                )
+            })?;
+        self.report.level_calls += 1;
+        self.report.level_evaluations += 1;
+        self.report.latent_previews += tiled_len;
+        let logits = host_floats(
+            previewed,
+            [tiled_len, len, self.ctx.codebook],
+            &format!("latent preview logits for level {level}"),
+        )?;
+
+        // Soft-mixture weights: q_n(i,·) is preview n's softmax at row r,
+        // position i; p̄(i,·) is the mean over previews. log w_n sums
+        // log Σ_j q_n(i,j)·p̄(i,j) over positions.
+        let codebook = self.ctx.codebook;
+        let sampler1 = CodeSampler::with_temperature(1.0);
+        let mut dist = Vec::with_capacity(codebook);
+        let mut probs: Vec<f64> = Vec::with_capacity(logits.len());
+        for position in logits.chunks_exact(codebook) {
+            sampler1.distribution(position, &mut dist);
+            probs.extend_from_slice(&dist);
+        }
+        let mut gathered = vec![0.0f32; rows * len * codebook];
+        for row in 0..rows {
+            let mut log_weights = vec![0.0f64; previews];
+            if previews > 1 {
+                for position in 0..len {
+                    // p̄ over previews at this row/position.
+                    let mut mean = vec![0.0f64; codebook];
+                    for p in 0..previews {
+                        let flat = (p * rows + row) * len + position;
+                        let start = flat * codebook;
+                        let slice = probs
+                            .get(start..start + codebook)
+                            .ok_or_else(|| anyhow!("preview probability row {flat} is missing"))?;
+                        for (m, &v) in mean.iter_mut().zip(slice) {
+                            *m += v / previews as f64;
+                        }
+                    }
+                    for (p, slot) in log_weights.iter_mut().enumerate() {
+                        let flat = (p * rows + row) * len + position;
+                        let start = flat * codebook;
+                        let slice = probs
+                            .get(start..start + codebook)
+                            .ok_or_else(|| anyhow!("preview probability row {flat} is missing"))?;
+                        let dot: f64 = slice.iter().zip(&mean).map(|(&q, &m)| q * m).sum::<f64>();
+                        *slot += dot.max(f64::MIN_POSITIVE).ln();
+                    }
+                }
+            }
+            let chosen = if previews == 1 {
+                0usize
+            } else {
+                let weights = normalized_weights(&log_weights);
+                draw_index(&weights, self.rng.latent.random::<f64>())
+            };
+            let from = chosen * rows + row;
+            let from_start = from * len * codebook;
+            let to_start = row * len * codebook;
+            let source = logits
+                .get(from_start..from_start + len * codebook)
+                .ok_or_else(|| anyhow!("preview {chosen} of row {row} is missing"))?;
+            let dest = gathered
+                .get_mut(to_start..to_start + len * codebook)
+                .ok_or_else(|| anyhow!("gathered logits for row {row} are missing"))?;
+            dest.copy_from_slice(source);
+        }
+        Ok(gathered)
+    }
+
     fn plain_step(&mut self) -> Result<()> {
         let level = self.levels_done();
         let len = self.ctx.len_of(level)?;
         let zhat = self.reconstruct_prefix(level)?;
-        let logits = self.target_call(level, zhat)?;
-        let draw = sample_level(
-            &logits,
-            len,
-            self.ctx.codebook,
-            self.ctx.rows,
-            &self.ctx.config.sampler,
-            &mut self.rng.code,
-        );
-        self.push_level(draw);
-        Ok(())
+        let logits = if self.ctx.config.latent_particles.is_some() {
+            self.latent_logits(level, zhat.clone())?
+        } else {
+            self.target_call(level, zhat.clone())?
+        };
+        let energy = if self.energy_enabled() {
+            let field = self.energy_field();
+            Some(self.probe_energy(level, zhat, field)?)
+        } else {
+            None
+        };
+        let copy = self.ctx.config.copy_bypass;
+        let draw = match copy {
+            Some(copy) if copy.theta > 0.0 => sample_level_with_copy(
+                &logits,
+                (len, self.ctx.codebook, self.ctx.rows),
+                &self.ctx.config.sampler,
+                &mut self.rng.code,
+                copy,
+                &mut self.report.copy_hits,
+            ),
+            _ => sample_level(
+                &logits,
+                len,
+                self.ctx.codebook,
+                self.ctx.rows,
+                &self.ctx.config.sampler,
+                &mut self.rng.code,
+            ),
+        };
+        self.push_level(draw, energy)
     }
 
     fn speculative_step(&mut self, draft: &dyn LevelModel<B>, m: usize) -> Result<()> {
@@ -1457,8 +2582,17 @@ impl<B: Backend> Run<'_, B> {
                 self.report.reconstructs += 1;
                 zhat
             };
-            let q = self.ctx.level_logits(draft, level, zhat.clone(), "draft")?;
+            let q_raw = self.ctx.level_logits(draft, level, zhat.clone(), "draft")?;
             self.report.draft_calls += 1;
+            if self.ctx.config.datastore.is_some() {
+                self.report.datastore_calls += 1;
+            }
+            let q = apply_draft_knobs(
+                &q_raw,
+                self.ctx.config.draft_knobs.as_ref(),
+                level,
+                self.ctx.codebook,
+            )?;
             let len = self.ctx.len_of(level)?;
             let codes = sample_level(
                 &q,
@@ -1477,6 +2611,7 @@ impl<B: Backend> Run<'_, B> {
         let proposed = drafted.len();
         let pairs = draft_logits.iter().zip(&drafted);
         if self.ctx.target.batches_levels() && proposed > 1 {
+            let probe_zhats = zhats.clone();
             let requests: Vec<(usize, Tensor<B, 3>)> = zhats
                 .into_iter()
                 .enumerate()
@@ -1502,7 +2637,16 @@ impl<B: Backend> Run<'_, B> {
             );
             for (j, (output, (q, codes))) in outputs.into_iter().zip(pairs).enumerate() {
                 let p = self.ctx.host_level(output, start + j, "target")?;
-                if self.accept_level(start + j, &p, q, codes)? {
+                let energy = if self.energy_enabled() {
+                    let zhat = probe_zhats.get(j).cloned().ok_or_else(|| {
+                        anyhow!("level {} has no conditioning to probe", start + j)
+                    })?;
+                    let field = self.energy_field();
+                    Some(self.probe_energy(start + j, zhat, field)?)
+                } else {
+                    None
+                };
+                if self.accept_level(start + j, &p, q, codes, energy)? {
                     self.report.discarded_drafts += proposed - j - 1;
                     break;
                 }
@@ -1513,8 +2657,14 @@ impl<B: Backend> Run<'_, B> {
                     self.report.discarded_drafts += proposed - j;
                     break;
                 }
+                let energy = if self.energy_enabled() {
+                    let field = self.energy_field();
+                    Some(self.probe_energy(start + j, zhat.clone(), field)?)
+                } else {
+                    None
+                };
                 let p = self.target_call(start + j, zhat)?;
-                if self.accept_level(start + j, &p, q, codes)? {
+                if self.accept_level(start + j, &p, q, codes, energy)? {
                     self.report.discarded_drafts += proposed - j - 1;
                     break;
                 }
@@ -1531,6 +2681,7 @@ impl<B: Backend> Run<'_, B> {
         p_logits: &[f32],
         q_logits: &[f32],
         drafted: &[usize],
+        energy: Option<Vec<f32>>,
     ) -> Result<bool> {
         let len = self.ctx.len_of(level)?;
         let codebook = self.ctx.codebook;
@@ -1570,7 +2721,7 @@ impl<B: Backend> Run<'_, B> {
         } else {
             self.report.rejected_drafts += 1;
         }
-        self.push_level(draw);
+        self.push_level(draw, energy)?;
         Ok(rejected > 0)
     }
 
@@ -1739,6 +2890,34 @@ impl<B: Backend> Run<'_, B> {
                     *total = new_logp;
                 }
             }
+            if self.energy_enabled() {
+                // The regenerated level was conditioned on the repaired
+                // codes, so its probed energy changed with them.
+                let zhat = self.reconstruct_prefix(finer)?;
+                let field = self.energy_field();
+                let probed = self.probe_energy(finer, zhat, field)?;
+                for (row, _) in changed.iter().enumerate().filter(|(_, &c)| c) {
+                    let new_energy = probed
+                        .get(row)
+                        .copied()
+                        .ok_or_else(|| anyhow!("probed energy for row {row} is missing"))?;
+                    let old = self
+                        .energies
+                        .get_mut(finer)
+                        .and_then(|level_energies| level_energies.get_mut(row))
+                        .ok_or_else(|| {
+                            anyhow!("level {finer} has no stored energy for row {row}")
+                        })?;
+                    let delta = f64::from(new_energy) - f64::from(*old);
+                    *old = new_energy;
+                    if let Some(sum) = self.energy_sum.get_mut(row) {
+                        *sum += delta;
+                    }
+                    if let Some(sum) = self.energy_weight_sum.get_mut(row) {
+                        *sum += delta;
+                    }
+                }
+            }
             self.report.regenerated_levels += 1;
             self.version += 1;
         }
@@ -1752,11 +2931,12 @@ impl<B: Backend> Run<'_, B> {
         }
         let mut source: Vec<usize> = (0..rows).collect();
         let mut any = false;
+        let mut resampled_groups: Vec<usize> = Vec::new();
         for group in 0..groups {
             let members: Vec<usize> = (0..n).map(|p| p * groups + group).collect();
             let log_weights: Vec<f64> = members
                 .iter()
-                .map(|&r| self.log_weight.get(r).copied().unwrap_or(0.0))
+                .map(|&r| self.effective_log_weight(r))
                 .collect();
             let weights = normalized_weights(&log_weights);
             let ess = 1.0 / weights.iter().map(|w| w * w).sum::<f64>();
@@ -1778,6 +2958,7 @@ impl<B: Backend> Run<'_, B> {
                 }
                 self.report.resamples += 1;
                 any = true;
+                resampled_groups.push(group);
             }
         }
         if !any {
@@ -1800,6 +2981,31 @@ impl<B: Backend> Run<'_, B> {
                 .map(|&from| logp.get(from).copied().unwrap_or(0.0))
                 .collect();
             *logp = permuted;
+        }
+        for level_energies in &mut self.energies {
+            let permuted = source
+                .iter()
+                .map(|&from| level_energies.get(from).copied().unwrap_or(0.0))
+                .collect();
+            *level_energies = permuted;
+        }
+        for sums in [&mut self.energy_sum, &mut self.energy_weight_sum] {
+            let permuted = source
+                .iter()
+                .map(|&from| sums.get(from).copied().unwrap_or(0.0))
+                .collect::<Vec<f64>>();
+            *sums = permuted;
+        }
+        // Resampled groups restart their weight accumulators (the
+        // likelihood weight was reset above); the total energy sum is
+        // kept, for the energy-MBR final pick.
+        for &group in &resampled_groups {
+            for p in 0..n {
+                let r = p * groups + group;
+                if let Some(w) = self.energy_weight_sum.get_mut(r) {
+                    *w = 0.0;
+                }
+            }
         }
         self.version += 1;
         Ok(())
@@ -1849,7 +3055,15 @@ impl<B: Backend> Run<'_, B> {
                     draw.record(row, code, 0.0);
                 }
             }
-            self.push_level(draw);
+            let energy = if self.energy_enabled() {
+                let level = self.levels_done();
+                let zhat = self.reconstruct_prefix(level)?;
+                let field = self.energy_field();
+                Some(self.probe_energy(level, zhat, field)?)
+            } else {
+                None
+            };
+            self.push_level(draw, energy)?;
         }
         self.report.cached_levels = plan.levels;
         Ok(())
@@ -1870,14 +3084,53 @@ impl<B: Backend> Run<'_, B> {
             let members: Vec<usize> = (0..n).map(|p| p * groups + group).collect();
             let log_weights: Vec<f64> = members
                 .iter()
-                .map(|&r| self.log_weight.get(r).copied().unwrap_or(0.0))
+                .map(|&r| self.effective_log_weight(r))
                 .collect();
             let weights = normalized_weights(&log_weights);
             let candidates = members
                 .iter()
                 .map(|&r| row_slice(&view.tokens, r, seq_len))
                 .collect::<Result<Vec<&[usize]>>>()?;
-            let best = mbr_index(&candidates, &weights);
+            let best = match self.ctx.config.energy_mbr {
+                // Energy MBR (idea 25): minimise E_total + λ · mean token
+                // Hamming distance to the group's candidates. A missing
+                // total is 0 only when probing was off, which this branch
+                // (probing on) cannot reach without a push having probed.
+                Some(lambda) => {
+                    let mut best = 0usize;
+                    let mut best_score = f64::INFINITY;
+                    for (index, &row) in members.iter().enumerate() {
+                        let energy = self.energy_sum.get(row).copied().ok_or_else(|| {
+                            anyhow!("energy_mbr: row {row} has no accumulated energy")
+                        })?;
+                        let candidate = candidates
+                            .get(index)
+                            .ok_or_else(|| anyhow!("energy_mbr: candidate {index} is missing"))?;
+                        let mean_hamming = if candidates.is_empty() {
+                            0.0
+                        } else {
+                            candidates
+                                .iter()
+                                .map(|other| {
+                                    candidate
+                                        .iter()
+                                        .zip(other.iter())
+                                        .filter(|(a, b)| a != b)
+                                        .count() as f64
+                                })
+                                .sum::<f64>()
+                                / candidates.len() as f64
+                        };
+                        let score = energy + lambda * mean_hamming;
+                        if score < best_score {
+                            best = index;
+                            best_score = score;
+                        }
+                    }
+                    best
+                }
+                None => mbr_index(&candidates, &weights),
+            };
             let row = members
                 .get(best)
                 .copied()
@@ -2406,6 +3659,13 @@ mod tests {
                 bypass_probability: 0.0,
                 model_id: "untrained".into(),
             }),
+            copy_bypass: None,
+            energy_tilt: None,
+            energy_mbr: None,
+            latent_particles: None,
+            jacobi: None,
+            datastore: None,
+            draft_knobs: None,
         };
         let budget = DecodeBudget {
             max_level_calls: 5,
@@ -2495,10 +3755,348 @@ mod tests {
         Ok(())
     }
 
+    /// A model that forwards plain logits but exposes neither energy nor
+    /// preview: the trait defaults answer `None` for both.
+    struct BareModel<'m, B2: Backend> {
+        inner: &'m dyn LevelModel<B2>,
+    }
+
+    impl<'m, B2: Backend> LevelModel<B2> for BareModel<'m, B2> {
+        fn level_logits(
+            &self,
+            level: usize,
+            zhat: Tensor<B2, 3>,
+            prompt: Option<Tensor<B2, 2, Int>>,
+        ) -> Result<Tensor<B2, 3>> {
+            self.inner.level_logits(level, zhat, prompt)
+        }
+    }
+
+    #[test]
+    fn test_copy_candidate_copies_the_continuation_of_a_repeated_span() -> anyhow::Result<()> {
+        let codes = [1usize, 2, 3, 1, 2, 3, 9];
+        let candidates = copy_candidates(&codes, 2);
+        assert_eq!(candidates.get(5).copied().flatten(), Some(3));
+        assert_eq!(candidates.get(6).copied().flatten(), Some(1));
+        assert_eq!(candidates.first().copied().flatten(), None);
+        assert_eq!(copy_candidate(&[7, 7], 2), None);
+        assert_eq!(copy_candidate(&[1, 2, 3], 0), None);
+        // Theta 0 is plain decoding bit for bit at the same seed, and
+        // blends nothing (no hits counted).
+        let (codec, model) = setup(21)?;
+        let device = Default::default();
+        let base = sampling(17);
+        let budget = DecodeBudget::unlimited();
+        let plain = Decoder::new(&codec, &model, &device).decode(None, 2, &base, &budget, None)?;
+        let zero = DecodeConfig {
+            copy_bypass: Some(CopyBypass { n: 2, theta: 0.0 }),
+            ..base.clone()
+        };
+        let out = Decoder::new(&codec, &model, &device).decode(None, 2, &zero, &budget, None)?;
+        assert_eq!(out.codes, plain.codes);
+        assert_eq!(out.tokens, plain.tokens);
+        assert_eq!(out.report.copy_hits, 0);
+        // Theta 1 moves all mass to a copy candidate wherever one exists;
+        // over a few seeds some position must blend.
+        let mut hits = 0usize;
+        for seed in 0..6u64 {
+            let config = DecodeConfig {
+                copy_bypass: Some(CopyBypass { n: 2, theta: 1.0 }),
+                ..sampling(seed)
+            };
+            let out =
+                Decoder::new(&codec, &model, &device).decode(None, 2, &config, &budget, None)?;
+            hits += out.report.copy_hits;
+        }
+        assert!(hits > 0, "theta 1 never found a copy candidate");
+        // Validate names the field.
+        let bad = DecodeConfig {
+            copy_bypass: Some(CopyBypass { n: 0, theta: 0.5 }),
+            ..base
+        };
+        let err = bad
+            .validate(4)
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
+        assert!(err.contains("copy_bypass.n"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_energy_tilt_moves_resampling_and_zero_tilt_is_plain() -> anyhow::Result<()> {
+        let (codec, model) = setup(31)?;
+        let device = Default::default();
+        let budget = DecodeBudget::unlimited();
+        let base = DecodeConfig {
+            sampler: CodeSampler::with_temperature(1.0),
+            seed: 5,
+            particles: Some(Particles {
+                count: 3,
+                tilt: 1.0,
+                ess_threshold: 1.0,
+            }),
+            ..DecodeConfig::default()
+        };
+        let plain = Decoder::new(&codec, &model, &device).decode(None, 2, &base, &budget, None)?;
+        let zero = DecodeConfig {
+            energy_tilt: Some(EnergyTilt { beta: 0.0 }),
+            ..base.clone()
+        };
+        let out = Decoder::new(&codec, &model, &device).decode(None, 2, &zero, &budget, None)?;
+        assert_eq!(out.codes, plain.codes, "beta 0 must not move any weight");
+        assert_eq!(out.report.energy_probes, plain.report.levels_used);
+        // A strong tilt and an energy-MBR pick each move the result
+        // somewhere over a few seeds.
+        let (mut tilt_moved, mut mbr_moved) = (false, false);
+        for seed in 0..8u64 {
+            let seeded = DecodeConfig {
+                seed,
+                ..base.clone()
+            };
+            let reference =
+                Decoder::new(&codec, &model, &device).decode(None, 2, &seeded, &budget, None)?;
+            let tilted = DecodeConfig {
+                energy_tilt: Some(EnergyTilt { beta: 8.0 }),
+                ..seeded.clone()
+            };
+            let out =
+                Decoder::new(&codec, &model, &device).decode(None, 2, &tilted, &budget, None)?;
+            tilt_moved |= out.codes != reference.codes || out.tokens != reference.tokens;
+            assert!(out.report.energy_probes > 0);
+            let mbr = DecodeConfig {
+                energy_mbr: Some(0.0),
+                ..seeded
+            };
+            let out = Decoder::new(&codec, &model, &device).decode(None, 2, &mbr, &budget, None)?;
+            mbr_moved |= out.codes != reference.codes || out.tokens != reference.tokens;
+        }
+        assert!(tilt_moved, "energy tilt never changed a resample pick");
+        assert!(mbr_moved, "energy MBR never changed the final pick");
+        // Enabled against a model with no energy: an error naming it.
+        let bare = BareModel::<B> { inner: &model };
+        let config = DecodeConfig {
+            energy_tilt: Some(EnergyTilt { beta: 1.0 }),
+            ..base.clone()
+        };
+        let err = Decoder::new(&codec, &bare, &device)
+            .decode(None, 1, &config, &budget, None)
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
+        assert!(err.contains("energy_tilt"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_latent_single_preview_zero_sigma_is_plain() -> anyhow::Result<()> {
+        let (codec, model) = setup(41)?;
+        let device = Default::default();
+        let budget = DecodeBudget::unlimited();
+        for sampler in [CodeSampler::greedy(), CodeSampler::with_temperature(1.0)] {
+            let base = DecodeConfig {
+                sampler,
+                seed: 13,
+                ..DecodeConfig::default()
+            };
+            let plain =
+                Decoder::new(&codec, &model, &device).decode(None, 2, &base, &budget, None)?;
+            let one = DecodeConfig {
+                latent_particles: Some(LatentParticles {
+                    previews: 1,
+                    sigma: 0.0,
+                }),
+                ..base.clone()
+            };
+            let out = Decoder::new(&codec, &model, &device).decode(None, 2, &one, &budget, None)?;
+            assert_eq!(out.codes, plain.codes);
+            assert_eq!(out.tokens, plain.tokens);
+            assert_eq!(out.report.latent_previews, 2 * 4);
+        }
+        // Perturbed previews move the outcome somewhere.
+        let mut moved = false;
+        for seed in 0..8u64 {
+            let base = DecodeConfig {
+                sampler: CodeSampler::with_temperature(1.0),
+                seed,
+                ..DecodeConfig::default()
+            };
+            let plain =
+                Decoder::new(&codec, &model, &device).decode(None, 2, &base, &budget, None)?;
+            let many = DecodeConfig {
+                latent_particles: Some(LatentParticles {
+                    previews: 4,
+                    sigma: 1.0,
+                }),
+                ..base
+            };
+            let out =
+                Decoder::new(&codec, &model, &device).decode(None, 2, &many, &budget, None)?;
+            moved |= out.codes != plain.codes;
+            assert_eq!(out.report.latent_previews, 2 * 4 * 4);
+        }
+        assert!(moved, "perturbed latent previews never changed a code");
+        // No preview on the target: an error naming latent_particles.
+        let bare = BareModel::<B> { inner: &model };
+        let config = DecodeConfig {
+            latent_particles: Some(LatentParticles {
+                previews: 2,
+                sigma: 0.5,
+            }),
+            ..DecodeConfig::default()
+        };
+        let err = Decoder::new(&codec, &bare, &device)
+            .decode(None, 1, &config, &budget, None)
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
+        assert!(err.contains("latent_particles"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_jacobi_reaches_sequential_greedy_within_the_level_count() -> anyhow::Result<()> {
+        let (codec, model) = setup(51)?;
+        let device = Default::default();
+        let budget = DecodeBudget::unlimited();
+        let plain = Decoder::new(&codec, &model, &device).decode(
+            None,
+            2,
+            &DecodeConfig::default(),
+            &budget,
+            None,
+        )?;
+        let config = DecodeConfig {
+            jacobi: Some(JacobiDecode {}),
+            ..DecodeConfig::default()
+        };
+        // A non-batching target is refused, naming jacobi (checked before
+        // `model` is consumed by `batching` below).
+        let err = Decoder::new(&codec, &model, &device)
+            .decode(None, 1, &config, &budget, None)
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
+        assert!(err.contains("jacobi"), "{err}");
+        let batched = model.batching(true);
+        let out =
+            Decoder::new(&codec, &batched, &device).decode(None, 2, &config, &budget, None)?;
+        assert_eq!(out.codes, plain.codes);
+        assert_eq!(out.tokens, plain.tokens);
+        assert!(
+            out.report.jacobi_iterations >= 1 && out.report.jacobi_iterations <= 4,
+            "{:?}",
+            out.report
+        );
+        assert_eq!(out.report.level_calls, out.report.jacobi_iterations);
+        // Jacobi seeded from a draft still lands on plain greedy.
+        let draft = batched.perturbed(0.8, 99);
+        let seeded_config = DecodeConfig {
+            jacobi: Some(JacobiDecode {}),
+            speculation: Some(Speculation { draft_levels: 2 }),
+            ..DecodeConfig::default()
+        };
+        let out = Decoder::new(&codec, &batched, &device)
+            .with_draft(&draft)
+            .decode(None, 2, &seeded_config, &budget, None)?;
+        assert_eq!(out.codes, plain.codes);
+        assert!(out.report.draft_calls > 0);
+        assert!(out.report.jacobi_iterations <= 4);
+        Ok(())
+    }
+
+    #[test]
+    fn test_draft_knobs_identity_is_inert_and_spsa_preserves_acceptance() -> anyhow::Result<()> {
+        let (codec, model) = setup(61)?;
+        let device = Default::default();
+        let budget = DecodeBudget::unlimited();
+        let draft = model.perturbed(0.8, 161);
+        let base = DecodeConfig {
+            sampler: CodeSampler::with_temperature(1.0),
+            seed: 23,
+            speculation: Some(Speculation { draft_levels: 2 }),
+            ..DecodeConfig::default()
+        };
+        let plain = Decoder::new(&codec, &model, &device)
+            .with_draft(&draft)
+            .decode(None, 2, &base, &budget, None)?;
+        let identity = DecodeConfig {
+            draft_knobs: Some(DraftKnobs::identity(4, 6)),
+            ..base.clone()
+        };
+        let out = Decoder::new(&codec, &model, &device)
+            .with_draft(&draft)
+            .decode(None, 2, &identity, &budget, None)?;
+        assert_eq!(out.codes, plain.codes);
+        assert_eq!(out.tokens, plain.tokens);
+        // Wrong codebook width is refused at decode start.
+        let bad = DecodeConfig {
+            draft_knobs: Some(DraftKnobs::identity(4, 3)),
+            ..base.clone()
+        };
+        let err = Decoder::new(&codec, &model, &device)
+            .with_draft(&draft)
+            .decode(None, 1, &bad, &budget, None)
+            .err()
+            .context("expected the operation to fail")?
+            .to_string();
+        assert!(err.contains("draft_knobs.bias"), "{err}");
+        // SPSA tuning on zero-state calibration items never worsens the
+        // measured expected acceptance of the draft it was handed.
+        let zeros = codec.reconstruct(&[], 2)?;
+        let calibration: Vec<DraftCalibration<B>> =
+            (0..4).map(|level| (level, zeros.clone(), None)).collect();
+        let start = DraftKnobs::identity(4, 6);
+        let before = expected_acceptance(&model, &draft, &calibration, &start)?;
+        let tuned = spsa_tune_draft(
+            &model,
+            &draft,
+            &calibration,
+            start.clone(),
+            SpsaTuning {
+                steps: 12,
+                seed: 3,
+                step_size: 0.5,
+                perturbation: 0.25,
+            },
+        )?;
+        let after = expected_acceptance(&model, &draft, &calibration, &tuned)?;
+        assert!(
+            before < 0.999,
+            "perturbed draft starts near-perfect: {before}"
+        );
+        assert!(
+            after >= before - 1e-12,
+            "spsa worsened acceptance: {before} -> {after}"
+        );
+        tuned.validate(4, 6)?;
+        let bad_knobs = DraftKnobs {
+            temperature: vec![1.0; 4],
+            bias: vec![vec![0.0; 3]; 4],
+        };
+        let err = spsa_tune_draft(
+            &model,
+            &draft,
+            &calibration,
+            bad_knobs,
+            SpsaTuning {
+                steps: 2,
+                seed: 1,
+                step_size: 0.5,
+                perturbation: 0.25,
+            },
+        )
+        .err()
+        .context("expected the operation to fail")?
+        .to_string();
+        assert!(err.contains("draft_knobs"), "{err}");
+        Ok(())
+    }
+
     #[test]
     fn test_certificates_hold() -> anyhow::Result<()> {
         let certificates = certificate_checks()?;
-        assert_eq!(certificates.len(), 10);
+        assert_eq!(certificates.len(), 18);
         for c in &certificates {
             eprintln!(
                 "{}::{} residual {:e} tolerance {:e}",

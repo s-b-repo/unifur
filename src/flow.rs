@@ -164,6 +164,7 @@ pub fn flow_sample<B: Backend<FloatElem = f32>, R: Rng>(
     num_steps: usize,
     rng: &mut R,
 ) -> Tensor<B, 1, burn::tensor::Int> {
+    // audit-allow: precondition: num_steps>=1 at this infallible sampling entry; CLI/test callers pass a positive step count, zero is a programming error
     assert!(num_steps >= 1, "flow sampling needs at least one step");
     let device = pixel_values.device();
     let b = pixel_values.dims()[0];

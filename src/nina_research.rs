@@ -33,12 +33,15 @@ mod admission;
 pub mod benchmark;
 mod grounding;
 mod provenance;
+mod reader;
 pub mod release;
 mod science;
 mod validation;
 pub use admission::verified_yield;
 pub use grounding::{grounding_trial, GroundingBudget};
 pub use provenance::corpus_audit;
+pub(crate) use reader::calibration_residual as reader_calibration_residual;
+pub use reader::{grounded_reader, reader_features, FeatureBatch, PredictionBatch};
 pub use science::{publisher_answer_trial, PublisherBudget};
 pub use validation::{long_record_validation, science_screen};
 

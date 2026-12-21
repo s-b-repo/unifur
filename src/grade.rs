@@ -261,7 +261,7 @@ impl Grade {
 /// use, which is what lets all three be sliced from one window read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GradePlane {
-    values: Vec<i8>,
+    values: Vec<u8>,
 }
 
 impl GradePlane {
@@ -280,14 +280,16 @@ impl GradePlane {
                 "grade value {bad} is outside the valid range -2..=2"
             ));
         }
-        Ok(Self { values })
+        Ok(Self {
+            values: values.iter().map(|v| *v as u8).collect(),
+        })
     }
 
     /// A plane of `len` ungraded tokens — what a corpus with no opinions has.
     #[must_use]
     pub fn ungraded(len: usize) -> Self {
         Self {
-            values: vec![Grade::Neutral.quantized(); len],
+            values: vec![Grade::Neutral.quantized() as u8; len],
         }
     }
 
@@ -295,7 +297,7 @@ impl GradePlane {
     #[must_use]
     pub fn from_grades(grades: &[Grade]) -> Self {
         Self {
-            values: grades.iter().map(|g| g.quantized()).collect(),
+            values: grades.iter().map(|g| g.quantized() as u8).collect(),
         }
     }
 
@@ -325,7 +327,7 @@ impl GradePlane {
     #[must_use]
     pub fn get_or_neutral(&self, index: usize) -> Grade {
         match self.values.get(index) {
-            Some(value) => Grade::from_quantized(*value).unwrap_or(Grade::Neutral),
+            Some(value) => Grade::from_quantized(*value as i8).unwrap_or(Grade::Neutral),
             None => Grade::Neutral,
         }
     }
@@ -341,7 +343,7 @@ impl GradePlane {
             .values
             .get_mut(index)
             .with_context(|| format!("grade index {index} out of range for a {len}-token plane"))?;
-        *slot = grade.quantized();
+        *slot = grade.quantized() as u8;
         Ok(())
     }
 
@@ -351,14 +353,14 @@ impl GradePlane {
         let start = range.start.min(self.values.len());
         let end = range.end.min(self.values.len());
         if let Some(slots) = self.values.get_mut(start..end) {
-            slots.fill(grade.quantized());
+            slots.fill(grade.quantized() as u8);
         }
     }
 
-    /// The raw quantized values.
+    /// The raw quantized values, decoded back to signed grades.
     #[must_use]
-    pub fn as_i8(&self) -> &[i8] {
-        &self.values
+    pub fn as_i8(&self) -> Vec<i8> {
+        self.values.iter().map(|byte| *byte as i8).collect()
     }
 
     /// Decode the plane from sidecar bytes.
@@ -377,7 +379,11 @@ impl GradePlane {
         if self.values.is_empty() {
             return 0.0;
         }
-        let total: i64 = self.values.iter().map(|value| i64::from(*value)).sum();
+        let total: i64 = self
+            .values
+            .iter()
+            .map(|value| i64::from(*value as i8))
+            .sum();
         let denominator =
             2i64.saturating_mul(i64::try_from(self.values.len()).unwrap_or(i64::MAX / 4));
         // Both sides are exact in f64 for any corpus that fits on disk, and the
@@ -395,7 +401,7 @@ impl GradePlane {
                     *grade,
                     self.values
                         .iter()
-                        .filter(|value| Grade::from_quantized(**value) == Some(*grade))
+                        .filter(|value| Grade::from_quantized(**value as i8) == Some(*grade))
                         .count(),
                 )
             })
@@ -405,10 +411,8 @@ impl GradePlane {
     /// The sidecar bytes: the quantized values reinterpreted as unsigned,
     /// which is exactly the two's-complement encoding the file stores.
     #[must_use]
-    pub fn as_bytes(&self) -> &[u8] {
-        // SAFETY: every `i8` pattern is a valid `u8`, and both are one byte
-        // with alignment 1, so this reinterprets without moving anything.
-        unsafe { std::slice::from_raw_parts(self.values.as_ptr().cast::<u8>(), self.values.len()) }
+    pub fn as_bytes(&self) -> Vec<u8> {
+        self.values.clone()
     }
 
     /// Overwrite `path` with the sidecar encoding.

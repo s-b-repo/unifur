@@ -95,6 +95,21 @@ jobs:
       - name: Certificate suite (release binary)
         run: make verify
 
+      # The gate's own history: which commits changed the lints, the audit, the
+      # hooks or the certificate suite, and whether they carry a signature. It
+      # reports, because a signing policy is not this repository's to invent;
+      # set REQUIRE_SIGNED_GATE_COMMITS=1 once one exists and an unsigned gate
+      # change fails the job.
+      - name: Gate-affecting commits and their signatures
+        env:
+          REQUIRE_SIGNED_GATE_COMMITS: ${{ vars.REQUIRE_SIGNED_GATE_COMMITS }}
+        run: |
+          if [ "$REQUIRE_SIGNED_GATE_COMMITS" = "1" ]; then
+            tools/gate_commits.py --since "${GITHUB_EVENT_BEFORE:-HEAD~200}" --require-signed
+          else
+            tools/gate_commits.py --since "${GITHUB_EVENT_BEFORE:-HEAD~200}"
+          fi
+
   # --------------------------------------------------------------------------
   # The declared minimum supported version. Cheap, and the only check that
   # notices when a new dependency or a new language feature raises the floor

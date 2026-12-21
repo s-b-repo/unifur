@@ -177,6 +177,34 @@ training, accumulation, EMA and verified resume are reused from
 `src/qwentrain.rs`. No fused run has been recorded yet; the stack sits at the
 identity at birth and is unmeasured. See `docs/Geometric-Reasoning.md` (Fused
 section) and `docs/Claims.md` for the UNKNOWN row and its harness.
+## Status update (Path C hybrid distillation flywheel, 2026-12-16)
+
+Alongside Path 2 (QLoRA + `GeomFusion` on Qwen3.8-27B above), the **Path C**
+hybrid flywheel is wired and drill-verified across `unifur` + `peregrine` +
+`subnext`:
+- **Rate-limit-aware NVIDIA NIM distillation (`stepfun-ai/step-5-preview`):**
+  `examples/specialist_data.rs` supports `--forbid-mixing`, `--direct-answers`,
+  `--max-tokens`, proactive RPM spacing (`--interval-ms 2000`), proactive
+  `X-RateLimit-Remaining`/`Reset` pacing (`src/teacher.rs`), reactive HTTP
+  429/402/5xx backoff with exit-75 pause/resume (`src/ratelimit.rs`), locked
+  UTC daily/per-domain budgets (`src/specialist/budget.rs`), and `bwrap`
+  no-network execution verification + AntiCheat + 13-gram `evalgen`
+  decontamination.
+- **Modular coding-specialist store + serving + memory:** Verified traces pack
+  directly into `nim_distill_low_memory --train-expert coding/<lang>` against a
+  frozen base `ModuleStore` (`src/modules.rs`), served on demand by
+  `peregrine-serve --nina-modules` with live Subnext (`dcr context-read`)
+  external memory (`src/nina/context.rs`). See
+  [Training Guide](Training-Guide.md#specialist-teacher-data-and-the-resumable-queue-specialists-wave)
+  and [MoSME](Mixture-of-Specialized-Micro-Experts.md#serving-off-disk-with-peregrine-and-infinite-memory-with-subnext).
+- **Phase C DeltaNet chunkwise WY parallel scan landed (2026-12-16):**
+  `src/deltanet.rs::gated_delta_chunkwise` (plus vectorized
+  `gated_delta_recurrent_batched` and `QwenTrunk::forward_chunkwise` in
+  `src/qwennet.rs`) computes within-chunk decays and WY inverses in parallel via
+  exact `ceil(log2(c))` Neumann doubling (no `ln(0)` singularity even at
+  `alpha = 0`), certified in `deltanet::chunkwise_matches_recurrent_forward`
+  (`5.960e-8`) and `deltanet::chunkwise_matches_recurrent_gradients` (`1.341e-7`).
+
 ## 4. Open inputs (blocking Phase 0)
 
 - [ ] Other-drive mount path + `df -h` showing ≥70 GB free

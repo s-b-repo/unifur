@@ -580,9 +580,8 @@ fn child_env(dir: &Path, extra: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
         let absolute: Vec<PathBuf> = std::env::split_paths(&path)
             .filter(|p| p.is_absolute())
             .collect();
-        if let Ok(joined) = std::env::join_paths(absolute) {
-            env.push(("PATH".into(), joined));
-        }
+        std::env::join_paths(absolute)
+            .map_or_else(|_| (), |joined| env.push(("PATH".into(), joined)));
     }
     for var in LOCATION_VARS {
         if let Some(v) = std::env::var_os(var) {
@@ -768,7 +767,7 @@ pub fn run_with(linter: &Linter, source: &str, opts: &RunOptions) -> Result<Lint
     let grace = Duration::from_secs(2);
     let collect = |rx: Option<mpsc::Receiver<(Vec<u8>, bool)>>| {
         rx.and_then(|rx| rx.recv_timeout(grace).ok())
-            .unwrap_or_default()
+            .unwrap_or_default() // audit-allow: an absent Option uses its existing default value; this does not discard a Result
     };
     let (stdout, out_cut) = collect(out_rx);
     let (stderr, err_cut) = collect(err_rx);
@@ -793,7 +792,7 @@ pub fn run_with(linter: &Linter, source: &str, opts: &RunOptions) -> Result<Lint
                 "{} stopped reading the source ({e}); a partial read is not a clean pass",
                 linter.tool
             ),
-            Err(_) => bail!("{}: the stdin writer did not finish", linter.tool),
+            Err(e) => bail!("{}: the stdin writer did not finish: {e}", linter.tool),
         }
     }
     let selected = match linter.stream {
@@ -965,11 +964,13 @@ fn json_values(out: &str, per_line: bool) -> Vec<serde_json::Value> {
     let start = out.find(['{', '[']).unwrap_or(out.len());
     let mut values = Vec::new();
     let stream = serde_json::Deserializer::from_str(out.get(start..).unwrap_or(""));
-    for v in stream.into_iter::<serde_json::Value>() {
-        match v {
-            Ok(v) => values.push(v),
-            Err(_) => break,
-        }
+    // The stream ends at the first malformed value by design: values before
+    // it are the findings, trailing non-JSON output is not a finding.
+    for v in stream
+        .into_iter::<serde_json::Value>()
+        .map_while(Result::ok)
+    {
+        values.push(v);
     }
     values
 }

@@ -274,12 +274,16 @@ pub(crate) fn project_rows<B: Backend<FloatElem = f32>, const D: usize>(
 }
 
 impl<B: Backend<FloatElem = f32>> ModuleMapper<B> for Orthogonalizer<B> {
-    fn enter_module(&mut self, name: &str, _container_type: &str) {
+    fn enter_module(&mut self, name: &str, container_type: &str) {
+        _ = container_type; // path matching is by module name only
         self.path.push(name.to_string());
     }
 
-    fn exit_module(&mut self, _name: &str, _container_type: &str) {
-        self.path.pop();
+    fn exit_module(&mut self, name: &str, container_type: &str) {
+        _ = container_type;
+        if self.path.last().is_some_and(|last| last.as_str() == name) {
+            self.path.pop();
+        }
     }
 
     fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
@@ -333,11 +337,15 @@ pub fn residual_projection<B: Backend<FloatElem = f32>, M: Module<B>>(
         _backend: std::marker::PhantomData<B>,
     }
     impl<B: Backend<FloatElem = f32>> burn::module::ModuleVisitor<B> for Probe<'_, B> {
-        fn enter_module(&mut self, name: &str, _container_type: &str) {
+        fn enter_module(&mut self, name: &str, container_type: &str) {
+            _ = container_type; // path matching is by module name only
             self.path.push(name.to_string());
         }
-        fn exit_module(&mut self, _name: &str, _container_type: &str) {
-            self.path.pop();
+        fn exit_module(&mut self, name: &str, container_type: &str) {
+            _ = container_type;
+            if self.path.last().is_some_and(|last| last.as_str() == name) {
+                self.path.pop();
+            }
         }
         fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
             let h = self.direction.len();

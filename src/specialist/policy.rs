@@ -158,7 +158,7 @@ fn build_requests(text: &str) -> BTreeSet<&'static str> {
                 while !lower.is_char_boundary(window_start) {
                     window_start -= 1;
                 }
-                let before = lower.get(window_start..pos).unwrap_or_default();
+                let before = lower.get(window_start..pos).unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
                 if before
                     .split(|c: char| !c.is_ascii_alphanumeric())
                     .any(|word| BUILD_VERBS.contains(&word))

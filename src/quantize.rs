@@ -458,12 +458,16 @@ impl Nf4Quantizer {
 }
 
 impl<B: Backend<FloatElem = f32>> ModuleMapper<B> for Nf4Quantizer {
-    fn enter_module(&mut self, name: &str, _container_type: &str) {
+    fn enter_module(&mut self, name: &str, container_type: &str) {
+        _ = container_type; // skip matching is by module name only
         self.path.push(name.to_string());
     }
 
-    fn exit_module(&mut self, _name: &str, _container_type: &str) {
-        self.path.pop();
+    fn exit_module(&mut self, name: &str, container_type: &str) {
+        _ = container_type;
+        if self.path.last().is_some_and(|last| last.as_str() == name) {
+            self.path.pop();
+        }
     }
 
     fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
@@ -724,6 +728,479 @@ impl<B: Backend<FloatElem = f32>> QLoraLinear<B> {
         base.weight = Param::from_tensor(merged);
         base
     }
+}
+
+// ------------------------------------------------ decision GPTQ --
+//
+// Decision-preserving post-training quantisation (alien idea 07).
+//
+// GPTQ quantises a weight matrix column by column, compensating each
+// rounding error into the still-unquantised columns through the inverse
+// Hessian of the calibration Gram `H = XᵀX`, minimising `‖WX − W_qX‖²`.
+// That objective treats every output direction equally. In NCM the output
+// of the concept field is consumed by exactly one decision —
+// `argmin_j ‖u − a_j‖²_G` over the level's attractors — and only a flip of
+// that argmin changes a generated code. This section weights the
+// calibration rows by that decision geometry: a row whose full-precision
+// output sits near a decision boundary (small margin between the nearest
+// and runner-up attractor) counts more in the Hessian than a row deep
+// inside a cell, because the former is where rounding can flip a code.
+// With `margin_floor_frac = None` the weights are uniform and the
+// procedure is plain GPTQ, which the tests use as the control.
+//
+// The result is dequantised `f32` values on the grid, like the NF4
+// section above: the saving this buys is resident weight memory and
+// (where used) decision stability, not arithmetic throughput.
+
+/// Configuration of [`quantize_decision_gptq`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DecisionQuantConfig {
+    /// Bits per weight, `2..=8`. The grid is symmetric uniform per
+    /// (row, column-group): levels `−(2^{b−1}−1) ..= 2^{b−1}−1` times the
+    /// group's scale.
+    pub bits: u32,
+    /// Columns per row-group sharing one scale.
+    pub group_size: usize,
+    /// GPTQ damping as a fraction of the Hessian's mean diagonal added to
+    /// the diagonal before inversion.
+    pub damp_frac: f64,
+    /// Decision weighting: `Some(frac)` weights calibration row `i` by
+    /// `1 / (margin_i + frac · mean_margin)`, normalised to mean 1;
+    /// `None` (the default) is plain GPTQ.
+    pub margin_floor_frac: Option<f64>,
+}
+
+impl Default for DecisionQuantConfig {
+    fn default() -> Self {
+        Self {
+            bits: 4,
+            group_size: 128,
+            damp_frac: 0.01,
+            margin_floor_frac: None,
+        }
+    }
+}
+
+impl DecisionQuantConfig {
+    /// Refuse a configuration that cannot quantise anything sane.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (2..=8).contains(&self.bits),
+            "bits must be in [2, 8], got {}",
+            self.bits
+        );
+        anyhow::ensure!(
+            self.group_size >= 1,
+            "group_size must be at least 1, got {}",
+            self.group_size
+        );
+        anyhow::ensure!(
+            self.damp_frac.is_finite() && self.damp_frac >= 0.0,
+            "damp_frac must be finite and non-negative, got {}",
+            self.damp_frac
+        );
+        if let Some(frac) = self.margin_floor_frac {
+            anyhow::ensure!(
+                frac.is_finite() && frac >= 0.0,
+                "margin_floor_frac must be finite and non-negative, got {frac}"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// What a decision-preserving quantisation did to the calibration set.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecisionQuantReport {
+    /// Calibration rows whose nearest attractor changed under `W_q`.
+    pub flips: usize,
+    /// Calibration rows evaluated.
+    pub samples: usize,
+    /// Mean nearest−runner-up margin (in the `G` metric) at full precision.
+    pub mean_margin_before: f64,
+    /// The same mean under the quantised weights.
+    pub mean_margin_after: f64,
+    /// Mean squared output error `‖W_qx − Wx‖²` over the calibration rows
+    /// (plain Euclidean, the quantity plain GPTQ minimises).
+    pub output_error: f64,
+}
+
+/// Squared `G`-distances from each output row to every attractor:
+/// `out[i·n_attr + j] = ‖u_i − a_j‖²_G` with `G` row-major `[d, d]`.
+fn attractor_distances(
+    outputs: &[f64],
+    out_dim: usize,
+    attractors: &[f64],
+    n_attr: usize,
+    metric: &[f64],
+) -> Vec<f64> {
+    let rows = outputs.len() / out_dim;
+    let mut dist = vec![0.0f64; rows * n_attr];
+    for i in 0..rows {
+        for j in 0..n_attr {
+            let mut acc = 0.0f64;
+            for r in 0..out_dim {
+                let mut quad = 0.0f64;
+                for c in 0..out_dim {
+                    quad += metric[r * out_dim + c]
+                        * (outputs[i * out_dim + c] - attractors[j * out_dim + c]);
+                }
+                acc += (outputs[i * out_dim + r] - attractors[j * out_dim + r]) * quad;
+            }
+            dist[i * n_attr + j] = acc;
+        }
+    }
+    dist
+}
+
+/// Per-row decision margins and nearest-attractor indices: margin is the
+/// runner-up distance minus the nearest distance (≥ 0; 0 is a tie).
+fn margins_and_nearest(distances: &[f64], n_attr: usize) -> (Vec<f64>, Vec<usize>) {
+    let rows = distances.len() / n_attr;
+    let mut margins = Vec::with_capacity(rows);
+    let mut nearest = Vec::with_capacity(rows);
+    for i in 0..rows {
+        let row = &distances[i * n_attr..(i + 1) * n_attr];
+        // Track the best and runner-up distances explicitly: seeding
+        // `best = 0` and then running the else-branch over index 0 sets
+        // `second` to the nearest distance itself, collapsing every
+        // margin to (at most) the gap to the *third* attractor.
+        let mut best = 0usize;
+        let mut best_d = f64::INFINITY;
+        let mut second = f64::INFINITY;
+        for (j, &d) in row.iter().enumerate() {
+            if d < best_d {
+                second = best_d;
+                best_d = d;
+                best = j;
+            } else if d < second {
+                second = d;
+            }
+        }
+        margins.push(second - best_d);
+        nearest.push(best);
+    }
+    (margins, nearest)
+}
+
+/// The decision margin of every output row against `attractors` under the
+/// metric `G`: runner-up distance minus nearest distance (see
+/// `margins_and_nearest`).
+pub fn decision_margins(
+    outputs: &[f32],
+    out_dim: usize,
+    attractors: &[f32],
+    metric: &[f32],
+) -> anyhow::Result<Vec<f64>> {
+    anyhow::ensure!(out_dim >= 1, "out_dim must be at least 1, got {out_dim}");
+    anyhow::ensure!(
+        !outputs.is_empty() && outputs.len().is_multiple_of(out_dim),
+        "outputs length {} is not a positive multiple of out_dim {out_dim}",
+        outputs.len()
+    );
+    anyhow::ensure!(
+        attractors.len() >= 2 * out_dim && attractors.len().is_multiple_of(out_dim),
+        "attractors length {} must hold at least two rows of width {out_dim}",
+        attractors.len()
+    );
+    anyhow::ensure!(
+        metric.len() == out_dim * out_dim,
+        "metric length {} is not out_dim² ({})",
+        metric.len(),
+        out_dim * out_dim
+    );
+    let outputs64: Vec<f64> = outputs.iter().map(|&v| f64::from(v)).collect();
+    let attractors64: Vec<f64> = attractors.iter().map(|&v| f64::from(v)).collect();
+    let metric64: Vec<f64> = metric.iter().map(|&v| f64::from(v)).collect();
+    let dist = attractor_distances(
+        &outputs64,
+        out_dim,
+        &attractors64,
+        attractors.len() / out_dim,
+        &metric64,
+    );
+    Ok(margins_and_nearest(&dist, attractors.len() / out_dim).0)
+}
+
+/// Gauss–Jordan inverse of a dense `n × n` matrix (row-major), partial
+/// pivoting. Errors name the singular pivot so a bad calibration set is
+/// diagnosed at the column that failed.
+fn invert_dense(matrix: &[f64], n: usize) -> anyhow::Result<Vec<f64>> {
+    // Augmented `[A | I]`, reduced to `[I | A⁻¹]`. The halves must sit
+    // this way round: pivoting and elimination run on the left block, so
+    // with `[I | A]` the pivot column is the identity's, every factor is
+    // 0 or 1, the right block is never touched, and the "inverse"
+    // extracted from the left block is the identity itself — which is
+    // exactly what shipped: GPTQ error propagation through an identity
+    // Cholesky factor is no propagation at all, and decision-GPTQ
+    // scored identically to naive rounding.
+    let mut aug = vec![0.0f64; n * 2 * n];
+    for i in 0..n {
+        aug[i * 2 * n + n + i] = 1.0;
+        for j in 0..n {
+            aug[i * 2 * n + j] = matrix[i * n + j];
+        }
+    }
+    for col in 0..n {
+        let mut pivot = col;
+        let mut best = aug[col * 2 * n + col].abs();
+        for r in (col + 1)..n {
+            let v = aug[r * 2 * n + col].abs();
+            if v > best {
+                best = v;
+                pivot = r;
+            }
+        }
+        anyhow::ensure!(
+            best > 0.0 && best.is_finite(),
+            "Hessian inversion failed at column {col} (pivot {best}); the calibration Gram \
+             is singular — add damping or more calibration rows"
+        );
+        if pivot != col {
+            for k in 0..2 * n {
+                aug.swap(col * 2 * n + k, pivot * 2 * n + k);
+            }
+        }
+        let diag = aug[col * 2 * n + col];
+        for k in 0..2 * n {
+            aug[col * 2 * n + k] /= diag;
+        }
+        for r in 0..n {
+            if r == col {
+                continue;
+            }
+            let factor = aug[r * 2 * n + col];
+            if factor != 0.0 {
+                for k in 0..2 * n {
+                    let v = aug[col * 2 * n + k] * factor;
+                    aug[r * 2 * n + k] -= v;
+                }
+            }
+        }
+    }
+    let mut inverse = vec![0.0f64; n * n];
+    for i in 0..n {
+        for j in 0..n {
+            inverse[i * n + j] = aug[i * 2 * n + n + j];
+        }
+    }
+    Ok(inverse)
+}
+
+/// Upper-triangular Cholesky factor `U` with `UᵀU = matrix` (row-major).
+fn cholesky_upper(matrix: &[f64], n: usize) -> anyhow::Result<Vec<f64>> {
+    let mut u = vec![0.0f64; n * n];
+    for i in 0..n {
+        for j in i..n {
+            let mut acc = matrix[i * n + j];
+            for k in 0..i {
+                acc -= u[k * n + i] * u[k * n + j];
+            }
+            if i == j {
+                anyhow::ensure!(
+                    acc > 0.0 && acc.is_finite(),
+                    "Cholesky failed at diagonal {i} (value {acc}); the damped Hessian inverse \
+                     is not positive definite"
+                );
+                u[i * n + i] = acc.sqrt();
+            } else {
+                u[i * n + j] = acc / u[i * n + i];
+            }
+        }
+    }
+    Ok(u)
+}
+
+/// Quantise `weight` (`[out_dim, in_dim]`, row-major) by decision-weighted
+/// GPTQ against `calibration` (`[n_cal, in_dim]`) and the decision geometry
+/// (`attractors` `[n_attr, out_dim]`, metric `G` row-major `[out_dim²]`).
+///
+/// Returns the dequantised grid values (same layout) and the report of
+/// what the quantisation did to the calibration decisions. See the section
+/// docs for the objective and the plain-GPTQ control.
+pub fn quantize_decision_gptq(
+    weight: &[f32],
+    out_dim: usize,
+    in_dim: usize,
+    calibration: &[f32],
+    attractors: &[f32],
+    metric: &[f32],
+    config: &DecisionQuantConfig,
+) -> anyhow::Result<(Vec<f32>, DecisionQuantReport)> {
+    config.validate()?;
+    anyhow::ensure!(
+        out_dim >= 1 && in_dim >= 1,
+        "weight dims must be positive, got [{out_dim}, {in_dim}]"
+    );
+    anyhow::ensure!(
+        weight.len() == out_dim * in_dim,
+        "weight length {} is not out_dim·in_dim ({})",
+        weight.len(),
+        out_dim * in_dim
+    );
+    anyhow::ensure!(
+        !calibration.is_empty() && calibration.len().is_multiple_of(in_dim),
+        "calibration length {} is not a positive multiple of in_dim {in_dim}",
+        calibration.len()
+    );
+    let n_cal = calibration.len() / in_dim;
+    anyhow::ensure!(
+        attractors.len() >= 2 * out_dim && attractors.len().is_multiple_of(out_dim),
+        "attractors length {} must hold at least two rows of width {out_dim}",
+        attractors.len()
+    );
+    let n_attr = attractors.len() / out_dim;
+    anyhow::ensure!(
+        metric.len() == out_dim * out_dim,
+        "metric length {} is not out_dim² ({})",
+        metric.len(),
+        out_dim * out_dim
+    );
+    anyhow::ensure!(
+        weight.iter().all(|v| v.is_finite())
+            && calibration.iter().all(|v| v.is_finite())
+            && attractors.iter().all(|v| v.is_finite())
+            && metric.iter().all(|v| v.is_finite()),
+        "decision-GPTQ inputs must all be finite"
+    );
+    // The metric must be symmetric for the distance to be a distance;
+    // refuse a quietly asymmetric one rather than quantise against it.
+    for r in 0..out_dim {
+        for c in (r + 1)..out_dim {
+            let diff =
+                (f64::from(metric[r * out_dim + c]) - f64::from(metric[c * out_dim + r])).abs();
+            let scale = f64::from(metric[r * out_dim + c]).abs().max(1.0);
+            anyhow::ensure!(
+                diff <= 1e-5 * scale,
+                "metric is asymmetric at ({r}, {c}): {} vs {}",
+                metric[r * out_dim + c],
+                metric[c * out_dim + r]
+            );
+        }
+    }
+
+    let weight64: Vec<f64> = weight.iter().map(|&v| f64::from(v)).collect();
+    let calib64: Vec<f64> = calibration.iter().map(|&v| f64::from(v)).collect();
+    let attractors64: Vec<f64> = attractors.iter().map(|&v| f64::from(v)).collect();
+    let metric64: Vec<f64> = metric.iter().map(|&v| f64::from(v)).collect();
+
+    let outputs = |w: &[f64]| -> Vec<f64> {
+        let mut out = vec![0.0f64; n_cal * out_dim];
+        for i in 0..n_cal {
+            for r in 0..out_dim {
+                let mut acc = 0.0f64;
+                for c in 0..in_dim {
+                    acc += w[r * in_dim + c] * calib64[i * in_dim + c];
+                }
+                out[i * out_dim + r] = acc;
+            }
+        }
+        out
+    };
+    let before = outputs(&weight64);
+    let dist_before = attractor_distances(&before, out_dim, &attractors64, n_attr, &metric64);
+    let (margins_before, nearest_before) = margins_and_nearest(&dist_before, n_attr);
+    let mean_margin_before = margins_before.iter().sum::<f64>() / n_cal as f64;
+
+    // Calibration row weights: uniform for plain GPTQ, decision-weighted
+    // otherwise (boundary rows count more).
+    let mut row_weights = vec![1.0f64; n_cal];
+    if let Some(frac) = config.margin_floor_frac {
+        let floor = frac * mean_margin_before;
+        for (weight, margin) in row_weights.iter_mut().zip(&margins_before) {
+            *weight = 1.0 / (*margin + floor + 1e-12);
+        }
+        let mean: f64 = row_weights.iter().sum::<f64>() / n_cal as f64;
+        anyhow::ensure!(
+            mean > 0.0 && mean.is_finite(),
+            "decision row weights degenerate (mean {mean})"
+        );
+        for w in &mut row_weights {
+            *w /= mean;
+        }
+    }
+
+    // Hessian H = Σ_i s_i x_i x_iᵀ, damped, inverted, Cholesky-factored.
+    let mut hessian = vec![0.0f64; in_dim * in_dim];
+    for i in 0..n_cal {
+        let s = row_weights[i];
+        for r in 0..in_dim {
+            let xr = calib64[i * in_dim + r] * s;
+            for c in 0..in_dim {
+                hessian[r * in_dim + c] += xr * calib64[i * in_dim + c];
+            }
+        }
+    }
+    let mean_diag = (0..in_dim).map(|i| hessian[i * in_dim + i]).sum::<f64>() / in_dim as f64;
+    for i in 0..in_dim {
+        hessian[i * in_dim + i] += config.damp_frac * mean_diag + 1e-12;
+    }
+    let h_inv = invert_dense(&hessian, in_dim)?;
+    let h_inv_chol = cholesky_upper(&h_inv, in_dim)?;
+
+    // Per-row, per-group symmetric scales from the original weights.
+    let levels = ((1u32 << (config.bits - 1)) - 1) as f64;
+    anyhow::ensure!(
+        levels >= 1.0,
+        "bits {} has no interior grid level",
+        config.bits
+    );
+    let groups = in_dim.div_ceil(config.group_size);
+    let mut scales = vec![1.0f64; out_dim * groups];
+    for r in 0..out_dim {
+        for g in 0..groups {
+            let mut absmax = 0.0f64;
+            for c in (g * config.group_size)..((g + 1) * config.group_size).min(in_dim) {
+                absmax = absmax.max(weight64[r * in_dim + c].abs());
+            }
+            scales[r * groups + g] = if absmax == 0.0 { 1.0 } else { absmax / levels };
+        }
+    }
+
+    // GPTQ sweep: quantise column i, push the error into columns > i.
+    let mut work = weight64.clone();
+    for col in 0..in_dim {
+        let group = col / config.group_size;
+        let diag = h_inv_chol[col * in_dim + col];
+        for r in 0..out_dim {
+            let scale = scales[r * groups + group];
+            let v = work[r * in_dim + col];
+            let q = (v / scale).round().clamp(-levels, levels) * scale;
+            let err = (v - q) / diag;
+            work[r * in_dim + col] = q;
+            if col + 1 < in_dim {
+                for c in (col + 1)..in_dim {
+                    work[r * in_dim + c] -= err * h_inv_chol[col * in_dim + c];
+                }
+            }
+        }
+    }
+
+    let quantized: Vec<f32> = work.iter().map(|&v| v as f32).collect();
+    let after = outputs(&work);
+    let dist_after = attractor_distances(&after, out_dim, &attractors64, n_attr, &metric64);
+    let (margins_after, nearest_after) = margins_and_nearest(&dist_after, n_attr);
+    let flips = nearest_before
+        .iter()
+        .zip(&nearest_after)
+        .filter(|(a, b)| a != b)
+        .count();
+    let output_error = before
+        .iter()
+        .zip(&after)
+        .map(|(a, b)| (a - b) * (a - b))
+        .sum::<f64>()
+        / n_cal as f64;
+    Ok((
+        quantized,
+        DecisionQuantReport {
+            flips,
+            samples: n_cal,
+            mean_margin_before,
+            mean_margin_after: margins_after.iter().sum::<f64>() / n_cal as f64,
+            output_error,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -1141,5 +1618,230 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Deterministic pseudo-random fixture values in `[-1, 1)` (no RNG:
+    /// a quantisation test must be reproducible on every machine).
+    fn decision_fixture(n: usize, seed: u32) -> Vec<f32> {
+        let mut state = seed.max(1);
+        (0..n)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((state >> 8) as f32 / 16_777_216.0) * 2.0 - 1.0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_decision_margins_match_hand_computation() -> anyhow::Result<()> {
+        // Attractors at (0,0) and (10,0) under the identity metric; the
+        // output (2, 5) is 29 from the first and 89 from the second.
+        let attractors = vec![0.0f32, 0.0, 10.0, 0.0];
+        let metric = vec![1.0f32, 0.0, 0.0, 1.0];
+        let margins = decision_margins(&[2.0, 5.0], 2, &attractors, &metric)?;
+        assert_eq!(margins.len(), 1);
+        assert!(
+            (margins[0] - 60.0).abs() < 1e-9,
+            "margin {} is not the hand-computed 60",
+            margins[0]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_invert_dense_actually_inverts() -> anyhow::Result<()> {
+        // `A · A⁻¹ = I` entry by entry, on a matrix whose inverse is not
+        // the identity — the regression this pins is the augmented-half
+        // swap that returned I for every input (GPTQ then propagated no
+        // error at all and scored exactly like naive rounding).
+        let a = vec![4.0f64, 1.0, 2.0, 1.0, 3.0, 0.5, 2.0, 0.5, 5.0];
+        let inv = invert_dense(&a, 3)?;
+        for i in 0..3 {
+            for j in 0..3 {
+                let mut acc = 0.0f64;
+                for k in 0..3 {
+                    acc += a[i * 3 + k] * inv[k * 3 + j];
+                }
+                let want = if i == j { 1.0 } else { 0.0 };
+                assert!(
+                    (acc - want).abs() < 1e-9,
+                    "(A·A⁻¹)[{i},{j}] = {acc}, want {want}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_decision_gptq_beats_naive_rounding_on_output_error() -> anyhow::Result<()> {
+        let (out_dim, in_dim, n_cal) = (4usize, 8usize, 32usize);
+        let weight = decision_fixture(out_dim * in_dim, 7);
+        let calibration = decision_fixture(n_cal * in_dim, 11);
+        let attractors = decision_fixture(6 * out_dim, 13)
+            .into_iter()
+            .map(|v| v * 3.0)
+            .collect::<Vec<_>>();
+        let mut metric = vec![0.0f32; out_dim * out_dim];
+        for i in 0..out_dim {
+            metric[i * out_dim + i] = 1.0;
+        }
+        let config = DecisionQuantConfig {
+            bits: 3,
+            group_size: 4,
+            ..DecisionQuantConfig::default()
+        };
+        let (quantized, report) = quantize_decision_gptq(
+            &weight,
+            out_dim,
+            in_dim,
+            &calibration,
+            &attractors,
+            &metric,
+            &config,
+        )?;
+        // Naive round-to-nearest on the same per-group scales.
+        let levels = 3.0f32;
+        let mut naive = weight.clone();
+        for r in 0..out_dim {
+            for g in 0..in_dim.div_ceil(4) {
+                let mut absmax = 0.0f32;
+                for c in (g * 4)..((g + 1) * 4).min(in_dim) {
+                    absmax = absmax.max(weight[r * in_dim + c].abs());
+                }
+                let scale = if absmax == 0.0 { 1.0 } else { absmax / levels };
+                for c in (g * 4)..((g + 1) * 4).min(in_dim) {
+                    let v = weight[r * in_dim + c];
+                    naive[r * in_dim + c] = (v / scale).round().clamp(-levels, levels) * scale;
+                }
+            }
+        }
+        let error_of = |w: &[f32]| -> f64 {
+            let mut acc = 0.0f64;
+            for i in 0..n_cal {
+                for r in 0..out_dim {
+                    let mut full = 0.0f64;
+                    let mut quant = 0.0f64;
+                    for c in 0..in_dim {
+                        full += f64::from(weight[r * in_dim + c])
+                            * f64::from(calibration[i * in_dim + c]);
+                        quant +=
+                            f64::from(w[r * in_dim + c]) * f64::from(calibration[i * in_dim + c]);
+                    }
+                    acc += (full - quant) * (full - quant);
+                }
+            }
+            acc / n_cal as f64
+        };
+        let naive_error = error_of(&naive);
+        assert!(
+            report.output_error < naive_error,
+            "GPTQ output error {} is not below naive rounding {}",
+            report.output_error,
+            naive_error
+        );
+        // Every quantised value sits on its (row, group) grid.
+        for r in 0..out_dim {
+            for g in 0..in_dim.div_ceil(4) {
+                let mut absmax = 0.0f64;
+                for c in (g * 4)..((g + 1) * 4).min(in_dim) {
+                    absmax = absmax.max(f64::from(weight[r * in_dim + c]).abs());
+                }
+                let scale = if absmax == 0.0 { 1.0 } else { absmax / 3.0 };
+                for c in (g * 4)..((g + 1) * 4).min(in_dim) {
+                    let v = f64::from(quantized[r * in_dim + c]);
+                    let steps = v / scale;
+                    assert!(
+                        (steps - steps.round()).abs() < 1e-4,
+                        "value {v} at ({r}, {c}) is off-grid (scale {scale})"
+                    );
+                }
+            }
+        }
+        assert_eq!(report.samples, n_cal);
+        Ok(())
+    }
+
+    #[test]
+    fn test_decision_weighting_flips_nothing_when_margins_are_wide() -> anyhow::Result<()> {
+        // Well-separated attractors and 8-bit weights: no calibration
+        // decision may flip, weighted or not.
+        let (out_dim, in_dim, n_cal) = (4usize, 8usize, 16usize);
+        let weight = decision_fixture(out_dim * in_dim, 3)
+            .into_iter()
+            .map(|v| v * 0.25)
+            .collect::<Vec<_>>();
+        let calibration = decision_fixture(n_cal * in_dim, 5);
+        let attractors: Vec<f32> = (0..4)
+            .flat_map(|j| (0..out_dim).map(move |r| if r == j { 8.0 } else { 0.0 }))
+            .collect();
+        let mut metric = vec![0.0f32; out_dim * out_dim];
+        for i in 0..out_dim {
+            metric[i * out_dim + i] = 1.0;
+        }
+        for margin_floor_frac in [None, Some(0.05)] {
+            let config = DecisionQuantConfig {
+                bits: 8,
+                group_size: 8,
+                margin_floor_frac,
+                ..DecisionQuantConfig::default()
+            };
+            let (_, report) = quantize_decision_gptq(
+                &weight,
+                out_dim,
+                in_dim,
+                &calibration,
+                &attractors,
+                &metric,
+                &config,
+            )?;
+            assert_eq!(
+                report.flips, 0,
+                "margin_floor_frac {margin_floor_frac:?} flipped a wide-margin decision"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_decision_gptq_refuses_bad_inputs() {
+        let weight = vec![1.0f32; 4];
+        let calibration = vec![1.0f32; 4];
+        let attractors = vec![0.0f32; 4];
+        let metric = vec![1.0f32, 0.0, 0.0, 1.0];
+        let bad_bits = DecisionQuantConfig {
+            bits: 1,
+            ..DecisionQuantConfig::default()
+        };
+        assert!(quantize_decision_gptq(
+            &weight,
+            2,
+            2,
+            &calibration,
+            &attractors,
+            &metric,
+            &bad_bits
+        )
+        .is_err());
+        let asymmetric = vec![1.0f32, 0.5, 0.0, 1.0];
+        assert!(quantize_decision_gptq(
+            &weight,
+            2,
+            2,
+            &calibration,
+            &attractors,
+            &asymmetric,
+            &DecisionQuantConfig::default()
+        )
+        .is_err());
+        assert!(quantize_decision_gptq(
+            &weight,
+            2,
+            2,
+            &[1.0, f32::NAN, 0.0, 0.0],
+            &attractors,
+            &metric,
+            &DecisionQuantConfig::default()
+        )
+        .is_err());
     }
 }

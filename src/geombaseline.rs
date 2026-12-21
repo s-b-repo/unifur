@@ -328,6 +328,7 @@ impl<B: Backend<FloatElem = f32>> GeomBaseline<B> {
     /// scored by the same answer cross-entropy the reasoner uses.
     pub fn answer_step(&self, tokens_full: Tensor<B, 2, Int>) -> (Tensor<B, 1>, GeomStepMetrics) {
         let [batch, len] = tokens_full.dims();
+        // audit-allow: shape precondition: token rows are built by this model's own embedding path; mismatch is a programming error
         assert_eq!(
             len, self.scene_len,
             "a scene is {} tokens, got {}",

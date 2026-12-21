@@ -18,19 +18,15 @@ numbers are what this file claims, checked against the run that produced them,
 and a stale `target/release/dblocks` fails the gate rather than passing
 certificates it was never rebuilt for.
 
-Quote counts from `build/gate.json`, not from this file: the last recorded
-green gate (2026-12-02, on a dirty tree; its release binary did not match the
-commit) carried 445/445 numerical certificates and 2,046 tests passed / 7
-ignored in aggregate across targets, with further new groups (`defaults`,
-`gates`, `ncm` byte/geodesic, `student`/batch-rows) added in source since.
-Those breakdowns (library / CLI / integration+resume / example) are not
-recorded per-target in `gate.json`, so do not hand-split the aggregate.
-Re-run `make gate` and quote the fresh `gate.json`. If your change makes a
-number smaller, that is the finding. (Fresh-build check, 2026-12-15, debug
-binary on the then-dirty tree: 465 certificates total, 463 passed —
-`lm::right_padding_requires_gradient_qualification` and
-`codequality::qcoder_gold_diff_applies_byte_for_byte` failing at residual
-1.0 vs tolerance 0.0; gate not green until those are fixed.)
+Quote counts from `build/gate.json`, not from this file: the 2026-12-16 green
+gate (`build/gate.json`, dirty tree, `matches_commit: true`) carried
+**504/504** numerical certificates across 46 emitted groups and **2,163** tests
+passed / **7** ignored in aggregate across targets (superseding the earlier
+2026-12-02 gate at 445/445 and the earlier 2026-12-16 gate at 499/499). Those breakdowns
+(library / CLI / integration+resume / example) are not recorded per-target in
+`gate.json`, so do not hand-split the aggregate. Re-run `make gate` and quote
+the fresh `gate.json`. If your change makes a number smaller, that is the
+finding.
 
 Two records exist so a long run's cost and its data are stated rather than
 remembered: the run record carries median and p95 step time over every timed
@@ -192,7 +188,10 @@ shape changes much. Recompute the times; don't round them down.
 
 **Machine (2026-11-20):** i5-1235U (12 threads, AVX2, no AVX-512), 23 GB RAM,
 **no GPU**. Training here runs on Burn's `NdArray` CPU backend. The GPU box
-is a single RTX 3090 (24 GB).
+is a single RTX 3090 (24 GB). (Distinct from the RTX 3060 12 GB machine the
+geometric-reasoning measurements and the Frontier-27B plan were run against —
+different boxes; the 3060 figures in `docs/Geometric-Reasoning.md` and
+`docs/Frontier-27B-Plan.md` are that machine's, not this GPU box's.)
 
 **Rules:**
 
@@ -290,6 +289,7 @@ separately from NCM generation call counts.
 | `src/fieldnorm.rs` | `dblocks corpus build-field`: field datasets → cybercorpus layout, cheat-filtered |
 | `Cargo.toml` `[lints]` | the enforced rule set, with the reasoning inline |
 | `audit-bad-patterns.sh` | the checks the compiler cannot make |
+| `scripts/` | the wider audit suite `make audit` also runs: full-matrix pattern audit (strict on production code), dead-code/wiring audit, docs gate, baselines in `scripts/*.baseline` |
 | `Makefile` | `make gate` and the targets it is made of |
 | `tools/gate_record.py` | what `make gate` runs, and the `build/gate.json` it writes |
 | `tools/pack_audit.py` | a pack's EOS and split-overlap counts, from the pack itself |

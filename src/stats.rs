@@ -106,6 +106,7 @@ pub fn norm_cdf(x: f64) -> f64 {
 /// Acklam's rational approximation followed by Newton refinements,
 /// giving ~1e-15 relative accuracy.
 pub fn norm_ppf(p: f64) -> f64 {
+    // audit-allow: domain precondition: p is a probability clamped by callers (reweight/sigma clamp to (1e-12, 1-1e-12)); outside (0,1) is a programming error
     assert!(p > 0.0 && p < 1.0, "norm_ppf requires 0 < p < 1, got {p}");
 
     // Upper half by symmetry. The Newton residual `norm_cdf(x) - p` is

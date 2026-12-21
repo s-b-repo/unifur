@@ -1155,9 +1155,7 @@ impl Polyhedron {
             !self.vertices.is_empty(),
             GeometryError::EmptyGeometry(format!("polyhedron {} has no vertices", self.name))
         );
-        let count = Q::from_int(
-            i64::try_from(self.vertices.len()).map_err(|_| GeometryError::ArithmeticOverflow)?,
-        );
+        let count = Q::from_int(i64::try_from(self.vertices.len())?);
         let sum = self
             .vertices
             .iter()

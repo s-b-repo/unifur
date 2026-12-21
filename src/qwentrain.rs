@@ -127,14 +127,18 @@ fn layer_adapter_slots<B: Backend>(layer: &QwenDecoderLayer<B>) -> Vec<&QwenLine
 
 fn layer_adapter_slots_mut<B: Backend>(layer: &mut QwenDecoderLayer<B>) -> Vec<&mut QwenLinear<B>> {
     let mut slots: Vec<&mut QwenLinear<B>> = match &mut layer.mixer {
-        QwenMixer::Linear(head) => vec![
-            &mut head.in_proj_qkv,
-            &mut head.in_proj_z,
-            &mut head.in_proj_b,
-            &mut head.in_proj_a,
-            &mut head.out_proj,
-        ],
+        QwenMixer::Linear(head) => {
+            let head = head.as_mut();
+            vec![
+                &mut head.in_proj_qkv,
+                &mut head.in_proj_z,
+                &mut head.in_proj_b,
+                &mut head.in_proj_a,
+                &mut head.out_proj,
+            ]
+        }
         QwenMixer::Full(attn) => {
+            let attn = attn.as_mut();
             vec![
                 &mut attn.q_proj,
                 &mut attn.k_proj,
@@ -163,11 +167,11 @@ pub fn attach_lora<B: Backend>(
     let mut attached = 0;
     for layer in &mut trunk.layers {
         for slot in layer_adapter_slots_mut(layer) {
-            let placeholder = QwenLinear::F32(
+            let placeholder = QwenLinear::F32(crate::boxedmodule::BoxedModule::new(
                 burn_nn::LinearConfig::new(1, 1)
                     .with_bias(false)
                     .init(device),
-            );
+            ));
             let old = std::mem::replace(slot, placeholder);
             *slot = old.with_lora(config, device)?;
             attached += 1;
@@ -252,6 +256,7 @@ pub fn freeze_non_adapter_params<B: AutodiffBackend>(trunk: &mut QwenTrunk<B>) -
                     }
                 }
                 QwenMixer::Full(attn) => {
+                    let attn = attn.as_mut();
                     freeze!(attn.q_norm.weight);
                     freeze!(attn.k_norm.weight);
                     for slot in [

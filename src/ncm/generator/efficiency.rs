@@ -109,6 +109,7 @@ impl FrozenFeatureCache {
             .flat_map(|row| row.logits.iter().copied())
             .collect();
         Some(LevelForward {
+            horizon_logits: Vec::new(),
             logits: float_tensor(&logits, [rows.len(), len, codes], device),
             final_state: float_tensor(&state, [rows.len(), len, width], device),
             step_logits: Vec::new(),
@@ -444,7 +445,9 @@ impl<B: Backend> Frame<B> {
             cos: self.cos.clone().narrow(2, prefix, len),
             sin: self.sin.clone().narrow(2, prefix, len),
             head_metric: self.head_metric.clone(),
+            whiten: self.whiten.clone(),
             prompt_len: 0,
+            expert_group: self.expert_group,
         }
     }
 
@@ -458,7 +461,9 @@ impl<B: Backend> Frame<B> {
             cos: self.cos.clone().narrow(2, 0, p),
             sin: self.sin.clone().narrow(2, 0, p),
             head_metric: self.head_metric.clone(),
+            whiten: self.whiten.clone(),
             prompt_len: p,
+            expert_group: self.expert_group,
         }
     }
 
@@ -468,7 +473,9 @@ impl<B: Backend> Frame<B> {
             cos: self.cos.clone(),
             sin: self.sin.clone(),
             head_metric: self.head_metric.clone(),
+            whiten: self.whiten.clone(),
             prompt_len: self.prompt_len,
+            expert_group: self.expert_group,
         }
     }
 }

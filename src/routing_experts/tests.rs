@@ -202,7 +202,7 @@ fn test_explicit_domain_wins_and_missing_experts_are_named() -> Result<()> {
         )
         .err()
         .map(|e| format!("{e:#}"))
-        .unwrap_or_default();
+        .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
     assert!(err.contains("coding/go"), "{err}");
     assert!(
         err.contains("coding/rust"),
@@ -344,7 +344,7 @@ fn test_a_stale_or_tampered_store_is_refused() -> Result<()> {
     let err = ModuleServing::open(&dir)
         .err()
         .map(|e| format!("{e:#}"))
-        .unwrap_or_default();
+        .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
     assert!(err.contains("not the merge"), "{err}");
     std::fs::remove_dir_all(dir)?;
 

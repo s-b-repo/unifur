@@ -329,16 +329,21 @@ pub(crate) fn spectral_norm<B: Backend<FloatElem = f32>>(
 ) -> f32 {
     let [rows, _] = m.dims();
     let device = m.device();
+    // Detach `m` so power iteration never creates dead autodiff graph nodes
+    // (the scalar result is a step-size constant, not differentiated), and
+    // keep per-iteration normalization on device to avoid `iterations` host
+    // sync stalls on GPU backends.
+    let m = m.clone().detach();
     let mut v = Tensor::<B, 1>::ones([rows], &device).mul_scalar((rows as f32).sqrt().recip());
     for _ in 0..iterations {
         let mv = m
             .clone()
             .matmul(v.clone().reshape([rows, 1]))
             .reshape([rows]);
-        let norm = mv.clone().mul(mv.clone()).sum().sqrt().into_scalar();
-        v = mv.div_scalar(norm.max(1e-8));
+        let norm = mv.clone().mul(mv.clone()).sum().sqrt().clamp_min(1e-8);
+        v = mv.div(norm);
     }
-    let mv = m.clone().matmul(v.reshape([rows, 1])).reshape([rows]);
+    let mv = m.matmul(v.reshape([rows, 1])).reshape([rows]);
     mv.clone().mul(mv).sum().sqrt().into_scalar()
 }
 
@@ -736,6 +741,15 @@ impl<B: Backend<FloatElem = f32>> GeomBlock<B> {
         lipschitz_step(g, lambda, self.slots)
     }
 
+    /// Precompute the certified relaxation step size `eta` directly from this
+    /// block's current metric and repulsion parameters (independent of input
+    /// hidden states, so frozen-metric runs can compute it once and reuse it).
+    pub(crate) fn cached_step_size(&self) -> f32 {
+        let g = self.metric_field().metric();
+        let lambda = (1.0 + self.repulsion.val().into_scalar().exp()).ln();
+        self.step_size(&g, lambda)
+    }
+
     /// Refine `(h, z)` for `refine_steps` iterations at noise scale `sigma`.
     ///
     /// The landscape is fixed: the context each slot is drawn toward, the
@@ -843,10 +857,12 @@ impl<B: Backend<FloatElem = f32>> GeomRouter<B> {
         // Checked here, where the mistake is, because `forward` relies on it:
         // a router with no heads has no mixture to return, and the message a
         // caller sees from a forward pass would not name the argument at fault.
+        // audit-allow: constructor precondition: n_boxes/n_experts/top_k are this constructor's public contract and forward relies on them (see comment above); violation is a programming error
         assert!(
             n_boxes >= 1 && n_experts >= 1,
             "a mixture needs at least one box and one expert, not {n_boxes} and {n_experts}"
         );
+        // audit-allow: constructor precondition: n_boxes/n_experts/top_k are this constructor's public contract and forward relies on them (see comment above); violation is a programming error
         assert!(
             top_k >= 1 && top_k <= n_experts.min(n_boxes),
             "top-k must be in [1, {}], not {top_k}",
@@ -963,9 +979,8 @@ impl<B: Backend<FloatElem = f32>> GeomRouter<B> {
                     .mul((*box_gates).clone().narrow(1, *j, 1)),
             );
         }
-        debug_assert_eq!(
-            logits.dims()[1],
-            self.vocab_size,
+        anyhow::ensure!(
+            logits.dims()[1] == self.vocab_size,
             "a head is hidden -> vocab"
         );
 
@@ -1263,7 +1278,7 @@ impl<B: Backend<FloatElem = f32>> GeometricReasoner<B> {
         tokens: Tensor<B, 2, Int>,
         span: Range<usize>,
     ) -> anyhow::Result<GeomForward<B>> {
-        assert!(span.end <= self.num_blocks, "block span out of range");
+        anyhow::ensure!(span.end <= self.num_blocks, "block span out of range");
         let h0 = self.embed(tokens);
         let z0 = self.init_slots(&h0);
         let sigmas = self.nominal_sigmas();
@@ -1347,10 +1362,11 @@ impl<B: Backend<FloatElem = f32>> GeometricReasoner<B> {
         balance_weight: f64,
     ) -> anyhow::Result<(Tensor<B, 1>, GeomStepMetrics)> {
         let [batch, len] = tokens_full.dims();
-        assert_eq!(
-            len, self.scene_len,
+        anyhow::ensure!(
+            len == self.scene_len,
             "a scene is {} tokens, got {}",
-            self.scene_len, len
+            self.scene_len,
+            len
         );
         let tokens = tokens_full.clone().narrow(1, 0, self.scene_len - 1);
         let answers = tokens_full
@@ -1460,15 +1476,16 @@ impl<B: Backend<FloatElem = f32>> GeometricReasoner<B> {
         z_in: Tensor<B, 3>,
         balance_weight: f64,
     ) -> anyhow::Result<GeomBlockStep<B>> {
-        assert!(
+        anyhow::ensure!(
             block_idx < self.num_blocks,
             "block {block_idx} out of range"
         );
         let [batch, len] = tokens_full.dims();
-        assert_eq!(
-            len, self.scene_len,
+        anyhow::ensure!(
+            len == self.scene_len,
             "a scene is {} tokens, got {}",
-            self.scene_len, len
+            self.scene_len,
+            len
         );
         let tokens = tokens_full.clone().narrow(1, 0, self.scene_len - 1);
         let answers = tokens_full

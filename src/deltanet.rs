@@ -125,10 +125,15 @@ pub fn gated_delta_recurrent<B: Backend>(
 ) -> (Tensor<B, 3>, Tensor<B, 3>) {
     let [b, n, _dk] = q.dims();
     let dv = v.dims()[2];
+    // audit-allow: shape precondition: q/k/v/alpha/beta are built by the calling Burn module from one config (forward cannot return Result); mismatch is a programming error
     assert_eq!(k.dims(), [b, n, q.dims()[2]], "q/k shape mismatch");
+    // audit-allow: shape precondition: q/k/v/alpha/beta are built by the calling Burn module from one config (forward cannot return Result); mismatch is a programming error
     assert_eq!(v.dims()[0], b, "batch mismatch");
+    // audit-allow: shape precondition: q/k/v/alpha/beta are built by the calling Burn module from one config (forward cannot return Result); mismatch is a programming error
     assert_eq!(v.dims()[1], n, "length mismatch");
+    // audit-allow: shape precondition: q/k/v/alpha/beta are built by the calling Burn module from one config (forward cannot return Result); mismatch is a programming error
     assert_eq!(alpha.len(), n, "alpha length mismatch");
+    // audit-allow: shape precondition: q/k/v/alpha/beta are built by the calling Burn module from one config (forward cannot return Result); mismatch is a programming error
     assert_eq!(beta.len(), n, "beta length mismatch");
     let dk = q.dims()[2];
     // Batch loop: heads fold into the batch dim by the caller (one pair per
@@ -189,6 +194,10 @@ pub fn gated_delta_step_tensor<B: Backend>(
 /// `[rows, n, dk]`, `v` is `[rows, n, dv]`, and `alpha`/`beta` are
 /// `[rows, n]` (one (k, v) pair per row; callers fold batch x heads into
 /// rows). Returns `(outputs [rows, n, dv], final_states [rows, dv, dk])`.
+///
+/// Vectorized across all `rows` simultaneously (`[rows, dv, dk]` batched
+/// matmuls rather than an outer per-row Rust loop) while preserving the
+/// exact per-row operation order of [`gated_delta_step_tensor`].
 pub fn gated_delta_recurrent_batched<B: Backend>(
     q: Tensor<B, 3>,
     k: Tensor<B, 3>,
@@ -199,30 +208,202 @@ pub fn gated_delta_recurrent_batched<B: Backend>(
 ) -> (Tensor<B, 3>, Tensor<B, 3>) {
     let [rows, n, dk] = q.dims();
     let dv = v.dims()[2];
+    // audit-allow: shape precondition: q/k/v/alpha/beta are built by the calling Burn module from one config (forward cannot return Result); mismatch is a programming error
     assert_eq!(k.dims(), [rows, n, dk], "q/k shape mismatch");
+    // audit-allow: shape precondition: q/k/v/alpha/beta are built by the calling Burn module from one config (forward cannot return Result); mismatch is a programming error
     assert_eq!(v.dims()[0], rows, "batch mismatch");
+    // audit-allow: shape precondition: q/k/v/alpha/beta are built by the calling Burn module from one config (forward cannot return Result); mismatch is a programming error
     assert_eq!(v.dims()[1], n, "length mismatch");
+    // audit-allow: shape precondition: q/k/v/alpha/beta are built by the calling Burn module from one config (forward cannot return Result); mismatch is a programming error
     assert_eq!(alpha.dims(), [rows, n], "alpha shape mismatch");
+    // audit-allow: shape precondition: q/k/v/alpha/beta are built by the calling Burn module from one config (forward cannot return Result); mismatch is a programming error
     assert_eq!(beta.dims(), [rows, n], "beta shape mismatch");
-    let mut outs: Vec<Tensor<B, 3>> = Vec::with_capacity(rows);
-    let mut finals: Vec<Tensor<B, 3>> = Vec::with_capacity(rows);
-    for row in 0..rows {
-        let mut state: Tensor<B, 2> = Tensor::zeros([dv, dk], device);
-        let mut steps: Vec<Tensor<B, 2>> = Vec::with_capacity(n);
-        for t in 0..n {
-            let qt = q.clone().narrow(0, row, 1).narrow(1, t, 1).reshape([dk]);
-            let kt = k.clone().narrow(0, row, 1).narrow(1, t, 1).reshape([dk]);
-            let vt = v.clone().narrow(0, row, 1).narrow(1, t, 1).reshape([dv]);
-            let at = alpha.clone().narrow(0, row, 1).narrow(1, t, 1).reshape([1]);
-            let bt = beta.clone().narrow(0, row, 1).narrow(1, t, 1).reshape([1]);
-            let (next, out) = gated_delta_step_tensor(state, qt, kt, vt, at, bt);
-            state = next;
-            steps.push(out.unsqueeze_dim::<2>(0));
-        }
-        finals.push(state.unsqueeze_dim::<3>(0));
-        outs.push(Tensor::cat(steps, 1).reshape([1, n, dv]));
+    let mut state: Tensor<B, 3> = Tensor::zeros([rows, dv, dk], device);
+    if n == 0 {
+        return (Tensor::zeros([rows, 0, dv], device), state);
     }
-    (Tensor::cat(outs, 0), Tensor::cat(finals, 0))
+    let mut steps: Vec<Tensor<B, 3>> = Vec::with_capacity(n);
+    for t in 0..n {
+        let qt = q.clone().narrow(1, t, 1).reshape([rows, dk, 1]);
+        let kt_row = k.clone().narrow(1, t, 1).reshape([rows, dk, 1]);
+        let kt_col = kt_row.clone().swap_dims(1, 2); // [rows, 1, dk]
+        let vt = v.clone().narrow(1, t, 1).reshape([rows, dv, 1]);
+        let at = alpha.clone().narrow(1, t, 1).reshape([rows, 1, 1]);
+        let bt = beta.clone().narrow(1, t, 1).reshape([rows, 1, 1]);
+        let sk = state.clone().matmul(kt_row); // [rows, dv, 1]
+        let decayed = state.sub(sk.matmul(kt_col.clone()).mul(bt.clone())).mul(at);
+        let vk = vt.matmul(kt_col); // [rows, dv, dk]
+        state = decayed.add(vk.mul(bt));
+        let out = state.clone().matmul(qt).reshape([rows, 1, dv]);
+        steps.push(out);
+    }
+    (Tensor::cat(steps, 1), state)
+}
+
+/// Build constant `[1, c, c]` identity, subdiagonal (`(t, t - 1) = 1`), and
+/// strictly-lower-triangular (`i > j`) indicator matrices for chunk size `c`.
+fn chunk_basis_matrices<B: Backend>(
+    c: usize,
+    device: &B::Device,
+) -> (Tensor<B, 3>, Tensor<B, 3>, Tensor<B, 3>) {
+    let mut eye_v = vec![0.0f32; c * c];
+    let mut sub_v = vec![0.0f32; c * c];
+    let mut lower_v = vec![0.0f32; c * c];
+    for i in 0..c {
+        eye_v[i * c + i] = 1.0;
+        if i > 0 {
+            sub_v[i * c + (i - 1)] = 1.0;
+        }
+        for j in 0..i {
+            lower_v[i * c + j] = 1.0;
+        }
+    }
+    let eye = Tensor::<B, 1>::from_floats(eye_v.as_slice(), device).reshape([1, c, c]);
+    let sub = Tensor::<B, 1>::from_floats(sub_v.as_slice(), device).reshape([1, c, c]);
+    let lower = Tensor::<B, 1>::from_floats(lower_v.as_slice(), device).reshape([1, c, c]);
+    (eye, sub, lower)
+}
+
+/// Hardware-efficient chunkwise parallel Gated DeltaNet via the exact gated
+/// WY representation (Yang et al., arXiv:2412.06464 §3.3; roadmap TODO 37).
+///
+/// Splits the sequence of length `n` into uniform chunks of width
+/// `c = chunk_size.clamp(1, n)` (right-padding the tail with identity decay
+/// `alpha = 1, beta = 0`, which leaves the final state invariant), computes
+/// all within-chunk decay matrices `Gamma = (I - A_sub)^(-1)` and WY
+/// inverses `T = (I + L)^(-1)` across all `rows * chunks` in parallel via
+/// exact `ceil(log2(c))` Neumann doubling (no `ln(0)` singularity even when
+/// any `alpha_t == 0`), and advances the recurrent state in only `ceil(n / c)`
+/// batched GEMMs instead of `n` sequential steps.
+///
+/// Matches [`gated_delta_recurrent_batched`] in both forward outputs/final
+/// states and Burn autodiff gradients up to f32 GEMM summation order
+/// (certified in `src/verify.rs`).
+pub fn gated_delta_chunkwise<B: Backend>(
+    q: Tensor<B, 3>,
+    k: Tensor<B, 3>,
+    v: Tensor<B, 3>,
+    alpha: Tensor<B, 2>,
+    beta: Tensor<B, 2>,
+    chunk_size: usize,
+    device: &B::Device,
+) -> (Tensor<B, 3>, Tensor<B, 3>) {
+    let [rows, n, dk] = q.dims();
+    let dv = v.dims()[2];
+    // audit-allow: shape precondition: q/k/v/alpha/beta are built by the calling Burn module from one config (forward cannot return Result); mismatch is a programming error
+    assert_eq!(k.dims(), [rows, n, dk], "q/k shape mismatch");
+    // audit-allow: shape precondition: q/k/v/alpha/beta are built by the calling Burn module from one config (forward cannot return Result); mismatch is a programming error
+    assert_eq!(v.dims()[0], rows, "batch mismatch");
+    // audit-allow: shape precondition: q/k/v/alpha/beta are built by the calling Burn module from one config (forward cannot return Result); mismatch is a programming error
+    assert_eq!(v.dims()[1], n, "length mismatch");
+    // audit-allow: shape precondition: q/k/v/alpha/beta are built by the calling Burn module from one config (forward cannot return Result); mismatch is a programming error
+    assert_eq!(alpha.dims(), [rows, n], "alpha shape mismatch");
+    // audit-allow: shape precondition: q/k/v/alpha/beta are built by the calling Burn module from one config (forward cannot return Result); mismatch is a programming error
+    assert_eq!(beta.dims(), [rows, n], "beta shape mismatch");
+    if n == 0 {
+        return (
+            Tensor::zeros([rows, 0, dv], device),
+            Tensor::zeros([rows, dv, dk], device),
+        );
+    }
+
+    let c = chunk_size.clamp(1, n);
+    let chunks = n.div_ceil(c);
+    let padded_n = chunks * c;
+    let pad = padded_n - n;
+
+    // Identity-preserving tail pad: alpha = 1, beta = 0 => S_t = S_{t-1}.
+    let (q_pad, k_pad, v_pad, a_pad, b_pad) = if pad == 0 {
+        (q, k, v, alpha, beta)
+    } else {
+        (
+            Tensor::cat(vec![q, Tensor::zeros([rows, pad, dk], device)], 1),
+            Tensor::cat(vec![k, Tensor::zeros([rows, pad, dk], device)], 1),
+            Tensor::cat(vec![v, Tensor::zeros([rows, pad, dv], device)], 1),
+            Tensor::cat(vec![alpha, Tensor::ones([rows, pad], device)], 1),
+            Tensor::cat(vec![beta, Tensor::zeros([rows, pad], device)], 1),
+        )
+    };
+
+    let rc = rows * chunks;
+    let qc = q_pad.reshape([rc, c, dk]);
+    let kc = k_pad.reshape([rc, c, dk]);
+    let vc = v_pad.reshape([rc, c, dv]);
+    let ac = a_pad.reshape([rc, c]);
+    let bc = b_pad.reshape([rc, c]);
+
+    let (eye, subdiag, strict_lower) = chunk_basis_matrices::<B>(c, device);
+
+    // Exact within-chunk decay matrix Gamma_{i, j} = prod_{r=j+1..=i} alpha_r
+    // via (I - A_sub)^(-1) = (I + A)(I + A^2)(I + A^4)...
+    let a_sub = subdiag * ac.clone().reshape([rc, c, 1]);
+    let mut gamma = eye.clone();
+    let mut a_pow = a_sub;
+    let mut step = 1usize;
+    while step < c {
+        gamma = gamma.matmul(eye.clone() + a_pow.clone());
+        step <<= 1;
+        if step < c {
+            a_pow = a_pow.clone().matmul(a_pow);
+        }
+    }
+
+    // gamma_from_start[t] = prod_{r=0..=t} alpha_r = alpha_0 * Gamma_{t, 0}.
+    let a0 = ac.narrow(1, 0, 1).reshape([rc, 1, 1]);
+    let gamma_from_start = gamma.clone().narrow(2, 0, 1) * a0; // [rc, c, 1]
+    let gamma_end = gamma_from_start
+        .clone()
+        .narrow(1, c - 1, 1)
+        .reshape([rows, chunks, 1, 1]);
+    let decay_to_end = gamma.clone().narrow(1, c - 1, 1).reshape([rc, c, 1]);
+
+    // Strictly lower-triangular WY coupling L_{t, j} = beta_t * Gamma_{t, j} * (k_t . k_j)
+    // and its exact unit-lower-triangular inverse T = (I + L)^(-1).
+    let b_col = bc.reshape([rc, c, 1]);
+    let kc_t = kc.clone().swap_dims(1, 2); // [rc, dk, c]
+    let kk = kc.clone().matmul(kc_t.clone()); // [rc, c, c]
+    let l_mat = kk * gamma.clone() * b_col.clone() * strict_lower;
+    let mut inv_m = eye.clone() - l_mat.clone();
+    let mut l_pow = l_mat.clone().matmul(l_mat);
+    let mut inv_step = 2usize;
+    while inv_step < c {
+        inv_m = inv_m.matmul(eye.clone() + l_pow.clone());
+        inv_step <<= 1;
+        if inv_step < c {
+            l_pow = l_pow.clone().matmul(l_pow);
+        }
+    }
+
+    // All chunks' WY factors, scaled queries, intra-chunk attention, and
+    // state-write keys computed in parallel across [rows * chunks].
+    let w_wy = inv_m
+        .clone()
+        .matmul(kc.clone() * (b_col.clone() * gamma_from_start.clone()))
+        .reshape([rows, chunks, c, dk]);
+    let u_wy = inv_m.matmul(vc * b_col).reshape([rows, chunks, c, dv]);
+    let q_scaled = (qc.clone() * gamma_from_start).reshape([rows, chunks, c, dk]);
+    let qk_causal = (qc.matmul(kc_t) * gamma).reshape([rows, chunks, c, c]);
+    let k_to_end = (kc * decay_to_end).reshape([rows, chunks, c, dk]);
+
+    let mut state = Tensor::<B, 3>::zeros([rows, dv, dk], device);
+    let mut chunk_outs = Vec::with_capacity(chunks);
+    for ch in 0..chunks {
+        let w_ch = w_wy.clone().narrow(1, ch, 1).reshape([rows, c, dk]);
+        let u_ch = u_wy.clone().narrow(1, ch, 1).reshape([rows, c, dv]);
+        let qs_ch = q_scaled.clone().narrow(1, ch, 1).reshape([rows, c, dk]);
+        let qk_ch = qk_causal.clone().narrow(1, ch, 1).reshape([rows, c, c]);
+        let ke_ch = k_to_end.clone().narrow(1, ch, 1).reshape([rows, c, dk]);
+        let ge_ch = gamma_end.clone().narrow(1, ch, 1).reshape([rows, 1, 1]);
+
+        let state_t = state.clone().swap_dims(1, 2); // [rows, dk, dv]
+        let u_eff = u_ch - w_ch.matmul(state_t.clone()); // [rows, c, dv]
+        let out_ch = qs_ch.matmul(state_t) + qk_ch.matmul(u_eff.clone()); // [rows, c, dv]
+        chunk_outs.push(out_ch);
+        state = state * ge_ch + u_eff.swap_dims(1, 2).matmul(ke_ch);
+    }
+
+    let outs = Tensor::cat(chunk_outs, 1).narrow(1, 0, n);
+    (outs, state)
 }
 
 /// Causal depthwise FIR filter (the short convolution on the q/k/v paths;
@@ -234,6 +415,7 @@ pub fn gated_delta_recurrent_batched<B: Backend>(
 pub fn causal_depthwise_conv<B: Backend>(x: Tensor<B, 3>, weight: Tensor<B, 2>) -> Tensor<B, 3> {
     let [b, n, d] = x.dims();
     let k = weight.dims()[1];
+    // audit-allow: shape precondition: q/k/v/alpha/beta are built by the calling Burn module from one config (forward cannot return Result); mismatch is a programming error
     assert_eq!(weight.dims()[0], d, "conv weight channel mismatch");
     let device = x.device();
     // Lag matrix [b, n, d, k]: lag l holds x shifted right by l (zeros first).

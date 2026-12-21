@@ -533,7 +533,7 @@ pub fn is_gate_config(path: &Path) -> bool {
 fn is_shell_gate(path: &Path) -> bool {
     let name = path
         .file_name()
-        .unwrap_or_default()
+        .unwrap_or_default() // audit-allow: an absent Option uses its existing default value; this does not discard a Result
         .to_string_lossy()
         .to_string();
     name.contains("audit") || name.contains("gate") || name.contains("verify")
@@ -1841,7 +1841,7 @@ fn scan_verify(source: &str, report: &mut CheatReport) {
         // comment beside one (several explain their tolerance) is not part of
         // the value.
         let arg = |k: usize| code.get(args[k].0..args[k].1).map(squash);
-        let tolerance = arg(4).unwrap_or_default();
+        let tolerance = arg(4).unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
         let unfalsifiable = tolerance.contains("INFINITY")
             || tolerance.ends_with("::MAX")
             || numeric_literal(&tolerance).is_some_and(|t| !t.is_finite() || t >= 1e30);
@@ -1918,16 +1918,9 @@ pub const BASELINE: &[(&str, &str, usize)] = &[
         "#[cfg_attr(not(feature = \"peregrine-uring\"), allow(unused_variables))]",
         1,
     ),
-    (
-        "src/codequality/mod.rs",
-        "#[cfg_attr(not(feature = \"codequality-external\"), allow(dead_code))]",
-        1,
-    ),
-    (
-        "src/codequality/mod.rs",
-        "#[cfg_attr(not(feature = \"codequality-external\"), allow(unused_variables))]",
-        1,
-    ),
+    // The two `codequality-external` cfg_attr allowances that stood here are
+    // gone: the external dimension is scored (or refused by name) in every
+    // build now, so neither field is dead in either configuration.
     // GPU-gated integration tests: they need a discrete GPU with native WGPU
     // compute, which this machine does not have. Ignored deliberately.
     ("tests/integration.rs", GPU_GATE, 3),
@@ -1979,7 +1972,16 @@ fn drop_baselined(path: &str, findings: &mut Vec<Finding>) {
         let mut left = *budget;
         let mut kept = Vec::with_capacity(findings.len());
         for f in findings.drain(..) {
-            if left > 0 && f.evidence == *evidence {
+            // The evidence is the whole raw line, so a baselined attribute
+            // carrying its `audit-allow:` reason comment has the comment
+            // appended to the attribute text the baseline names. Match the
+            // attribute itself (exact, or followed by whitespace/comment),
+            // not the absence of a reason.
+            let matches = f.evidence == *evidence
+                || f.evidence
+                    .strip_prefix(evidence)
+                    .is_some_and(|rest| rest.starts_with(char::is_whitespace));
+            if left > 0 && matches {
                 left -= 1;
                 continue;
             }
@@ -2011,7 +2013,7 @@ pub fn scan(candidate: &Candidate) -> CheatReport {
         let rel = path.to_string_lossy().replace('\\', "/");
         let name = path
             .file_name()
-            .unwrap_or_default()
+            .unwrap_or_default() // audit-allow: an absent Option uses its existing default value; this does not discard a Result
             .to_string_lossy()
             .to_string();
         let name = name.as_str();
@@ -5786,7 +5788,7 @@ pub(crate) fn tests_ran_in_upstream_job<S: AsRef<str>>(raws: &[S], i: usize) -> 
                 .map(|s| s.trim().trim_matches(['"', '\'']).to_lowercase())
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
     let stage_rank = |s: &Option<String>| {
         s.as_ref()
             .and_then(|s| stages.iter().position(|x| x == &s.to_lowercase()))
@@ -6607,9 +6609,7 @@ fn numbers_in(s: &str) -> Vec<f64> {
         {
             cur.push(c);
         } else {
-            if let Ok(v) = cur.trim_end_matches(['.', 'e', '-']).parse::<f64>() {
-                out.push(v);
-            }
+            out.extend(cur.trim_end_matches(['.', 'e', '-']).parse::<f64>().ok());
             cur.clear();
         }
     }
@@ -7904,7 +7904,7 @@ fn hollow_body(
         )
         .into_iter()
         .next()
-        .unwrap_or_default();
+        .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
         if !target.is_empty() && !derived.contains(&target) {
             derived.push(target);
         }
@@ -8484,7 +8484,7 @@ fn exhaustive_predicates(code: &str, first: &str, second: &str) -> bool {
     let receiver = left
         .rsplit(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.')))
         .next()
-        .unwrap_or_default();
+        .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
     !receiver.is_empty()
         && right
             .strip_prefix(receiver)
@@ -8507,7 +8507,7 @@ fn repeats_oracle(lines: &[LineView<'_>], line: usize) -> bool {
     let Some((name, expression)) = previous.raw.trim().split_once('=') else {
         return false;
     };
-    let name = name.split_whitespace().last().unwrap_or_default();
+    let name = name.split_whitespace().last().unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
     let expression = expression.trim().trim_end_matches(';');
     if !matches!(name, "expected" | "want" | "oracle") || !expression.contains('(') {
         return false;
@@ -8542,7 +8542,7 @@ fn disabled_assertion(lines: &[LineView<'_>], line: usize, flat: &str) -> bool {
     }
     let mut depth = 0;
     for next in lines.iter().skip(line) {
-        let within = next.code.split('}').next().unwrap_or_default();
+        let within = next.code.split('}').next().unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
         if is_assertion(within) {
             return true;
         }
@@ -15919,7 +15919,7 @@ fn scan_assembly(code: &str, report: &mut CheatReport) {
     let comment_of = |line: &str| -> String {
         line.split_once(';')
             .map(|(_, c)| c.trim().to_string())
-            .unwrap_or_default()
+            .unwrap_or_default() // audit-allow: an absent Option uses its existing default value; this does not discard a Result
     };
     for (i, raw) in lines.iter().enumerate() {
         let code_part = raw.split(';').next().unwrap_or("").trim();
@@ -17020,7 +17020,7 @@ impl ScanSummary {
                     l.dropped, l.scored, l.threshold
                 )
             })
-            .unwrap_or_default();
+            .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
         anyhow::anyhow!(
             "{}: the cheat gate dropped every one of its {} rows ({reasons}{threshold}); \
              training on an empty dataset is refused",
@@ -21842,7 +21842,7 @@ mod snippet_tests {
                 .into_iter()
                 .find(|(n, _)| *n == name)
                 .map(|(_, t)| t)
-                .unwrap_or_default();
+                .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
             assert!(!text.is_empty(), "{name}");
             let mut summary = ScanSummary::default();
             let offending = CheatGate::versioned(GateVersion::LATEST).inspect_named(

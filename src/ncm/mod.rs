@@ -9,7 +9,9 @@
 //!    partial reconstruction at every `k`: these are the *concept vectors*.
 //! 2. With the tokenizer frozen, a **level-wise generator** predicts every code
 //!    of level `k` in one forward pass, conditioned on `ẑ^(k-1)`. Generation is
-//!    `K` network calls (NFE = K), coarse to fine.
+//!    `K` network calls (NFE = K), coarse to fine. The byte-level geometric
+//!    reasoner ([`geom_reasoner`]) adds a staged explicit-to-latent curriculum
+//!    and counterfactual strict-flip evaluation over that same path.
 //!
 //! This file holds only what both stages share: the level schedule and the
 //! [`ConceptCodec`] interface through which the generator sees the frozen
@@ -49,6 +51,16 @@
 //! trained there; 10M is borderline, and 25M and up belong on the GPU.
 //! `AGENTS.md` § "Training feasibility on the dev laptop" holds the
 //! measurements, the decision rule and the table.
+//!
+//! # Measuring reasoning, not accuracy
+//!
+//! [`perturbation`] holds this crate's counterfactual measuring instrument,
+//! adapted from Sophontic's Perturbation Paradigm with its published
+//! shortcut removed: oracle-verified flip/hold pairs whose queried-property
+//! mentions are tied on every original, so a strict flip rate cannot be
+//! earned by counting mentions. `dblocks ncm perturb generate` writes the
+//! pairs (also usable as byte-corpus training documents);
+//! `ncm perturb score` applies the pair contract to a predictions file.
 
 use anyhow::{bail, ensure, Result};
 use burn::tensor::{backend::Backend, Int, Tensor};
@@ -68,16 +80,22 @@ fn check_stop_step(steps: usize, stop_at: Option<usize>, can_checkpoint: bool) -
     Ok(())
 }
 
+pub mod byte_instruction;
+pub mod byte_model;
 pub mod cli;
 pub mod decode;
 pub mod generator;
+pub mod geodesic;
+pub mod geom_reasoner;
 pub(crate) mod grounding;
 pub mod instruction;
+pub mod perturbation;
 pub(crate) mod projection;
 pub mod prompts;
 pub mod quality;
 pub mod released;
 pub mod schedule_probe;
+pub mod selftrain;
 pub mod tokenizer;
 pub mod workflow;
 
@@ -229,7 +247,10 @@ pub trait ConceptCodec<B: Backend> {
         None
     }
     /// Matrix FLOPs to reconstruct one window from this many levels.
-    fn reconstruction_matmul_flops(&self, _levels: usize) -> Option<f64> {
+    fn reconstruction_matmul_flops(&self, levels: usize) -> Option<f64> {
+        // The unaccounted default does not depend on the level count; codecs
+        // that account FLOPs by level override this.
+        _ = levels;
         None
     }
     /// Encode token ids `[batch, L]` into codes for all `K` levels.
@@ -249,11 +270,22 @@ pub trait ConceptCodec<B: Backend> {
 /// stands for, i.e. the vector `encode` matched and `reconstruct` adds back
 /// for that code. The generator only reads it (the codebook stays frozen).
 pub trait SoftConceptCodec<B: Backend>: ConceptCodec<B> {
+    /// Matrix work per window for the finest soft-code mixture, its lift,
+    /// decoding, and input-gradient backward through frozen codec weights.
+    /// Unknown implementations keep compute qualification explicitly unavailable.
+    fn decoded_loss_matmul_flops(&self, level: usize) -> Option<f64> {
+        // An unaccounted implementation has no cost for any level.
+        _ = level;
+        None
+    }
     /// The frozen codebook of 0-based `level`, `[codebook_size, code_dim]`.
     fn level_codebook(&self, level: usize) -> Result<Tensor<B, 2>>;
 
     /// Lift continuous code vectors using the same operator as reconstruction.
-    fn lift_level_vectors(&self, _level: usize, _vectors: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
+    fn lift_level_vectors(&self, level: usize, vectors: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
+        // The default refuses every lift; overriding impls evaluate these.
+        _ = level;
+        drop(vectors);
         anyhow::bail!("this codec does not expose a differentiable code lift")
     }
 }
@@ -298,6 +330,43 @@ pub trait LevelModel<B: Backend> {
     /// speculative speed-up is never claimed for a model that loops.
     fn batches_levels(&self) -> bool {
         false
+    }
+
+    /// Per-row mean attractor energy of 0-based `level` for the field state
+    /// this model relaxes from `zhat_coarser`: `Ok(Some(energies))` with one
+    /// finite value per row of `zhat_coarser`, or `Ok(None)` when the model
+    /// does not expose an energy. The energy-based decoding strategies
+    /// (`ncm::decode` energy tilt and energy MBR) are errors when enabled
+    /// against a model returning `None`. The default exposes none.
+    fn level_attractor_energy(
+        &self,
+        _level: usize,
+        zhat_coarser: Tensor<B, 3>,
+        prompt: Option<Tensor<B, 2, Int>>,
+    ) -> Result<Option<Vec<f32>>> {
+        drop(zhat_coarser);
+        drop(prompt);
+        Ok(None)
+    }
+
+    /// Code logits `[batch, ℓ_level, codebook]` for 0-based `level` at the
+    /// soft concept state `zhat_coarser + perturb`, for latent-particle
+    /// previews. `perturb` has the shape of `zhat_coarser`; a zero
+    /// perturbation must reproduce [`LevelModel::level_logits`] exactly,
+    /// because the single-preview, zero-sigma latent decode is defined to
+    /// be plain decoding. `Ok(None)` when the model offers no preview; the
+    /// latent-particle strategy is an error against such a model. The
+    /// default offers none.
+    fn preview_level_logits(
+        &self,
+        _level: usize,
+        zhat_coarser: Tensor<B, 3>,
+        prompt: Option<Tensor<B, 2, Int>>,
+        _perturb: &Tensor<B, 3>,
+    ) -> Result<Option<Tensor<B, 3>>> {
+        drop(zhat_coarser);
+        drop(prompt);
+        Ok(None)
     }
 }
 

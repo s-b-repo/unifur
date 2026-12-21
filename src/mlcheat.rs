@@ -2857,7 +2857,7 @@ fn fit_layer(set: &TrainSet<'_>, train: &[usize], inner: usize) -> Result<Fitted
     } = *set;
     let train_groups: Vec<String> = train
         .iter()
-        .map(|&i| groups.get(i).cloned().unwrap_or_default())
+        .map(|&i| groups.get(i).cloned().unwrap_or_default()) // audit-allow: an absent Option uses its existing default value; this does not discard a Result
         .collect();
     let folds = group_folds(&train_groups, inner);
     let mut oof_logits = vec![f64::NAN; train.len()];
@@ -3054,7 +3054,7 @@ fn nested_cv(set: &TrainSet<'_>, dev: &[usize]) -> Result<(Vec<HeldOutCase>, Vec
     } = *set;
     let dev_groups: Vec<String> = dev
         .iter()
-        .map(|&i| groups.get(i).cloned().unwrap_or_default())
+        .map(|&i| groups.get(i).cloned().unwrap_or_default()) // audit-allow: an absent Option uses its existing default value; this does not discard a Result
         .collect();
     let folds = group_folds(&dev_groups, cv.folds);
     let mut out = Vec::with_capacity(dev.len());

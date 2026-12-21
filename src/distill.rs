@@ -134,6 +134,7 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
         config: &DistillConfig,
         rng: &mut R,
     ) -> (Tensor<B, 1>, DistillMetrics) {
+        // audit-allow: precondition: teacher/student share label-embedding dims by construction (same vocab config); mismatch is a programming error
         assert_eq!(
             self.model().label_embedding_weight().dims(),
             teacher.model().label_embedding_weight().dims(),

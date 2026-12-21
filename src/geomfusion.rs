@@ -1020,9 +1020,10 @@ impl<B: Backend<FloatElem = f32>> FusedQwen<B> {
         let restricted = logits.select(1, cand).reshape([candidates.len()]);
         let best: i64 = restricted.argmax(0).into_scalar().elem();
         let idx = usize::try_from(best)
-            .map_err(|_| anyhow::anyhow!("argmax index {best} does not fit usize"))?;
-        let byte = u8::try_from(candidates[idx].0)
-            .map_err(|_| anyhow::anyhow!("answer byte {} does not fit u8", candidates[idx].0))?;
+            .map_err(|e| anyhow::anyhow!("argmax index {best} does not fit usize: {e}"))?;
+        let byte = u8::try_from(candidates[idx].0).map_err(|e| {
+            anyhow::anyhow!("answer byte {} does not fit u8: {e}", candidates[idx].0)
+        })?;
         Ok((byte, fused))
     }
 }

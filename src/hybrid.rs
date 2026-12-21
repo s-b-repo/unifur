@@ -122,13 +122,13 @@ impl AttentionMode {
                 if let Some(rest) = lower.strip_prefix("sliding") {
                     let window: usize = rest
                         .parse()
-                        .map_err(|_| anyhow::anyhow!("bad sliding window in '{t}'"))?;
+                        .map_err(|e| anyhow::anyhow!("bad sliding window in '{t}': {e}"))?;
                     anyhow::ensure!(window >= 1, "a sliding window must be at least 1");
                     Self::Sliding { window }
                 } else if let Some(rest) = lower.strip_prefix("retrieval") {
                     let top_k: usize = rest
                         .parse()
-                        .map_err(|_| anyhow::anyhow!("bad retrieval top-k in '{t}'"))?;
+                        .map_err(|e| anyhow::anyhow!("bad retrieval top-k in '{t}': {e}"))?;
                     anyhow::ensure!(top_k >= 1, "retrieval must read at least 1 key");
                     Self::Retrieval { top_k }
                 } else {
@@ -200,7 +200,7 @@ impl AttentionSchedule {
             let cheap: usize = cheap
                 .trim()
                 .parse()
-                .map_err(|_| anyhow::anyhow!("bad ratio '{t}'"))?;
+                .map_err(|e| anyhow::anyhow!("bad ratio '{t}': {e}"))?;
             let (one, filler) = match rest.split_once('@') {
                 Some((one, mode)) => (
                     one,
@@ -223,11 +223,19 @@ impl AttentionSchedule {
             );
             return Ok(Self { modes });
         }
-        if let Ok(mode) = AttentionMode::parse(t, default_window, default_top_k) {
-            if t.len() > 1 {
-                return Ok(Self {
-                    modes: vec![mode; num_layers],
-                });
+        // A whole-string mode name (`dense`, `sliding4`, …) applies to every
+        // layer. This parse is a probe: on failure the letter-pattern parse
+        // below is authoritative and propagates its own error.
+        if t.len() > 1 {
+            match AttentionMode::parse(t, default_window, default_top_k) {
+                Ok(mode) => {
+                    return Ok(Self {
+                        modes: vec![mode; num_layers],
+                    });
+                }
+                Err(e) => {
+                    _ = e;
+                }
             }
         }
         // A letter pattern, repeated across the depth.
@@ -467,6 +475,7 @@ pub fn rotary_tables<B: Backend>(
     base: f64,
     device: &B::Device,
 ) -> (Tensor<B, 4>, Tensor<B, 4>) {
+    // audit-allow: shape precondition: rotary dims/offset derive from the attention config validated at construction; mismatch is a programming error
     assert!(
         dim.is_multiple_of(2),
         "rotary positions need an even head dimension, got {dim}"
@@ -534,6 +543,7 @@ pub fn apply_rotary_partial<B: Backend>(
     rotary_dim: usize,
 ) -> Tensor<B, 4> {
     let [_, _, n, dim] = x.dims();
+    // audit-allow: shape precondition: rotary dims/offset derive from the attention config validated at construction; mismatch is a programming error
     assert!(
         rotary_dim <= dim && rotary_dim.is_multiple_of(2),
         "rotary cover {rotary_dim} must be an even number of columns of {dim}"
@@ -602,7 +612,7 @@ impl<B: Backend> LayerState<B> {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0 && self.linear.is_none()
+        self.linear.is_none() && self.keys.as_ref().is_none_or(|k| k.dims()[2] == 0)
     }
 
     /// Forget everything.

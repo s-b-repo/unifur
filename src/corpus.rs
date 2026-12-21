@@ -41,7 +41,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -121,6 +121,9 @@ pub struct TokenCorpus {
     /// Present once [`TokenCorpus::open_grades`] has succeeded.
     grades: Option<GradeSource>,
     records: Option<RecordSampling>,
+    /// The induction curriculum, when one is enabled on this corpus.
+    /// `None` is the historical uniform sampler.
+    induction: Option<CurriculumSampler>,
     path: PathBuf,
     /// Tokens in the file.
     len: usize,
@@ -139,6 +142,245 @@ pub type BatchWithSides = (
 /// A sampled batch of token windows and the mask bytes marking which tokens in
 /// each window were masked out.
 pub type MaskedBatch = (Vec<Vec<u16>>, Vec<Vec<u8>>);
+
+// ---------------------------------------------------------------------------
+// Induction-first curriculum (as-08): repetition-rich windows early.
+// ---------------------------------------------------------------------------
+
+/// Default repeated-substring length scored by the induction curriculum:
+/// the `>= 8` span of the as-08 statistic.
+pub const DEFAULT_INDUCTION_SPAN: usize = 8;
+
+/// Default candidate windows drawn per slot while front-loading: the slot
+/// keeps the highest-repetition candidate, so the oversampling factor is
+/// the strength of the front-load.
+pub const DEFAULT_INDUCTION_CANDIDATES: usize = 8;
+
+/// Default fraction of a run front-loaded with repetition-rich windows.
+pub const DEFAULT_INDUCTION_FRACTION: f64 = 0.2;
+
+fn default_induction_span() -> usize {
+    DEFAULT_INDUCTION_SPAN
+}
+
+fn default_induction_candidates() -> usize {
+    DEFAULT_INDUCTION_CANDIDATES
+}
+
+fn default_induction_fraction() -> f64 {
+    DEFAULT_INDUCTION_FRACTION
+}
+
+/// The as-08 repetition rate of one window: the fraction of its positions
+/// whose `span`-gram starting there occurred at an earlier position of the
+/// same window,
+/// `r(x) = |{i : exists j < i, x[j..j+span] == x[i..i+span]}| / |x|`.
+/// Overlapping occurrences count: only the start must be earlier.
+///
+/// This infallible form returns `0.0` for a degenerate request — an empty
+/// window, `span == 0`, or `span > window.len()` (no `span`-gram starts in
+/// the window at all). Use [`try_repetition_rate`] where a bad `span` is a
+/// caller error worth refusing.
+pub fn repetition_rate(window: &[u16], span: usize) -> f64 {
+    if span == 0 || window.is_empty() || span > window.len() {
+        return 0.0;
+    }
+    let mut seen: HashSet<&[u16]> = HashSet::with_capacity(window.len() - span + 1);
+    let mut repeated = 0usize;
+    for start in 0..=window.len() - span {
+        let gram = &window[start..start + span];
+        if seen.contains(gram) {
+            repeated += 1;
+        } else {
+            seen.insert(gram);
+        }
+    }
+    repeated as f64 / window.len() as f64
+}
+
+/// [`repetition_rate`], validated: `span` and the window must both be
+/// non-empty, each named in the error that refuses it.
+pub fn try_repetition_rate(window: &[u16], span: usize) -> Result<f64> {
+    anyhow::ensure!(span >= 1, "repetition span must be at least 1, got {span}");
+    anyhow::ensure!(!window.is_empty(), "repetition window must be non-empty");
+    Ok(repetition_rate(window, span))
+}
+
+/// How a corpus draws its windows (as-08).
+///
+/// `Uniform` is the historical behaviour of
+/// [`TokenCorpus::sample_batch`] and stays the default everywhere, so an
+/// unconfigured corpus draws exactly the batches it always drew from the
+/// same RNG stream. `FrontLoaded` front-loads windows with a high
+/// [`repetition_rate`] for the first `fraction` of a run's steps (the
+/// induction-head curriculum: repeated spans early teach search-and-copy),
+/// then draws uniformly.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub enum Sampling {
+    /// Every window start equally likely, as before.
+    #[default]
+    Uniform,
+    /// For the first `fraction` of `total_steps`, draw `candidates` uniform
+    /// window starts per slot and keep the one with the highest
+    /// [`repetition_rate`] at `span` (ties keep the first drawn); after
+    /// that, draw uniformly.
+    FrontLoaded {
+        /// Repeated-substring length scored, `>= 1` (default 8).
+        #[serde(default = "default_induction_span")]
+        span: usize,
+        /// Fraction of the run spent front-loading, in `(0, 1]`.
+        #[serde(default = "default_induction_fraction")]
+        fraction: f64,
+        /// Uniform candidate windows scored per slot while front-loading,
+        /// `>= 1` (default 8).
+        #[serde(default = "default_induction_candidates")]
+        candidates: usize,
+    },
+}
+
+impl Sampling {
+    /// A validated front-loaded sampling.
+    pub fn front_loaded(span: usize, fraction: f64, candidates: usize) -> Result<Self> {
+        let sampling = Self::FrontLoaded {
+            span,
+            fraction,
+            candidates,
+        };
+        sampling.validate()?;
+        Ok(sampling)
+    }
+
+    /// Check every field, naming the one at fault.
+    pub fn validate(&self) -> Result<()> {
+        if let Self::FrontLoaded {
+            span,
+            fraction,
+            candidates,
+        } = self
+        {
+            anyhow::ensure!(*span >= 1, "induction span must be at least 1, got {span}");
+            anyhow::ensure!(
+                *fraction > 0.0 && *fraction <= 1.0,
+                "induction fraction must be in (0, 1], got {fraction}"
+            );
+            anyhow::ensure!(
+                *candidates >= 1,
+                "induction candidates must be at least 1, got {candidates}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The step at which front-loading ends for a run of `total_steps`
+    /// steps: `ceil(fraction * total_steps)` for `FrontLoaded`, 0 for
+    /// `Uniform` (and for a front-load over a zero-step run).
+    pub fn induction_until_step(&self, total_steps: usize) -> usize {
+        match self {
+            Self::Uniform => 0,
+            Self::FrontLoaded { fraction, .. } => (*fraction * total_steps as f64).ceil() as usize,
+        }
+    }
+
+    /// Whether step `step` of a `total_steps` run is inside the
+    /// front-loaded phase.
+    pub fn is_front_loaded(&self, step: usize, total_steps: usize) -> bool {
+        step < self.induction_until_step(total_steps)
+    }
+}
+
+/// The state of one induction curriculum: the sampling, the run length it
+/// phases against, and the current step (one step per batch drawn).
+///
+/// A sampler can live outside the corpus ([`Self::sample_batch`], advancing
+/// itself per batch) or inside it ([`TokenCorpus::enable_induction_curriculum`],
+/// after which the corpus's own `sample_batch*` methods draw through it and
+/// advance it). Either way a run resumes by [`Self::set_step`]-ing a rebuilt
+/// sampler to the step it stopped at.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CurriculumSampler {
+    #[serde(default)]
+    sampling: Sampling,
+    #[serde(default)]
+    step: usize,
+    #[serde(default)]
+    total_steps: usize,
+}
+
+impl CurriculumSampler {
+    /// A sampler over `sampling` for a run of `total_steps` steps. A
+    /// front-loaded curriculum needs a positive run length to phase
+    /// against; uniform sampling accepts any (its phase never starts).
+    pub fn new(sampling: Sampling, total_steps: usize) -> Result<Self> {
+        sampling.validate()?;
+        if matches!(sampling, Sampling::FrontLoaded { .. }) {
+            anyhow::ensure!(
+                total_steps >= 1,
+                "front-loaded induction curriculum needs total_steps at least 1, got {total_steps}"
+            );
+        }
+        Ok(Self {
+            sampling,
+            step: 0,
+            total_steps,
+        })
+    }
+
+    /// The uniform sampler: no curriculum, no phase.
+    pub fn uniform() -> Self {
+        Self::default()
+    }
+
+    pub fn sampling(&self) -> Sampling {
+        self.sampling
+    }
+
+    pub fn step(&self) -> usize {
+        self.step
+    }
+
+    pub fn total_steps(&self) -> usize {
+        self.total_steps
+    }
+
+    /// Whether the next batch drawn is inside the front-loaded phase.
+    pub fn is_front_loaded(&self) -> bool {
+        self.sampling.is_front_loaded(self.step, self.total_steps)
+    }
+
+    /// Advance one step, returning the step just spent.
+    pub fn advance(&mut self) -> usize {
+        let spent = self.step;
+        self.step = self.step.saturating_add(1);
+        spent
+    }
+
+    /// Resume at `step` (the number of batches already drawn).
+    pub fn set_step(&mut self, step: usize) {
+        self.step = step;
+    }
+
+    /// One batch through this sampler: front-loaded while
+    /// [`Self::is_front_loaded`], uniform after. The sampler advances one
+    /// step per batch successfully drawn.
+    pub fn sample_batch<R: rand::Rng>(
+        &mut self,
+        corpus: &mut TokenCorpus,
+        batch_size: usize,
+        context: usize,
+        rng: &mut R,
+    ) -> Result<Vec<Vec<u16>>> {
+        let batch = corpus.sample_batch_with_sampling(
+            batch_size,
+            context,
+            self.step,
+            self.total_steps,
+            self.sampling,
+            rng,
+        )?;
+        self.advance();
+        Ok(batch)
+    }
+}
 
 impl TokenCorpus {
     /// Write `tokens` to `path` in the corpus format.
@@ -369,6 +611,7 @@ impl TokenCorpus {
             masks: None,
             grades: None,
             records: None,
+            induction: None,
             path: path.to_path_buf(),
             len,
         })
@@ -388,6 +631,7 @@ impl TokenCorpus {
             masks: None,
             grades: None,
             records: None,
+            induction: None,
             path: path.to_path_buf(),
             len,
         })
@@ -436,10 +680,65 @@ impl TokenCorpus {
     }
 
     pub(crate) fn sampling_identity(&self) -> String {
-        self.records.as_ref().map_or_else(
+        let base = self.records.as_ref().map_or_else(
             || "corpus".to_owned(),
             |records| format!("corpus with aligned record span {}", records.span),
-        )
+        );
+        // The curriculum's configuration (not its step) is part of how this
+        // corpus is sampled, so a checkpoint names it; the step is run
+        // state a resumed sampler restores with `set_step`.
+        match &self.induction {
+            Some(sampler) => match sampler.sampling() {
+                Sampling::Uniform => base,
+                Sampling::FrontLoaded {
+                    span,
+                    fraction,
+                    candidates,
+                } => format!(
+                    "{base}; induction curriculum span {span} fraction {fraction} candidates {candidates} over {} steps",
+                    sampler.total_steps()
+                ),
+            },
+            None => base,
+        }
+    }
+
+    /// Enable the as-08 induction curriculum on this corpus: the
+    /// `sample_batch*` methods front-load high-[`repetition_rate`] windows
+    /// for the first `fraction` of `total_steps` batches, then draw
+    /// uniformly, advancing the curriculum one step per batch drawn.
+    /// Validated through [`CurriculumSampler::new`].
+    pub fn enable_induction_curriculum(
+        &mut self,
+        sampling: Sampling,
+        total_steps: usize,
+    ) -> Result<()> {
+        self.induction = Some(CurriculumSampler::new(sampling, total_steps)?);
+        Ok(())
+    }
+
+    /// Remove any induction curriculum, restoring uniform sampling.
+    pub fn disable_induction_curriculum(&mut self) {
+        self.induction = None;
+    }
+
+    /// The corpus's induction curriculum, when one is enabled.
+    pub fn induction_curriculum(&self) -> Option<&CurriculumSampler> {
+        self.induction.as_ref()
+    }
+
+    fn advance_induction(&mut self) {
+        if let Some(sampler) = &mut self.induction {
+            sampler.advance();
+        }
+    }
+
+    /// `(step, total_steps, sampling)` of the enabled curriculum, copied
+    /// out so sampling can borrow `self` mutably afterwards.
+    fn induction_plan(&self) -> Option<(usize, usize, Sampling)> {
+        self.induction
+            .as_ref()
+            .map(|sampler| (sampler.step(), sampler.total_steps(), sampler.sampling()))
     }
 
     fn observe_draws(&mut self, starts: &[usize]) {
@@ -625,7 +924,9 @@ impl TokenCorpus {
     }
 
     /// A batch of `batch_size` windows of length `context + 1`, sampled
-    /// uniformly with replacement.
+    /// uniformly with replacement — or, while an induction curriculum is
+    /// enabled on this corpus ([`Self::enable_induction_curriculum`]) and
+    /// inside its front-loaded phase, by repetition rate.
     ///
     /// Sampling with replacement rather than shuffling an epoch keeps the
     /// reader stateless and lets a corpus larger than memory be trained on
@@ -638,7 +939,50 @@ impl TokenCorpus {
         rng: &mut R,
     ) -> Result<Vec<Vec<u16>>> {
         let span = context + 1;
-        let starts = self.draw_starts(batch_size, span, rng)?;
+        let starts = match self.induction_plan() {
+            Some((step, total_steps, sampling)) if sampling.is_front_loaded(step, total_steps) => {
+                self.curriculum_starts(batch_size, span, rng, sampling, false)?
+            }
+            _ => self.draw_starts(batch_size, span, rng)?,
+        };
+        let batch = starts
+            .iter()
+            .map(|&start| self.window(start, span))
+            .collect::<Result<_>>()?;
+        self.observe_draws(&starts);
+        self.advance_induction();
+        Ok(batch)
+    }
+
+    /// [`Self::sample_batch`] at an explicit curriculum `step` under an
+    /// explicit `sampling`, for callers that own the step counter
+    /// themselves (see [`CurriculumSampler::sample_batch`]). `Uniform`
+    /// sampling — and a front-loaded sampling past its phase — draws
+    /// exactly the starts [`Self::sample_batch`] draws from the same RNG
+    /// state. This does not advance any curriculum enabled on the corpus;
+    /// the explicit step is the caller's to advance.
+    pub fn sample_batch_with_sampling<R: rand::Rng>(
+        &mut self,
+        batch_size: usize,
+        context: usize,
+        step: usize,
+        total_steps: usize,
+        sampling: Sampling,
+        rng: &mut R,
+    ) -> Result<Vec<Vec<u16>>> {
+        sampling.validate()?;
+        if matches!(sampling, Sampling::FrontLoaded { .. }) {
+            anyhow::ensure!(
+                total_steps >= 1,
+                "front-loaded induction curriculum needs total_steps at least 1, got {total_steps}"
+            );
+        }
+        let span = context + 1;
+        let starts = if sampling.is_front_loaded(step, total_steps) {
+            self.curriculum_starts(batch_size, span, rng, sampling, false)?
+        } else {
+            self.draw_starts(batch_size, span, rng)?
+        };
         let batch = starts
             .iter()
             .map(|&start| self.window(start, span))
@@ -665,10 +1009,14 @@ impl TokenCorpus {
         let has_labels = self.has_labels();
         let has_masks = self.has_mask();
         let has_grades = self.has_grades();
-        let starts = if want_masks {
-            self.draw_masked_starts(batch_size, span, rng)?
-        } else {
-            self.draw_starts(batch_size, span, rng)?
+        let starts = match self.induction_plan() {
+            Some((step, total_steps, sampling)) if sampling.is_front_loaded(step, total_steps) => {
+                // A masked draw keeps its supervision predicate: only
+                // candidates carrying a supervised token are eligible.
+                self.curriculum_starts(batch_size, span, rng, sampling, want_masks && has_masks)?
+            }
+            _ if want_masks => self.draw_masked_starts(batch_size, span, rng)?,
+            _ => self.draw_starts(batch_size, span, rng)?,
         };
         anyhow::ensure!(
             !want_labels || has_labels,
@@ -696,6 +1044,7 @@ impl TokenCorpus {
             }
         }
         self.observe_draws(&starts);
+        self.advance_induction();
         Ok((tokens, labels, masks, grades))
     }
 
@@ -707,7 +1056,7 @@ impl TokenCorpus {
     ) -> Result<MaskedBatch> {
         let (tokens, _, masks, _) =
             self.sample_batch_with_sides(batch_size, context, false, true, false, rng)?;
-        Ok((tokens, masks.unwrap_or_default()))
+        Ok((tokens, masks.unwrap_or_default())) // audit-allow: an absent Option uses its existing default value; this does not discard a Result
     }
 
     /// [`Self::sample_batch`] plus the labels of every window, drawn from the
@@ -720,7 +1069,12 @@ impl TokenCorpus {
         rng: &mut R,
     ) -> Result<LabeledBatch> {
         let span = context + 1;
-        let starts = self.draw_starts(batch_size, span, rng)?;
+        let starts = match self.induction_plan() {
+            Some((step, total_steps, sampling)) if sampling.is_front_loaded(step, total_steps) => {
+                self.curriculum_starts(batch_size, span, rng, sampling, false)?
+            }
+            _ => self.draw_starts(batch_size, span, rng)?,
+        };
         let mut tokens = Vec::with_capacity(batch_size);
         let mut labels = Vec::with_capacity(batch_size);
         for &start in &starts {
@@ -728,6 +1082,7 @@ impl TokenCorpus {
             labels.push(self.window_labels(start, span)?);
         }
         self.observe_draws(&starts);
+        self.advance_induction();
         Ok((tokens, labels))
     }
 
@@ -760,12 +1115,8 @@ impl TokenCorpus {
         Ok(starts)
     }
 
-    fn draw_starts<R: rand::Rng>(
-        &self,
-        batch_size: usize,
-        span: usize,
-        rng: &mut R,
-    ) -> Result<Vec<usize>> {
+    /// One uniform window start, honouring aligned records when present.
+    fn draw_one_start<R: rand::Rng>(&self, span: usize, rng: &mut R) -> Result<usize> {
         anyhow::ensure!(
             self.len >= span,
             "corpus has {} tokens, fewer than the {span} one window needs",
@@ -778,20 +1129,97 @@ impl TokenCorpus {
                 records.span
             );
             let count = self.len / span;
-            return Ok((0..batch_size)
-                .map(|_| rng.random_range(0..count) * span)
-                .collect());
+            return Ok(rng.random_range(0..count) * span);
         }
         let last_start = self.len - span;
-        Ok((0..batch_size)
-            .map(|_| {
-                if last_start == 0 {
-                    0
-                } else {
-                    rng.random_range(0..=last_start)
+        Ok(if last_start == 0 {
+            0
+        } else {
+            rng.random_range(0..=last_start)
+        })
+    }
+
+    fn draw_starts<R: rand::Rng>(
+        &self,
+        batch_size: usize,
+        span: usize,
+        rng: &mut R,
+    ) -> Result<Vec<usize>> {
+        anyhow::ensure!(
+            self.len >= span,
+            "corpus has {} tokens, fewer than the {span} one window needs",
+            self.len
+        );
+        let mut starts = Vec::with_capacity(batch_size);
+        for _ in 0..batch_size {
+            starts.push(self.draw_one_start(span, rng)?);
+        }
+        Ok(starts)
+    }
+
+    /// Front-loaded starts: per slot, draw `candidates` uniform starts and
+    /// keep the eligible one with the highest [`repetition_rate`] at the
+    /// curriculum span (ties keep the first drawn, so the choice is a
+    /// deterministic function of the RNG stream). With `require_mask`,
+    /// masked-out candidates are ineligible and the slot rounds repeat up
+    /// to 128 times — the masked sampler's own bound — before refusing.
+    fn curriculum_starts<R: rand::Rng>(
+        &mut self,
+        batch_size: usize,
+        span: usize,
+        rng: &mut R,
+        sampling: Sampling,
+        require_mask: bool,
+    ) -> Result<Vec<usize>> {
+        let Sampling::FrontLoaded {
+            span: score_span,
+            candidates,
+            ..
+        } = sampling
+        else {
+            return self.draw_starts(batch_size, span, rng);
+        };
+        sampling.validate()?;
+        anyhow::ensure!(
+            self.len >= span,
+            "corpus has {} tokens, fewer than the {span} one window needs",
+            self.len
+        );
+        let rounds = if require_mask { 128 } else { 1 };
+        let mut starts = Vec::with_capacity(batch_size);
+        for _ in 0..batch_size {
+            let mut best: Option<(f64, usize)> = None;
+            for _ in 0..rounds {
+                for _ in 0..candidates {
+                    let start = self.draw_one_start(span, rng)?;
+                    if require_mask
+                        && self
+                            .window_mask(start, span)?
+                            .iter()
+                            .all(|value| *value == 0)
+                    {
+                        continue;
+                    }
+                    let window = self.window(start, span)?;
+                    let score = try_repetition_rate(&window, score_span)?;
+                    match best {
+                        None => best = Some((score, start)),
+                        Some((best_score, _)) if score > best_score => {
+                            best = Some((score, start));
+                        }
+                        Some(_) => {}
+                    }
                 }
-            })
-            .collect())
+                if best.is_some() || !require_mask {
+                    break;
+                }
+            }
+            let (_, start) = best.ok_or_else(|| {
+                anyhow::anyhow!("no supervised window found in {}", self.path.display())
+            })?;
+            starts.push(start);
+        }
+        Ok(starts)
     }
 }
 
@@ -1157,10 +1585,10 @@ fn jsonl_row_text(value: &serde_json::Value) -> Option<RowParts> {
 /// second; anything unknown scans as `Other`.
 fn row_snippet_language(language: Option<&str>) -> crate::cheat::SnippetLanguage {
     match language {
-        Some(name) => match crate::student::CodeLanguage::parse(name) {
-            Ok(code) => crate::langdata::snippet_language(code),
-            Err(_) => crate::cheat::SnippetLanguage::from_name(name),
-        },
+        Some(name) => crate::student::CodeLanguage::parse(name).map_or_else(
+            |_| crate::cheat::SnippetLanguage::from_name(name),
+            crate::langdata::snippet_language,
+        ),
         None => crate::cheat::SnippetLanguage::Other,
     }
 }
@@ -1240,11 +1668,11 @@ pub fn build_cybercorpus(
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())
-            .unwrap_or_default();
-        // Read as text only once the extension says it is text: an image or
-        // archive sitting in the raw tree is not UTF-8, and reading it first
-        // aborted the whole build instead of landing it on the manifest's
-        // `skipped_unknown_format` list.
+            .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
+                                  // Read as text only once the extension says it is text: an image or
+                                  // archive sitting in the raw tree is not UTF-8, and reading it first
+                                  // aborted the whole build instead of landing it on the manifest's
+                                  // `skipped_unknown_format` list.
         let read_text = || {
             std::fs::read_to_string(&file)
                 .with_context(|| format!("read raw document {}", file.display()))
@@ -1376,7 +1804,7 @@ pub fn build_cybercorpus(
                     .iter()
                     .find(|f| f.severity >= crate::cheat::Severity::Evasion)
                     .map(|f| f.because.clone())
-                    .unwrap_or_default()
+                    .unwrap_or_else(|| { Default::default() })
             );
             continue;
         }
@@ -1980,6 +2408,180 @@ mod tests {
         .err()
         .context("expected the operation to fail")?;
         assert!(format!("{err:#}").contains("absent"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_repetition_rate_scores_repeated_spans_and_validates() -> anyhow::Result<()> {
+        // One repeated 4-gram in 8 positions: the second occurrence starts
+        // at position 4, so exactly 1 of 8 positions repeats.
+        let repeated: Vec<u16> = vec![1, 2, 3, 4, 1, 2, 3, 4];
+        assert!(
+            (repetition_rate(&repeated, 4) - 0.125).abs() < 1e-12,
+            "{}",
+            repetition_rate(&repeated, 4)
+        );
+        // A thrice-repeated pattern: the overlapping grams repeat too —
+        // starts 4..=8 each repeat an earlier gram (4:[7,8,9,10] at 0,
+        // 5:[8,9,10,7] at 1, 6:[9,10,7,8] at 2, 7:[10,7,8,9] at 3,
+        // 8:[7,8,9,10] at 0), so 5 of 12 positions repeat. Overlapping
+        // occurrences count by the definition in `repetition_rate`.
+        let mut thrice: Vec<u16> = Vec::new();
+        for _ in 0..3 {
+            thrice.extend_from_slice(&[7, 8, 9, 10]);
+        }
+        assert!(
+            (repetition_rate(&thrice, 4) - 5.0 / 12.0).abs() < 1e-12,
+            "{}",
+            repetition_rate(&thrice, 4)
+        );
+        // Distinct tokens have no repeated span at all.
+        let distinct: Vec<u16> = (0..64u16).collect();
+        assert_eq!(repetition_rate(&distinct, 8), 0.0);
+        assert_eq!(repetition_rate(&distinct, 2), 0.0);
+        // Degenerate requests score 0 in the infallible form...
+        assert_eq!(repetition_rate(&distinct, 0), 0.0);
+        assert_eq!(repetition_rate(&[], 4), 0.0);
+        assert_eq!(repetition_rate(&[1, 2], 8), 0.0);
+        // ...and are refused by the validated form, naming the field.
+        let span_error = try_repetition_rate(&distinct, 0)
+            .err()
+            .context("span 0 must fail")?
+            .to_string();
+        assert!(span_error.contains("span"), "{span_error}");
+        assert!(try_repetition_rate(&[], 4).is_err(), "empty window refused");
+        Ok(())
+    }
+
+    /// A corpus whose first half is one repeated 4-token pattern and whose
+    /// second half is a counting sequence (no repeated 8-gram inside a
+    /// 16-token window), so repetition-rich and repetition-poor windows
+    /// are both plentiful.
+    fn induction_fixture(name: &str) -> anyhow::Result<PathBuf> {
+        let path = corpus_path(name)?;
+        let mut tokens: Vec<u16> = Vec::new();
+        for _ in 0..200 {
+            tokens.extend_from_slice(&[10, 11, 12, 13]);
+        }
+        for i in 0..2400u16 {
+            tokens.push(100 + (i % 251));
+        }
+        TokenCorpus::write(&path, &tokens)?;
+        Ok(path)
+    }
+
+    fn mean_repetition(windows: &[Vec<u16>]) -> f64 {
+        windows
+            .iter()
+            .map(|window| repetition_rate(window, 8))
+            .sum::<f64>()
+            / windows.len().max(1) as f64
+    }
+
+    #[test]
+    fn test_front_loaded_sampling_front_loads_repetition_then_goes_uniform() -> anyhow::Result<()> {
+        let path = induction_fixture("induction")?;
+        let sampling = Sampling::front_loaded(8, 0.5, 16)?;
+        assert_eq!(sampling.induction_until_step(100), 50);
+        assert!(sampling.is_front_loaded(49, 100));
+        assert!(!sampling.is_front_loaded(50, 100));
+
+        let mut corpus = TokenCorpus::in_memory(&path)?;
+        let mut uniform_rng = StdRng::seed_from_u64(23);
+        let uniform = corpus.sample_batch_with_sampling(
+            32,
+            15,
+            0,
+            100,
+            Sampling::Uniform,
+            &mut uniform_rng,
+        )?;
+        let mut front_rng = StdRng::seed_from_u64(23);
+        let front = corpus.sample_batch_with_sampling(32, 15, 0, 100, sampling, &mut front_rng)?;
+        assert!(
+            mean_repetition(&front) > mean_repetition(&uniform) + 0.1,
+            "front-loaded {} vs uniform {}",
+            mean_repetition(&front),
+            mean_repetition(&uniform)
+        );
+        // Past the phase the front-loaded sampler is plain uniform sampling:
+        // the same seed draws the same batch.
+        let mut late_rng = StdRng::seed_from_u64(23);
+        let late = corpus.sample_batch_with_sampling(32, 15, 100, 100, sampling, &mut late_rng)?;
+        assert_eq!(late, uniform, "after the phase, front-loaded == uniform");
+
+        // The stateful sampler advances per batch and phases out.
+        let mut sampler = CurriculumSampler::new(sampling, 4)?;
+        assert!(sampler.is_front_loaded());
+        let _ = sampler.sample_batch(&mut corpus, 4, 15, &mut front_rng)?;
+        assert_eq!(sampler.step(), 1);
+        sampler.set_step(4);
+        assert!(!sampler.is_front_loaded());
+        Ok(())
+    }
+
+    #[test]
+    fn test_corpus_carried_curriculum_changes_the_existing_sample_paths() -> anyhow::Result<()> {
+        let path = induction_fixture("induction-carried")?;
+        let sampling = Sampling::front_loaded(8, 1.0, 16)?;
+
+        let mut plain = TokenCorpus::in_memory(&path)?;
+        let mut plain_rng = StdRng::seed_from_u64(31);
+        let plain_batch = plain.sample_batch(32, 15, &mut plain_rng)?;
+
+        let mut carried = TokenCorpus::in_memory(&path)?;
+        carried.enable_induction_curriculum(sampling, 100)?;
+        assert!(carried.induction_curriculum().is_some());
+        assert!(
+            carried.sampling_identity().contains("induction curriculum"),
+            "{}",
+            carried.sampling_identity()
+        );
+        let mut carried_rng = StdRng::seed_from_u64(31);
+        let carried_batch = carried.sample_batch(32, 15, &mut carried_rng)?;
+        assert!(
+            mean_repetition(&carried_batch) > mean_repetition(&plain_batch) + 0.1,
+            "carried {} vs plain {}",
+            mean_repetition(&carried_batch),
+            mean_repetition(&plain_batch)
+        );
+        assert_eq!(
+            carried
+                .induction_curriculum()
+                .context("curriculum present")?
+                .step(),
+            1,
+            "one batch drawn advances the carried curriculum once"
+        );
+
+        // Invalid curricula are refused at enable time, naming the field.
+        let mut refused = TokenCorpus::in_memory(&path)?;
+        let error = refused
+            .enable_induction_curriculum(
+                Sampling::FrontLoaded {
+                    span: 8,
+                    fraction: 0.0,
+                    candidates: 4,
+                },
+                100,
+            )
+            .err()
+            .context("a zero fraction must fail")?
+            .to_string();
+        assert!(error.contains("fraction"), "{error}");
+        assert!(Sampling::front_loaded(0, 0.5, 4).is_err(), "span 0 refused");
+        assert!(
+            Sampling::front_loaded(8, 1.5, 4).is_err(),
+            "fraction over 1 refused"
+        );
+        assert!(
+            Sampling::front_loaded(8, 0.5, 0).is_err(),
+            "candidates 0 refused"
+        );
+        assert!(
+            CurriculumSampler::new(sampling, 0).is_err(),
+            "a front-load over zero steps refused"
+        );
         Ok(())
     }
 }

@@ -81,7 +81,7 @@ fn main() -> Result<()> {
             32,
             32,
         ]);
-        let output = engine.classify(inputs, &mut rng);
+        let output = engine.classify(inputs, &mut rng)?;
         let correct = output
             .labels
             .iter()
@@ -103,7 +103,7 @@ fn main() -> Result<()> {
         let pixels: Vec<f32> = normalized(&bytes).collect();
         let input =
             Tensor::<Cpu, 1>::from_floats(pixels.as_slice(), &device).reshape([1, 3, 32, 32]);
-        let output = engine.classify(input, &mut rng);
+        let output = engine.classify(input, &mut rng)?;
         let label = output
             .labels
             .first()

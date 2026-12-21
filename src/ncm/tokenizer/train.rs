@@ -310,6 +310,11 @@ pub struct LossParts {
     pub recon_ce: f64,
     pub commitment: f64,
     pub codebook: f64,
+    /// The commitment term as the loss reads it: each level's slice weighted
+    /// by its own `commitment_beta_of`. Equal to `commitment` whenever every
+    /// level's β is the global one.
+    #[serde(default)]
+    pub commitment_weighted: f64,
     pub intent: f64,
     /// Token accuracy of the training reconstruction (at each sample's cutoff).
     pub accuracy: f64,
@@ -321,6 +326,7 @@ impl LossParts {
         self.recon_ce += other.recon_ce * weight;
         self.commitment += other.commitment * weight;
         self.codebook += other.codebook * weight;
+        self.commitment_weighted += other.commitment_weighted * weight;
         self.intent += other.intent * weight;
         self.accuracy += other.accuracy * weight;
     }
@@ -336,6 +342,8 @@ pub struct MicroOutcome<B: AutodiffBackend> {
     /// Per-row reconstruction CE (each row at its cutoff), read from the
     /// detached logits; empty unless requested.
     pub row_ce: Vec<f64>,
+    /// The quantization's per-level commitment shares, for the certificates.
+    pub shares: Vec<f64>,
 }
 
 fn scalar<B: Backend>(t: Tensor<B, 1>) -> f64 {
@@ -510,7 +518,15 @@ fn micro_step_with_padding_loss<B: AutodiffBackend>(
     objective: (Option<PaddingLoss>, Option<usize>),
 ) -> Result<MicroOutcome<B>> {
     let tokenizer = &trainee.tokenizer;
-    let beta = tokenizer.config().commitment_beta;
+    let config = tokenizer.config();
+    // The per-level commitment weights: level `k`'s slice of the commitment
+    // term carries `commitment_beta_of(k)`, so raising one level's β raises
+    // the pressure on that level's assignment alone. With every level's β at
+    // the global value the weighted term is the unweighted one exactly, which
+    // `per_level_commitment_is_the_global_term_by_default` checks.
+    let betas: Vec<f64> = (0..config.schedule.levels())
+        .map(|level| config.commitment_beta_of(level))
+        .collect();
     let [b, l] = tokens.dims();
     let z = tokenizer.latents(tokens.clone())?;
     let q = tokenizer.quantize(z.clone(), Some(cutoffs), true)?;
@@ -560,7 +576,25 @@ fn micro_step_with_padding_loss<B: AutodiffBackend>(
         (z.clone().detach() - q.selected.clone()).powf_scalar(2.0),
         weights.as_ref(),
     );
-    let mut total = recon.clone() + commitment.clone().mul_scalar(beta) + codebook.clone();
+    // Weight each level's slice of the commitment by its own β. The slices
+    // partition the commitment, so Σ_k β_k · share_k · commitment is the
+    // commitment itself when every β_k is the global value.
+    let weighted_commitment = {
+        let shares: &[f64] = &q.commitment_shares;
+        anyhow::ensure!(
+            shares.len() == betas.len(),
+            "{} commitment shares for {} levels",
+            shares.len(),
+            betas.len()
+        );
+        let factor: f64 = shares
+            .iter()
+            .zip(&betas)
+            .map(|(share, beta)| share * beta)
+            .sum();
+        commitment.clone().mul_scalar(factor)
+    };
+    let mut total = recon.clone() + weighted_commitment.clone() + codebook.clone();
     let mut intent_value = 0.0;
     if let Some((config, reader)) = intent.filter(|(config, _)| config.is_active()) {
         let head = trainee
@@ -576,6 +610,7 @@ fn micro_step_with_padding_loss<B: AutodiffBackend>(
         total: scalar(total.clone()),
         recon_ce: scalar(recon),
         commitment: scalar(commitment),
+        commitment_weighted: scalar(weighted_commitment.clone()),
         codebook: scalar(codebook),
         intent: intent_value,
         accuracy: correct as f64 / (b * l) as f64,
@@ -586,6 +621,7 @@ fn micro_step_with_padding_loss<B: AutodiffBackend>(
         losses,
         stats: q.stats,
         pooled: q.pooled,
+        shares: q.commitment_shares,
         row_ce,
     })
 }
@@ -972,7 +1008,7 @@ fn draw_windows<R: Rng>(
 
 enum TrainingTokens {
     Resident(Vec<u16>),
-    Aligned(TokenCorpus),
+    Aligned(Box<TokenCorpus>),
 }
 
 impl TrainingTokens {
@@ -1078,7 +1114,7 @@ fn training_data(config: &TokenizerTrainConfig) -> Result<(TrainingTokens, Vec<V
         sets.iter().any(|set| !set.windows.is_empty()),
         "no validation set has a full {len}-token window"
     );
-    Ok((TrainingTokens::Aligned(train), sets))
+    Ok((TrainingTokens::Aligned(Box::new(train)), sets))
 }
 
 fn draw_cutoffs<R: Rng>(batch: usize, levels: usize, p: f64, rng: &mut R) -> Vec<usize> {
@@ -2797,6 +2833,86 @@ pub(crate) fn field_dro_closed_form_residual(step: FieldDroStep) -> Result<f64> 
 /// The certificate's residual: the closed-form residual of
 /// [`field_dro_step`], or infinity when a wrong (additive) step would pass
 /// the same check, since a check that cannot fail certifies nothing.
+/// What the two per-level commitment certificates measured.
+pub(crate) struct PerLevelCommitmentCheck {
+    /// The weighted commitment term with every β at the global value, differenced
+    /// against the unweighted one.
+    pub default_residual: f64,
+    /// The observed change in the total loss when one level's β is raised,
+    /// differenced against the analytic prediction for that level's slice.
+    pub isolation_residual: f64,
+}
+
+/// The per-level commitment weights, exercised through the real trainer.
+///
+/// The commitment `MSE(z, sg[ẑ])` is one scalar, and the quantizer's
+/// commitment shares partition it, so `Σ_k β_k · share_k · commitment` is the
+/// commitment itself when every β is the global value — and raising one level's
+/// β moves the loss by exactly `(β' − β) · share_k · commitment`. Both are
+/// measured on a real micro-batch rather than asserted from the arithmetic.
+pub(crate) fn per_level_commitment_check() -> Result<PerLevelCommitmentCheck> {
+    type Ad = burn_autodiff::Autodiff<burn_ndarray::NdArray<f32>>;
+    let device = Default::default();
+    let (model, tokens) = super::micro_tokenizer::<Ad>(61, 3, &device)?;
+    let config = model.config().clone();
+    let levels = config.schedule.levels();
+    let cutoffs: Vec<usize> = vec![levels, levels, levels];
+    let beta = config.commitment_beta;
+
+    // The same tokenizer, with only the per-level vector changed: a rebuild
+    // would draw different weights and measure the draw instead of the knob.
+    let trainee = |overrides: Vec<f64>| -> Result<NcmTrainee<Ad>> {
+        let tokenizer = if overrides.is_empty() {
+            model.clone()
+        } else {
+            model.with_level_commitment_beta(overrides)
+        };
+        Ok(NcmTrainee {
+            tokenizer,
+            intent: None,
+        })
+    };
+
+    // Off: no per-level vector at all.
+    let off = micro_step(&trainee(Vec::new())?, tokens.clone(), &cutoffs, 1.0, None)?;
+    // Present but equal to the global value for every level.
+    let equal = micro_step(
+        &trainee(vec![beta; levels])?,
+        tokens.clone(),
+        &cutoffs,
+        1.0,
+        None,
+    )?;
+    // The weighted term is the global term: β_k = β for every k gives
+    // Σ_k β share_k · commitment = β · commitment, which is what the
+    // undecoupled trainer adds. And the *loss* is unchanged.
+    let weighted_matches_global =
+        (equal.losses.commitment_weighted - beta * equal.losses.commitment).abs();
+    let loss_is_unchanged = (off.losses.total - equal.losses.total).abs();
+    let default_residual = weighted_matches_global + loss_is_unchanged;
+
+    // One level's β raised by a fixed amount.
+    let bumped = beta + 0.75;
+    let mut betas = vec![beta; levels];
+    if let Some(first) = betas.first_mut() {
+        *first = bumped;
+    }
+    let moved = micro_step(&trainee(betas)?, tokens, &cutoffs, 1.0, None)?;
+    // The prediction: the loss moves by (bumped − beta) times level 0's slice.
+    let share = equal
+        .shares
+        .first()
+        .copied()
+        .ok_or_else(|| anyhow::anyhow!("no commitment shares"))?;
+    let predicted = (bumped - beta) * share * equal.losses.commitment;
+    let observed = moved.losses.total - equal.losses.total;
+    let isolation_residual = (observed - predicted).abs();
+    Ok(PerLevelCommitmentCheck {
+        default_residual,
+        isolation_residual,
+    })
+}
+
 pub(crate) fn field_dro_check() -> Result<f64> {
     let control = field_dro_closed_form_residual(additive_field_step)?;
     let real = field_dro_closed_form_residual(field_dro_step)?;
@@ -3369,6 +3485,68 @@ mod tests {
         assert!(ce(last)? < ce(first)?, "CE {} -> {}", ce(first)?, ce(last)?);
         assert!(report.render().contains("codebook usage"));
         std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+    /// A per-level commitment weight moves only its own level's slice of the
+    /// loss: the total changes by exactly (β' − β) · share_k · commitment,
+    /// which is the identity `a_per_level_beta_moves_only_its_own_level` checks
+    /// through the certificate suite — here, straight.
+    #[test]
+    fn a_per_level_beta_moves_only_its_own_level() -> anyhow::Result<()> {
+        type Ad = burn_autodiff::Autodiff<burn_ndarray::NdArray<f32>>;
+        let device = Default::default();
+        let (model, tokens) = crate::ncm::tokenizer::micro_tokenizer::<Ad>(61, 3, &device)?;
+        let config = model.config().clone();
+        let levels = config.schedule.levels();
+        let beta = config.commitment_beta;
+        let cutoffs: Vec<usize> = vec![levels; 3];
+        let steps = |overrides: Vec<f64>| -> anyhow::Result<LossParts> {
+            let tokenizer = if overrides.is_empty() {
+                model.clone()
+            } else {
+                model.with_level_commitment_beta(overrides)
+            };
+            let trainee = NcmTrainee {
+                tokenizer,
+                intent: None,
+            };
+            Ok(micro_step(&trainee, tokens.clone(), &cutoffs, 1.0, None)?.losses)
+        };
+        let baseline = steps(Vec::new())?;
+        // The undecoupled term is the global one.
+        let equal = steps(vec![beta; levels])?;
+        assert!(
+            (equal.commitment_weighted - beta * equal.commitment).abs() < 1e-9,
+            "an all-equal β vector must reproduce the global commitment term"
+        );
+        assert!(
+            (equal.total - baseline.total).abs() < 1e-9,
+            "an all-equal β vector must not change the loss"
+        );
+        // Raising one level's β moves the loss by that level's slice.
+        let bumped = beta + 0.75;
+        let mut betas = vec![beta; levels];
+        if let Some(first) = betas.first_mut() {
+            *first = bumped;
+        }
+        let moved = steps(betas)?;
+        // The shares of this batch's own quantization.
+        let z = model.latents(tokens.clone())?;
+        let q = model.quantize(z, None, false)?;
+        let level_zero = q.commitment_shares.first().copied().unwrap_or(0.0);
+        let predicted = (bumped - beta) * level_zero * equal.commitment;
+        let observed = moved.total - equal.total;
+        assert!(
+            (observed - predicted).abs() < 1e-6,
+            "the loss moved by {observed} but the prediction was {predicted}"
+        );
+        // Every other level's contribution is untouched, so raising *all* of
+        // them by the same amount reproduces the global term again.
+        let all_bumped = steps(vec![bumped; levels])?;
+        assert!(
+            (all_bumped.commitment_weighted - bumped * all_bumped.commitment).abs() < 1e-9,
+            "raising every level's β by the same amount must scale, not reshape"
+        );
         Ok(())
     }
 }

@@ -259,7 +259,11 @@ pub fn grade(answer: impl Borrow<Answer>, prediction: Option<&Prediction>) -> Ve
         }
         return Verdict::without_answer(status);
     }
-    let text = prediction.response.as_deref().unwrap_or_default().trim();
+    let text = prediction
+        .response
+        .as_deref()
+        .unwrap_or_default() // audit-allow: an absent Option uses its existing default value; this does not discard a Result
+        .trim();
     if text.is_empty() {
         return Verdict::without_answer(OutcomeStatus::Empty);
     }

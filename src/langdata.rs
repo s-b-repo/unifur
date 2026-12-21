@@ -3046,7 +3046,7 @@ fn run_language(
             let hit = codegen_eval::decontaminate(index, task_text, "repo-native-eval");
             if hit.is_contaminated {
                 decontam_hits += 1;
-                let example = hit.example.unwrap_or_default();
+                let example = hit.example.unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
                 rejects.push(RejectRecord {
                     id: candidate.seed.id.clone(),
                     language: language.name().to_string(),

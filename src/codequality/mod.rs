@@ -230,8 +230,10 @@ pub struct CompositeAnalyzer<L: CodeAnalyzer> {
     lexical: Option<crate::antipattern::Labeler>,
     /// Structural heuristics. `None` means: do not include this dimension.
     structural: Option<StructuralAnalyzer>,
-    /// Optional external tool, behind the `codequality-external` feature.
-    #[cfg_attr(not(feature = "codequality-external"), allow(dead_code))]
+    /// Optional external tool. The dimension is scored in every build:
+    /// with the `codequality-external` feature off a configured analyzer
+    /// is refused by name (see [`ExternalAnalyzer::score`]) and contributes
+    /// no dimension, which is what makes the field live in both builds.
     external: Option<ExternalAnalyzer>,
     /// Suppression/skip/stub density ([`polyglot_density`]). Off unless
     /// [`Self::with_polyglot`] turns it on, so every existing score is
@@ -290,7 +292,6 @@ impl<L: CodeAnalyzer> CodeAnalyzer for CompositeAnalyzer<L> {
                 dimensions.push(Dimension::new("polyglot", polyglot_density(lang, source)));
             }
         }
-        #[cfg(feature = "codequality-external")]
         if let Some(ext) = &self.external {
             match ext.score(source) {
                 Ok(Some(score)) => dimensions.push(Dimension::new("external", score)),
@@ -577,11 +578,13 @@ fn naming_consistency(source: &str) -> (usize, usize, usize) {
     (snake_violations, camel_violations, total)
 }
 
-/// Stub for an external-tool-backed analyzer. The actual shelling-out
-/// happens in [`crate::codequality::external`] behind the
-/// `codequality-external` Cargo feature; with the feature off this type
-/// exists but always returns `None`, so the rest of the pipeline works
-/// identically.
+/// An external-tool-backed analyzer. The actual shelling-out happens in
+/// [`crate::codequality::external`] behind the `codequality-external` Cargo
+/// feature; with the feature off a *configured* analyzer is refused by name
+/// (see [`Self::score`]) rather than silently returning `None`, so a caller
+/// that asked for a tool it cannot run hears about it — while an
+/// unconfigured analyzer (`ExternalAnalyzer::default()`, the empty command)
+/// still declines quietly in every build.
 #[derive(Debug, Clone, Default)]
 pub struct ExternalAnalyzer {
     /// Free-form name recorded in the score report ("clippy", "ruff", ...).
@@ -626,14 +629,14 @@ impl ExternalAnalyzer {
         }
     }
 
-    /// Score `source` by shelling out to the configured command. Disabled
-    /// when the `codequality-external` feature is off; the score is then
-    /// always `None`, and the composite analyzer simply skips the
-    /// dimension. The `source` argument is unused in that case.
+    /// Score `source` by shelling out to the configured command.
     ///
-    /// `Ok(None)` means the analyzer declined (no command configured, or the
-    /// feature is off); `Err` means it was configured but could not run.
-    #[cfg_attr(not(feature = "codequality-external"), allow(unused_variables))]
+    /// `Ok(None)` means the analyzer declined (nothing configured). `Err`
+    /// means it was configured but could not run — including the build
+    /// without the `codequality-external` feature, where a configured
+    /// analyzer is refused by name instead of being silently skipped: the
+    /// composite analyzer then records no external dimension (never a clean
+    /// score) and says why on stderr.
     pub fn score(&self, source: &str) -> anyhow::Result<Option<f32>> {
         crate::codequality::external::run(self, source)
     }
@@ -907,10 +910,22 @@ mod tests {
 
     #[test]
     fn test_external_analyzer_without_feature_is_a_no_op() {
-        // With the feature disabled, the external dimension simply does
-        // not contribute, regardless of what command was configured.
+        // With the feature disabled, an *unconfigured* analyzer declines
+        // quietly (Ok(None): the dimension simply does not contribute),
+        // while a *configured* one is refused by name — silently skipping
+        // a tool the user asked for would manufacture a clean score.
+        // (The `codequality::external_analyzer_without_feature_is_a_no_op`
+        // certificate encodes the same contract.)
         let ext = ExternalAnalyzer::new("clippy", vec!["cargo".into(), "clippy".into()]);
-        assert!(matches!(ext.score("fn main() {}"), Ok(None)));
+        let bare = ExternalAnalyzer::new("clippy", Vec::new());
+        if cfg!(feature = "codequality-external") {
+            // With the feature on, the configured analyzer actually runs;
+            // only the unconfigured decline is asserted here.
+            assert!(matches!(bare.score("fn main() {}"), Ok(None)));
+        } else {
+            assert!(ext.score("fn main() {}").is_err());
+            assert!(matches!(bare.score("fn main() {}"), Ok(None)));
+        }
     }
 
     #[test]

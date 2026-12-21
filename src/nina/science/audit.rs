@@ -119,12 +119,12 @@ pub fn parse_records(text: &str) -> Result<Vec<AuditRecord>> {
         };
         let (question, options, gold, lesson) = match (r.question, r.prompt, r.completion) {
             (Some(question), _, _) => {
-                let options = r.options.unwrap_or_default();
+                let options = r.options.unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
                 (question, options, r.correct, None)
             }
             (None, Some(prompt), completion) => {
                 let (question, options) = split_lesson_prompt(&prompt);
-                let completion = completion.unwrap_or_default();
+                let completion = completion.unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
                 let mut chars = completion.trim().chars();
                 let gold = match (chars.next(), chars.next()) {
                     (Some(c), None) => LETTERS.iter().position(|&l| l == c),
@@ -673,7 +673,7 @@ pub fn data_audit(records: &[AuditRecord], options: &DataAuditOptions) -> Result
                 .gold
                 .and_then(|g| record.options.get(g))
                 .map(|o| normalized_stem(o))
-                .unwrap_or_default();
+                .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
             families
                 .entry(record.source.as_str())
                 .or_default()

@@ -405,6 +405,9 @@ fn record_coarse_levels(
 }
 
 pub(super) fn run_evaluate(args: &EvaluateArgs, device: &NdArrayDevice) -> Result<String> {
+    if super::byte_instruction::is_pack(&args.pack)? {
+        return super::byte_instruction::evaluate_instruction_pack(args, device);
+    }
     let pack = Pack::load(&args.pack)?;
     let report = evaluate(args, &pack, device)?;
     let json = serde_json::to_string_pretty(&report)?;
@@ -797,6 +800,14 @@ struct Recipe {
     thinking_steps: usize,
     pad_budget: f64,
     rollout_probability: f64,
+    /// Weight of the decoded-token term (token cross-entropy through the
+    /// frozen decoder at the finest level, on top of greedy rollouts).
+    /// Absent (the default) keeps that term off, exactly as a recipe
+    /// written before this field existed trained. A positive weight also
+    /// turns loss-row chunking off, because the generator validator
+    /// requires hard-target training for chunked logit projections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decoded_token_weight: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     finest_loss_share: Option<f64>,
     chunk_rows: usize,
@@ -822,6 +833,7 @@ impl Default for Recipe {
             thinking_steps: 1,
             pad_budget: 0.05,
             rollout_probability: 0.5,
+            decoded_token_weight: None,
             finest_loss_share: None,
             chunk_rows: 128,
             checkpoint_every: 200,
@@ -858,6 +870,12 @@ impl Recipe {
         );
         if let Some(policy) = &self.policy {
             policy.validate()?;
+        }
+        if let Some(weight) = self.decoded_token_weight {
+            ensure!(
+                weight.is_finite() && weight >= 0.0,
+                "decoded_token_weight must be non-negative and finite, got {weight}"
+            );
         }
         if let Some(share) = self.finest_loss_share {
             ensure!(
@@ -923,8 +941,14 @@ impl Recipe {
             warmup_steps: self.generator_steps.saturating_sub(1).min(20),
             target_pad_budget: Some(self.pad_budget),
             finest_loss_share: (pack.response > 1).then_some(self.finest_loss_share.unwrap_or(0.5)),
-            loss_chunk_rows: Some(self.chunk_rows),
+            // Loss chunking is incompatible with the decoded-token term
+            // (the generator validator requires hard-target training for
+            // chunked projections), so enabling the term turns chunking
+            // off rather than failing recipe validation mid-run.
+            loss_chunk_rows: (self.decoded_token_weight.unwrap_or(0.0) == 0.0)
+                .then_some(self.chunk_rows),
             rollout_probability: Some(self.rollout_probability),
+            decoded_token_weight: self.decoded_token_weight,
             val_windows: self.validation_windows,
             checkpoint_every: self.checkpoint_every,
             out_dir: Some(directory),
@@ -962,6 +986,9 @@ pub(super) fn run_recipe(
     device: &NdArrayDevice,
     progress: &mut dyn FnMut(&str),
 ) -> Result<String> {
+    if super::byte_instruction::is_pack(&args.pack)? {
+        return super::byte_instruction::recipe(args, device, progress);
+    }
     use super::generator::{
         resume_point, train_generator, CodecShape, NcmGenerator, NcmTrainData, TrainSession,
     };
@@ -980,7 +1007,7 @@ pub(super) fn run_recipe(
     let codec_validation = pack.corpus("validation.codec.bin", pack.response)?;
     let train_path = pack.corpus("train.aligned.bin", pack.span())?;
     let validation_path = pack.corpus(Split::Validation.filename(), pack.span())?;
-    let _lock = lock_run(&args.out)?;
+    let lock = lock_run(&args.out)?;
     let pin_path = args.out.join("recipe.json");
     if pin_path.exists() {
         let old: serde_json::Value = serde_json::from_slice(&std::fs::read(&pin_path)?)?;
@@ -1194,5 +1221,74 @@ pub(super) fn run_recipe(
     });
     let json = serde_json::to_string_pretty(&report)?;
     crate::interop::write_atomic(&args.out.join("status.json"), json.as_bytes())?;
+    drop(lock);
     Ok(json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recipe_without_decoded_token_weight_keeps_it_off() -> Result<()> {
+        // A recipe written before the field existed parses with the term
+        // off, and serializes back without the key (skip-if-none), so a
+        // pinned recipe.json is unchanged.
+        let recipe: Recipe = serde_json::from_str("{}")?;
+        assert_eq!(recipe.decoded_token_weight, None);
+        let written = serde_json::to_value(&recipe)?;
+        assert!(
+            written.get("decoded_token_weight").is_none(),
+            "absent decoded_token_weight must not be recorded: {written}"
+        );
+        recipe.validate()?;
+        Ok(())
+    }
+
+    #[test]
+    fn recipe_decoded_token_weight_reaches_the_generator_config() -> Result<()> {
+        let recipe = Recipe {
+            decoded_token_weight: Some(0.5),
+            ..Recipe::default()
+        };
+        recipe.validate()?;
+        let pack = Pack {
+            directory: PathBuf::from("pack"),
+            manifest: Manifest {
+                format: Some(1),
+                prompt_width_tokens: 32,
+                response_width_tokens: 64,
+                vocab_size: 259,
+                special_ids: SpecialTokens {
+                    bos: 256,
+                    eos: 257,
+                    pad: 258,
+                },
+                corpus_hashes: BTreeMap::new(),
+                tokenizer_sha256: "x".to_string(),
+            },
+            digest: "x".to_string(),
+            prompt: 32,
+            response: 64,
+            vocab: 259,
+            special: SpecialTokens {
+                bos: 256,
+                eos: 257,
+                pad: 258,
+            },
+        };
+        let config = recipe.generator(&pack, PathBuf::from("out"));
+        assert_eq!(config.decoded_token_weight, Some(0.5));
+        assert_eq!(
+            config.loss_chunk_rows, None,
+            "the decoded-token term turns loss chunking off (validator requires it)"
+        );
+        config.validate()?;
+        let bad = Recipe {
+            decoded_token_weight: Some(-0.5),
+            ..Recipe::default()
+        };
+        assert!(bad.validate().is_err(), "a negative weight must be refused");
+        Ok(())
+    }
 }

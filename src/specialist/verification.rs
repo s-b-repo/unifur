@@ -115,7 +115,7 @@ fn highest_version(dir: &Path) -> Option<String> {
 
 /// Run `<tool> --version` (or the tool's spelling of it) on the host, with
 /// a 30 s bound; `Err` names why the tool is unusable.
-fn probe_tool(program: &Path, tool: &str) -> Result<(), String> {
+fn probe_tool(program: &Path, tool: &str) -> Result<()> {
     let flag = match tool {
         "java" => "-version",
         "go" => "version",
@@ -130,7 +130,7 @@ fn probe_tool(program: &Path, tool: &str) -> Result<(), String> {
         .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
         .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
         .spawn()
-        .map_err(|err| format!("unusable: {err}"))?;
+        .map_err(|err| anyhow::anyhow!("unusable: {err}"))?;
     let started = std::time::Instant::now();
     loop {
         match child.try_wait() {
@@ -143,19 +143,23 @@ fn probe_tool(program: &Path, tool: &str) -> Result<(), String> {
                 let tail: String = err
                     .lines()
                     .last()
-                    .unwrap_or_default()
+                    .unwrap_or_default() // audit-allow: an absent Option uses its existing default value; this does not discard a Result
                     .chars()
                     .take(200)
                     .collect();
-                return Err(format!("unusable: `{tool} {flag}` exited {status}: {tail}"));
+                return Err(anyhow::anyhow!(
+                    "unusable: `{tool} {flag}` exited {status}: {tail}"
+                ));
             }
             Ok(None) if started.elapsed() > std::time::Duration::from_secs(30) => {
                 drop(child.kill()); // the probe is abandoned either way
                 drop(child.wait()); // reap it; its status no longer matters
-                return Err(format!("unusable: `{tool} {flag}` did not finish in 30 s"));
+                return Err(anyhow::anyhow!(
+                    "unusable: `{tool} {flag}` did not finish in 30 s"
+                ));
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
-            Err(err) => return Err(format!("unusable: {err}")),
+            Err(err) => return Err(anyhow::anyhow!("unusable: {err}")),
         }
     }
 }
@@ -207,7 +211,7 @@ impl Toolchains {
             // A wrapper that is on PATH but cannot run (a broken version
             // manager shim) would reject every trace as a failed compile; it
             // is a missing toolchain, and its traces are labelled unverified.
-            self.missing.insert(tool.to_string(), why);
+            self.missing.insert(tool.to_string(), why.to_string());
             return;
         }
         if !under_system(&real) {
@@ -270,11 +274,11 @@ impl Toolchains {
         }
     }
 
-    fn program(&self, tool: &str) -> Result<String, String> {
+    fn program(&self, tool: &str) -> Result<String> {
         self.found
             .get(tool)
             .map(|p| p.to_string_lossy().into_owned())
-            .ok_or_else(|| tool.to_string())
+            .ok_or_else(|| anyhow::anyhow!("{tool}"))
     }
 }
 
@@ -365,7 +369,7 @@ pub fn extract_code(answer: &str, key: &str) -> Option<String> {
                     let tag = info
                         .split_whitespace()
                         .next()
-                        .unwrap_or_default()
+                        .unwrap_or_default() // audit-allow: an absent Option uses its existing default value; this does not discard a Result
                         .to_lowercase();
                     current = Some((tag, String::new()));
                 }
@@ -395,7 +399,7 @@ pub fn extract_code(answer: &str, key: &str) -> Option<String> {
 }
 
 /// The recipe for a code answer, or the name of the missing tool.
-pub fn recipe(key: &str, file_ext: &str, code: &str, tools: &Toolchains) -> Result<Recipe, String> {
+pub fn recipe(key: &str, file_ext: &str, code: &str, tools: &Toolchains) -> Result<Recipe> {
     let run_limits = limits(30, 30, 1024, 64);
     let p = |tool: &str| tools.program(tool);
     let file = |name: &str| vec![(name.to_string(), code.to_string())];
@@ -499,7 +503,10 @@ pub fn recipe(key: &str, file_ext: &str, code: &str, tools: &Toolchains) -> Resu
         },
         "csharp" => {
             let dotnet = p("dotnet")?;
-            let pack = tools.dotnet_pack.clone().ok_or_else(|| s("dotnet"))?;
+            let pack = tools
+                .dotnet_pack
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("dotnet"))?;
             let major = pack.split('.').next().unwrap_or("6").to_string();
             let project = format!(
                 "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Exe</OutputType>\
@@ -639,7 +646,7 @@ pub fn recipe(key: &str, file_ext: &str, code: &str, tools: &Toolchains) -> Resu
                 limits(60, 60, 1024, 32),
             )],
         },
-        other => return Err(format!("no recipe for {other}")),
+        other => return Err(anyhow::anyhow!("no recipe for {other}")),
     })
 }
 
@@ -659,7 +666,7 @@ pub fn html_well_formed(doc: &str) -> Result<(), String> {
     let mut at = 0usize;
     while let Some(offset) = lower.get(at..).and_then(|rest| rest.find('<')) {
         let start = at + offset;
-        let rest = lower.get(start..).unwrap_or_default();
+        let rest = lower.get(start..).unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
         if rest.starts_with("<!--") {
             let end = rest.find("-->").ok_or("unterminated comment")?;
             at = start + end + 3;
@@ -671,7 +678,7 @@ pub fn html_well_formed(doc: &str) -> Result<(), String> {
             continue;
         }
         let end = rest.find('>').ok_or("unterminated tag")?;
-        let inner = rest.get(1..end).unwrap_or_default();
+        let inner = rest.get(1..end).unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
         at = start + end + 1;
         if let Some(name) = inner.strip_prefix('/') {
             let name = name.trim().to_string();
@@ -698,7 +705,7 @@ pub fn html_well_formed(doc: &str) -> Result<(), String> {
                 .get(at..)
                 .and_then(|r| r.find(&close))
                 .ok_or_else(|| format!("unterminated <{name}>"))?;
-            let body = lower.get(at..at + body_end).unwrap_or_default();
+            let body = lower.get(at..at + body_end).unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
             if name == "style" {
                 css_balanced(body)?;
             }
@@ -720,7 +727,7 @@ fn css_balanced(css: &str) -> Result<(), String> {
     while !rest.is_empty() {
         if let Some(after) = rest.strip_prefix("/*") {
             let end = after.find("*/").ok_or("unterminated CSS comment")?;
-            rest = after.get(end + 2..).unwrap_or_default();
+            rest = after.get(end + 2..).unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
             continue;
         }
         let mut chars = rest.chars();

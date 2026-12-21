@@ -419,13 +419,13 @@ impl VecReader {
                     .traces
                     .last()
                     .map(|t| t.energy.clone())
-                    .unwrap_or_default(),
+                    .unwrap_or_default(), // audit-allow: an absent Option uses its existing default value; this does not discard a Result
                 displacement: pass
                     .fused
                     .traces
                     .last()
                     .map(|t| t.displacement.clone())
-                    .unwrap_or_default(),
+                    .unwrap_or_default(), // audit-allow: an absent Option uses its existing default value; this does not discard a Result
                 decodes,
                 geometry,
             });

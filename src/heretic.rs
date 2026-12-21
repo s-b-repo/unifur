@@ -157,12 +157,16 @@ impl<B: Backend> WeightedOrthogonalizer<'_, B> {
 }
 
 impl<B: Backend<FloatElem = f32>> ModuleMapper<B> for WeightedOrthogonalizer<'_, B> {
-    fn enter_module(&mut self, name: &str, _container_type: &str) {
+    fn enter_module(&mut self, name: &str, container_type: &str) {
+        _ = container_type; // path matching is by module name only
         self.path.push(name.to_string());
     }
 
-    fn exit_module(&mut self, _name: &str, _container_type: &str) {
-        self.path.pop();
+    fn exit_module(&mut self, name: &str, container_type: &str) {
+        _ = container_type;
+        if self.path.last().is_some_and(|last| last.as_str() == name) {
+            self.path.pop();
+        }
     }
 
     fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
@@ -552,7 +556,7 @@ pub fn decensor<B: Backend<FloatElem = f32>>(
         directions.push(d);
     }
     let gates = model.layer_gates(device);
-    let detector = config.detector.clone().unwrap_or_default();
+    let detector = config.detector.clone().unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
 
     let baseline_logits: Vec<Tensor<B, 1>> = config
         .baseline

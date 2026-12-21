@@ -232,12 +232,13 @@ pub fn stage(root: &Path, input: &StageRequest, scorer: &str) -> Result<Value> {
     }
 
     fs::create_dir_all(root)?;
-    let _guard = lock(&root.join("current.json"))?;
+    let guard = lock(&root.join("current.json"))?;
     let generation = record_digest(&manifest)?;
     let dir = generation_dir(root, &generation)?;
     let manifest_path = dir.join("manifest.json");
     if manifest_path.try_exists()? {
         verify(root, &generation)?;
+        drop(guard);
         return Ok(json!({"generation_sha256":generation,"directory":dir}));
     }
     fs::create_dir_all(&dir)?;
@@ -252,6 +253,7 @@ pub fn stage(root: &Path, input: &StageRequest, scorer: &str) -> Result<Value> {
     fs::File::open(root.join("generations"))?.sync_all()?;
     write_json(&manifest_path, &manifest)?;
     verify(root, &generation)?;
+    drop(guard);
     Ok(json!({"generation_sha256":generation,"directory":dir}))
 }
 
@@ -285,7 +287,7 @@ pub fn status(root: &Path) -> Result<Option<ActiveGeneration>> {
 /// Compare-and-swap a verified local serving reference.
 pub fn activate(root: &Path, generation: &str, expected: Option<&str>) -> Result<ActiveGeneration> {
     let pointer = root.join("current.json");
-    let _guard = lock(&pointer)?;
+    let guard = lock(&pointer)?;
     let existing = current(&pointer)?;
     let live = existing
         .as_ref()
@@ -295,6 +297,7 @@ pub fn activate(root: &Path, generation: &str, expected: Option<&str>) -> Result
         active.generation_sha256 == generation
             && active.previous_generation_sha256.as_deref() == expected
     }) {
+        drop(guard);
         return Ok(ActiveGeneration {
             generation_sha256: active.generation_sha256.clone(),
             previous_generation_sha256: active.previous_generation_sha256.clone(),
@@ -316,13 +319,14 @@ pub fn activate(root: &Path, generation: &str, expected: Option<&str>) -> Result
         previous_generation_sha256: live.map(str::to_owned),
     };
     write_json(&pointer, &next)?;
+    drop(guard);
     Ok(next)
 }
 
 /// Restore the last verified generation with one atomic reference write.
 pub fn rollback(root: &Path, expected: &str) -> Result<ActiveGeneration> {
     let pointer = root.join("current.json");
-    let _guard = lock(&pointer)?;
+    let guard = lock(&pointer)?;
     let active = current(&pointer)?.context("no staged serving reference exists")?;
     ensure!(
         active.generation_sha256 == expected,
@@ -337,5 +341,6 @@ pub fn rollback(root: &Path, expected: &str) -> Result<ActiveGeneration> {
         previous_generation_sha256: None,
     };
     write_json(&pointer, &next)?;
+    drop(guard);
     Ok(next)
 }

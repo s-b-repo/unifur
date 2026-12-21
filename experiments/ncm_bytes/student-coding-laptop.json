@@ -1,0 +1,21 @@
+{
+  "hidden_size": 128,
+  "num_layers": 4,
+  "num_heads": 4,
+  "num_kv_heads": 2,
+  "context": 256,
+  "intermediate_size": 64,
+  "attention": "3:1",
+  "rotary_fraction": 0.25,
+  "qk_norm": true,
+  "experts_per_box": 2,
+  "shared_experts": 1,
+  "top_box": 1,
+  "top_expert": 1,
+  "mosme_every": 2,
+  "geom_slots": 8,
+  "geom_dim": 32,
+  "geom_refine_steps": 2,
+  "ncm_concept_codes": 32,
+  "coding_boxes": ["rust", "python", "c", "cpp", "jsts", "web"]
+}

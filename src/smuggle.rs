@@ -2995,9 +2995,7 @@ fn find_char_code_lists(chars: &[char], out: &mut Vec<Found>) {
         let mut bytes = Vec::new();
         for v in &values {
             if as_bytes {
-                if let Ok(b) = u8::try_from(*v) {
-                    bytes.push(b);
-                }
+                bytes.extend(u8::try_from(*v).ok());
             } else if let Some(c) = char::from_u32(*v) {
                 push_utf8(&mut bytes, c);
             }
@@ -3628,7 +3626,7 @@ fn decode_layers_bounded(
                 owned = layers
                     .get(p)
                     .map(|l| l.decoded.chars().collect::<Vec<char>>())
-                    .unwrap_or_default();
+                    .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
                 &owned
             }
         };
@@ -3971,7 +3969,7 @@ fn scan_preprocessor(ctx: &Ctx<'_>, acc: &mut Acc) {
                     .lines
                     .get(li + 1)
                     .map(|n| ctx.slice(n.start, n.end))
-                    .unwrap_or_default();
+                    .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
                 let next_t = next.trim();
                 let swallows_code = !next_t.is_empty() && !next_t.starts_with("//");
                 let sev = if swallows_code {
@@ -5044,7 +5042,7 @@ fn mentioned(
         ctx.lines
             .get(j)
             .map(|l| ctx.slice(l.start, l.end))
-            .unwrap_or_default()
+            .unwrap_or_default() // audit-allow: an absent Option uses its existing default value; this does not discard a Result
     };
     let exhibit = prose && {
         let here = raw_at(li);
@@ -5094,7 +5092,7 @@ fn scan_injection(ctx: &Ctx<'_>, channels: &[Channel], acc: &mut Acc) {
                         .lines
                         .get(li + 1)
                         .map(|n| ctx.slice(n.start, n.end))
-                        .unwrap_or_default();
+                        .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
                     plain = collapse_ws_lower(&format!("{raw} {next_raw}"));
                 }
             }

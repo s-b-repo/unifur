@@ -138,6 +138,17 @@ reserves half the level loss for the finest level, and uses greedy predicted
 coarse codes on half the batches by default. A separate `policy` object enables
 grouped rollouts and clipped policy updates. Equal rewards in a group contribute
 zero advantage. Rerunning the recipe resumes from the saved optimizer state.
+Two recipe fields deserve naming: `decoded_token_weight` (absent = off) adds the
+decoded-token term — token cross-entropy through the frozen decoder at the
+finest level on top of greedy rollouts, the strongest arm in the matched
+repair-v3 continuations (146 vs 138 rollout-only vs 76 code-loss response
+tokens) — and turns loss-row chunking off while it is positive, because the
+generator validator requires hard-target training for chunked projections.
+`ncm train --continuation-windows` trains odd rows one codec window later
+(prompt = tail of prompt + first window, target = second window), the
+distribution multi-window generation samples from; qualification
+(`continuation_gap`) measured a +1.04 nats/code gap for aligned-trained
+generators on continuation windows vs ~0 for continuation-trained ones.
 
 ```sh
 dblocks=./target/release/dblocks
@@ -163,6 +174,226 @@ Packed greedy generation computes answers directly for recognized coordinate
 geometry, file permission, IPv4 subnet, resource accounting, defensive policy,
 and assessment record questions. The last two use the values and rules in the
 prompt. Assessment results describe evidence completeness for human review.
+
+### Byte-level NCM runs: `train-bytes` and `verify-bytes`
+
+`dblocks ncm train-bytes` trains a byte-level NCM end to end from raw files:
+one token per byte (id = byte value, plus BOS/EOS/PAD at 256/257/258), the
+multiscale residual-VQ tokenizer, lexical conversion, then the concept-field
+generator — generation is `K` level calls with the finest call emitting the
+whole window's byte ids at once (lexical by default; `--byte-output vq` keeps
+the learned finest level). Inputs are raw byte files, or `*.corpus.bin`
+(pre-tokenized ids, range-checked against the 259-token byte vocabulary);
+the tokenizer config's `vocab` must be 259 or the run is refused by name.
+Every stage boundary is hash-verified and the run directory is sealed last
+with `integrity.json` (sources, derived corpus, tokenizer, codec, generator,
+the generator's recorded codec hash, an optional sample's hashes, chained by
+`chain_sha256`):
+
+```sh
+dblocks ncm train-bytes --corpus notes.txt --corpus code.rs --out byte-run \
+    --tokenizer-steps 300 --steps 300 --prompt "the quick"
+dblocks ncm verify-bytes --dir byte-run
+dblocks ncm generate --tokenizer byte-run/lexical-codec/*.mpk \
+    --generator byte-run/generator/*.mpk --prompt "the quick" --temperature 0
+```
+
+`verify-bytes` recomputes the chain, every source/corpus/checkpoint hash
+(including each training-state sidecar), the generator-to-codec binding, and
+the lexical probe (finest codes equal the byte window, id for id). Editing
+any recorded file or the manifest is detected and named by stage; a crashed
+run leaves no manifest and therefore no integrity claim. The hashes are
+tamper-evidence over the run directory, not a signature.
+
+### Staged byte instruction training on a laptop
+
+`dblocks ncm byte` is the native byte instruction path. It uses the fixed
+259-token mapping and the existing NCM concept-field generator. Trace removal
+is scheduled across distinct training stages. The codec is trained once,
+converted to a lexical codec, checked on every validation target window, and
+frozen. Generator stages warm-start the selected preceding weights with a new
+optimizer; interruption inside a stage restores its optimizer, random stream,
+and full learning-rate schedule. `ncm recipe` and `ncm evaluate` also recognise
+this byte pack format.
+
+Build an optimized binary, generate a bounded reasoning instrument, then run
+the pilot recipe:
+
+```sh
+cargo build --release --bin dblocks
+target/release/dblocks ncm byte curriculum --out build/byte-curriculum \
+    --train-puzzles 64 --validation-puzzles 24 --test-puzzles 24
+target/release/dblocks ncm byte train \
+    --config experiments/ncm_bytes/pilot.json \
+    --pack build/byte-curriculum/pack --out build/byte-pilot
+# Pause after this invocation's next 100 accepted updates; rerun without
+# --stop-after to finish the same pinned schedules.
+target/release/dblocks ncm byte train \
+    --config experiments/ncm_bytes/pilot.json \
+    --pack build/byte-curriculum/pack --out build/byte-pilot --stop-after 100
+target/release/dblocks ncm byte qualify --model build/byte-pilot \
+    --pack build/byte-curriculum/pack --out build/byte-pilot/test.json
+target/release/dblocks ncm byte export --model build/byte-pilot \
+    --out build/byte-inference
+target/release/dblocks ncm byte chat --model build/byte-inference --jsonl
+```
+
+The generated instrument has logical chains with irrelevant branches, integer
+addition, and short arithmetic programs. Labels and trace steps are computed
+from the rendered premises. Flip and hold variants share one split group;
+test chains are longer and test numbers occupy a separate range. This is a
+small qualification instrument. A useful specialist still needs a sufficiently
+large, varied instruction corpus with appropriate provenance. The pilot recipe
+does not establish useful reasoning or general assistant quality.
+
+Import external data with `ncm byte pack --train train.jsonl --validation
+validation.jsonl --test test.jsonl --out PACK --prompt-bytes 1024
+--response-bytes 64 --trace-steps all,1,0`. Each JSONL record has this schema:
+
+```json
+{"id":"example-1","group":"problem-1","prompt":"Add 3 and 4.","answer":"7","family":"addition","trace":["3 + 4 = 7."],"history":[],"pairs":[]}
+```
+
+`ncm byte import` also reads the existing Nina `prompt`/`answer` JSONL, maps
+`field` to the evaluation family, and preserves publisher metadata and input
+file hashes in each record's `provenance`. It only accepts explicitly supplied
+trace steps. Without `--test`, it holds out complete training groups using the
+declared seed and fraction. Over-width questions exclude their complete group;
+the import report records the excluded record and group counts. Repeated
+`--train`, `--validation`, and `--test` arguments mix canonical instruction
+files and generated curricula while preserving split integrity.
+
+For example, import the existing local text corpus with `--trace-steps 0`,
+then combine its `records/{train,validation,test}.jsonl` with the corresponding
+generated curriculum files using a second import and `--trace-steps all,1,0`.
+The resulting three-stage pack works with `experiments/ncm_bytes/laptop.json`.
+A pack made with `--trace-steps 0` needs a one-element `stage_steps` recipe.
+Existing BPE binary IDs are never converted by treating them as byte IDs.
+
+`history` contains complete `question`/`answer` turns. Optional pair entries
+contain `id`, `perturbed`, and `flip`; both sides must occur in the same group
+and split. IDs must be unique. Groups and complete framed prompts cannot cross
+splits, and a repeated prompt cannot have conflicting answers. Questions must
+fit completely. Long targets become continuation rows with no invented EOS at
+window boundaries; every next prompt is the preceding prompt/response tail.
+The loader verifies file hashes and re-derives aligned and codec targets from
+the source records, including the joined codec corpus. The training records
+are shuffled once with the pack seed and retain that order across stages.
+
+`experiments/ncm_bytes/laptop.json` supplies a width-256, two-block recipe with
+60,000 candidate updates. At batch 8 and response width 64 this schedules
+30.72 million target positions, including padding and repeated passes. Those
+positions are not a count of unique training bytes. The independently trained
+single-step arm uses explicit stage budgets of 13,500, 13,500 and 40,500 updates.
+These budgets come from a short width-256 preflight with 1,024-byte prompts,
+where equal update counts cost the two-step model about 1.13 times as much
+matrix work. The generic default of multiplying updates by recurrent depth
+does not match work at this shape. Recheck the allocation when changing widths
+or prompt sizes. Qualification compares the completed runs' recorded matrix
+work; the preflight does not establish that their final budgets will match.
+Native update checks reject non-finite or unacceptable updates.
+The laptop recipe allows 96 continuation windows, covering the imported
+training answers at response width 64. Use `--max-windows 96` with `qualify`
+or `evaluate` to score that same response budget; their CLI default is 16.
+The trainer saves each generator update's measured duration, median, p95, declared
+`step_p95_budget`, and its alert in `status.json`. A measured projection above
+`max_training_days` stops with resumable state; the laptop recipe allows at
+most ten days and ten million generator parameters. NCM generation call
+counts are separate from training work.
+
+Checkpoint selection uses only validation. `qualify` scores the fixed candidate
+and its independently trained single-step baseline on test data, including
+exact terminated bytes, valid UTF-8, strict flips, holds, and latency. The
+`min_cases` requirement counts independent problem groups, not correlated
+variants. Missing measurements, unmatched work, absent gain, or failed quality
+thresholds remain failed requirements. Inference depth overrides are ablations
+and do not replace the separately trained baseline.
+
+`generate` and `chat` load native weights and perform neural generation at
+every window. They stop when EOS wins or the declared window limit is reached;
+the JSON result preserves raw bytes and termination status. UTF-8 is decoded
+after complete windows have been joined. Chat evicts whole oldest turns when
+necessary, and refuses a new question that cannot fit. Exported bundles carry
+native weights, metadata, and verified codec binding, without optimizers or a
+dependency on the original training directory. Measure a loaded bundle with
+`ncm byte benchmark --model BUNDLE --prompts test.jsonl --out benchmark.json`;
+the optimized-build report includes every response latency, median/p95, load
+time, output bytes per second, and peak process RSS where available.
+
+### Byte geometric reasoner: `train-geometric-bytes` and `geometric-eval`
+
+`dblocks ncm train-geometric-bytes` integrates Sophontic's Geometric
+Reasoner programme (Michels, Sophontic Inc., 2026) as a byte-level NCM
+model: a clean-room Rust reimplementation of its *ideas* — the COCONUT
+staged curriculum, the MiniBench task families, and Perturbation Paradigm
+strict-flip scoring — trained end-to-end on raw bytes through the sealed
+`train-bytes` pipeline above. No upstream code, data, or checkpoints are
+used. The coarse NCM concept levels are the latent thoughts between prompt
+and answer (continuous vectors, relaxed for `T` thinking steps per level
+call); the finest lexical level crystallises the answer bytes. See
+`src/ncm/geom_reasoner.rs` for the module contract, attribution, and the
+upstream licence summary (manuscripts CC-BY-4.0; upstream code/checkpoints
+BSD-3-Clause with an Explicit Patent Reservation — no patent licence is
+conveyed by that grant, and none is claimed here).
+
+The generator is deterministic from `--seed` and computes every answer
+during construction across six families (`C1`, `C2`, `C4`, `D1`, `D2`,
+`D3`). Each task appears as a counterfactual pair (a load-bearing premise
+change flips the Yes/No answer) rendered at two curriculum stages:
+**A** carries an explicit `Trace:` line before `Answer:`, **B** omits the
+trace entirely. The current random-window trainer mixes these document
+forms; it does not schedule progressive trace removal or establish that
+reasoning has been internalised. Corpus files land in `<run>/geom-corpus/stage-{a,b}.txt` with a
+`pairs.jsonl` (`id`, `family`, `stage`, original/perturbed prompts and
+answers); those files are the `train-bytes` sources, so `verify-bytes`
+hails them by hash like any other source.
+
+```sh
+dblocks ncm train-geometric-bytes --out geom-run --seed 42 --per-task 16 \
+    --tokenizer-steps 300 --steps 300
+dblocks ncm verify-bytes --dir geom-run
+dblocks ncm geometric-eval --dir geom-run            # re-score, any time
+dblocks ncm geometric-eval --dir geom-run --max-pairs 12
+```
+
+After training (unless `--no-eval-pairs`), the command generates greedily
+for both members of every pair — stage A prompts ask for the trace, stage B
+prompts are bare questions — and appends strict-flip metrics (both answers
+correct and different) overall and per family/stage to the report, writing
+`geom-eval.json` (full per-pair outcomes included) into the run directory.
+`geometric-eval` re-runs that scoring on a finished run against its sealed
+manifest. Tiny-step smoke runs will report flip rates near zero; that is
+the honest reading of an untrained model, not a pipeline failure. This
+generator is MiniBench-*spirit*, not the upstream MiniBench dataset, and
+upstream's published 124M flip rates were measured on a GPT-2/COCONUT
+substrate this crate does not have — do not compare numbers across them.
+
+`ncm perturb generate` supplies a separate flip/hold instrument with decoy
+branches that defeat the majority-polarity shortcut. Its optional `--corpus`
+exports each unique side once as a BOS/EOS-framed byte document, ready for
+`train-bytes`. `ncm perturb evaluate` runs a sealed byte model directly on
+these pairs, using neural generation throughout. It saves raw token rows,
+strict-flip and hold scores, abstentions, and measured level calls and
+recurrent updates for configured, single-update, and zero-update arms.
+The zero-update arm is an inference ablation with the same learned weights,
+not an independently trained baseline. Full prompts, including the response
+separator, must fit the checkpoint's prompt width; truncation is refused.
+
+```sh
+# Two steps check the pipeline; they do not train a useful reasoner.
+dblocks ncm perturb generate --seed 7 --out train-pairs.jsonl --corpus train.corpus.bin
+dblocks ncm train-bytes --corpus train.corpus.bin --out byte-reasoner \
+    --prompt-len 1024 --tokenizer-steps 2 --steps 2 \
+    --tokenizer-batch-size 1 --batch-size 1
+dblocks ncm perturb generate --seed 11 --out eval-pairs.jsonl
+dblocks ncm perturb evaluate --dir byte-reasoner --pairs eval-pairs.jsonl --out eval.json
+```
+
+Use separate training and evaluation pairs. The report records pair and
+checkpoint hashes but does not certify split separation. The original
+`geometric-eval` defaults to the training generator's own pairs, so treat
+those results as a reconstruction check, not a generalisation score.
+
 Other prompts use the trained generator. Evaluation reports the deployed
 score as `generator`, the raw model score as `generator_neural_only`, and
 coverage and accuracy by calculation under `exact_solver`. Use `--neural-only`
@@ -310,6 +541,34 @@ turn a finding into a failing exit.
 
 `examples/data_provenance.rs` (module `provenance`) reads and writes files
 only. Every control is opt-in; default builds and splits are unchanged.
+
+The code packer lives in-tree at `tools/nina/pack_code_corpus.py` (with
+`tools/nina/gate_view.py`): gate-aware line-boundary chunking against the
+trainer loader's own AntiCheat gate, whole-file screening (a file drops
+entirely on any non-chunk-only rejection, so a cheat split across chunks
+cannot leak half in), base/expert quota partitioning with a frozen base
+(`--base-from`), the Q05 near-duplicate family split, and exact-duplicate
+holdout quarantine. Its `jobs` subcommand writes the `specialist-job/1`
+queue files (pack → base train/export → per-language expert/eval/finetune)
+with steps sized `min(20 tokens/param × params, 2 × pack tokens) / mean
+supervised tokens per row` from the pack manifests; `upcycle-jobs` adds
+`--init-expert-from field/general` to existing expert jobs. The companion
+builders (`tools/nina/worked_lessons.py`, `balance_rotation.py`,
+`evidence_features.py`) emit worked-example rows, label-balanced rotations
+and evidence-feature prompts; `python3 tools/nina/test_pack_builders.py`
+covers all of it.
+
+Compute-matched comparisons live in `src/matched.rs`: every score that
+claims progress should sit beside a plain causal baseline trained on the
+same data with the same `6·N·D` budget (`matched::baseline_row` attaches
+the row and refuses to read incomparable budgets as a win). The student
+trainer records its budget in every checkpoint (`extras.training_compute`,
+counted across resumes and rollbacks), and `expert_modules bpb
+--baseline-score SCORE --checkpoint CKPT` attaches the row to its report.
+AntiCheat's gate thresholds are registered in `gates-v1.json` and checked
+against the code constants by the `gate_thresholds_match_their_record`
+certificate (`src/gates.rs`): drift between the record and the code fails
+`dblocks verify`.
 
 - `inventory --plan P --root R --out I.json` reports each download-plan entry
   as `verified`, `found`, `partial`, `corrupt` or `absent`, with planned,
@@ -673,6 +932,19 @@ qualification. A qualified `lm train --trim-right-padding` run retains
 each supervised prefix and records processed positions and supervised
 targets separately. The trainer requires the CPU fixture to meet the fixed
 loss and gradient tolerances. Resume with the saved padding policy.
+
+Trimming is exact in real arithmetic for the dense trunk the gate requires
+(no dropout, no MoE/MoSME balance term, no MTP): the measured remainder is
+summation-order noise between matrix shapes, proven by a same-shape
+trailing-token swap control that moves retained logits and gradients by
+exactly 0.0. The qualification tolerances are set from a 17-case scan
+(seeds, contexts 16–256, trims, batch 2/4/8, widths, depths): worst
+gradient residual 4.758e-5 and worst loss residual 1.431e-6, tolerances
+`1.5e-4` / `5e-6` (three times the worsts, rounded up), enforced at
+run time against the same scan envelope and certified by
+`right_padding_scan_worst_loss_within_tolerance` and
+`right_padding_scan_worst_gradient_within_tolerance`. Trimming stays
+opt-in (`--trim-right-padding`, default off).
 
 ### Converted XSum checkpoints
 
@@ -1122,7 +1394,13 @@ later to a GPU backend, is that one flag.
 | `--lr-schedule wsd` (`--wsd-decay-fraction 0.2`, `--wsd-floor 0.1`) | `--lr` as the stable phase, then a linear decay to `floor x lr` over the final fraction of `--steps`. Saved in the recipe. `q1` default. |
 | `--heldout-bits-per-byte` | The held-out metric is bits per byte (summed completion NLL / ln 2 / supervised completion bytes). Saved in the recipe. `q1` default with `--heldout-traces`. |
 | `--keep-checkpoints N` | Keep the newest `N` published checkpoints, never the one `best.json` pins. With early stopping and `--out`, `best.json` names the best held-out checkpoint; an early stop exports it, and the done marker names it as `export_checkpoint`. `q1`: 12. |
-| `--scan-prompt-secrets`, `--gate-version v2` | The loader also drops rows whose prompt holds a credential; gate with that AntiCheat gate version, routed by each row's `language` label. Both saved in the recipe. |
+| `--scan-prompt-secrets`, `--gate-version v2` | The loader also drops rows whose prompt holds a credential; gate with that AntiCheat gate version, routed by each row's `language` label. Absent `--gate-version`, the profile's gate runs: `q1` is V2 by label with the calibrated mixing pairs (the audit-measured C/C++/PHP false switches), `legacy` is V1 patterns-only, byte-identical to the historical loader. Both saved in the recipe when by-label routing is on. |
+| `--learned-model F --learned-threshold T` | Stack the learned second-opinion layer (`MlCheatModel` artifact `F`) behind the pattern gate: a trace the patterns pass whose learned score reaches `T` in [0, 1] is dropped anyway. Opt-in (no artifact ships with the repo; `T` is the operator's calibrated operating point). Both are required together and recorded in the recipe with the model's sha256. |
+| `--backend ndarray\|wgpu\|cuda --device D` | Compute backend. `ndarray` (default) is the historical CPU path, bit-identical. `wgpu` (`discrete:N`/`integrated:N`/`virtual:N`, default `discrete:0`) and `cuda` (ordinal, default 0) are cfg-gated on `--features wgpu`/`cuda`: the model is built on the CPU backend with the run's seed and moved over by record, so a fresh GPU run starts from the CPU run's weights. The backend is named in the checkpoint host record (`extras.host.backend`); a cross-backend resume is a refused host change unless `--allow-host-change`. Verified on WGpu/Vulkan (Iris Xe): step-1 CE identical to CPU, cross-backend parity ~1e-6. |
+| `--batch-rows N` | Each update trains on the next `N` sampler slots (`slot(step,j) = step*N + j`), right-padded, on the mean of the rows' batch-1 objectives (`diffusionblocks::batchrows`, certified against the row-wise objectives). Default 1 is the historical step op for op. Recorded in the recipe and checkpoint sampler extras when above 1. |
+| `--disk-guard [--disk-guard-reserve-mib M]` | Before each checkpoint write, the `--out` filesystem must hold at least 3x the last checkpoint plus `M` MiB (default 1024) free (`statvfs`); below that the run prints `paused_until_unix`, exits 75 and stages nothing (the queue's pause). `q1` default on (profile table `disk_guard`); a resume keeps the recorded rule. Saved in the recipe. |
+| `--ema-decay D` | Shadow EMA of the weights, updated after every update and scored beside the raw weights at held-out windows (`ema_heldout` lines). The shadow and its update count are checkpointed with the run (`ema` record + `extras.ema_updates`); a resume of an older checkpoint without them restarts the shadow from the resumed weights. Saved in the recipe. |
+| (checkpoint extras) `training_compute` | Every checkpoint records its run's training compute (`src/matched.rs`): supervised tokens counted over every accepted update — resumes carry the count forward, a guard rollback restores its checkpoint's count — beside the student's active parameters (`6·N·D`). Read back with `matched::student_training_compute` for a compute-matched baseline row. |
 | `--train-expert ... --init-expert-from <box>/<key>` | Start a grown expert from a stored module's weights (upcycling from `field/general`), checked by digest. Saved in the recipe. |
 | `--done-marker F` | Without `--export-expert`: written when the run stops, naming the last and best checkpoints. |
 | `--profile legacy\|q1`, `--unverified-traces`, `--allow-host-change` | See **Profiles** and **Host records** above. |
@@ -1511,11 +1789,37 @@ cargo run --offline --quiet --example specialist_data -- budget --run-dir "$RUN"
 One domain by hand, without the queue:
 
 ```bash
-cargo run --offline --example specialist_data -- generate --run-dir "$RUN" --domain coding/ruby \
-    --models moonshotai/kimi-k3          # comma-separated pool, priority order
-cargo run --offline --example specialist_data -- verify --run-dir "$RUN" --domain coding/ruby
-cargo run --offline --example specialist_data -- pack   --run-dir "$RUN" --domain coding/ruby
+./target/release/examples/specialist_data generate --run-dir "$RUN" --domain coding/python \
+    --provider nim --models stepfun-ai/step-5-preview \
+    --forbid-mixing --direct-answers --max-tokens 2048 --interval-ms 2000
+./target/release/examples/specialist_data verify --run-dir "$RUN" --domain coding/python
+./target/release/examples/specialist_data pack   --run-dir "$RUN" --domain coding/python
 ```
+
+To generate the full rate-limit-aware 41-domain `stepfun-ai/step-5-preview`
+queue chained directly into specialist training (`164` jobs total):
+
+```bash
+./target/release/examples/specialist_data jobs --run-dir "$RUN" \
+    --binary ./target/release/examples/specialist_data \
+    --provider nim --models stepfun-ai/step-5-preview \
+    --forbid-mixing --direct-answers --items-per-kind 40 \
+    --max-tokens 2048 --interval-ms 2000 --max-idle-secs 900 \
+    --daily-requests 4000 --daily-tokens 8000000 \
+    --domain-daily-requests 400 --domain-daily-tokens 800000
+./target/release/examples/expert_modules jobs --run-dir "$RUN" \
+    --config "$RUN/modules/store/config.json" --unifur "$PWD"
+```
+
+Rate-limit handling combines four layers: proactive inter-request spacing
+(`--interval-ms`, default 1.6 s; 2.0 s keeps single-worker NIM traffic ≤ 30
+RPM), proactive `X-RateLimit-Remaining`/`X-RateLimit-Reset` header pacing in
+`src/teacher.rs`, reactive classification of NVIDIA NIM HTTP 429 problem
+documents / `Retry-After` / HTTP 402 credits / 502–529 overloads in
+`src/ratelimit.rs` (exiting `75` with `{"paused_until_unix": N}` when a wait
+exceeds `--max-idle-secs`), and locked per-UTC-day global and per-domain
+request/token caps in `src/specialist/budget.rs`. `--forbid-mixing` locks every
+trace file to a single teacher model rather than rotating on pause.
 
 Defaults: 40 items per task kind (6 kinds, 240 items per domain), 10 % of
 topic families held out for validation, completion caps 1536 (code) / 1024
@@ -1644,3 +1948,125 @@ exporting into `<run dir>/modules/store` and marking
 `<run dir>/modules/train/<box>/<key>/DONE.json`. They need two things that do
 not exist yet: a release build of the trainer and an exported base in
 `modules/store` (until then they pause with exit 75).
+
+### End-to-end coding-specialist folder with Peregrine and Subnext
+
+For single-box expert runs, always keep `--freeze-degenerate-routers` (the `q1`
+default) so Adafactor cannot amplify SIMD rounding residue on a degenerate
+1-column box router, and pass `--init-expert-from field/general` to sparse-upcycle
+each new specialist from the pretrained base's general box:
+
+```bash
+STORE=/path/to/coding-specialists-store
+PACKS=/path/to/datasets/coding/specialist-packs/coding
+ROOT="$HOME/.local/share/unifur/coding-specialists-root"   # must be POSIX (0700/0600)
+
+# 1. Export the pretrained base once (layer-by-layer safetensors).
+./target/release/examples/expert_modules export \
+    --config base-config.json --checkpoint step-6000/student.mpk --out "$STORE"
+
+# 2. Train each coding specialist in isolation into $STORE/experts/coding/<lang>/.
+for LANG in python rust js_ts sql; do
+  ./target/release/examples/nim_distill_low_memory \
+      --config "$STORE/config.json" \
+      --traces "$PACKS/$LANG/train.jsonl" \
+      --heldout-traces "$PACKS/$LANG/validation.jsonl" \
+      --heldout-rows 24 --early-stop-window 500 --checkpoint-every 500 \
+      --train-expert "coding/$LANG" --base-modules "$STORE" \
+      --init-expert-from field/general --export-expert "$STORE" \
+      --out "train/$LANG/out" --steps 5000 --lr 0.005 \
+      --trace-preflight false --scan-prompt-secrets
+done
+./target/release/examples/expert_modules index --dir "$STORE"
+./target/release/examples/expert_modules verify --dir "$STORE" --roundtrip
+
+# 3. Wire Subnext infinite memory (dcr) on a local POSIX root (not exFAT).
+install -d -m 0700 "$ROOT/control" "$ROOT/subnext" "$ROOT/sessions"
+DCR=/path/to/subnext/target/release/dcr
+printf '{"binary":"%s","sha256":"%s"}\n' "$DCR" "$(sha256sum "$DCR" | awk '{print $1}')" \
+    > "$ROOT/control/subnext.json"
+chmod 600 "$ROOT/control/subnext.json"
+for FIELD in coding general field; do
+  "$DCR" --store "$ROOT/subnext/$FIELD" ingest AGENTS.md docs/Mixture-of-Specialized-Micro-Experts.md
+  "$DCR" --store "$ROOT/subnext/$FIELD" checkpoint
+  "$DCR" --store "$ROOT/subnext/$FIELD" verify
+done
+
+# 4. Serve the coding-specialist folder over OpenAI HTTP via Peregrine.
+/path/to/peregrine/target/release/peregrine-serve \
+    --nina-modules "$STORE" \
+    --nina-decoder ./target/release/dblocks \
+    --nina-root "$ROOT" \
+    --nina-sessions "$ROOT/sessions" \
+    --host 127.0.0.1 --port 8080 --max-batch 2
+```
+
+**Canonical deduplicated dataset layout:** On the external data volume, keep
+all training corpora under one deduplicated `datasets/` tree with a SHA-256
+`CATALOG.json`:
+
+- `datasets/coding/specialist-packs/{base,coding/<23 langs>,screen}` — canonical
+  `gate_version=v2` per-language specialist JSONL packs + base pretraining pack
+- `datasets/coding/{stack-edu-sample,stack-smol-xl,raw-instruction}` — source
+  code samples and cleaned instruction pairs
+- `datasets/cybersecurity/{cisa-scuba,nist-oscal}` — structured security baselines
+- `datasets/field-corpora/{scaled,small-and-router}` — single copy of multi-field
+  byte `.corpus.bin` files and router traces (no `*-scale` duplicates)
+- `datasets/general/{fineweb-edu/data,raw-scale}` — complete Parquet shards
+  (incomplete `.part` downloads quarantined under `fineweb-edu/incomplete/`) and
+  cleaned math/science/tech JSONL
+- `datasets/ncm-packs/{triskele-1024,bpe-pack,codex-lessons,overnight-curriculum}` —
+  aligned NCM packs
+
+**Byte-NCM recipe hygiene:** JSON recipes under `experiments/ncm_bytes/` should
+explicitly set `"attractor_scale": "Normalized"` (serde defaults to legacy `Raw`
+when omitted, which causes EBRM hull drift), `"alpha": 1.0` (avoids level-0
+starvation), `"reuse_prompt_projections": true`, and `"baseline_stage_steps"` at
+~`1.15×` `stage_steps` so the `T=1` baseline matches `T=2` FLOPs within 10%.
+Optional `"stage_thinking_steps": [1, 1, 2]` lets warmup stages run at `T=1`
+(halving recurrent generator FLOPs) while keeping `T=2` in the final reasoning
+stage. Pass `--include-code` to `dblocks ncm byte curriculum` to add
+oracle-verified Python and Rust execution-trace pairs (certified by
+`ncm-byte::byte_code_oracle_executes_rendered_python_and_rust`).
+
+**Checking older sparse runs**
+
+The router adds a mask to each logit. Fresh masks use zero for active
+experts and negative infinity for disabled ones. Older full-model trainers
+could update those zeros. An older sparse build skipped every expert whose
+mask differed from zero, even when the dense router assigned it a positive
+gate. This can make different modules produce identical bits per byte and
+leave expert MLP weights unchanged as the shared trunk trains.
+
+The corrected sparse paths keep finite offsets active. The low-memory
+trainer excludes masks and load-balancing state from optimizer groups.
+Compare individual expert tensors across checkpoints and check the dense
+and sparse scores on the same rows before interpreting earlier results.
+Record the evaluator build for both arms. Rebuilding a decoder cannot
+recover updates missed during training. Keep an ongoing run on its original
+binary and use a separate output directory for a corrected run.
+
+**Training FLOP optimizations (`nim_distill_low_memory` & `expert_modules`)**
+- `--sparse-dispatch` (default on for `--train-expert` and `--batch-rows > 1`):
+  true token-gather/scatter sparse MoSME dispatch (`MosmeFeedForward::forward_token_sparse`,
+  certified at `0.000e0` residual in `mosme::token_sparse_matches_dense_forward_and_grads`),
+  halving expert FFN FLOPs on 2-expert boxes and cutting up to `10×–24×` on
+  multi-box trunks.
+- `--prefix-cache-mib` (default `128` for `--train-expert`): computes frozen base
+  layers `0..first_mosme_layer` on `model.valid()` (zero autodiff overhead) and
+  caches each row's exact unpadded hidden tensor (`student::prefix_split_matches_full_expert_gradients`,
+  residual `0.000e0`).
+- Fast geometric pass + single-pass batched rows: `specialist_step_boxes_with`
+  and `specialist_step_rows_with` skip unused `RefineTrace` scalar syncs, cache
+  the metric's Lipschitz step size `eta` across frozen-metric steps, bypass
+  frozen zero-readout geometric streams (`student::fast_geometric_pass_matches_full_forward_and_grads`,
+  residual `0.000e0`), avoid the discarded duplicate trunk LM-head matmul, and
+  run `--batch-rows N` as ONE batched `[b, n]` forward pass.
+- **Historical timing, pending a rerun with verified expert activity.**
+  Measured on the 7.95M `coding-specialists-store` (`coding/python`, 16 rows,
+  release CPU):** dense uncached batch-1 took `212.26 s` (`13.27 s/row`) vs.
+  sparse + prefix-cached batch-1 at `62.10 s` (`3.88 s/row`, **`3.42×` faster**),
+  and single-pass `--batch-rows 4` at `68.73 s` (`4.30 s/row`; prefer
+  `--batch-rows 1` on CPU when row lengths vary, and `--batch-rows 4..8` with
+  `--backend cuda` on GPU — pass `--batch-rows`, `--prefix-cache-mib`,
+  `--backend`, `--device` directly to `expert_modules jobs`).

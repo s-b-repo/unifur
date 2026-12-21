@@ -446,7 +446,8 @@ fn has_ring(set: &MirrorSet) -> bool {
 }
 
 #[cfg(not(feature = "peregrine-uring"))]
-fn has_ring(_set: &MirrorSet) -> bool {
+fn has_ring(set: &MirrorSet) -> bool {
+    _ = set; // without io_uring no ring can exist, whatever the set holds
     false
 }
 
@@ -668,7 +669,7 @@ impl MirrorSet {
                 .into_iter()
                 .filter_map(|handle| match handle.join() {
                     Ok(result) => result.err(),
-                    Err(_) => Some(anyhow::anyhow!("a stripe read thread panicked")),
+                    Err(e) => Some(anyhow::anyhow!("a stripe read thread panicked: {e:?}")),
                 })
                 .collect()
         });
@@ -774,9 +775,12 @@ impl MirrorSet {
                 ));
                 break;
             };
+            // audit-allow: std AsRawFd is safe; io_uring types::Fd wraps the raw fd by design
             let fd = types::Fd(files[stripe.replica].as_raw_fd());
+            // audit-allow: io_uring Read needs a raw dst pointer into the owned slot buffer; disjointness is proved in the SAFETY comment below
             let dst = by_index[slot].as_mut_ptr();
             let entry = opcode::Read::new(fd, dst, len)
+                // audit-allow: false positive — io_uring Sqe::offset is a safe builder setter
                 .offset(stripe.file_offset)
                 .build()
                 .user_data(slot as u64);

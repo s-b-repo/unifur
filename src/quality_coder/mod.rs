@@ -1,14 +1,13 @@
-//! Quality Coder — scaffolding for the agentic code refiner described in
-//! [`crate::quality_coder`]'s design document.
+//! Quality Coder — the agentic code refiner's data contract, dataset
+//! adapters, eval harness, and CLI (`dblocks qcoder`).
 //!
-//! This module is **scaffolding only**. It defines the task, the prompt
-//! format, and the data shapes the trainer and evaluator consume, but it
-//! does not load any model, run any network calls, or spawn any
-//! subprocess. The model itself is intended to live in a separate
-//! Python-side fine-tuning pipeline (Qwen2.5-Coder-1.5B + LoRA via
-//! HuggingFace + PEFT + TRL); the Rust side owns the data adapters and
-//! the eval harness, which are easier to keep deterministic and
-//! dependency-free than to maintain across two languages.
+//! The Rust side owns everything that must stay deterministic and
+//! dependency-free: the task/prompt/patch shapes a fine-tune is trained
+//! and served against, the loaders that normalize the three public
+//! sources with their license filters, the synthetic fixture generator
+//! built from the built-in anti-pattern catalog, and the patch-scoring
+//! harness. [`cli`] is the command surface (`dataset`, `render`,
+//! `synthetic`, `eval`) that exercises all of it against real files.
 //!
 //! # What lives here
 //!
@@ -22,19 +21,22 @@
 //!   Deterministic, versioned, and round-trip-tested so a fine-tune
 //!   trained on one version of the format still matches the prompt
 //!   the inference server emits.
+//! - [`dataset`]: the CodeReviewer / SWE-bench / Code-Feedback loaders
+//!   and the synthetic generator.
+//! - [`eval`]: unified-diff application and the three-metric harness.
+//! - [`cli`]: `dblocks qcoder` — load, render, generate, evaluate.
 //!
-//! # What does *not* live here (yet)
+//! # What does *not* live here
 //!
-//! - The Python training script. That is the next commit, gated on
-//!   the design document being approved.
-//! - The HuggingFace integration. Loading Qwen2.5-Coder-1.5B from a
-//!   Python process is straightforward; doing it from Rust pulls in
-//!   `tch-rs` or `candle` and is not justified by the rest of the
-//!   crate.
-//! - Inference. Once trained, the model is served by a Python
-//!   process; Rust callers invoke it over a local HTTP or Unix-socket
-//!   API, never embed the weights.
+//! - The model. Training and serving a refiner (Qwen2.5-Coder-1.5B + LoRA
+//!   via HuggingFace + PEFT + TRL in a Python process) stays outside this
+//!   crate: `qcoder eval` scores any model's patch file, gold targets
+//!   included, without embedding weights or pulling `tch-rs`/`candle`
+//!   into a Burn crate. That boundary is deliberate, and the data/eval
+//!   side above is exactly the part that has to be byte-stable for such
+//!   a pipeline to train against.
 
+pub mod cli;
 pub mod dataset;
 pub mod eval;
 

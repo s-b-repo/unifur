@@ -43,6 +43,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::checkpoint::{BuildProvenance, DatasetIdentity};
+use crate::experiment::timing::StepTimeSummary;
 
 /// Disambiguates temporary files written by one process.
 static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1073,11 +1074,15 @@ pub fn parameter_digest<B: Backend, M: Module<B>>(module: &M) -> String {
         }
     }
     impl<B: Backend> ModuleVisitor<B> for Digest<'_> {
-        fn enter_module(&mut self, name: &str, _container_type: &str) {
+        fn enter_module(&mut self, name: &str, container_type: &str) {
+            _ = container_type; // the digest path is by module name only
             self.path.push(name.to_owned());
         }
-        fn exit_module(&mut self, _name: &str, _container_type: &str) {
-            self.path.truncate(self.path.len().saturating_sub(1));
+        fn exit_module(&mut self, name: &str, container_type: &str) {
+            _ = container_type;
+            if self.path.last().is_some_and(|last| last.as_str() == name) {
+                self.path.pop();
+            }
         }
         fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
             self.tensor(b"float", param.val().into_data());
@@ -1149,6 +1154,26 @@ pub struct ResourceRecord {
     /// inventory Q19/Q58). Absent in records written before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<HostRecord>,
+    /// Step-time percentiles over every update this process timed (quality
+    /// inventory Q09). `step_secs_mean` and `step_secs_max` above stay the
+    /// running mean and max, so a record written by an older build still
+    /// parses; the p95 is what a wall-clock budget is checked against, and it
+    /// lives here rather than in a field nobody fills in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_time: Option<StepTimeSummary>,
+    /// The p95 step time over the run's declared budget, when there was one
+    /// (the trainer's `--step-p95-budget`). A named alert, not a silent number:
+    /// a run that is over its budget has to say so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_time_alert: Option<String>,
+    /// The largest and most recent count of tensors the update statistics
+    /// RMS-capped in one step. The trainer's `--tensor-telemetry` moments are
+    /// what makes a cap visible at all; without a count in the record a run
+    /// whose caps grow from 1 to 200 reads as equally healthy throughout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rms_capped_tensors_max: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rms_capped_tensors_last: Option<usize>,
 }
 
 /// What decides a CPU run's bits beyond its inputs: the CPU model, its
@@ -1218,17 +1243,26 @@ fn cpu_has(feature: &str) -> bool {
 
 /// No x86 vector extensions off x86-64.
 #[cfg(not(target_arch = "x86_64"))]
-fn cpu_has(_feature: &str) -> bool {
+fn cpu_has(feature: &str) -> bool {
+    _ = feature; // no x86 extensions exist off x86-64, whatever was asked
     false
 }
 
 impl ResourceRecord {
-    pub fn time_step(&mut self, secs: f64) {
+    /// Record one update's step time and, with it, the number of tensors the
+    /// update statistics RMS-capped: the mean, the max and the cap counts are
+    /// what a later reader compares against.
+    pub fn time_step(&mut self, secs: f64, rms_capped_tensors: usize) {
         let n = self.updates_timed as f64; // audit-allow: update counts are far below 2^53
         let mean = self.step_secs_mean.unwrap_or(0.0);
         self.step_secs_mean = Some((mean * n + secs) / (n + 1.0));
         self.step_secs_max = Some(self.step_secs_max.map_or(secs, |max| max.max(secs)));
         self.updates_timed += 1;
+        self.rms_capped_tensors_max = Some(
+            self.rms_capped_tensors_max
+                .map_or(rms_capped_tensors, |max| max.max(rms_capped_tensors)),
+        );
+        self.rms_capped_tensors_last = Some(rms_capped_tensors);
     }
 }
 
@@ -1859,10 +1893,23 @@ mod tests {
             assert!(mem_available_kib()? > 0);
         }
         let mut resources = ResourceRecord::default();
-        resources.time_step(1.0);
-        resources.time_step(3.0);
+        resources.time_step(1.0, 0);
+        resources.time_step(3.0, 7);
         assert_eq!(resources.step_secs_mean, Some(2.0));
         assert_eq!(resources.step_secs_max, Some(3.0));
+        assert_eq!(resources.rms_capped_tensors_max, Some(7));
+        assert_eq!(resources.rms_capped_tensors_last, Some(7));
+        resources.time_step(0.5, 2);
+        assert_eq!(resources.rms_capped_tensors_last, Some(2));
+        assert_eq!(resources.rms_capped_tensors_max, Some(7));
+        // A record written before the percentiles existed still parses, and
+        // reads its absent summary as absent rather than as zero.
+        let parsed: ResourceRecord = serde_json::from_str(
+            "{\"updates_timed\": 2000, \"checkpoint_write_secs\": 0.0, \"storage_written_bytes\": 0}",
+        )?;
+        assert_eq!(parsed.updates_timed, 2000);
+        assert!(parsed.step_time.is_none());
+        assert!(parsed.rms_capped_tensors_max.is_none());
         Ok(())
     }
 

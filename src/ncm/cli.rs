@@ -25,6 +25,11 @@ type Cpu = burn_ndarray::NdArray<f32>;
 /// Next-Concept Modeling: each stage is one variant.
 #[derive(Subcommand, Debug, Clone)]
 pub enum NcmAction {
+    /// Complete byte instruction curricula, resumable training and laptop inference.
+    Byte {
+        #[command(subcommand)]
+        action: super::byte_instruction::ByteAction,
+    },
     /// Stage 1: the multiscale residual-VQ tokenizer (train it, evaluate it).
     Tokenizer {
         #[command(subcommand)]
@@ -33,6 +38,28 @@ pub enum NcmAction {
     /// Stage 2: train the concept-field generator against a frozen
     /// tokenizer checkpoint.
     Train(Box<GeneratorTrainArgs>),
+    /// Byte-level NCM end to end: raw byte files in (one token per byte),
+    /// byte tokenizer + generator trained, every stage hash-verified and
+    /// sealed into the run directory's `integrity.json`.
+    TrainBytes(Box<TrainBytesArgs>),
+    /// Re-verify a `train-bytes` run directory against its manifest:
+    /// source, corpus and checkpoint hashes, sidecars, the generator/codec
+    /// binding, and the lexical byte probe.
+    VerifyBytes(VerifyBytesArgs),
+    /// Byte-level geometric reasoner: generate the staged counterfactual
+    /// curriculum (explicit trace, then latent), train it through the
+    /// sealed `train-bytes` pipeline, and score strict flips.
+    TrainGeometricBytes(Box<TrainGeometricBytesArgs>),
+    /// Re-evaluate the counterfactual pairs of a finished
+    /// `train-geometric-bytes` run and report strict-flip rates.
+    GeometricEval(GeometricEvalArgs),
+    /// Perturbation-paradigm pairs: generate oracle-verified flip/hold items
+    /// (mentions tied, so no mention-counting shortcut earns a flip), or
+    /// score a predictions file against them (`ncm::perturbation`).
+    Perturb {
+        #[command(subcommand)]
+        action: PerturbAction,
+    },
     /// Generate with a trained generator (NFE = K level calls per sample).
     Generate(Box<GenerateArgs>),
     /// Score exact generation and codec reconstruction on a checksummed Nina split.
@@ -52,6 +79,18 @@ pub enum NcmAction {
     Released(Box<crate::ncm::released::ReleasedArgs>),
     /// Fit the released model's final MoSME expert biases.
     ReleasedTune(Box<crate::ncm::released::TuneArgs>),
+}
+
+/// What `ncm perturb` does.
+#[derive(Subcommand, Debug, Clone)]
+pub enum PerturbAction {
+    /// Generate oracle-verified flip/hold pairs as JSONL.
+    Generate(Box<crate::ncm::perturbation::GenerateArgs>),
+    /// Score a predictions JSONL file against a pairs file.
+    Score(crate::ncm::perturbation::ScoreArgs),
+    /// Run a sealed byte model on flip/hold pairs at configured, single-step,
+    /// and zero-update depths, saving raw outputs and replayable predictions.
+    Evaluate(crate::ncm::perturbation::evaluate::EvaluateArgs),
 }
 
 /// What `ncm tokenizer` does.
@@ -167,6 +206,20 @@ pub struct TokenizerTrainArgs {
     /// cosine | mse.
     #[arg(long, default_value = "cosine")]
     pub intent_loss: String,
+    /// Per-level commitment weights β₀,β₁,… (comma-separated overrides of
+    /// the global commitment β, by level from coarse to fine; levels past
+    /// the list keep the global value).
+    #[arg(long, value_delimiter = ',')]
+    pub level_commitment_beta: Vec<f64>,
+    /// Per-level codebook EMA decays (comma-separated, each in (0, 1);
+    /// levels past the list keep the global EMA decay).
+    #[arg(long, value_delimiter = ',')]
+    pub level_ema_decay: Vec<f64>,
+    /// Per-level frozen flags (comma-separated true/false, coarse to fine;
+    /// a frozen level's codebook is fixed at its initialization and never
+    /// updated by EMA or restart).
+    #[arg(long, value_delimiter = ',')]
+    pub level_frozen: Vec<bool>,
     /// A field's own training corpus, `NAME=PATH`; repeat once per field.
     /// Given, every training window is drawn as "field from the field-DRO
     /// mixture, then a window inside that field's corpus", and `--corpus`
@@ -192,6 +245,21 @@ pub struct TokenizerTrainArgs {
     /// rows of the field with the largest excess.
     #[arg(long)]
     pub field_dro_uniform_restarts: bool,
+    /// How restarted codes are seeded (alien idea as-13): `random-batch`
+    /// (the default) draws a random pooled batch row as before;
+    /// `span-composed` seeds each new code from the mean of its
+    /// `--restart-neighbors` most similar rows among the
+    /// `--restart-pool` highest-reconstruction-error pooled rows.
+    #[arg(long, value_parser = ["random-batch", "span-composed"])]
+    pub restart_init: Option<String>,
+    /// Highest-error pooled rows kept as span-composed restart candidates
+    /// (default 64; needs `--restart-init span-composed`).
+    #[arg(long)]
+    pub restart_pool: Option<usize>,
+    /// Pool rows averaged into each span-composed code (default 4; needs
+    /// `--restart-init span-composed`).
+    #[arg(long)]
+    pub restart_neighbors: Option<usize>,
     /// Quality profile of a new run (`legacy` or `q1`, the default); a
     /// resume uses the one its state records (absent means legacy). Under
     /// `q1`, a corpus whose pack `manifest.json` names a PAD id gets the
@@ -398,7 +466,31 @@ fn train_config(args: TokenizerTrainArgs) -> Result<TokenizerTrainConfig> {
         }),
         _ => None,
     };
-    let tokenizer = NcmTokenizerConfig::resolve(&args.config)?;
+    let mut tokenizer = NcmTokenizerConfig::resolve(&args.config)?;
+    if !args.level_commitment_beta.is_empty() {
+        tokenizer.level_commitment_beta = args.level_commitment_beta.clone();
+    }
+    if !args.level_ema_decay.is_empty() {
+        tokenizer.level_ema_decay = args.level_ema_decay.clone();
+    }
+    if !args.level_frozen.is_empty() {
+        tokenizer.level_frozen = args.level_frozen.clone();
+    }
+    // Span-composed restart seeding (alien idea as-13).
+    anyhow::ensure!(
+        args.restart_pool.is_none() && args.restart_neighbors.is_none()
+            || args.restart_init.as_deref() == Some("span-composed"),
+        "--restart-pool/--restart-neighbors need --restart-init span-composed"
+    );
+    if args.restart_init.as_deref() == Some("span-composed") {
+        tokenizer.restart_init = crate::ncm::tokenizer::RestartInit::span_composed(
+            args.restart_pool
+                .unwrap_or(crate::ncm::tokenizer::RestartInit::DEFAULT_POOL),
+            args.restart_neighbors
+                .unwrap_or(crate::ncm::tokenizer::RestartInit::DEFAULT_NEIGHBORS),
+        )?;
+    }
+    tokenizer.validate()?;
     let levels = tokenizer.schedule.levels();
     let mut config = TokenizerTrainConfig::new(tokenizer, args.corpus);
     if let Some(lr) = args.lr {
@@ -537,6 +629,29 @@ pub fn run(action: NcmAction, progress: &mut dyn FnMut(&str)) -> Result<NcmRepor
             calibrate_exit_cli(*args, &device, progress).map(NcmReport::Text)
         }
         NcmAction::Quality(args) => crate::ncm::quality::run(&args).map(NcmReport::Text),
+        NcmAction::TrainBytes(args) => {
+            train_bytes_cli(*args, &device, progress).map(NcmReport::Text)
+        }
+        NcmAction::VerifyBytes(args) => {
+            verify_bytes_cli(&args.dir, &device, progress).map(NcmReport::Text)
+        }
+        NcmAction::TrainGeometricBytes(args) => {
+            train_geometric_bytes_cli(*args, &device, progress).map(NcmReport::Text)
+        }
+        NcmAction::GeometricEval(args) => {
+            geometric_eval_cli(args, &device, progress).map(NcmReport::Text)
+        }
+        NcmAction::Perturb { action } => match action {
+            PerturbAction::Generate(args) => {
+                crate::ncm::perturbation::run_generate_cli(*args).map(NcmReport::Text)
+            }
+            PerturbAction::Score(args) => {
+                crate::ncm::perturbation::run_score_cli(args).map(NcmReport::Text)
+            }
+            PerturbAction::Evaluate(args) => {
+                crate::ncm::perturbation::evaluate::run(&args, progress).map(NcmReport::Text)
+            }
+        },
         action => run_native::<Cpu>(action, &device, progress),
     }
 }
@@ -550,6 +665,9 @@ pub fn run_native<B: Backend<FloatElem = f32>>(
     progress: &mut dyn FnMut(&str),
 ) -> Result<NcmReport> {
     match action {
+        NcmAction::Byte { action } => {
+            super::byte_instruction::run::<B>(action, device, progress).map(NcmReport::Text)
+        }
         NcmAction::Tokenizer { action } => match action {
             TokenizerAction::Train(args) => {
                 let reader_path = args.intent_reader.clone();
@@ -619,6 +737,15 @@ pub fn run_native<B: Backend<FloatElem = f32>>(
                 anyhow::bail!("this tokenizer action requires the CPU runtime")
             }
         },
+        NcmAction::TrainBytes(_)
+        | NcmAction::VerifyBytes(_)
+        | NcmAction::TrainGeometricBytes(_)
+        | NcmAction::GeometricEval(_) => {
+            anyhow::bail!("byte-level NCM training and verification require the CPU runtime")
+        }
+        NcmAction::Perturb { .. } => {
+            anyhow::bail!("perturbation-pair generation and scoring require the CPU runtime")
+        }
         NcmAction::Train(args) => train_generator_cli::<B>(*args, device, progress)
             .map(|r| NcmReport::GeneratorTrain(Box::new(r))),
         NcmAction::Generate(args) => {
@@ -779,6 +906,12 @@ pub struct GeneratorTrainArgs {
     /// Code positions per fine-level attention patch.
     #[arg(long, requires = "fine_local_start")]
     pub fine_local_window: Option<usize>,
+    /// Whiten each head's rotary by its metric block's Cholesky factor, so
+    /// attention scores depend on the position offset alone (see
+    /// `crate::ncm::geodesic`). Off is the plain metric rotary; the choice
+    /// is recorded in the model config and restored on load.
+    #[arg(long)]
+    pub rope_geodesic: bool,
     /// Reuse prompt-only keys and values across relaxation rounds.
     #[arg(long)]
     pub reuse_prompt_projections: bool,
@@ -832,6 +965,12 @@ pub struct GeneratorTrainArgs {
     /// `--aligned-records`, which is recorded in the compute schedule).
     #[arg(long)]
     pub aligned_windows: bool,
+    /// Train half the rows on continuation windows: the prompt is the tail of
+    /// prompt + first answer window and the target the next window (what
+    /// multi-window generation asks for after window 1). Needs a continuous
+    /// (non-aligned) corpus and a prompt; off by default.
+    #[arg(long)]
+    pub continuation_windows: bool,
     /// Visit each pre-shuffled prompt/target record before starting the next
     /// pass. Needs `--aligned-windows` or `--aligned-records`. Unset, the
     /// quality profile decides: on for aligned runs under `q1`, off under
@@ -936,6 +1075,46 @@ pub struct GeneratorTrainArgs {
     /// (alien idea 05); a positive value adds the jump embedding.
     #[arg(long)]
     pub jump_prob: Option<f64>,
+    /// Field-state carry-over (alien idea 06): each level starts from the
+    /// previous level's relaxed state through a zero-initialised
+    /// projection.
+    #[arg(long)]
+    pub carry_over: bool,
+    /// Level-routed MLP expert groups (alien idea 20); 0 (the default)
+    /// shares one MLP across levels.
+    #[arg(long, default_value_t = 0)]
+    pub level_experts: usize,
+    /// Energy-field ridge rank (alien idea 24); 0 (the default) keeps the
+    /// plain block interaction.
+    #[arg(long, default_value_t = 0)]
+    pub energy_rank: usize,
+    /// Grokfast amplification α (alien idea 10); setting it turns the
+    /// gradient filter on.
+    #[arg(long)]
+    pub grokfast_alpha: Option<f64>,
+    /// Grokfast EMA decay β (default 0.98).
+    #[arg(long, default_value_t = 0.98)]
+    pub grokfast_beta: f64,
+    /// Muon momentum (alien idea 12); setting it turns Muon updates for
+    /// the field layers' 2-D weights on (incompatible with verified
+    /// updates).
+    #[arg(long)]
+    pub muon_momentum: Option<f64>,
+    /// Spectral cap on the field layers' weights (alien idea 12).
+    #[arg(long)]
+    pub spectral_cap: Option<f64>,
+    /// Loss-gated backward exponent β (alien idea 13); setting it turns
+    /// the gate on.
+    #[arg(long)]
+    pub loss_gated_beta: Option<f64>,
+    /// Concept-horizon steps (alien idea 19; the heads `HorizonDraft`
+    /// spends as a free speculative draft).
+    #[arg(long)]
+    pub horizon_steps: Option<usize>,
+    /// Weight of the concept-horizon training loss (alien idea 19);
+    /// needs `--horizon-steps`.
+    #[arg(long, default_value_t = 0.0)]
+    pub horizon_weight: f64,
     /// Also write the full train report as JSON to this file.
     #[arg(long)]
     pub report_json: Option<PathBuf>,
@@ -1063,6 +1242,12 @@ impl GeneratorTrainSummary {
                 r.verified_steps, r.rejected_attempts
             ));
         }
+        if r.loss_gated_skipped_rows > 0 {
+            out.push_str(&format!(
+                "loss-gated rows not differentiated: {}\n",
+                r.loss_gated_skipped_rows
+            ));
+        }
         if let (Some(start), Some(end)) = (&r.val_start, &r.val_end) {
             out.push_str(&format!(
                 "validation ({} windows, clean conditioning): weighted CE {:.4} -> {:.4} (uniform ln V = {:.4})\n\
@@ -1163,6 +1348,11 @@ struct DecodePolicy {
     budget: DecodeBudget,
     /// Same generator weights read out at a shallower depth, including zero.
     draft_thinking_steps: Option<usize>,
+    /// Draft each level from the previous level's concept-horizon head
+    /// (alien idea 19) instead of a second forward: free by construction.
+    /// Mutually exclusive with `draft_thinking_steps`.
+    #[serde(default)]
+    horizon_draft: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1360,6 +1550,7 @@ fn generator_config(args: &GeneratorTrainArgs) -> Result<crate::ncm::generator::
         (None, None, None) => {}
         _ => anyhow::bail!("fine-local refinement needs a start level, width, and window"),
     }
+    model.rope_geodesic |= args.rope_geodesic;
     model.reuse_prompt_projections |= args.reuse_prompt_projections;
     model.compact_queries |= args.compact_queries;
     if let Some(rank) = args.adapter_rank {
@@ -1395,6 +1586,18 @@ fn generator_config(args: &GeneratorTrainArgs) -> Result<crate::ncm::generator::
     }
     if let Some(p) = args.jump_prob {
         model.jump_prob = p;
+    }
+    if args.carry_over {
+        model.carry_over = true;
+    }
+    if args.level_experts > 0 {
+        model.level_experts = args.level_experts;
+    }
+    if args.energy_rank > 0 {
+        model.energy_rank = args.energy_rank;
+    }
+    if let Some(steps) = args.horizon_steps {
+        model.horizon_steps = steps;
     }
     let estimator = match args.estimator.as_str() {
         "sampled" => LossEstimator::SampledLevel,
@@ -1513,7 +1716,7 @@ fn generator_config(args: &GeneratorTrainArgs) -> Result<crate::ncm::generator::
                 && args.max_batch_loss_increase.is_none()),
         "retry and loss guard options require verified updates"
     );
-    let policy = saved_policy.unwrap_or_default();
+    let policy = saved_policy.unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
     let config = NcmTrainConfig {
         model,
         steps: args.steps,
@@ -1538,6 +1741,7 @@ fn generator_config(args: &GeneratorTrainArgs) -> Result<crate::ncm::generator::
         seed: args.seed,
         estimator,
         aligned_windows: args.aligned_windows,
+        continuation_windows: args.continuation_windows,
         ordered_records,
         val_every: args.val_every,
         val_windows: args.val_windows,
@@ -1553,6 +1757,20 @@ fn generator_config(args: &GeneratorTrainArgs) -> Result<crate::ncm::generator::
         rollout_probability: args.rollout_probability,
         decoded_token_weight: args.decoded_token_weight,
         level_dro,
+        grokfast: args
+            .grokfast_alpha
+            .map(|alpha| super::generator::GrokfastConfig {
+                alpha,
+                beta: args.grokfast_beta,
+            }),
+        muon: args
+            .muon_momentum
+            .map(|momentum| super::generator::MuonConfig { momentum }),
+        spectral_cap: args.spectral_cap,
+        loss_gated: args
+            .loss_gated_beta
+            .map(|beta| super::generator::LossGatedConfig { beta }),
+        horizon_weight: args.horizon_weight,
         compute_schedule: (compute_schedule != defaults).then_some(compute_schedule),
         detection_eval: args.detection_eval,
         quality_profile,
@@ -1744,9 +1962,21 @@ fn decode_with_policy<B: Backend<FloatElem = f32>>(
         "outline caching needs a persistent decoder and is unavailable for a single request"
     );
     ensure!(
-        policy.decode.speculation.is_some() == policy.draft_thinking_steps.is_some(),
-        "speculation and draft_thinking_steps must be set together"
+        !(policy.horizon_draft && policy.draft_thinking_steps.is_some()),
+        "horizon_draft and draft_thinking_steps are alternative draft sources; set at most one"
     );
+    ensure!(
+        policy.decode.speculation.is_some()
+            == (policy.draft_thinking_steps.is_some() || policy.horizon_draft),
+        "speculation and a draft source (draft_thinking_steps or horizon_draft) must be set \
+         together"
+    );
+    if policy.horizon_draft {
+        ensure!(
+            model.horizon().is_some(),
+            "horizon_draft needs concept-horizon heads (train with --horizon-steps)"
+        );
+    }
     let target = ConceptFieldLm::new(model, tokenizer, relax)?;
     let draft = policy
         .draft_thinking_steps
@@ -1766,9 +1996,17 @@ fn decode_with_policy<B: Backend<FloatElem = f32>>(
             )
         })
         .transpose()?;
+    let horizon_draft = if policy.horizon_draft {
+        Some(crate::ncm::generator::HorizonDraft::new(&target))
+    } else {
+        None
+    };
     let mut decoder = Decoder::new(tokenizer, &target, device);
     if let Some(draft) = &draft {
         decoder = decoder.with_draft(draft);
+    }
+    if let Some(horizon_draft) = &horizon_draft {
+        decoder = decoder.with_draft(horizon_draft);
     }
     let result = decoder.decode(prompt, 1, &policy.decode, &policy.budget, None)?;
     let target_traces = target.take_traces()?;
@@ -2079,7 +2317,7 @@ fn generate_cli<B: Backend<FloatElem = f32>>(
                 text.first()
                     .map(|t| render(t))
                     .transpose()?
-                    .unwrap_or_default(),
+                    .unwrap_or_default(), // audit-allow: an absent Option uses its existing default value; this does not discard a Result
             ));
         }
     }
@@ -2101,6 +2339,1025 @@ fn generate_cli<B: Backend<FloatElem = f32>>(
         prompt_bytes,
         experimental,
     })
+}
+
+// ------------------------------------------------- byte-level NCM runs --
+
+/// Flags of `ncm train-bytes`: raw bytes in, a sealed byte-level run out.
+///
+/// Every input is a raw byte file (one token per byte, framed BOS/EOS per
+/// document) unless its name ends in `.corpus.bin`, in which case it is a
+/// pre-tokenized byte corpus whose ids are range-checked. The tokenizer
+/// config's vocabulary must be the byte vocabulary (259) — a BPE-sized
+/// config is refused by name, because then the model would not be
+/// byte-level however the run is labelled.
+#[derive(Args, Debug, Clone)]
+pub struct TrainBytesArgs {
+    /// Raw byte files to train on; repeat for several documents. A file
+    /// named `*.corpus.bin` is read as pre-tokenized byte ids instead.
+    #[arg(long = "corpus", required = true)]
+    pub corpus: Vec<PathBuf>,
+    /// Raw (or `.corpus.bin`) held-out files; repeat for several. Unset,
+    /// the tokenizer holds out its corpus tail and the generator trains
+    /// without a validation corpus.
+    #[arg(long = "val-corpus")]
+    pub val_corpus: Vec<PathBuf>,
+    /// `tiny`, `paper-owt`, `nina-4k`, or a JSON file. Its `vocab` must be
+    /// the byte vocabulary (259).
+    #[arg(long, default_value = "tiny")]
+    pub tokenizer_config: String,
+    /// `tiny`, `sudoku`, `paper`, or a JSON file of generator fields.
+    #[arg(long, default_value = "tiny")]
+    pub generator_config: String,
+    /// Finest level kind: `lexical` (codes are byte ids, exact by
+    /// construction; the tokenizer codebook is pinned to one code per
+    /// token id) or `vq` (the learned residual-VQ finest level).
+    #[arg(long, default_value = "lexical", value_parser = ["lexical", "vq"])]
+    pub byte_output: String,
+    /// Optimizer steps for the multiscale tokenizer (stage 1).
+    #[arg(long, default_value_t = 300)]
+    pub tokenizer_steps: usize,
+    /// Optimizer steps for the concept-field generator (stage 2).
+    #[arg(long, default_value_t = 300)]
+    pub steps: usize,
+    #[arg(long, default_value_t = 16)]
+    pub tokenizer_batch_size: usize,
+    #[arg(long, default_value_t = 8)]
+    pub batch_size: usize,
+    /// Prompt prefix width in bytes; unset keeps the generator preset's.
+    #[arg(long)]
+    pub prompt_len: Option<usize>,
+    /// Whiten each head's rotary by its metric block's Cholesky factor
+    /// (see `crate::ncm::geodesic`); recorded in the generator config.
+    #[arg(long)]
+    pub rope_geodesic: bool,
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+    /// After training, generate greedily from this prompt and record the
+    /// sample (its level-call count and byte hashes) in the manifest.
+    #[arg(long)]
+    pub prompt: Option<String>,
+    /// Run directory: derived corpus, tokenizer/, codec, generator/ and
+    /// the final `integrity.json` all land here.
+    #[arg(long)]
+    pub out: PathBuf,
+}
+
+/// Flags of `ncm verify-bytes`.
+#[derive(Args, Debug, Clone)]
+pub struct VerifyBytesArgs {
+    /// A run directory written by `ncm train-bytes`.
+    #[arg(long)]
+    pub dir: PathBuf,
+}
+
+/// The first 16 characters of a sha256 hex digest, on a char boundary:
+/// these hashes are computed here (always 64 hex chars), but the helper
+/// never panics on a shorter or non-ASCII recorded value.
+fn short_hash(hash: &str) -> String {
+    hash.chars().take(16).collect()
+}
+
+/// A path inside the run directory, recorded relative to it so the whole
+/// directory can be moved (or copied for a tamper test) and still verify.
+fn run_relative(dir: &std::path::Path, path: &std::path::Path) -> String {
+    path.strip_prefix(dir).unwrap_or(path).display().to_string()
+}
+
+/// The prompt width a generator config resolves to, for the corpus-size
+/// pre-check: the explicit `--prompt-len`, else the preset's (or the JSON
+/// file's) `prompt_len`.
+fn byte_prompt_len(args: &TrainBytesArgs) -> Result<usize> {
+    if let Some(len) = args.prompt_len {
+        return Ok(len);
+    }
+    use crate::ncm::generator::NcmGeneratorConfig;
+    let model = match NcmGeneratorConfig::preset(&args.generator_config) {
+        Ok(config) => config,
+        Err(_) => {
+            let text = std::fs::read_to_string(&args.generator_config)
+                .map_err(|err| anyhow::anyhow!("read {}: {err}", args.generator_config))?;
+            serde_json::from_str(&text)
+                .map_err(|err| anyhow::anyhow!("parse {}: {err}", args.generator_config))?
+        }
+    };
+    Ok(model.prompt_len)
+}
+
+/// Probe a lexical codec's exactness: a window cycling through the whole
+/// byte vocabulary must come back as finest codes identical to its token
+/// ids. This is the runtime form of the `lexical_finest_codes_round_trip`
+/// certificate, run on the actual checkpoint about to be trained against.
+fn probe_lexical_codec<B: Backend<FloatElem = f32>>(
+    codec: &crate::ncm::tokenizer::NcmTokenizer<B>,
+    device: &B::Device,
+) -> Result<()> {
+    use crate::ncm::ConceptCodec as _;
+    use anyhow::Context as _;
+    use burn::tensor::{Int, Tensor};
+    anyhow::ensure!(
+        codec.lexical_tokens() == Some(super::byte_model::byte_specials()),
+        "codec lexical specials are {:?}, a byte model needs BOS/EOS/PAD 256/257/258",
+        codec.lexical_tokens()
+    );
+    let seq_len = codec.schedule().seq_len();
+    let ids: Vec<i64> = (0..seq_len)
+        .map(|i| i64::try_from(i % crate::tokenizer::VOCAB_SIZE).unwrap_or(0))
+        .collect();
+    let window = Tensor::<B, 1, Int>::from_ints(ids.as_slice(), device).reshape([1, seq_len]);
+    let codes = codec.encode(window)?;
+    let finest = codes
+        .codes
+        .last()
+        .context("lexical codec produced no finest level")?;
+    let produced: Vec<i64> = finest.clone().into_data().iter::<i64>().collect();
+    anyhow::ensure!(
+        produced == ids,
+        "lexical codec is not exact: finest codes {produced:.16?} differ from the \
+         byte window {ids:.16?}.."
+    );
+    Ok(())
+}
+
+/// Verify a trained tokenizer checkpoint is a byte codec of the expected
+/// shape. File/sidecar hashes and non-finite parameters are already
+/// checked by [`load_tokenizer`]; this adds the byte-level promises.
+fn verify_byte_codec<B: Backend<FloatElem = f32>>(
+    codec: &crate::ncm::tokenizer::NcmTokenizer<B>,
+    seq_len: usize,
+    stage: &str,
+) -> Result<()> {
+    use crate::ncm::ConceptCodec as _;
+    anyhow::ensure!(
+        codec.vocab_size() == crate::tokenizer::VOCAB_SIZE,
+        "{stage} codec vocabulary is {}, a byte model has {} (256 bytes + BOS/EOS/PAD)",
+        codec.vocab_size(),
+        crate::tokenizer::VOCAB_SIZE
+    );
+    anyhow::ensure!(
+        codec.schedule().seq_len() == seq_len,
+        "{stage} codec window is {} bytes, expected {seq_len}",
+        codec.schedule().seq_len()
+    );
+    Ok(())
+}
+
+/// The stage-2 arguments a byte run trains with: the shared generator
+/// trainer's defaults, with the derived corpus, the sealed codec, and the
+/// two recorded waivers a derived corpus needs (it has byte-run hashes,
+/// not an admission record; a VQ codec trained without an explicit
+/// validation corpus is recorded as unqualified rather than blocking the
+/// byte path — a lexical codec never needs the waiver).
+fn byte_generator_args(
+    args: &TrainBytesArgs,
+    codec: PathBuf,
+    corpus: PathBuf,
+    val_corpus: Option<PathBuf>,
+    out: PathBuf,
+    qualified_waiver: bool,
+) -> GeneratorTrainArgs {
+    GeneratorTrainArgs {
+        tokenizer: codec,
+        corpus,
+        val_corpus,
+        config: args.generator_config.clone(),
+        steps: args.steps,
+        stop_at: None,
+        batch_size: args.batch_size,
+        lr: 3e-4,
+        min_lr: 3e-5,
+        warmup: 20,
+        weight_decay: 0.01,
+        grad_clip: 1.0,
+        step_batches: None,
+        verify_updates: None,
+        update_retries: None,
+        retry_backoff: None,
+        max_batch_loss_increase: None,
+        seed: args.seed,
+        estimator: "sampled".to_string(),
+        alpha: None,
+        target_pad_weight: None,
+        target_pad_budget: None,
+        finest_loss_share: None,
+        loss_chunk_rows: None,
+        rollout_probability: None,
+        decoded_token_weight: None,
+        thinking_steps: None,
+        refinement_blocks: None,
+        fine_level_start: None,
+        fine_level_blocks: None,
+        fine_local_start: None,
+        fine_local_width: None,
+        fine_local_window: None,
+        rope_geodesic: args.rope_geodesic,
+        reuse_prompt_projections: false,
+        compact_queries: false,
+        adapter_rank: None,
+        adapter_only: false,
+        cache_feature_windows: 0,
+        single_pass_probability: None,
+        self_condition_step_probability: None,
+        level_cost_exponent: None,
+        variance_aware_levels: false,
+        trim_prompt_padding: false,
+        cache_attractor_norms: false,
+        cache_codec_windows: 0,
+        paired_batch_sampling: false,
+        aligned_records: false,
+        bucket_prompt_padding: false,
+        prompt_len: args.prompt_len,
+        aligned_windows: false,
+        continuation_windows: false,
+        ordered_records: None,
+        deep_supervision: None,
+        zero_init_block_out: false,
+        attractor_scale: None,
+        anchor_weight: None,
+        self_prob: None,
+        adaptive_confidence: None,
+        adaptive_budget: 1.0,
+        adaptive_cap: None,
+        val_every: 0,
+        val_windows: 16,
+        checkpoint_every: 0,
+        log_every: 10,
+        out,
+        resume: None,
+        warm_start: None,
+        relax_grad: "full".to_string(),
+        exact_fraction: 0.0,
+        lr_schedule: None,
+        wsd_decay_start: None,
+        soft_target_lambda: 0.0,
+        soft_target_pstar: 0.6,
+        soft_target_kind: "quantizer".to_string(),
+        detect_weight: None,
+        detection_eval: false,
+        level_dro_eta: None,
+        level_dro_smoothing: 0.1,
+        level_dro_reference: None,
+        jump_prob: None,
+        carry_over: false,
+        level_experts: 0,
+        energy_rank: 0,
+        grokfast_alpha: None,
+        grokfast_beta: 0.98,
+        muon_momentum: None,
+        spectral_cap: None,
+        loss_gated_beta: None,
+        horizon_steps: None,
+        horizon_weight: 0.0,
+        report_json: None,
+        profile: None,
+        unadmitted_corpus: true,
+        unqualified_codec: qualified_waiver,
+    }
+}
+
+/// Train a byte-level NCM end to end, verifying (and hashing) at every
+/// stage boundary. See [`super::byte_model`] for the stage list; the
+/// manifest is written last and the whole run is re-verified from disk
+/// before this returns, so a returned report means the directory on disk
+/// verified at the hashes it records.
+fn train_bytes_cli(
+    args: TrainBytesArgs,
+    device: &burn_ndarray::NdArrayDevice,
+    progress: &mut dyn FnMut(&str),
+) -> Result<String> {
+    use anyhow::Context as _;
+    let mut tokenizer_cfg = NcmTokenizerConfig::resolve(&args.tokenizer_config)?;
+    anyhow::ensure!(
+        tokenizer_cfg.vocab == crate::tokenizer::VOCAB_SIZE,
+        "--tokenizer-config {} has vocab {}, a byte-level model needs the byte \
+         vocabulary of {} (256 bytes + BOS/EOS/PAD): set \"vocab\": {} in the JSON \
+         config, or use a byte preset (tiny, paper-owt, nina-4k)",
+        args.tokenizer_config,
+        tokenizer_cfg.vocab,
+        crate::tokenizer::VOCAB_SIZE,
+        crate::tokenizer::VOCAB_SIZE
+    );
+    // A lexical finest level has one code per token id, so its codebook
+    // must have vocab-many codes (259 for bytes). The presets carry the
+    // paper's 256-code VQ shape; pin it here rather than failing at the
+    // lexical conversion three stages in, and say so in the report.
+    if args.byte_output == "lexical" {
+        anyhow::ensure!(
+            tokenizer_cfg.encoder_blocks == 0,
+            "--byte-output lexical needs an embedding-only codec encoder \
+             (encoder_blocks = 0, the paper's shape), this config has {}",
+            tokenizer_cfg.encoder_blocks
+        );
+        if tokenizer_cfg.codebook_size != crate::tokenizer::VOCAB_SIZE {
+            progress(&format!(
+                "lexical finest level: codebook_size {} -> {} (one code per byte id)",
+                tokenizer_cfg.codebook_size,
+                crate::tokenizer::VOCAB_SIZE
+            ));
+            tokenizer_cfg.codebook_size = crate::tokenizer::VOCAB_SIZE;
+            tokenizer_cfg.validate()?;
+        }
+    }
+    let seq_len = tokenizer_cfg.seq_len();
+    let prompt_len = byte_prompt_len(&args)?;
+    let out = args.out.clone();
+    std::fs::create_dir_all(&out)
+        .with_context(|| format!("create run directory {}", out.display()))?;
+    let _run_lock = super::workflow::lock_run(&out)?;
+
+    // Stage 0: sources -> derived byte corpus, hashed and re-read.
+    let corpus_bin = out.join("corpus.bin");
+    let record = super::byte_model::materialize_byte_corpus(&args.corpus, &corpus_bin)?;
+    anyhow::ensure!(
+        record.tokens >= seq_len + prompt_len,
+        "byte corpus holds {} tokens; one training window needs prompt ({prompt_len} \
+         bytes) + window ({seq_len} bytes) = {}: add more --corpus bytes or shrink \
+         --prompt-len / the window",
+        record.tokens,
+        seq_len + prompt_len
+    );
+    progress(&format!(
+        "byte corpus: {} tokens from {} source(s) -> {} (sha256 {})",
+        record.tokens,
+        record.sources.len(),
+        corpus_bin.display(),
+        &short_hash(&record.corpus_sha256)
+    ));
+    let (val_bin, val_record) = if args.val_corpus.is_empty() {
+        (None, None)
+    } else {
+        let path = out.join("val-corpus.bin");
+        let record = super::byte_model::materialize_byte_corpus(&args.val_corpus, &path)?;
+        anyhow::ensure!(
+            record.tokens >= seq_len,
+            "validation byte corpus holds {} tokens, one window needs {seq_len}",
+            record.tokens
+        );
+        progress(&format!(
+            "validation byte corpus: {} tokens (sha256 {})",
+            record.tokens,
+            &short_hash(&record.corpus_sha256)
+        ));
+        (Some(path), Some(record))
+    };
+
+    // Stage 1: multiscale byte tokenizer, then verify what landed on disk.
+    let mut tok_config = TokenizerTrainConfig::new(tokenizer_cfg.clone(), corpus_bin.clone());
+    tok_config.steps = args.tokenizer_steps;
+    tok_config.batch_size = args.tokenizer_batch_size;
+    tok_config.seed = args.seed;
+    tok_config.out_dir = Some(out.join("tokenizer"));
+    tok_config.log_every = 10;
+    tok_config.unadmitted_corpus = true;
+    if let Some(path) = &val_bin {
+        tok_config.val_corpora = vec![path.clone()];
+    }
+    let tok_report = train_tokenizer::<Autodiff<Cpu>>(&tok_config, None, device, progress)?;
+    let tok_checkpoint = tok_report
+        .checkpoint
+        .clone()
+        .context("tokenizer training produced no checkpoint (out_dir unset)")?;
+    let tok_loaded = load_tokenizer::<Cpu>(&tok_checkpoint, device)?;
+    verify_byte_codec(&tok_loaded, seq_len, "tokenizer")?;
+    let tokenizer_sha256 = crate::checkpoint::file_sha256_hex(&tok_checkpoint)?;
+    progress(&format!(
+        "tokenizer verified: {} (sha256 {})",
+        tok_checkpoint.display(),
+        &short_hash(&tokenizer_sha256)
+    ));
+
+    // Stage 2: freeze the codec the generator will train against. Lexical
+    // by default: finest codes become byte ids, probed exact before use.
+    let lexical = args.byte_output == "lexical";
+    let (codec_checkpoint, codec_kind) = if lexical {
+        let path = lexicalize_checkpoint(
+            &tok_checkpoint,
+            &out.join("lexical-codec"),
+            super::byte_model::byte_specials(),
+            None,
+            device,
+        )?;
+        let codec = load_tokenizer::<Cpu>(&path, device)?;
+        verify_byte_codec(&codec, seq_len, "lexical")?;
+        probe_lexical_codec(&codec, device)?;
+        progress("lexical codec verified: finest codes are byte ids (probe exact)");
+        (path, "lexical")
+    } else {
+        (tok_checkpoint.clone(), "vq")
+    };
+    let codec_sha256 = crate::checkpoint::file_sha256_hex(&codec_checkpoint)?;
+
+    // Stage 3: concept-field generator against the frozen byte codec.
+    let qualified_waiver = !lexical && val_bin.is_none();
+    if qualified_waiver {
+        progress(
+            "note: VQ byte codec trained without an explicit --val-corpus; the \
+             generator run records the unqualified-codec waiver",
+        );
+    }
+    let gen_args = byte_generator_args(
+        &args,
+        codec_checkpoint.clone(),
+        corpus_bin.clone(),
+        val_bin.clone(),
+        out.join("generator"),
+        qualified_waiver,
+    );
+    let summary = train_generator_cli::<Cpu>(gen_args, device, progress)?;
+    anyhow::ensure!(
+        summary.tokenizer_sha256 == codec_sha256,
+        "generator trained against codec {} but the byte codec is {codec_sha256}",
+        summary.tokenizer_sha256
+    );
+    let gen_checkpoint = summary
+        .report
+        .checkpoint
+        .clone()
+        .context("generator training produced no checkpoint")?;
+    let loaded = crate::ncm::generator::load_generator::<Cpu>(&gen_checkpoint, device)?;
+    anyhow::ensure!(
+        loaded.tokenizer_sha256 == codec_sha256,
+        "generator checkpoint records tokenizer sha256 {}, this run's codec is \
+         {codec_sha256}: refusing to seal a mismatched run",
+        loaded.tokenizer_sha256
+    );
+    let generator_sha256 = crate::checkpoint::file_sha256_hex(&gen_checkpoint)?;
+    progress(&format!(
+        "generator verified: {} (sha256 {}), bound to codec {}",
+        gen_checkpoint.display(),
+        &short_hash(&generator_sha256),
+        &short_hash(&codec_sha256)
+    ));
+
+    // Stage 4 (optional): one greedy sample, recorded by hash. Generation
+    // is level-parallel: K calls, the last emitting seq_len byte ids.
+    let sample = match &args.prompt {
+        Some(prompt) => Some(byte_sample(
+            &args,
+            &codec_checkpoint,
+            &gen_checkpoint,
+            prompt,
+            device,
+        )?),
+        None => None,
+    };
+    if let Some(record) = &sample {
+        progress(&format!(
+            "sample: {} byte tokens in {} level calls ({} bytes in the finest call)",
+            record.output_tokens, record.level_calls, record.bytes_per_finest_call
+        ));
+    }
+
+    let mut manifest = super::byte_model::ByteRunManifest {
+        format: 1,
+        vocab: crate::tokenizer::VOCAB_SIZE,
+        seq_len,
+        levels: tokenizer_cfg.schedule.lengths().to_vec(),
+        codec_kind: codec_kind.to_string(),
+        sources: record.sources.clone(),
+        corpus_path: run_relative(&out, &corpus_bin),
+        corpus_sha256: record.corpus_sha256.clone(),
+        corpus_tokens: record.tokens,
+        val_corpus_path: val_bin.as_ref().map(|path| run_relative(&out, path)),
+        val_corpus_sha256: val_record.as_ref().map(|r| r.corpus_sha256.clone()),
+        val_corpus_tokens: val_record.as_ref().map(|r| r.tokens),
+        tokenizer_checkpoint: run_relative(&out, &tok_checkpoint),
+        tokenizer_sha256: tokenizer_sha256.clone(),
+        codec_checkpoint: run_relative(&out, &codec_checkpoint),
+        codec_sha256: codec_sha256.clone(),
+        generator_checkpoint: run_relative(&out, &gen_checkpoint),
+        generator_sha256: generator_sha256.clone(),
+        generator_tokenizer_sha256: loaded.tokenizer_sha256.clone(),
+        sample,
+        chain_sha256: String::new(),
+    };
+    manifest.seal();
+    let manifest_path = out.join(super::byte_model::MANIFEST_NAME);
+    crate::interop::write_atomic(&manifest_path, &serde_json::to_vec_pretty(&manifest)?)
+        .with_context(|| format!("write {}", manifest_path.display()))?;
+    // Final stage: re-verify the directory as written, from disk only.
+    let lines = super::byte_model::verify_run_files(&out)?;
+    for line in &lines {
+        progress(&format!("verify: {line}"));
+    }
+    let mut report = format!(
+        "byte-level NCM run sealed in {}\n\
+         corpus {} tokens (sha256 {}), window {} bytes, levels {:?} (K = {})\n\
+         tokenizer {} {}\n\
+         codec {} {} ({})\n\
+         generator {} {}\n\
+         manifest {} (chain {})\n\
+         verified from disk: {} stage checks passed\n",
+        out.display(),
+        record.tokens,
+        &short_hash(&record.corpus_sha256),
+        seq_len,
+        tokenizer_cfg.schedule.lengths(),
+        tokenizer_cfg.schedule.levels(),
+        tok_checkpoint.display(),
+        &short_hash(&tokenizer_sha256),
+        codec_kind,
+        codec_checkpoint.display(),
+        &short_hash(&codec_sha256),
+        gen_checkpoint.display(),
+        &short_hash(&generator_sha256),
+        manifest_path.display(),
+        &short_hash(&manifest.chain_sha256),
+        lines.len()
+    );
+    if let Some(prompt) = &args.prompt {
+        report.push_str(&format!("sample prompt: {prompt:?}\n"));
+    }
+    Ok(report)
+}
+
+/// Generate one greedy byte sample for the manifest and check its shape:
+/// every id in the byte vocabulary, one level call per concept level, and
+/// `seq_len` tokens from the finest call.
+fn byte_sample(
+    args: &TrainBytesArgs,
+    codec: &std::path::Path,
+    generator: &std::path::Path,
+    prompt: &str,
+    device: &burn_ndarray::NdArrayDevice,
+) -> Result<super::byte_model::ByteSampleRecord> {
+    use anyhow::Context as _;
+    let summary = generate_cli::<Cpu>(
+        GenerateArgs {
+            tokenizer: codec.to_path_buf(),
+            generator: generator.to_path_buf(),
+            prompt: Some(prompt.to_string()),
+            prompt_token_ids: None,
+            pack: None,
+            framed: false,
+            neural_only: false,
+            catalog: None,
+            template: None,
+            variables: Vec::new(),
+            token_ids_json: None,
+            temperature: Some(0.0),
+            prompt_stdin: false,
+            json: false,
+            decode_policy: None,
+            top_k: 0,
+            token_temperature: 0.0,
+            mbr: 1,
+            parallel_thinking: None,
+            seed: args.seed,
+            thinking_steps: None,
+            show_thoughts: false,
+        },
+        device,
+    )?;
+    let bytes = crate::tokenizer::ByteTokenizer::new();
+    let prompt_ids = bytes.encode(prompt);
+    let generation = &summary.generation;
+    let row = generation
+        .tokens
+        .first()
+        .context("byte sample generation produced no rows")?;
+    let mut output_ids: Vec<u16> = Vec::with_capacity(row.len());
+    for &id in row {
+        output_ids.push(
+            u16::try_from(id).with_context(|| {
+                format!("generated token id {id} is outside the byte vocabulary")
+            })?,
+        );
+    }
+    anyhow::ensure!(
+        output_ids
+            .iter()
+            .all(|&id| usize::from(id) < crate::tokenizer::VOCAB_SIZE),
+        "generated token id outside the byte vocabulary of {}",
+        crate::tokenizer::VOCAB_SIZE
+    );
+    anyhow::ensure!(
+        generation.nfe_per_sample == summary.levels,
+        "generation took {} level calls for {} levels: a byte sample must be \
+         one call per concept level, finest call emitting the whole window",
+        generation.nfe_per_sample,
+        summary.levels
+    );
+    let seq_len = NcmTokenizerConfig::resolve(&args.tokenizer_config)?.seq_len();
+    anyhow::ensure!(
+        output_ids.len() == seq_len,
+        "generation produced {} tokens, the byte window is {seq_len}: the finest \
+         level call must emit the whole window at once",
+        output_ids.len()
+    );
+    Ok(super::byte_model::ByteSampleRecord {
+        prompt_sha256: super::byte_model::token_ids_sha256(&prompt_ids),
+        prompt_bytes: prompt_ids.len(),
+        output_sha256: super::byte_model::token_ids_sha256(&output_ids),
+        output_tokens: output_ids.len(),
+        level_calls: generation.nfe_per_sample,
+        bytes_per_finest_call: output_ids.len(),
+    })
+}
+
+/// Verify a byte run directory: manifest chain and every file hash first
+/// (backend-free), then load the codec and generator from disk and re-run
+/// the byte promises — vocabulary, window, lexical probe, and the
+/// generator's recorded codec hash against the codec file's actual hash.
+fn verify_bytes_cli(
+    dir: &std::path::Path,
+    device: &burn_ndarray::NdArrayDevice,
+    progress: &mut dyn FnMut(&str),
+) -> Result<String> {
+    let mut lines = super::byte_model::verify_run_files(dir)?;
+    for line in &lines {
+        progress(&format!("verify: {line}"));
+    }
+    use crate::ncm::ConceptCodec as _;
+    let manifest = super::byte_model::load_manifest(dir)?;
+    let codec_path = super::byte_model::resolve_recorded(dir, &manifest.codec_checkpoint);
+    let codec = load_tokenizer::<Cpu>(&codec_path, device)?;
+    verify_byte_codec(&codec, manifest.seq_len, "codec")?;
+    anyhow::ensure!(
+        codec.schedule().lengths() == manifest.levels.as_slice(),
+        "codec levels {:?} differ from the manifest's {:?}",
+        codec.schedule().lengths(),
+        manifest.levels
+    );
+    if manifest.codec_kind == "lexical" {
+        probe_lexical_codec(&codec, device)?;
+        lines.push("lexical probe ok: finest codes equal the byte window, id for id".to_string());
+    } else {
+        anyhow::ensure!(
+            manifest.codec_kind == "vq",
+            "manifest codec_kind {:?} is neither lexical nor vq",
+            manifest.codec_kind
+        );
+        lines.push("codec kind vq: no lexical probe (finest level is learned)".to_string());
+    }
+    let gen_path = super::byte_model::resolve_recorded(dir, &manifest.generator_checkpoint);
+    let loaded = crate::ncm::generator::load_generator::<Cpu>(&gen_path, device)?;
+    let codec_actual = crate::checkpoint::file_sha256_hex(&codec_path)?;
+    anyhow::ensure!(
+        loaded.tokenizer_sha256 == codec_actual && loaded.tokenizer_sha256 == manifest.codec_sha256,
+        "generator records tokenizer sha256 {} but the codec file hashes to \
+         {codec_actual} (manifest: {}): the run was tampered with or reassembled",
+        loaded.tokenizer_sha256,
+        manifest.codec_sha256
+    );
+    lines
+        .push("generator binding ok: recorded codec hash equals the codec file's hash".to_string());
+    Ok(format!(
+        "byte run {} verified: {} checks passed\n{}\n",
+        dir.display(),
+        lines.len(),
+        lines.join("\n")
+    ))
+}
+
+// ------------------------------------------ byte geometric reasoner --
+
+/// Flags of `ncm train-geometric-bytes`: the staged counterfactual
+/// curriculum of [`super::geom_reasoner`] fed through the sealed
+/// `train-bytes` pipeline unchanged (integrity manifest, lexical probe and
+/// generator/codec binding included), then scored by strict flips.
+#[derive(Args, Debug, Clone)]
+pub struct TrainGeometricBytesArgs {
+    /// Run directory: the generated corpus lands in `geom-corpus/`, the
+    /// sealed byte run (corpus, tokenizer, codec, generator,
+    /// `integrity.json`) in this directory itself, and the flip report in
+    /// `geom-eval.json`.
+    #[arg(long)]
+    pub out: PathBuf,
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+    /// Task families to generate, comma-separated.
+    #[arg(
+        long = "tasks",
+        value_delimiter = ',',
+        default_value = "C1,C2,C4,D1,D2,D3"
+    )]
+    pub tasks: Vec<String>,
+    /// Computed tasks per family (original answers balanced Yes/No).
+    #[arg(long, default_value_t = 16)]
+    pub per_task: usize,
+    /// Curriculum stages to emit, comma-separated: `A` (explicit trace),
+    /// `B` (latent, answer only).
+    #[arg(long, value_delimiter = ',', default_value = "A,B")]
+    pub stages: Vec<String>,
+    /// Optimizer steps for the multiscale tokenizer (stage 1).
+    #[arg(long, default_value_t = 300)]
+    pub tokenizer_steps: usize,
+    /// Optimizer steps for the concept-field generator (stage 2).
+    #[arg(long, default_value_t = 300)]
+    pub steps: usize,
+    #[arg(long, default_value_t = 16)]
+    pub tokenizer_batch_size: usize,
+    #[arg(long, default_value_t = 8)]
+    pub batch_size: usize,
+    /// Prompt prefix width in bytes: wide enough to carry a whole rendered
+    /// question (the longest stage A evaluation prompt is truncated to its
+    /// last `prompt_len` bytes by the generator, family prefix first).
+    #[arg(long, default_value_t = 64)]
+    pub prompt_len: usize,
+    /// `tiny`, `paper-owt`, `nina-4k`, or a JSON file. Its `vocab` must be
+    /// the byte vocabulary (259).
+    #[arg(long, default_value = "tiny")]
+    pub tokenizer_config: String,
+    /// `tiny`, `sudoku`, `paper`, or a JSON file of generator fields.
+    #[arg(long, default_value = "tiny")]
+    pub generator_config: String,
+    /// Finest level kind: `lexical` (default) or `vq`, as in `train-bytes`.
+    #[arg(long, default_value = "lexical", value_parser = ["lexical", "vq"])]
+    pub byte_output: String,
+    /// Whiten each head's rotary by its metric block's Cholesky factor
+    /// (see `crate::ncm::geodesic`); recorded in the generator config.
+    #[arg(long)]
+    pub rope_geodesic: bool,
+    /// Run the counterfactual evaluation after training (the default).
+    /// `--no-eval-pairs` turns it off.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", conflicts_with = "no_eval_pairs")]
+    pub eval_pairs: Option<bool>,
+    /// Skip the counterfactual evaluation after training.
+    #[arg(long)]
+    pub no_eval_pairs: bool,
+    /// Cap the pairs evaluated (evenly spaced across families/stages).
+    #[arg(long)]
+    pub max_eval_pairs: Option<usize>,
+}
+
+/// Flags of `ncm geometric-eval`.
+#[derive(Args, Debug, Clone)]
+pub struct GeometricEvalArgs {
+    /// A run directory written by `ncm train-geometric-bytes` (its sealed
+    /// `integrity.json` is verified before anything is generated).
+    #[arg(long)]
+    pub dir: PathBuf,
+    /// Pairs file to evaluate; default `<dir>/geom-corpus/pairs.jsonl`.
+    #[arg(long)]
+    pub pairs: Option<PathBuf>,
+    /// JSON report path; default `<dir>/geom-eval.json`.
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// Cap the pairs evaluated (evenly spaced across families/stages).
+    #[arg(long)]
+    pub max_pairs: Option<usize>,
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+}
+
+/// Generate one greedy byte row for an evaluation prompt, through the same
+/// `generate_cli` path `byte_sample` uses for a manifest sample.
+fn geom_generate_row(
+    codec: &std::path::Path,
+    generator: &std::path::Path,
+    prompt: &str,
+    seed: u64,
+    device: &burn_ndarray::NdArrayDevice,
+) -> Result<Vec<u16>> {
+    use anyhow::Context as _;
+    let summary = generate_cli::<Cpu>(
+        GenerateArgs {
+            tokenizer: codec.to_path_buf(),
+            generator: generator.to_path_buf(),
+            prompt: Some(prompt.to_string()),
+            prompt_token_ids: None,
+            pack: None,
+            framed: false,
+            neural_only: false,
+            catalog: None,
+            template: None,
+            variables: Vec::new(),
+            token_ids_json: None,
+            temperature: Some(0.0),
+            prompt_stdin: false,
+            json: false,
+            decode_policy: None,
+            top_k: 0,
+            token_temperature: 0.0,
+            mbr: 1,
+            parallel_thinking: None,
+            seed,
+            thinking_steps: None,
+            show_thoughts: false,
+        },
+        device,
+    )?;
+    let row = summary.generation.tokens.first().with_context(|| {
+        format!("geometric eval generation for prompt {prompt:?} produced no rows")
+    })?;
+    let mut ids: Vec<u16> = Vec::with_capacity(row.len());
+    for &id in row {
+        ids.push(u16::try_from(id).with_context(|| {
+            format!("generated token id {id} for prompt {prompt:?} is outside the byte vocabulary")
+        })?);
+    }
+    anyhow::ensure!(
+        ids.iter()
+            .all(|&id| usize::from(id) < crate::tokenizer::VOCAB_SIZE),
+        "generated token id outside the byte vocabulary of {} for prompt {prompt:?}",
+        crate::tokenizer::VOCAB_SIZE
+    );
+    Ok(ids)
+}
+
+/// Evenly spaced pair selection for `--max-eval-pairs`: deterministic, and
+/// spanning the file (families and stages) rather than a stage-A prefix.
+fn select_eval_pairs(
+    pairs: &[super::geom_reasoner::PairRecord],
+    max_pairs: Option<usize>,
+) -> Result<Vec<super::geom_reasoner::PairRecord>> {
+    let Some(max) = max_pairs else {
+        return Ok(pairs.to_vec());
+    };
+    anyhow::ensure!(max > 0, "--max-eval-pairs must be at least 1, got {max}");
+    if max >= pairs.len() {
+        return Ok(pairs.to_vec());
+    }
+    if max == 1 {
+        return pairs
+            .first()
+            .cloned()
+            .map(|pair| vec![pair])
+            .ok_or_else(|| anyhow::anyhow!("no pairs to select from"));
+    }
+    let last = pairs.len() - 1;
+    let mut selected = Vec::with_capacity(max);
+    for i in 0..max {
+        let index = i * last / (max - 1);
+        if let Some(pair) = pairs.get(index) {
+            selected.push(pair.clone());
+        }
+    }
+    Ok(selected)
+}
+
+/// Evaluate the pairs of a sealed geometric run: verify the manifest chain
+/// first (the run this report describes must be the run that was sealed),
+/// generate greedily for both members of every selected pair (identical
+/// prompts are generated once), score strict flips over the token rows,
+/// write the JSON report, and return the rendered metrics.
+fn geometric_eval_run(
+    dir: &std::path::Path,
+    pairs_arg: Option<&std::path::Path>,
+    max_pairs: Option<usize>,
+    seed: u64,
+    out_arg: Option<&std::path::Path>,
+    device: &burn_ndarray::NdArrayDevice,
+    progress: &mut dyn FnMut(&str),
+) -> Result<String> {
+    use anyhow::Context as _;
+    let manifest = super::byte_model::load_manifest(dir)
+        .with_context(|| format!("load geometric run manifest in {}", dir.display()))?;
+    manifest.verify_chain()?;
+    let codec_path = super::byte_model::resolve_recorded(dir, &manifest.codec_checkpoint);
+    let generator_path = super::byte_model::resolve_recorded(dir, &manifest.generator_checkpoint);
+    let pairs_path = pairs_arg.map(|path| path.to_path_buf()).unwrap_or_else(|| {
+        dir.join("geom-corpus")
+            .join(super::geom_reasoner::PAIRS_NAME)
+    });
+    anyhow::ensure!(
+        pairs_path.exists(),
+        "pairs file {} is missing: a geometric run keeps its counterfactual \
+         pairs next to its corpus (written by train-geometric-bytes), or \
+         pass --pairs",
+        pairs_path.display()
+    );
+    let all_pairs = super::geom_reasoner::read_pairs(&pairs_path)?;
+    let pairs = select_eval_pairs(&all_pairs, max_pairs)?;
+    progress(&format!(
+        "geometric eval: {} pair(s) of {} from {} (codec {}, generator {})",
+        pairs.len(),
+        all_pairs.len(),
+        pairs_path.display(),
+        codec_path.display(),
+        generator_path.display()
+    ));
+    let mut cache: std::collections::BTreeMap<String, Vec<u16>> = std::collections::BTreeMap::new();
+    let mut rows: Vec<(Vec<u16>, Vec<u16>)> = Vec::with_capacity(pairs.len());
+    for pair in &pairs {
+        let original_prompt =
+            super::geom_reasoner::evaluation_prompt(&pair.original_prompt, &pair.stage)
+                .with_context(|| format!("pair {} original prompt", pair.id))?;
+        let perturbed_prompt =
+            super::geom_reasoner::evaluation_prompt(&pair.perturbed_prompt, &pair.stage)
+                .with_context(|| format!("pair {} perturbed prompt", pair.id))?;
+        for prompt in [&original_prompt, &perturbed_prompt] {
+            if !cache.contains_key(prompt) {
+                let row = geom_generate_row(&codec_path, &generator_path, prompt, seed, device)
+                    .with_context(|| format!("pair {} prompt {prompt:?}", pair.id))?;
+                progress(&format!("geometric eval: generated for {prompt:?}"));
+                cache.insert(prompt.clone(), row);
+            }
+        }
+        let original_row = cache
+            .get(&original_prompt)
+            .cloned()
+            .with_context(|| format!("pair {} generated original row missing", pair.id))?;
+        let perturbed_row = cache
+            .get(&perturbed_prompt)
+            .cloned()
+            .with_context(|| format!("pair {} generated perturbed row missing", pair.id))?;
+        rows.push((original_row, perturbed_row));
+    }
+    let report = super::geom_reasoner::score_token_rows(&pairs, &rows)?;
+    let out_path = out_arg
+        .map(|path| path.to_path_buf())
+        .unwrap_or_else(|| dir.join(super::geom_reasoner::EVAL_NAME));
+    crate::interop::write_atomic(&out_path, &serde_json::to_vec_pretty(&report)?)
+        .with_context(|| format!("write {}", out_path.display()))?;
+    Ok(format!(
+        "{}\neval report: {} (pairs {})\n",
+        report.render(),
+        out_path.display(),
+        pairs_path.display()
+    ))
+}
+
+fn geometric_eval_cli(
+    args: GeometricEvalArgs,
+    device: &burn_ndarray::NdArrayDevice,
+    progress: &mut dyn FnMut(&str),
+) -> Result<String> {
+    geometric_eval_run(
+        &args.dir,
+        args.pairs.as_deref(),
+        args.max_pairs,
+        args.seed,
+        args.out.as_deref(),
+        device,
+        progress,
+    )
+}
+
+/// Train the byte geometric reasoner: emit the staged curriculum corpus and
+/// pairs into `<out>/geom-corpus/`, run the existing sealed `train-bytes`
+/// stages over exactly those files (so the integrity manifest records them
+/// as sources), then evaluate strict flips and append them to the report.
+fn train_geometric_bytes_cli(
+    args: TrainGeometricBytesArgs,
+    device: &burn_ndarray::NdArrayDevice,
+    progress: &mut dyn FnMut(&str),
+) -> Result<String> {
+    use anyhow::Context as _;
+    let mut stages = Vec::with_capacity(args.stages.len());
+    for text in &args.stages {
+        stages.push(
+            super::geom_reasoner::CurriculumStage::parse(text)
+                .with_context(|| format!("--stages entry {text:?}"))?,
+        );
+    }
+    let curriculum =
+        super::geom_reasoner::generate_curriculum(args.seed, args.per_task, &args.tasks, &stages)
+            .with_context(|| {
+            format!(
+                "generate geometric curriculum (seed {}, {} per task, tasks {:?})",
+                args.seed, args.per_task, args.tasks
+            )
+        })?;
+    let corpus_dir = args.out.join("geom-corpus");
+    let emitted = super::geom_reasoner::emit_corpus(&corpus_dir, &curriculum)?;
+    progress(&format!(
+        "geometric curriculum: {} documents, {} pairs (seed {}) -> {} + {}",
+        emitted.documents,
+        curriculum.pairs.len(),
+        args.seed,
+        emitted
+            .corpus_files
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
+        emitted.pairs_path.display()
+    ));
+    let fetch_eval_pairs = !args.no_eval_pairs && args.eval_pairs.unwrap_or(true);
+    let byte_args = TrainBytesArgs {
+        corpus: emitted.corpus_files.clone(),
+        val_corpus: Vec::new(),
+        tokenizer_config: args.tokenizer_config.clone(),
+        generator_config: args.generator_config.clone(),
+        byte_output: args.byte_output.clone(),
+        tokenizer_steps: args.tokenizer_steps,
+        steps: args.steps,
+        tokenizer_batch_size: args.tokenizer_batch_size,
+        batch_size: args.batch_size,
+        prompt_len: Some(args.prompt_len),
+        rope_geodesic: args.rope_geodesic,
+        seed: args.seed,
+        prompt: None,
+        out: args.out.clone(),
+    };
+    let mut report = train_bytes_cli(byte_args, device, progress)?;
+    if fetch_eval_pairs {
+        let eval_text = geometric_eval_run(
+            &args.out,
+            Some(&emitted.pairs_path),
+            args.max_eval_pairs,
+            args.seed,
+            None,
+            device,
+            progress,
+        )?;
+        report.push_str(&eval_text);
+    } else {
+        report.push_str("geometric counterfactual eval skipped (--no-eval-pairs)\n");
+    }
+    Ok(report)
 }
 
 // ------------------------------------------- risk-controlled early exit --
@@ -2367,6 +3624,28 @@ mod tests {
     }
 
     #[test]
+    fn continuation_windows_flag_reaches_the_generator_config() -> Result<()> {
+        assert!(!generator(&[])?.continuation_windows);
+        assert!(generator(&["--continuation-windows"])?.continuation_windows);
+        // Aligned records hold no second window to target: refused at
+        // config validation, naming the conflict.
+        match generator(&[
+            "--continuation-windows",
+            "--aligned-records",
+            "--prompt-len",
+            "4",
+        ]) {
+            Ok(_) => anyhow::bail!("continuation windows with aligned records must be refused"),
+            Err(err) => assert!(
+                err.to_string().contains("continuation windows"),
+                "unexpected error: {err}"
+            ),
+        }
+        assert!(generator(&["--continuation-windows", "--aligned-windows"]).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn generator_defaults_follow_the_profile() -> Result<()> {
         use crate::ncm::generator::LrShape;
         let q1 = generator(&[])?;
@@ -2546,6 +3825,132 @@ mod tests {
         assert_eq!(codec_pad_id(&lexical)?, Some(258));
         assert_eq!(codec_pad_id(&tail_only)?, None);
         std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[derive(Parser)]
+    struct ByteRun {
+        #[command(flatten)]
+        args: TrainBytesArgs,
+    }
+
+    #[test]
+    fn train_bytes_parses_and_builds_a_valid_generator_config() -> Result<()> {
+        let parsed = ByteRun::try_parse_from([
+            "t",
+            "--corpus",
+            "a.txt",
+            "--corpus",
+            "b.corpus.bin",
+            "--out",
+            "run",
+            "--tokenizer-steps",
+            "5",
+            "--steps",
+            "7",
+        ])?;
+        let args = parsed.args;
+        assert_eq!(args.corpus.len(), 2, "repeatable --corpus");
+        assert_eq!(
+            args.byte_output, "lexical",
+            "lexical finest level by default"
+        );
+        assert_eq!(args.tokenizer_steps, 5);
+        assert_eq!(
+            byte_prompt_len(&args)?,
+            32,
+            "tiny generator preset prompt width"
+        );
+        let gen = byte_generator_args(
+            &args,
+            PathBuf::from("codec.mpk"),
+            PathBuf::from("corpus.bin"),
+            None,
+            PathBuf::from("generator"),
+            false,
+        );
+        let config = generator_config(&gen)?;
+        assert_eq!(config.steps, 7);
+        assert!(
+            config.unadmitted_corpus,
+            "the derived byte corpus carries run hashes, not an admission record"
+        );
+        assert!(!config.unqualified_codec, "a lexical codec needs no waiver");
+        let vq = byte_generator_args(
+            &args,
+            PathBuf::from("codec.mpk"),
+            PathBuf::from("corpus.bin"),
+            None,
+            PathBuf::from("generator"),
+            true,
+        );
+        assert!(generator_config(&vq)?.unqualified_codec);
+        Ok(())
+    }
+
+    #[derive(Parser)]
+    struct GeomRun {
+        #[command(flatten)]
+        args: TrainGeometricBytesArgs,
+    }
+
+    #[derive(Parser)]
+    struct GeomEvalRun {
+        #[command(flatten)]
+        args: GeometricEvalArgs,
+    }
+
+    #[test]
+    fn train_geometric_bytes_parses_flags_and_defaults() -> Result<()> {
+        let parsed = GeomRun::try_parse_from([
+            "t",
+            "--out",
+            "geom-run",
+            "--per-task",
+            "2",
+            "--tokenizer-steps",
+            "6",
+            "--steps",
+            "6",
+        ])?;
+        let args = parsed.args;
+        assert_eq!(args.tasks.len(), 6, "all six families by default");
+        assert_eq!(args.stages, vec!["A".to_string(), "B".to_string()]);
+        assert_eq!(args.per_task, 2);
+        assert_eq!(args.tokenizer_steps, 6);
+        assert_eq!(args.steps, 6);
+        assert!(args.prompt_len >= 48, "prompts fit the default width");
+        assert_eq!(
+            args.eval_pairs, None,
+            "eval defaults on at run time when the flag is absent"
+        );
+        assert!(!args.no_eval_pairs);
+
+        let subset = GeomRun::try_parse_from([
+            "t",
+            "--out",
+            "geom-run",
+            "--tasks",
+            "C1,D3",
+            "--stages",
+            "B",
+            "--prompt-len",
+            "40",
+            "--tokenizer-config",
+            "tiny",
+            "--generator-config",
+            "tiny",
+            "--max-eval-pairs",
+            "3",
+        ])?;
+        assert_eq!(subset.args.tasks, vec!["C1".to_string(), "D3".to_string()]);
+        assert_eq!(subset.args.stages, vec!["B".to_string()]);
+        assert_eq!(subset.args.prompt_len, 40);
+        assert_eq!(subset.args.max_eval_pairs, Some(3));
+
+        let eval = GeomEvalRun::try_parse_from(["t", "--dir", "geom-run"])?;
+        assert_eq!(eval.args.dir, PathBuf::from("geom-run"));
+        assert_eq!(eval.args.pairs, None);
         Ok(())
     }
 }

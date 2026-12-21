@@ -33,7 +33,7 @@ Two documents are authoritative about what is and is not implemented:
 
 ```bash
 cargo build --release
-./target/release/dblocks verify        # 445 certificates at the 2026-12-02 gate (build/gate.json) — rebuild for the current count; non-zero exit on failure
+./target/release/dblocks verify        # 504 / 504 certificates at the 2026-12-16 gate (build/gate.json) — rebuild for the current count; non-zero exit on failure
 ./target/release/dblocks cheat scan --root .  # attempts to defeat the gate, not satisfy it
 ./target/release/dblocks train --steps 200
 ./target/release/dblocks sample --planned --plan-depth 2   # plan the trajectory
@@ -98,8 +98,8 @@ exactly the wrong behaviour.
 
 > **In this repository.** `src/cheat.rs` (`CheatReport`, `Finding`, `Severity`,
 > `CheatClass`, `GateReport`, `scan`, `load_from_dir`, `gate`), wired as
-> `dblocks cheat`. Certificates: the `cheat` group (60 at the 2026-12-02 gate;
-> recount after rebuilding — source has added gate-register certs since).
+> `dblocks cheat`. Certificates: the `cheat` group (61 at the 2026-12-16 gate,
+> including the gate-register drift cert).
 > The paired half is `src/codegen_eval.rs` (`CorpusIndex`, `decontaminate`,
 > `admit`, `split`, `TaskOutcome`, `Scorecard`), certificates in the
 > `codegen_eval` group (19), and the task generator
@@ -234,9 +234,9 @@ See also: [Quality Gate](Quality-Gate.md) · [Claims](Claims.md) ·
 | Behaviour directions: extraction, orthogonalization, penalty | `ablation.rs` |
 | Heretic: kernel-weighted ablation searched against refusals and KL | `heretic.rs` |
 | Inference API, profiler | `infer.rs`, `profile.rs` |
-| Next-concept modelling: tokenizer, generator, byte runs, geodesic | `ncm/` |
+| Next-concept modelling: tokenizer, generator, byte runs, byte geometric reasoner, geodesic | `ncm/` |
 | Token-block diffusion substrate (`dblocks tblock`) | `tokenblocks.rs` |
-| Specialist student; hierarchical router; routing experts | `student.rs`, `hrouter.rs`, `routing_experts.rs` |
+| Specialist student; layered expert modules; hierarchical router; routing experts; Subnext context | `student.rs`, `modules.rs`, `hrouter.rs`, `routing_experts.rs`, `nina/context.rs` |
 | Quality profiles (`legacy\|q1`), gate register | `defaults.rs`, `gates.rs` (+ `gates-v1.json`) |
 | Compute-matched baselines; right-padded row batches | `matched.rs`, `batchrows.rs` |
 | Gated DeltaNet core; BPE tokenizer; Qwen trunk/weights; QLoRA engine | `deltanet.rs`, `bpe.rs`, `qwen.rs`, `qwennet.rs`, `qwentrain.rs`, `import.rs` |

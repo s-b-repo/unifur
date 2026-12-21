@@ -30,6 +30,14 @@
 //! `--eval` files). `bpb` measures held-out bits per byte of single-module
 //! compositions of a store, so "did the expert help" is one number.
 
+/// The allocator `dblocks` installs, so a seeded run of this example
+/// computes the same bits in every process: without it the CPU backend's
+/// reciprocal depends on where each buffer happens to be allocated (see
+/// [`diffusionblocks::experiment::run::SimdAlignedAllocator`]).
+#[global_allocator]
+static ALLOCATOR: diffusionblocks::experiment::run::SimdAlignedAllocator =
+    diffusionblocks::experiment::run::SimdAlignedAllocator;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -44,14 +52,15 @@ use burn_ndarray::NdArray;
 use clap::{Parser, Subcommand};
 use diffusionblocks::{
     cheat::{self, CheatGate, GateVersion, ScanSummary, SnippetLanguage},
-    checkpoint,
+    checkpoint::{self, TrainState},
     codegen_eval::CorpusIndex,
     experiment::run::parameter_digest,
     langdata,
     modules::{self, ComposeRequest, LayoutPolicy, ModuleId, ModuleSizing, ModuleStore},
     specialist::curriculum,
     student::{
-        CodeLanguage, GeometricStudent, LanguageBatch, LoadOptions, StudentConfig, PROMPT_SECRETS,
+        CodeLanguage, FastStepOptions, GeometricStudent, LanguageBatch, LoadOptions, StudentConfig,
+        PROMPT_SECRETS,
     },
 };
 use serde_json::{json, Value};
@@ -164,6 +173,19 @@ enum Command {
         checkpoint_every: usize,
         #[arg(long)]
         throughput: Option<f64>,
+        /// Rows per update passed to `nim_distill_low_memory --batch-rows`.
+        /// Scales `--steps` inversely so total trained tokens stay constant.
+        #[arg(long, default_value_t = 1)]
+        batch_rows: usize,
+        /// Optional `--prefix-cache-mib` override for frozen base prefix caching.
+        #[arg(long)]
+        prefix_cache_mib: Option<usize>,
+        /// Optional `--backend` passed to the trainer (`ndarray`, `wgpu`, `cuda`).
+        #[arg(long)]
+        backend: Option<String>,
+        /// Optional `--device` passed to the trainer (e.g. `0` for CUDA).
+        #[arg(long)]
+        device: Option<String>,
     },
     /// One verdict line `{id, keep, reasons}` per input row
     /// (`{id, prompt, completion, language}` JSONL), in input order: the
@@ -218,6 +240,16 @@ enum Command {
         /// `below_minimum` (triskele `eval_slices.DEFAULT_MIN_SAMPLES`).
         #[arg(long, default_value_t = DEFAULT_MIN_SLICE_ROWS)]
         min_slice_rows: usize,
+        /// A baseline `unifur-eval-score/1` file: the first module's bits
+        /// per byte is compared against it and the compute-matched row is
+        /// attached to the report (incomparable budgets say so, never a win).
+        #[arg(long, requires = "checkpoint")]
+        baseline_score: Option<PathBuf>,
+        /// The student checkpoint the first module was trained from; its
+        /// recorded training compute (`matched::student_training_compute`)
+        /// is what the baseline row spends against.
+        #[arg(long, requires = "baseline_score")]
+        checkpoint: Option<PathBuf>,
     },
 }
 
@@ -569,6 +601,12 @@ fn bits_per_byte(
     let mut nats = 0.0f64;
     let mut tokens = 0usize;
     let mut bytes = 0usize;
+    let eval_opts = FastStepOptions {
+        sparse_dispatch: true,
+        skip_refine_trace: true,
+        skip_frozen_noop_geom: true,
+        cached_geom_eta: Some(model.geom_step_size()),
+    };
     for row in 0..rows {
         Cpu::seed(&device, seed ^ u64::try_from(row)?);
         let mask = data.mask(row);
@@ -585,7 +623,8 @@ fn bits_per_byte(
         let input: Vec<i64> = ids[..end].iter().copied().map(i64::from).collect();
         let input = Tensor::<Cpu, 1, Int>::from_ints(input.as_slice(), &device).reshape([1, end]);
         let weights = Tensor::<Cpu, 1>::from_floats(&mask[..end], &device).reshape([1, end]);
-        let output = model.specialist_step_boxes(input, weights, &[None], 0.0)?;
+        let output =
+            model.specialist_step_boxes_with(input, weights, &[None], 0.0, None, eval_opts)?;
         ensure!(
             output.completion_ce.is_finite(),
             "row {row} has no finite completion loss"
@@ -617,6 +656,44 @@ fn bits_per_byte(
         "min_slice_rows": min_slice_rows,
         "slices": slices.json(min_slice_rows),
     }))
+}
+
+/// This run's own score, as a baseline comparison sees it.
+struct BpbScore {
+    module: String,
+    bits_per_byte: f64,
+    traces_sha256: String,
+    supervised_bytes: u64,
+    compute: Option<diffusionblocks::matched::TrainingCompute>,
+}
+
+/// Attach the compute-matched baseline row for the first module's bits per
+/// byte: the model side is this run's own score (and its checkpoint's
+/// recorded training compute, when one was given), the baseline side is
+/// the `--baseline-score` file. Incomparable budgets attach a row that
+/// says so; they never read as a win.
+fn attach_bpb_baseline(
+    report: &mut Value,
+    baseline: &diffusionblocks::matched::EvalScore,
+    score: BpbScore,
+) -> Result<()> {
+    let model = diffusionblocks::matched::EvalScore {
+        format: diffusionblocks::matched::SCORE_FORMAT.to_string(),
+        model: score.module,
+        metric: "bits_per_byte".to_string(),
+        value: score.bits_per_byte,
+        lower_is_better: true,
+        eval_data_sha256: score.traces_sha256,
+        eval_units: score.supervised_bytes,
+        training_compute: score.compute,
+        train_data_sha256: None,
+    };
+    let row = diffusionblocks::matched::baseline_row(
+        &model,
+        baseline,
+        diffusionblocks::matched::COMPUTE_TOLERANCE,
+    )?;
+    diffusionblocks::matched::attach_baseline_row(report, &row)
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
@@ -858,7 +935,12 @@ fn main() -> Result<()> {
             bytes_per_row,
             checkpoint_every,
             throughput,
+            batch_rows,
+            prefix_cache_mib,
+            backend,
+            device,
         } => {
+            ensure!(batch_rows > 0, "--batch-rows must be positive");
             let config = read_config(&config)?;
             let sizing = modules::sizing(&config)?;
             let throughput = throughput.unwrap_or_else(|| default_throughput(&config));
@@ -867,7 +949,8 @@ fn main() -> Result<()> {
             let hours = per_expert["laptop_hours_frozen_base"]
                 .as_f64()
                 .context("hours")?;
-            let steps = (tokens / bytes_per_row).ceil().max(1.0) as u64; // audit-allow: a step count far below 2^53
+            let bytes_per_step = bytes_per_row * batch_rows as f64; // audit-allow: batch_rows is a small positive integer
+            let steps = (tokens / bytes_per_step).ceil().max(1.0) as u64; // audit-allow: a step count far below 2^53
             let jobs_dir = run_dir.join("jobs");
             fs::create_dir_all(&jobs_dir)?;
             let store = run_dir.join("modules/store");
@@ -882,7 +965,7 @@ fn main() -> Result<()> {
                 let out = work.join("out");
                 let done = work.join("DONE.json");
                 let seed = 1000 + index as u64; // audit-allow: 41 jobs
-                let command = vec![
+                let mut command = vec![
                     "target/release/examples/nim_distill_low_memory".to_string(),
                     "--config".into(),
                     store.join(modules::CONFIG_FILE).display().to_string(),
@@ -908,6 +991,18 @@ fn main() -> Result<()> {
                     "--min-available-mib".into(),
                     "4000".into(),
                 ];
+                if batch_rows > 1 {
+                    command.extend(["--batch-rows".into(), batch_rows.to_string()]);
+                }
+                if let Some(mib) = prefix_cache_mib {
+                    command.extend(["--prefix-cache-mib".into(), mib.to_string()]);
+                }
+                if let Some(backend) = &backend {
+                    command.extend(["--backend".into(), backend.clone()]);
+                }
+                if let Some(device) = &device {
+                    command.extend(["--device".into(), device.clone()]);
+                }
                 // The queue runs `command` only while no checkpoint matches the
                 // glob, and `resume_command` after that; both are idempotent
                 // (a finished run re-run on its last checkpoint only exports).
@@ -969,6 +1064,8 @@ fn main() -> Result<()> {
             done_marker,
             gate_version,
             min_slice_rows,
+            baseline_score,
+            checkpoint,
         } => {
             let gate_version = gate_version
                 .as_deref()
@@ -1003,7 +1100,7 @@ fn main() -> Result<()> {
                     })
                 })
                 .collect();
-            let report = json!({
+            let mut report = json!({
                 "schema": "module-bpb/1",
                 "store": dir,
                 "base_digest": store.base.base_digest,
@@ -1017,6 +1114,42 @@ fn main() -> Result<()> {
                 "deltas_vs_reference": deltas,
                 "note": "bits per byte: summed completion NLL (bytes and the closing EOS) / ln 2 / supervised completion bytes; a negative delta means the module predicts the held-out bytes better than the reference. Slices (language, length, field, utf8, document_end) follow triskele eval_slices.py; a value scored on fewer than min_slice_rows rows is below_minimum",
             });
+            if let Some(score_path) = &baseline_score {
+                let baseline = diffusionblocks::matched::EvalScore::read(score_path)?;
+                let compute = match &checkpoint {
+                    Some(path) => {
+                        let state = TrainState::for_model(path)?
+                            .context("checkpoint has no training sidecar")?;
+                        let config: StudentConfig =
+                            serde_json::from_value(state.config["student_config"].clone())
+                                .context("parse the checkpoint's student_config")?;
+                        Some(diffusionblocks::matched::student_training_compute(
+                            &state, &config,
+                        )?)
+                    }
+                    None => None,
+                };
+                let traces_sha256 = report["traces_sha256"]
+                    .as_str()
+                    .context("report has no traces_sha256")?
+                    .to_string();
+                attach_bpb_baseline(
+                    &mut report,
+                    &baseline,
+                    BpbScore {
+                        module: first["module"]
+                            .as_str()
+                            .context("the reference result has no module")?
+                            .to_string(),
+                        bits_per_byte: reference,
+                        traces_sha256,
+                        supervised_bytes: first["supervised_bytes"]
+                            .as_u64()
+                            .context("the reference result has no supervised_bytes")?,
+                        compute,
+                    },
+                )?;
+            }
             if let Some(path) = &out {
                 modules::write_json(path, &report)?;
             }
@@ -1277,6 +1410,61 @@ mod tests {
         assert_eq!(a, b, "the same composition scored twice");
         let first = bits_per_byte(&store, &general, &traces, 1, 0, None, 2)?;
         assert_eq!(first["rows"], 1);
+        // The baseline row: same eval data and compute, a worse baseline
+        // score reads as a win; a mismatched budget reads as incomparable.
+        let compute = diffusionblocks::matched::TrainingCompute::six_nd(1_000, 50_000);
+        let baseline = diffusionblocks::matched::EvalScore {
+            format: diffusionblocks::matched::SCORE_FORMAT.to_string(),
+            model: "lm-baseline".to_string(),
+            metric: "bits_per_byte".to_string(),
+            value: bpb + 0.5,
+            lower_is_better: true,
+            eval_data_sha256: sha256_file(&traces)?,
+            eval_units: bytes as u64,
+            training_compute: Some(compute.clone()),
+            train_data_sha256: None,
+        };
+        let mut report = json!({"schema": "test"});
+        attach_bpb_baseline(
+            &mut report,
+            &baseline,
+            BpbScore {
+                module: general.to_string(),
+                bits_per_byte: bpb,
+                traces_sha256: sha256_file(&traces)?,
+                supervised_bytes: bytes as u64,
+                compute: Some(compute),
+            },
+        )?;
+        assert_eq!(
+            report[diffusionblocks::matched::REPORT_KEY]["verdict"],
+            "beats the compute-matched baseline"
+        );
+        let mut overspent = baseline.clone();
+        overspent.training_compute = Some(diffusionblocks::matched::TrainingCompute::six_nd(
+            1_000, 500_000,
+        ));
+        let mut report = json!({"schema": "test"});
+        attach_bpb_baseline(
+            &mut report,
+            &overspent,
+            BpbScore {
+                module: general.to_string(),
+                bits_per_byte: bpb,
+                traces_sha256: sha256_file(&traces)?,
+                supervised_bytes: bytes as u64,
+                compute: Some(diffusionblocks::matched::TrainingCompute::six_nd(
+                    1_000, 50_000,
+                )),
+            },
+        )?;
+        let verdict = report[diffusionblocks::matched::REPORT_KEY]["verdict"]
+            .as_str()
+            .context("verdict")?;
+        assert!(
+            verdict.starts_with("not comparable") && verdict.contains("outside"),
+            "{verdict}"
+        );
         // Q13: every slice partitions the scored rows and bytes, and its
         // bits per byte is its own NLL over its own bytes.
         for (slice, values) in a["slices"].as_object().context("slices")? {

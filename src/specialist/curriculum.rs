@@ -1409,7 +1409,7 @@ fn pick<'a>(items: &'a [&'a str], rng: &mut rand_chacha::ChaCha8Rng) -> &'a str 
     items
         .get(rng.random_range(0..items.len()))
         .copied()
-        .unwrap_or_default()
+        .unwrap_or_default() // audit-allow: an absent Option uses its existing default value; this does not discard a Result
 }
 
 /// A seeded permutation of `0..n`, fixed per (domain, kind, seed).

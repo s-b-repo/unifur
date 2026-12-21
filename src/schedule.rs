@@ -641,6 +641,7 @@ impl<M: Clone> Ema<M> {
         };
         let shadow = std::mem::replace(&mut self.shadow, live.clone());
         self.shadow = shadow.map(&mut mapper);
+        // audit-allow: invariant: the live module is visited through its own parameters; a traversal-count divergence is a programming error
         assert_eq!(
             mapper.cursor, expected,
             "EMA visited {} shadow parameters but the live module has {expected}",
@@ -698,6 +699,7 @@ impl<B: Backend<FloatElem = f32>> ModuleMapper<B> for EmaMapper<B> {
         self.cursor += 1;
 
         let current = param.val();
+        // audit-allow: Burn visitor invariant: a visited param's rank is the module's own; a divergence here is a programming error
         assert_eq!(
             current.shape(),
             data.shape.clone(),

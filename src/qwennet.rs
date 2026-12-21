@@ -51,9 +51,10 @@ use burn::tensor::{backend::Backend, Distribution, Int, Tensor, TensorData};
 use burn_nn::{Embedding, EmbeddingConfig, Linear, LinearConfig};
 use serde::{Deserialize, Serialize};
 
+use crate::boxedmodule::BoxedModule;
 use crate::deltanet::{
-    causal_depthwise_conv, gated_delta_recurrent_batched, gated_delta_step_tensor, l2norm_last_dim,
-    GatedDeltaConfig,
+    causal_depthwise_conv, gated_delta_chunkwise, gated_delta_recurrent_batched,
+    gated_delta_step_tensor, l2norm_last_dim, GatedDeltaConfig,
 };
 use crate::hybrid::{apply_rotary_partial, attention_mask, rotary_dim_for, LayerState};
 use crate::import::{open_index, read_tensor_f32, DecodedTensor, SafetensorsIndex};
@@ -295,17 +296,14 @@ impl Nf4Embedding {
 /// adapter (QLoRA fine-tuning). All three forward through
 /// `burn::tensor::module::linear`, so downstream code cannot tell them
 /// apart by anything but memory.
-// The variants cannot be boxed: Burn's `Module` is not implemented for
-// `Box<T>`, so a module enum has to hold them inline (same as
-// `vit::FeedForward`).
+// Variants are boxed through `BoxedModule`: Burn implements `Module` for
+// concrete types but not `Box<T>`, and inline variants trip
+// `clippy::large_enum_variant` on their size skew.
 #[derive(Module, Debug)]
-// audit-allow: variants cannot be boxed — burn-core 0.21 implements Module for
-// no Box<T>, so an enum deriving Module has to hold them inline.
-#[allow(clippy::large_enum_variant)]
 pub enum QwenLinear<B: Backend> {
-    F32(Linear<B>),
-    Nf4(Nf4Linear<B>),
-    Qlora(QloraLinear<B>),
+    F32(BoxedModule<Linear<B>>),
+    Nf4(BoxedModule<Nf4Linear<B>>),
+    Qlora(BoxedModule<QloraLinear<B>>),
 }
 
 /// A frozen packed-NF4 base weight plus a trainable low-rank adapter:
@@ -398,12 +396,12 @@ impl<B: Backend> QwenLinear<B> {
                     "weight of shape [{d_in}, {d_out}] carries {} values",
                     values.len()
                 );
-                let bias = linear.bias;
+                let bias = linear.into_inner().bias;
                 let mut nf4 = Nf4Linear::from_values(&values, d_in, d_out);
                 if let Some(b) = bias {
                     nf4.bias = Some(Param::initialized(b.id, b.val()));
                 }
-                Ok(Self::Nf4(nf4))
+                Ok(Self::Nf4(BoxedModule::new(nf4)))
             }
             Self::Nf4(_) => Ok(self),
             Self::Qlora(_) => {
@@ -426,7 +424,10 @@ impl<B: Backend> QwenLinear<B> {
                 let lcfg = LoraConfig::new(base.d_input(), base.d_output(), config.rank)
                     .with_alpha(config.alpha);
                 let adapter = LoraAdapter::new(&lcfg, device);
-                Ok(Self::Qlora(QloraLinear { base, adapter }))
+                Ok(Self::Qlora(BoxedModule::new(QloraLinear {
+                    base: base.into_inner(),
+                    adapter,
+                })))
             }
             Self::F32(_) => anyhow::bail!("LoRA adapters attach to NF4-resident weights only"),
             Self::Qlora(_) => anyhow::bail!("weight already carries a LoRA adapter"),
@@ -510,14 +511,20 @@ impl<B: Backend> GatedDeltaHead<B> {
         let nv = config.num_v_heads();
         let conv_channels = 2 * kd + vd;
         Self {
-            in_proj_qkv: QwenLinear::F32(
+            in_proj_qkv: QwenLinear::F32(BoxedModule::new(
                 LinearConfig::new(hidden, conv_channels)
                     .with_bias(false)
                     .init(device),
-            ),
-            in_proj_z: QwenLinear::F32(LinearConfig::new(hidden, vd).with_bias(false).init(device)),
-            in_proj_b: QwenLinear::F32(LinearConfig::new(hidden, nv).with_bias(false).init(device)),
-            in_proj_a: QwenLinear::F32(LinearConfig::new(hidden, nv).with_bias(false).init(device)),
+            )),
+            in_proj_z: QwenLinear::F32(BoxedModule::new(
+                LinearConfig::new(hidden, vd).with_bias(false).init(device),
+            )),
+            in_proj_b: QwenLinear::F32(BoxedModule::new(
+                LinearConfig::new(hidden, nv).with_bias(false).init(device),
+            )),
+            in_proj_a: QwenLinear::F32(BoxedModule::new(
+                LinearConfig::new(hidden, nv).with_bias(false).init(device),
+            )),
             conv_weight: Param::from_tensor(Tensor::random(
                 [conv_channels, config.conv_kernel],
                 Distribution::Normal(0.0, 0.02),
@@ -526,7 +533,9 @@ impl<B: Backend> GatedDeltaHead<B> {
             dt_bias: Param::from_tensor(Tensor::zeros([nv], device)),
             a_log: Param::from_tensor(Tensor::zeros([nv], device)),
             norm: RmsNormGated::new(config.head_v_dim, 1e-6, device),
-            out_proj: QwenLinear::F32(LinearConfig::new(vd, hidden).with_bias(false).init(device)),
+            out_proj: QwenLinear::F32(BoxedModule::new(
+                LinearConfig::new(vd, hidden).with_bias(false).init(device),
+            )),
             config,
             hidden,
         }
@@ -592,6 +601,57 @@ impl<B: Backend> GatedDeltaHead<B> {
             vp.permute([0, 2, 1, 3]).reshape([b * nv, n, dv]),
             alpha.permute([0, 2, 1]).reshape([b * nv, n]),
             beta.permute([0, 2, 1]).reshape([b * nv, n]),
+            &device,
+        );
+        let y = outs
+            .reshape([b, nv, n, dv])
+            .permute([0, 2, 1, 3])
+            .reshape([b * n, nv, dv]);
+        let z = z.reshape([b * n, nv, dv]);
+        let gated = self.norm.forward(y, z).reshape([b, n, vd]);
+        self.out_proj.forward(gated)
+    }
+
+    /// Prefill / training forward using the exact chunkwise WY parallel scan
+    /// ([`gated_delta_chunkwise`]) instead of token-by-token recurrence.
+    pub fn forward_chunkwise(&self, x: Tensor<B, 3>, chunk_size: usize) -> Tensor<B, 3> {
+        let [b, n, _] = x.dims();
+        let cfg = &self.config;
+        let groups = cfg.num_k_groups;
+        let nv = cfg.num_v_heads();
+        let dk = cfg.head_k_dim;
+        let dv = cfg.head_v_dim;
+        let kd = groups * dk;
+        let vd = nv * dv;
+        let device = x.device();
+        let inv_sqrt_dk = (dk as f32).sqrt().recip();
+
+        let qkv = self.in_proj_qkv.forward(x.clone());
+        let z = self.in_proj_z.forward(x.clone());
+        let beta = sigmoid(self.in_proj_b.forward(x.clone()));
+        let alpha = self.alpha_from_a(self.in_proj_a.forward(x));
+
+        let mixed = silu3(causal_depthwise_conv(qkv, self.conv_weight.val()));
+        let q = mixed.clone().narrow(2, 0, kd);
+        let k = mixed.clone().narrow(2, kd, kd);
+        let v = mixed.narrow(2, 2 * kd, vd);
+
+        let qh = l2norm_last_dim(q.reshape([b, n * groups, dk]))
+            .reshape([b, n, groups, dk])
+            .mul_scalar(inv_sqrt_dk);
+        let kh = l2norm_last_dim(k.reshape([b, n * groups, dk])).reshape([b, n, groups, dk]);
+
+        let qp = repeat_adjacent(qh, 2, cfg.v_per_group);
+        let kp = repeat_adjacent(kh, 2, cfg.v_per_group);
+        let vp = v.reshape([b, n, nv, dv]);
+
+        let (outs, _finals) = gated_delta_chunkwise(
+            qp.permute([0, 2, 1, 3]).reshape([b * nv, n, dk]),
+            kp.permute([0, 2, 1, 3]).reshape([b * nv, n, dk]),
+            vp.permute([0, 2, 1, 3]).reshape([b * nv, n, dv]),
+            alpha.permute([0, 2, 1]).reshape([b * nv, n]),
+            beta.permute([0, 2, 1]).reshape([b * nv, n]),
+            chunk_size,
             &device,
         );
         let y = outs
@@ -795,21 +855,21 @@ pub struct QwenMlp<B: Backend> {
 impl<B: Backend> QwenMlp<B> {
     pub fn new(hidden: usize, intermediate: usize, device: &B::Device) -> Self {
         Self {
-            gate_proj: QwenLinear::F32(
+            gate_proj: QwenLinear::F32(BoxedModule::new(
                 LinearConfig::new(hidden, intermediate)
                     .with_bias(false)
                     .init(device),
-            ),
-            up_proj: QwenLinear::F32(
+            )),
+            up_proj: QwenLinear::F32(BoxedModule::new(
                 LinearConfig::new(hidden, intermediate)
                     .with_bias(false)
                     .init(device),
-            ),
-            down_proj: QwenLinear::F32(
+            )),
+            down_proj: QwenLinear::F32(BoxedModule::new(
                 LinearConfig::new(intermediate, hidden)
                     .with_bias(false)
                     .init(device),
-            ),
+            )),
         }
     }
 
@@ -884,22 +944,24 @@ impl<B: Backend> QwenFullAttention<B> {
             q_width
         };
         Self {
-            q_proj: QwenLinear::F32(
+            q_proj: QwenLinear::F32(BoxedModule::new(
                 LinearConfig::new(h, q_proj_width)
                     .with_bias(false)
                     .init(device),
-            ),
-            k_proj: QwenLinear::F32(
+            )),
+            k_proj: QwenLinear::F32(BoxedModule::new(
                 LinearConfig::new(h, dims.num_kv_heads * dims.head_dim)
                     .with_bias(false)
                     .init(device),
-            ),
-            v_proj: QwenLinear::F32(
+            )),
+            v_proj: QwenLinear::F32(BoxedModule::new(
                 LinearConfig::new(h, dims.num_kv_heads * dims.head_dim)
                     .with_bias(false)
                     .init(device),
-            ),
-            o_proj: QwenLinear::F32(LinearConfig::new(q_width, h).with_bias(false).init(device)),
+            )),
+            o_proj: QwenLinear::F32(BoxedModule::new(
+                LinearConfig::new(q_width, h).with_bias(false).init(device),
+            )),
             q_norm: QwenRmsNorm::new(dims.head_dim, eps, device),
             k_norm: QwenRmsNorm::new(dims.head_dim, eps, device),
             num_heads: dims.num_q_heads,
@@ -1042,16 +1104,11 @@ impl<B: Backend> QwenFullAttention<B> {
 
 /// The per-layer mixer: a gated-DeltaNet linear layer or a full-attention
 /// layer. Enum modules have precedent in `vit::TrunkNorm`.
-// The variants cannot be boxed: Burn's `Module` is not implemented for
-// `Box<T>`, so a module enum has to hold them inline (same as
-// `vit::FeedForward`).
+// Variants are boxed through `BoxedModule` (see `QwenLinear`).
 #[derive(Module, Debug)]
-// audit-allow: variants cannot be boxed — burn-core 0.21 implements Module for
-// no Box<T>, so an enum deriving Module has to hold them inline.
-#[allow(clippy::large_enum_variant)]
 pub enum QwenMixer<B: Backend> {
-    Linear(GatedDeltaHead<B>),
-    Full(QwenFullAttention<B>),
+    Linear(BoxedModule<GatedDeltaHead<B>>),
+    Full(BoxedModule<QwenFullAttention<B>>),
 }
 
 /// Decode state of one decoder layer, kind-matched to its mixer.
@@ -1081,13 +1138,15 @@ impl<B: Backend> QwenDecoderLayer<B> {
         device: &B::Device,
     ) -> Self {
         let mixer = if dims.is_full_attention(layer_idx) {
-            QwenMixer::Full(QwenFullAttention::new(dims, rope_base, eps, device))
+            QwenMixer::Full(BoxedModule::new(QwenFullAttention::new(
+                dims, rope_base, eps, device,
+            )))
         } else {
-            QwenMixer::Linear(GatedDeltaHead::new(
+            QwenMixer::Linear(BoxedModule::new(GatedDeltaHead::new(
                 gated_delta_config(dims),
                 dims.hidden_size,
                 device,
-            ))
+            )))
         };
         Self {
             input_norm: QwenRmsNorm::new(dims.hidden_size, eps, device),
@@ -1100,6 +1159,20 @@ impl<B: Backend> QwenDecoderLayer<B> {
     pub fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
         let mixed = match &self.mixer {
             QwenMixer::Linear(head) => head.forward(self.input_norm.forward(x.clone())),
+            QwenMixer::Full(attn) => attn.forward(self.input_norm.forward(x.clone())),
+        };
+        let x = x + mixed;
+        let fed = self.mlp.forward(self.post_norm.forward(x.clone()));
+        x + fed
+    }
+
+    /// [`Self::forward`] using [`GatedDeltaHead::forward_chunkwise`] on linear
+    /// DeltaNet layers for fast parallel training/prefill.
+    pub fn forward_chunkwise(&self, x: Tensor<B, 3>, chunk_size: usize) -> Tensor<B, 3> {
+        let mixed = match &self.mixer {
+            QwenMixer::Linear(head) => {
+                head.forward_chunkwise(self.input_norm.forward(x.clone()), chunk_size)
+            }
             QwenMixer::Full(attn) => attn.forward(self.input_norm.forward(x.clone())),
         };
         let x = x + mixed;
@@ -1166,7 +1239,9 @@ pub struct QwenTrunk<B: Backend> {
 /// something to leave behind. A 1x1 keeps the replacement cheap and is never
 /// observed, because the conversion overwrites it before the next read.
 fn placeholder_linear<B: Backend>(device: &B::Device) -> QwenLinear<B> {
-    QwenLinear::F32(LinearConfig::new(1, 1).with_bias(false).init(device))
+    QwenLinear::F32(BoxedModule::new(
+        LinearConfig::new(1, 1).with_bias(false).init(device),
+    ))
 }
 
 impl<B: Backend> QwenTrunk<B> {
@@ -1279,11 +1354,11 @@ impl<B: Backend> QwenTrunk<B> {
             ),
             layers,
             final_norm: QwenRmsNorm::new(dims.hidden_size, config.eps, device),
-            lm_head: QwenLinear::F32(
+            lm_head: QwenLinear::F32(BoxedModule::new(
                 LinearConfig::new(dims.hidden_size, dims.vocab_size)
                     .with_bias(false)
                     .init(device),
-            ),
+            )),
             config,
         }
     }
@@ -1304,6 +1379,26 @@ impl<B: Backend> QwenTrunk<B> {
     /// `tokens [b, n]` -> logits `[b, n, vocab]`.
     pub fn forward(&self, tokens: Tensor<B, 2, Int>) -> Tensor<B, 3> {
         self.lm_head.forward(self.forward_hidden(tokens))
+    }
+
+    /// Chunkwise parallel [`Self::forward_hidden`] using
+    /// [`QwenDecoderLayer::forward_chunkwise`] on every gated-DeltaNet layer.
+    pub fn forward_hidden_chunkwise(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        chunk_size: usize,
+    ) -> Tensor<B, 3> {
+        let mut x = self.embed_tokens.forward(tokens);
+        for layer in &self.layers {
+            x = layer.forward_chunkwise(x, chunk_size);
+        }
+        self.final_norm.forward(x)
+    }
+
+    /// Chunkwise parallel [`Self::forward`]: `tokens [b, n]` -> logits `[b, n, vocab]`.
+    pub fn forward_chunkwise(&self, tokens: Tensor<B, 2, Int>, chunk_size: usize) -> Tensor<B, 3> {
+        self.lm_head
+            .forward(self.forward_hidden_chunkwise(tokens, chunk_size))
     }
 
     /// Per-layer scores-only max-logit probe: `Some` for full-attention
@@ -1692,10 +1787,10 @@ fn qwen_linear<B: Backend>(
     match store {
         WeightStore::F32 => {
             let bytes = 4 * tensor.data.len();
-            let linear = QwenLinear::F32(Linear {
+            let linear = QwenLinear::F32(BoxedModule::new(Linear {
                 weight: linear_param(tensor, device)?,
                 bias: None,
-            });
+            }));
             Ok((linear, bytes))
         }
         WeightStore::Nf4 => {
@@ -1718,7 +1813,9 @@ fn qwen_linear<B: Backend>(
             let packed = PackedNf4Tensor::quantize(&data).with_double_quantization();
             let bytes = packed.resident_bytes();
             Ok((
-                QwenLinear::Nf4(Nf4Linear::from_packed(packed, cols, rows, None)),
+                QwenLinear::Nf4(BoxedModule::new(Nf4Linear::from_packed(
+                    packed, cols, rows, None,
+                ))),
                 bytes,
             ))
         }
@@ -2821,10 +2918,10 @@ mod tests {
         let deq = |l: &mut QwenLinear<B>| -> anyhow::Result<()> {
             let old = std::mem::replace(l, placeholder_linear(&device));
             *l = match old {
-                QwenLinear::Nf4(n) => QwenLinear::F32(Linear {
+                QwenLinear::Nf4(n) => QwenLinear::F32(BoxedModule::new(Linear {
                     weight: Param::from_tensor(n.dequantized_weight(&device)),
                     bias: None,
-                }),
+                })),
                 other => anyhow::bail!("expected an NF4-resident weight, got {other:?}"),
             };
             Ok(())
@@ -2844,6 +2941,7 @@ mod tests {
         for layer in &mut twin.layers {
             match &mut layer.mixer {
                 QwenMixer::Linear(h) => {
+                    let h = &mut **h;
                     for l in [
                         &mut h.in_proj_qkv,
                         &mut h.in_proj_z,
@@ -2855,6 +2953,7 @@ mod tests {
                     }
                 }
                 QwenMixer::Full(a) => {
+                    let a = &mut **a;
                     for l in [&mut a.q_proj, &mut a.k_proj, &mut a.v_proj, &mut a.o_proj] {
                         deq(l)?;
                     }
@@ -2934,14 +3033,14 @@ mod tests {
         };
         let as_f32 = |l: &QwenLinear<B>| -> anyhow::Result<QwenLinear<B>> {
             Ok(match l {
-                QwenLinear::Nf4(n) => QwenLinear::F32(Linear {
+                QwenLinear::Nf4(n) => QwenLinear::F32(BoxedModule::new(Linear {
                     weight: Param::from_tensor(n.dequantized_weight(&device)),
                     bias: None,
-                }),
-                QwenLinear::Qlora(q) => QwenLinear::F32(Linear {
+                })),
+                QwenLinear::Qlora(q) => QwenLinear::F32(BoxedModule::new(Linear {
                     weight: Param::from_tensor(q.base.dequantized_weight(&device)),
                     bias: None,
-                }),
+                })),
                 QwenLinear::F32(_) => anyhow::bail!("expected an NF4-resident weight"),
             })
         };

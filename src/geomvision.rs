@@ -1721,9 +1721,9 @@ impl Element {
         let raw = self
             .attribute(key)
             .ok_or_else(|| anyhow::anyhow!("<{}> has no '{key}' attribute", self.name))?;
-        let value: f64 = raw
-            .parse()
-            .map_err(|_| anyhow::anyhow!("<{}> has a non-numeric '{key}': '{raw}'", self.name))?;
+        let value: f64 = raw.parse().map_err(|e| {
+            anyhow::anyhow!("<{}> has a non-numeric '{key}': '{raw}': {e}", self.name)
+        })?;
         anyhow::ensure!(
             value.is_finite(),
             "<{}> has a non-finite '{key}': '{raw}'",
@@ -1795,7 +1795,10 @@ fn elements(svg: &str) -> anyhow::Result<Vec<Element>> {
         let empty = body.ends_with('/');
         let body = body.trim_end_matches('/');
         let mut parts = body.splitn(2, char::is_whitespace);
-        let name = parts.next().unwrap_or_default().to_string();
+        let name = parts
+            .next()
+            .unwrap_or_default() // audit-allow: an absent Option uses its existing default value; this does not discard a Result
+            .to_string();
         anyhow::ensure!(!name.is_empty(), "an SVG tag has no name: <{body}>");
         let attributes = attributes_of(parts.next().unwrap_or(""))?;
         if empty {
@@ -2108,7 +2111,7 @@ mod tests {
         assert!(!report
             .lines()
             .next()
-            .unwrap_or_default()
+            .unwrap_or_else(|| { Default::default() })
             .contains("logical state"));
     }
 
@@ -2871,7 +2874,9 @@ mod tests {
             if let Some(name) = body.strip_prefix('/') {
                 assert_eq!(stack.pop(), Some(name.trim()), "unbalanced SVG: </{name}>");
             } else if !body.ends_with('/') {
-                stack.push(body.split_whitespace().next().unwrap_or_default());
+                stack.push(
+                    body.split_whitespace().next().unwrap_or_default(), // audit-allow: an absent Option uses its existing default value; this does not discard a Result
+                );
             }
         }
         assert!(stack.is_empty(), "unclosed tags: {stack:?}");

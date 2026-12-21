@@ -2024,7 +2024,7 @@ fn render_cwe_weakness(entry: &XmlEntry<'_>, stats: &mut XmlStrip) -> RowOutcome
     }
     let intro_phases = xml_element(entry.inner, "Modes_Of_Introduction")
         .map(|m| xml_fields(m, "Phase", stats))
-        .unwrap_or_default();
+        .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
     if !intro_phases.is_empty() {
         text.push_str(&format!(
             "\n\nModes of introduction: {}",
@@ -2054,7 +2054,7 @@ fn render_cwe_weakness(entry: &XmlEntry<'_>, stats: &mut XmlStrip) -> RowOutcome
                 })
                 .collect::<Vec<_>>()
         })
-        .unwrap_or_default();
+        .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
     if !detection.is_empty() {
         text.push_str("\n\nDetection methods:");
         for line in &detection {
@@ -2076,7 +2076,7 @@ fn render_cwe_weakness(entry: &XmlEntry<'_>, stats: &mut XmlStrip) -> RowOutcome
                 })
                 .collect::<Vec<_>>()
         })
-        .unwrap_or_default();
+        .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
     if !mitigations.is_empty() {
         text.push_str("\n\nMitigations:");
         for line in &mitigations {
@@ -2098,7 +2098,7 @@ fn render_cwe_weakness(entry: &XmlEntry<'_>, stats: &mut XmlStrip) -> RowOutcome
                 })
                 .collect::<Vec<_>>()
         })
-        .unwrap_or_default();
+        .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
     if !examples.is_empty() {
         text.push_str("\n\nObserved examples:");
         for line in &examples {
@@ -2144,7 +2144,7 @@ fn render_capec_pattern(entry: &XmlEntry<'_>, stats: &mut XmlStrip) -> RowOutcom
     ] {
         let items = xml_element(entry.inner, container_name)
             .map(|c| xml_fields(c, child_name, stats))
-            .unwrap_or_default();
+            .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
         if !items.is_empty() {
             text.push_str(&format!("\n\n{heading}:"));
             for item in &items {
@@ -2166,7 +2166,7 @@ fn render_capec_pattern(entry: &XmlEntry<'_>, stats: &mut XmlStrip) -> RowOutcom
                 .filter_map(|w| xml_attr(w.attrs, "CWE_ID").map(|id| format!("CWE-{id}")))
                 .collect::<Vec<_>>()
         })
-        .unwrap_or_default();
+        .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
     if !related.is_empty() {
         text.push_str(&format!("\n\nRelated weaknesses: {}", related.join(", ")));
     }

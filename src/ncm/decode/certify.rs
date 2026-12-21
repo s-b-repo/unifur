@@ -10,18 +10,22 @@ use burn_ndarray::NdArrayDevice;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
+use super::code_pool::{CodePool, PoolDraft};
 use super::conformal::ltt_threshold;
+use super::datastore::{DatastoreDraft, LevelDatastore, DEFAULT_PROJECTION_DIM};
 use super::doubles::{CountingCodec, CountingModel, ToyCodec, ToyModel};
 use super::{
-    argmax, draw_index, host_floats, log_prob, speculative_code, CodeSampler, DecodeBudget,
-    DecodeConfig, DecodeOutput, Decoder, EarlyExit, OutlineCache, OutlineCacheUse, Particles,
-    Repair, Speculation,
+    argmax, copy_candidate, draw_index, expected_acceptance, host_floats, log_prob, segment_span,
+    speculative_code, spsa_tune_draft, CodeSampler, CopyBypass, DatastoreUse, DecodeBudget,
+    DecodeConfig, DecodeOutput, Decoder, DraftKnobs, EarlyExit, EnergyTilt, JacobiDecode,
+    LatentParticles, OutlineCache, OutlineCacheUse, Particles, Repair, Speculation, SpsaTuning,
 };
-use crate::ncm::{ConceptCodec, LevelModel};
+use crate::ncm::{ConceptCodec, LevelModel, SoftConceptCodec};
 use crate::verify::Certificate;
 
 type B = NdArray<f32>;
 type Device = NdArrayDevice;
+type EncodedCorpus = (Vec<Vec<Vec<usize>>>, Vec<Tensor<B, 2, Int>>);
 
 const GROUP: &str = "ncm-decode";
 const LENGTHS: [usize; 4] = [1, 2, 4, 8];
@@ -65,6 +69,14 @@ pub(crate) fn certificate_checks() -> Result<Vec<Certificate>> {
         decode_report_counts_calls(&device)?,
         early_exit_temperature_off_is_the_raw_rule(&device)?,
         ltt_threshold_controls_the_risk()?,
+        code_pool_draft_argmax_is_the_majority_child()?,
+        pool_and_datastore_speculation_equals_plain_greedy(&device)?,
+        datastore_nearest_neighbours_are_the_fixture_neighbours()?,
+        copy_bypass_theta_zero_is_plain_decoding(&device)?,
+        energy_zero_tilt_is_plain_and_tilt_and_mbr_move_picks(&device)?,
+        latent_single_zero_preview_is_plain_decoding(&device)?,
+        jacobi_reaches_sequential_greedy_within_k_iterations(&device)?,
+        draft_knobs_identity_is_inert_and_spsa_preserves_acceptance(&device)?,
     ])
 }
 
@@ -580,6 +592,16 @@ fn random_config(rng: &mut ChaCha8Rng, seed: u64) -> DecodeConfig {
             bypass_probability: rng.random_range(0.0..1.0),
             model_id: "toy".into(),
         }),
+        // The budget certificate randomises the original strategies; the
+        // newer ones are certified separately (their probes and calls are
+        // not charged to DecodeBudget, so a random budget cannot apply).
+        copy_bypass: None,
+        energy_tilt: None,
+        energy_mbr: None,
+        latent_particles: None,
+        jacobi: None,
+        datastore: None,
+        draft_knobs: None,
     }
 }
 
@@ -917,6 +939,499 @@ fn ltt_threshold_controls_the_risk() -> Result<Certificate> {
         controlled(
             (ltt_rate - bound).max(0.0),
             crossing_rate > bound && ltt_exits > DRAWS / 2,
+        ),
+        0.0,
+    ))
+}
+
+/// Host rows of a toy codec's encoding of seeded random tokens:
+/// `(sequences[row][level], code tensors by level)`.
+fn encoded_corpus(
+    codec: &ToyCodec<B>,
+    rows: usize,
+    seed: u64,
+    device: &Device,
+) -> Result<EncodedCorpus> {
+    let vocab = codec.vocab_size();
+    let seq_len = codec.schedule().seq_len();
+    let tokens: Vec<i64> = (0..rows * seq_len)
+        .map(|i| ((i as u64 * 5 + seed * 7) % vocab as u64) as i64)
+        .collect();
+    let tensor = Tensor::<B, 1, Int>::from_ints(tokens.as_slice(), device).reshape([rows, seq_len]);
+    let encoded = codec.encode(tensor)?;
+    let mut sequences = vec![vec![Vec::new(); encoded.codes.len()]; rows];
+    for (level, codes) in encoded.codes.iter().enumerate() {
+        let len = codes.dims().get(1).copied().unwrap_or(0);
+        let flat: Vec<i64> = codes
+            .clone()
+            .into_data()
+            .convert::<i64>()
+            .iter::<i64>()
+            .collect();
+        for (row, sequence) in sequences.iter_mut().enumerate() {
+            let slice = flat
+                .get(row * len..(row + 1) * len)
+                .ok_or_else(|| anyhow!("encoded row {row} is missing"))?;
+            let host: Vec<usize> = slice.iter().map(|&v| v as usize).collect();
+            if let Some(slot) = sequence.get_mut(level) {
+                *slot = host;
+            }
+        }
+    }
+    Ok((sequences, encoded.codes))
+}
+
+fn code_pool_draft_argmax_is_the_majority_child() -> Result<Certificate> {
+    // Fixture A: coarse code 2 at level 0 has majority child 3 at level 1.
+    let mut a = Vec::new();
+    for _ in 0..3 {
+        a.push(vec![vec![2], vec![3, 3], vec![0, 1, 2, 3]]);
+    }
+    a.push(vec![vec![1], vec![0, 2], vec![3, 3, 3, 3]]);
+    // Fixture B: the same coarse code's majority child is 0 instead.
+    let mut b = Vec::new();
+    for _ in 0..3 {
+        b.push(vec![vec![2], vec![0, 0], vec![1, 1, 1, 1]]);
+    }
+    b.push(vec![vec![1], vec![3, 3], vec![0, 0, 0, 0]]);
+    let pool_a = CodePool::build(&a, &[1, 2, 4], 4, 0.5)?;
+    let pool_b = CodePool::build(&b, &[1, 2, 4], 4, 0.5)?;
+    let mut wrong = 0usize;
+    wrong += usize::from(pool_a.argmax_child(1, 2)? != 3);
+    wrong += usize::from(pool_a.argmax_child(1, 1)? != 0);
+    wrong += usize::from(pool_b.argmax_child(1, 2)? != 0);
+    let dist = pool_a.draft_distribution(1, 2)?;
+    let sums = (dist.iter().sum::<f64>() - 1.0).abs() > 1e-12;
+    wrong += usize::from(sums || dist.iter().any(|&p| p <= 0.0));
+    let control = pool_a.argmax_child(1, 2)? != pool_b.argmax_child(1, 2)?;
+    Ok(certificate(
+        "code_pool_draft_argmax_is_the_majority_child",
+        "The code pool's draft argmax is the majority child code of the fixture histogram at every queried \
+         (level, coarse code), its smoothed distribution sums to 1 with all-positive mass, and a second \
+         fixture whose majority child differs drafts that child instead (the histogram, not a constant, \
+         drives the draft).",
+        controlled(wrong as f64, control),
+        0.0,
+    ))
+}
+
+fn pool_and_datastore_speculation_equals_plain_greedy(device: &Device) -> Result<Certificate> {
+    let mut differences = 0usize;
+    let (mut pool_calls, mut datastore_calls, mut rejected) = (0usize, 0usize, 0usize);
+    for seed in 0..3u64 {
+        let (codec, target) = toy(seed, device)?;
+        let (sequences, code_tensors) = encoded_corpus(&codec, 5, seed + 40, device)?;
+        let lengths = LENGTHS.to_vec();
+        let codebook = codec.codebook_size();
+        let pool = CodePool::build(&sequences, &lengths, codebook, 0.5)?;
+        let pool_draft =
+            PoolDraft::<B>::from_codec(pool, &codec as &dyn SoftConceptCodec<B>, device)?;
+        // Datastore entries from the same corpus: pooled coarse ẑ per
+        // window, the true fine code as the value.
+        let dim = codec.latent_dim();
+        let seq_len = codec.schedule().seq_len();
+        let mut stores: Vec<Option<LevelDatastore>> = Vec::new();
+        for level in 0..lengths.len() {
+            if level == 0 {
+                stores.push(None);
+                continue;
+            }
+            let zhat = codec.reconstruct(&code_tensors[..level], 5)?;
+            let host: Vec<f32> = zhat.into_data().convert::<f32>().iter::<f32>().collect();
+            let len = lengths.get(level).copied().unwrap_or(0);
+            let mut entries: Vec<(Vec<f32>, usize)> = Vec::new();
+            for (row, sequence) in sequences.iter().enumerate() {
+                let true_codes = sequence
+                    .get(level)
+                    .ok_or_else(|| anyhow!("corpus sequence has no level {level}"))?;
+                for position in 0..len {
+                    let span = segment_span(position, len, seq_len);
+                    let mut pooled = vec![0.0f32; dim];
+                    for pos in span.clone() {
+                        let base = (row * seq_len + pos) * dim;
+                        let slice = host
+                            .get(base..base + dim)
+                            .ok_or_else(|| anyhow!("corpus window is missing"))?;
+                        for (slot, &v) in pooled.iter_mut().zip(slice) {
+                            *slot += v;
+                        }
+                    }
+                    let count = span.len().max(1) as f32;
+                    for slot in &mut pooled {
+                        *slot /= count;
+                    }
+                    let code = true_codes
+                        .get(position)
+                        .copied()
+                        .ok_or_else(|| anyhow!("true code is missing"))?;
+                    entries.push((pooled, code));
+                }
+            }
+            stores.push(Some(LevelDatastore::build(
+                &entries,
+                dim,
+                DEFAULT_PROJECTION_DIM,
+                codebook,
+                level,
+                700 + level as u64,
+            )?));
+        }
+        let datastore_draft =
+            DatastoreDraft::<B>::new(stores, lengths.clone(), codebook, 4, 1.0, device)?;
+        let budget = DecodeBudget::unlimited();
+        let plain_config = DecodeConfig {
+            seed,
+            ..DecodeConfig::default()
+        };
+        let plain = Decoder::new(&codec, &target, device).decode(
+            Some(prompt(2, seed, device)),
+            2,
+            &plain_config,
+            &budget,
+            None,
+        )?;
+        let pool_config = DecodeConfig {
+            speculation: Some(Speculation { draft_levels: 3 }),
+            ..plain_config.clone()
+        };
+        let pooled = Decoder::new(&codec, &target, device)
+            .with_draft(&pool_draft)
+            .decode(
+                Some(prompt(2, seed, device)),
+                2,
+                &pool_config,
+                &budget,
+                None,
+            )?;
+        differences += mismatches(&plain, &pooled);
+        pool_calls += pooled.report.draft_calls;
+        rejected += pooled.report.rejected_draft_codes;
+        let datastore_config = DecodeConfig {
+            datastore: Some(DatastoreUse { draft_levels: 3 }),
+            ..plain_config
+        };
+        let stored = Decoder::new(&codec, &target, device)
+            .with_draft(&datastore_draft)
+            .decode(
+                Some(prompt(2, seed, device)),
+                2,
+                &datastore_config,
+                &budget,
+                None,
+            )?;
+        differences += mismatches(&plain, &stored);
+        datastore_calls += stored.report.datastore_calls;
+        rejected += stored.report.rejected_draft_codes;
+    }
+    Ok(certificate(
+        "pool_and_datastore_speculation_equals_plain_greedy",
+        "Speculation with the code-pool draft and with the JL-keyed datastore draft emits plain greedy \
+         target codes and tokens bit for bit (the drafts only propose; verification decides), the pool \
+         and datastore were actually called, and some drafted code was rejected and resampled — so the \
+         identity is not the drafts being inert.",
+        controlled(
+            differences as f64,
+            pool_calls > 0 && datastore_calls > 0 && rejected > 0,
+        ),
+        0.0,
+    ))
+}
+
+fn datastore_nearest_neighbours_are_the_fixture_neighbours() -> Result<Certificate> {
+    let store = LevelDatastore::build_with_projection(
+        &[
+            (vec![0.0, 0.0], 1),
+            (vec![0.1, 0.0], 2),
+            (vec![5.0, 5.0], 3),
+            (vec![0.0, 0.2], 2),
+        ],
+        vec![1.0, 0.0, 0.0, 1.0],
+        2,
+        2,
+        4,
+        1,
+    )?;
+    let mut wrong = 0usize;
+    let near = store.knn(&[0.05, 0.0], 2)?;
+    wrong += usize::from(near.first().map(|n| n.index) != Some(0));
+    wrong += usize::from(near.get(1).map(|n| n.index) != Some(1));
+    let far = store.knn(&[4.9, 5.1], 1)?;
+    wrong += usize::from(far.first().map(|n| n.code) != Some(3));
+    let dist = store.knn_distribution(&[0.05, 0.0], 2, 1.0)?;
+    // The two near neighbours carry codes 1 and 2; the far code has none.
+    wrong += usize::from(dist.get(3).copied().unwrap_or(1.0) != 0.0);
+    let control = matches!(far.first().map(|n| n.code), Some(3));
+    Ok(certificate(
+        "datastore_nearest_neighbours_are_the_fixture_neighbours",
+        "Brute-force retrieval over the projected keys returns the fixture's exact nearest neighbours \
+         (indices and codes) for a near query and the far entry for a far one, and p_kNN puts no mass \
+         on codes no neighbour carries.",
+        controlled(wrong as f64, control),
+        0.0,
+    ))
+}
+
+fn copy_bypass_theta_zero_is_plain_decoding(device: &Device) -> Result<Certificate> {
+    let mut differences = 0usize;
+    let mut hits = 0usize;
+    // The first fixture's last two codes [3, 9] occurred nowhere earlier,
+    // so there is no induction candidate; the second fixture's [1, 2] was
+    // followed by 3 at its first occurrence, so the candidate is 3.
+    let fixture_wrong = usize::from(copy_candidate(&[1, 2, 3, 1, 2, 3, 9], 2).is_some())
+        + usize::from(copy_candidate(&[1, 2, 3, 1, 2], 2) != Some(3));
+    for seed in 0..4u64 {
+        let (codec, target) = toy(seed, device)?;
+        let decoder = Decoder::new(&codec, &target, device);
+        let base = DecodeConfig {
+            sampler: CodeSampler::with_temperature(1.0),
+            seed,
+            ..DecodeConfig::default()
+        };
+        let budget = DecodeBudget::unlimited();
+        let plain = decoder.decode(None, 2, &base, &budget, None)?;
+        let zero = DecodeConfig {
+            copy_bypass: Some(CopyBypass { n: 2, theta: 0.0 }),
+            ..base.clone()
+        };
+        let out = decoder.decode(None, 2, &zero, &budget, None)?;
+        differences += mismatches(&plain, &out) + out.report.copy_hits;
+        let one = DecodeConfig {
+            copy_bypass: Some(CopyBypass { n: 2, theta: 1.0 }),
+            ..base
+        };
+        let blended = decoder.decode(None, 2, &one, &budget, None)?;
+        hits += blended.report.copy_hits;
+    }
+    Ok(certificate(
+        "copy_bypass_theta_zero_is_plain_decoding",
+        "With theta 0 the induction copy bypass is plain decoding bit for bit at the same seed (and counts \
+         no hits); the copy candidate of a repeated-span fixture is its continuation, and at theta 1 the \
+         bypass blends somewhere, so the mechanism is not inert.",
+        controlled(differences as f64 + fixture_wrong as f64, hits > 0),
+        0.0,
+    ))
+}
+
+fn energy_zero_tilt_is_plain_and_tilt_and_mbr_move_picks(device: &Device) -> Result<Certificate> {
+    let mut differences = 0usize;
+    let (mut probes, mut tilt_moved, mut mbr_moved) = (0usize, 0usize, 0usize);
+    for seed in 0..6u64 {
+        let (codec, target) = toy(seed, device)?;
+        let decoder = Decoder::new(&codec, &target, device);
+        let base = DecodeConfig {
+            sampler: CodeSampler::with_temperature(1.0),
+            seed,
+            particles: Some(Particles {
+                count: 3,
+                tilt: 1.0,
+                ess_threshold: 1.0,
+            }),
+            ..DecodeConfig::default()
+        };
+        let budget = DecodeBudget::unlimited();
+        let plain = decoder.decode(None, 2, &base, &budget, None)?;
+        let zero = DecodeConfig {
+            energy_tilt: Some(EnergyTilt { beta: 0.0 }),
+            ..base.clone()
+        };
+        let out = decoder.decode(None, 2, &zero, &budget, None)?;
+        differences += mismatches(&plain, &out);
+        probes += out.report.energy_probes;
+        let tilted = DecodeConfig {
+            energy_tilt: Some(EnergyTilt { beta: 8.0 }),
+            ..base.clone()
+        };
+        let out = decoder.decode(None, 2, &tilted, &budget, None)?;
+        tilt_moved += usize::from(mismatches(&plain, &out) > 0);
+        let mbr = DecodeConfig {
+            energy_mbr: Some(0.0),
+            ..base
+        };
+        let out = decoder.decode(None, 2, &mbr, &budget, None)?;
+        mbr_moved += usize::from(mismatches(&plain, &out) > 0);
+    }
+    Ok(certificate(
+        "energy_zero_tilt_is_plain_and_tilt_and_mbr_move_picks",
+        "An energy tilt of beta 0 (probes counted, no weight moved) reproduces plain particle decoding bit \
+         for bit; a strong tilt changes resample picks and an energy-MBR final pick (lambda 0: lowest \
+         total energy) changes the emitted sequence, each somewhere over six seeds — the probed energy \
+         moves decisions exactly when it is switched on.",
+        controlled(
+            differences as f64,
+            probes > 0 && tilt_moved > 0 && mbr_moved > 0,
+        ),
+        0.0,
+    ))
+}
+
+fn latent_single_zero_preview_is_plain_decoding(device: &Device) -> Result<Certificate> {
+    let mut differences = 0usize;
+    let (mut previews, mut moved) = (0usize, 0usize);
+    for seed in 0..4u64 {
+        let (codec, target) = toy(seed, device)?;
+        let decoder = Decoder::new(&codec, &target, device);
+        for sampler in [CodeSampler::greedy(), CodeSampler::with_temperature(1.0)] {
+            let base = DecodeConfig {
+                sampler,
+                seed,
+                ..DecodeConfig::default()
+            };
+            let budget = DecodeBudget::unlimited();
+            let plain = decoder.decode(None, 2, &base, &budget, None)?;
+            let one = DecodeConfig {
+                latent_particles: Some(LatentParticles {
+                    previews: 1,
+                    sigma: 0.0,
+                }),
+                ..base.clone()
+            };
+            let out = decoder.decode(None, 2, &one, &budget, None)?;
+            differences += mismatches(&plain, &out);
+            previews += out.report.latent_previews;
+            let many = DecodeConfig {
+                latent_particles: Some(LatentParticles {
+                    previews: 4,
+                    sigma: 1.0,
+                }),
+                ..base
+            };
+            let out = decoder.decode(None, 2, &many, &budget, None)?;
+            moved += usize::from(mismatches(&plain, &out) > 0);
+        }
+    }
+    Ok(certificate(
+        "latent_single_zero_preview_is_plain_decoding",
+        "One latent preview at sigma 0 reproduces plain decoding bit for bit (greedy and sampled, same \
+         seed): the zero perturbation previews plain logits and a single preview is never resampled away. \
+         Four perturbed previews change the outcome somewhere, so the preview path is not inert.",
+        controlled(differences as f64, previews > 0 && moved > 0),
+        0.0,
+    ))
+}
+
+fn jacobi_reaches_sequential_greedy_within_k_iterations(device: &Device) -> Result<Certificate> {
+    let mut residual = 0usize;
+    let mut rounds_seen = 0usize;
+    let mut refused = false;
+    for seed in 0..4u64 {
+        let (codec, plain_target) = toy(seed, device)?;
+        let batched = toy_target(seed, true, device)?;
+        let budget = DecodeBudget::unlimited();
+        let plain = Decoder::new(&codec, &plain_target, device).decode(
+            Some(prompt(2, seed, device)),
+            2,
+            &DecodeConfig {
+                seed,
+                ..DecodeConfig::default()
+            },
+            &budget,
+            None,
+        )?;
+        let config = DecodeConfig {
+            jacobi: Some(JacobiDecode {}),
+            seed,
+            ..DecodeConfig::default()
+        };
+        let out = Decoder::new(&codec, &batched, device).decode(
+            Some(prompt(2, seed, device)),
+            2,
+            &config,
+            &budget,
+            None,
+        )?;
+        residual += mismatches(&plain, &out);
+        residual += out.report.jacobi_iterations.saturating_sub(LENGTHS.len());
+        rounds_seen += out.report.jacobi_iterations;
+        refused |= Decoder::new(&codec, &plain_target, device)
+            .decode(Some(prompt(1, seed, device)), 1, &config, &budget, None)
+            .is_err();
+    }
+    Ok(certificate(
+        "jacobi_reaches_sequential_greedy_within_k_iterations",
+        "Jacobi decoding on a batching target emits sequential greedy codes and tokens bit for bit, in at \
+         most K rounds (round r fixes the first r levels, by induction), and the same configuration \
+         against a non-batching target is refused.",
+        controlled(residual as f64, rounds_seen > 0 && refused),
+        0.0,
+    ))
+}
+
+fn draft_knobs_identity_is_inert_and_spsa_preserves_acceptance(
+    device: &Device,
+) -> Result<Certificate> {
+    let mut differences = 0usize;
+    let (mut accepted_before, mut control_bad) = (0.0f64, false);
+    for seed in 0..3u64 {
+        let (codec, target) = toy(seed, device)?;
+        let draft = target.perturbed(0.8, seed + 80);
+        let base = DecodeConfig {
+            sampler: CodeSampler::with_temperature(1.0),
+            seed,
+            speculation: Some(Speculation { draft_levels: 2 }),
+            ..DecodeConfig::default()
+        };
+        let budget = DecodeBudget::unlimited();
+        let plain = Decoder::new(&codec, &target, device)
+            .with_draft(&draft)
+            .decode(None, 2, &base, &budget, None)?;
+        let codebook = codec.codebook_size();
+        let identity = DraftKnobs::identity(LENGTHS.len(), codebook);
+        let with = DecodeConfig {
+            draft_knobs: Some(identity.clone()),
+            ..base.clone()
+        };
+        let out = Decoder::new(&codec, &target, device)
+            .with_draft(&draft)
+            .decode(None, 2, &with, &budget, None)?;
+        differences += mismatches(&plain, &out);
+        if seed == 0 {
+            let zeros = codec.reconstruct(&[], 2)?;
+            let calibration: Vec<super::DraftCalibration<B>> = (0..LENGTHS.len())
+                .map(|level| (level, zeros.clone(), None))
+                .collect();
+            let before = expected_acceptance(&target, &draft, &calibration, &identity)?;
+            accepted_before = before;
+            let tuned = spsa_tune_draft(
+                &target,
+                &draft,
+                &calibration,
+                identity,
+                SpsaTuning {
+                    steps: 12,
+                    seed: 7,
+                    step_size: 0.5,
+                    perturbation: 0.25,
+                },
+            )?;
+            let after = expected_acceptance(&target, &draft, &calibration, &tuned)?;
+            differences += usize::from(after < before - 1e-12);
+            let bad = DraftKnobs {
+                temperature: vec![1.0; LENGTHS.len()],
+                bias: vec![vec![0.0; 1]; LENGTHS.len()],
+            };
+            control_bad = spsa_tune_draft(
+                &target,
+                &draft,
+                &calibration,
+                bad,
+                SpsaTuning {
+                    steps: 2,
+                    seed: 1,
+                    step_size: 0.5,
+                    perturbation: 0.25,
+                },
+            )
+            .is_err();
+        }
+    }
+    Ok(certificate(
+        "draft_knobs_identity_is_inert_and_spsa_preserves_acceptance",
+        "Identity draft knobs (temperature 1, bias 0) reproduce knob-free speculative decoding bit for bit; \
+         SPSA tuning returns the best knobs it evaluated, so its measured expected acceptance on the \
+         calibration items is never below the starting knobs', and mis-shaped knobs are refused.",
+        controlled(
+            differences as f64,
+            accepted_before < 0.999 && control_bad,
         ),
         0.0,
     ))

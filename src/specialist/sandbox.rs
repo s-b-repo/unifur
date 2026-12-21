@@ -153,16 +153,16 @@ impl SandboxConfig {
 fn read_tail(mut reader: impl Read) -> String {
     let mut kept: Vec<u8> = Vec::new();
     let mut buffer = [0u8; 8192];
-    loop {
-        match reader.read(&mut buffer) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                kept.extend_from_slice(buffer.get(..n).unwrap_or_default());
-                if kept.len() > 2 * OUTPUT_TAIL {
-                    let cut = kept.len() - OUTPUT_TAIL;
-                    kept.drain(..cut);
-                }
-            }
+    // Best-effort tail read: a read error ends collection exactly like EOF
+    // and the partial output is kept, so the loop condition is the read.
+    while let Ok(n) = reader.read(&mut buffer) {
+        if n == 0 {
+            break;
+        }
+        kept.extend_from_slice(buffer.get(..n).unwrap_or(&[]));
+        if kept.len() > 2 * OUTPUT_TAIL {
+            let cut = kept.len() - OUTPUT_TAIL;
+            kept.drain(..cut);
         }
     }
     if kept.len() > OUTPUT_TAIL {
@@ -188,7 +188,8 @@ fn write_identity_files(dir: &Path) -> Result<(PathBuf, PathBuf)> {
 
 /// The real uid and gid, read from `/proc/self/status` (std has no getuid).
 fn current_ids() -> (u32, u32) {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let status =
+        std::fs::read_to_string("/proc/self/status").unwrap_or_else(|_| Default::default());
     let field = |name: &str| {
         status
             .lines()
@@ -381,10 +382,10 @@ pub fn run(
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let stdout = out_reader
         .join()
-        .map_err(|_| anyhow::anyhow!("the sandbox stdout reader stopped"))?;
+        .map_err(|e| anyhow::anyhow!("the sandbox stdout reader stopped: {e:?}"))?;
     let stderr = err_reader
         .join()
-        .map_err(|_| anyhow::anyhow!("the sandbox stderr reader stopped"))?;
+        .map_err(|e| anyhow::anyhow!("the sandbox stderr reader stopped: {e:?}"))?;
     let exit_code = status.code();
     let timed_out = watchdog_fired || matches!(exit_code, Some(124 | 137));
     Ok(RunOutcome {

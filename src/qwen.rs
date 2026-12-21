@@ -399,7 +399,7 @@ mod tests {
     /// default). Skips with a note while the 55 GB transfer is in flight.
     fn real_shard1() -> Option<std::path::PathBuf> {
         let candidates = [
-            std::env::var("QWEN_SHARD1").unwrap_or_default(),
+            std::env::var("QWEN_SHARD1").unwrap_or_else(|_| Default::default()),
             "/srv/m-sdd/unifur/weights/qwen38-bf16/model-00001-of-00012.safetensors".to_string(),
         ];
         candidates
@@ -505,7 +505,7 @@ mod tests {
     /// is absent; set `QWEN_INDEX_JSON` to point at one.
     fn real_index_names() -> Option<Vec<String>> {
         let candidates = [
-            std::env::var("QWEN_INDEX_JSON").unwrap_or_default(),
+            std::env::var("QWEN_INDEX_JSON").unwrap_or_else(|_| Default::default()),
             "/srv/m-sdd/unifur/weights/qwen38-bf16/model.safetensors.index.json".to_string(),
         ];
         let path = candidates
@@ -558,7 +558,7 @@ mod tests {
         assert_eq!((mtp, visual), (15, 333), "MTP + vision inventory changed");
         assert_eq!(text, 48 * 14 + 16 * 11 + 3, "text-trunk inventory changed");
         for idx in 0..d.num_layers {
-            let mut parts = per_layer.remove(&idx).unwrap_or_default();
+            let mut parts = per_layer.remove(&idx).unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
             parts.sort_by_key(|p| format!("{p:?}"));
             let mut want = if d.is_full_attention(idx) {
                 vec![

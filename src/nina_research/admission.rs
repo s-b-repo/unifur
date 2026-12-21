@@ -159,7 +159,7 @@ pub fn verified_yield(
                 slice_counts
                     .get(slice.as_str())
                     .copied()
-                    .unwrap_or_default()
+                    .unwrap_or_default() // audit-allow: an absent Option uses its existing default value; this does not discard a Result
                     >= *floor
             });
     let decision = if !coverage.ready_for_extra_draws {

@@ -739,7 +739,7 @@ mod tests {
         let err = index_sft(&path)
             .err()
             .map(|e| format!("{e:#}"))
-            .unwrap_or_default();
+            .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
         assert!(
             err.contains(":2:"),
             "the refusal must name line 2, got: {err}"

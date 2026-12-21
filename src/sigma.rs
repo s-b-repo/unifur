@@ -60,7 +60,9 @@ pub fn block_sigmas(num_blocks: usize) -> Vec<f64> {
 /// `bounds` must be the ascending boundary vector of length `num_blocks + 1`.
 pub fn block_window(bounds: &[f64], block_idx: usize) -> (f64, f64) {
     let n = bounds.len() - 1;
+    // audit-allow: bounds precondition: bounds slices are built as num_blocks+1 entries by LevelSchedule/sampler construction; a mismatch is a programming error
     assert!(n >= 1, "bounds must contain num_blocks + 1 entries");
+    // audit-allow: bounds precondition: bounds slices are built as num_blocks+1 entries by LevelSchedule/sampler construction; a mismatch is a programming error
     assert!(
         block_idx < n,
         "block_idx {block_idx} out of range ({n} blocks)"
@@ -71,6 +73,7 @@ pub fn block_window(bounds: &[f64], block_idx: usize) -> (f64, f64) {
 /// Sigma shared by blocks `b` and `b + 1` (their common window edge).
 pub fn shared_boundary_sigma(bounds: &[f64], block_idx: usize) -> f64 {
     let n = bounds.len() - 1;
+    // audit-allow: bounds precondition: bounds slices are built as num_blocks+1 entries by LevelSchedule/sampler construction; a mismatch is a programming error
     assert!(
         block_idx + 1 < n,
         "blocks {block_idx} and {} do not both exist",
@@ -87,6 +90,7 @@ pub fn block_sigmas_with(
     p_mean: f64,
     p_std: f64,
 ) -> Vec<f64> {
+    // audit-allow: config precondition: num_blocks>=1 from the validated sampler config; violation is a programming error
     assert!(num_blocks >= 1, "num_blocks must be >= 1");
     let cdf_min = norm_cdf((sigma_min.ln() - p_mean) / p_std);
     let cdf_max = norm_cdf((sigma_max.ln() - p_mean) / p_std);
@@ -209,6 +213,7 @@ impl DblockSigmaSampler {
 /// the batch is returned.
 pub fn estimate_target_layer(block_bounds: &[f64], sigmas: &[f64]) -> usize {
     let n = block_bounds.len() - 1;
+    // audit-allow: bounds precondition: bounds slices are built as num_blocks+1 entries by LevelSchedule/sampler construction; a mismatch is a programming error
     assert!(n >= 1, "block_bounds must contain num_blocks + 1 entries");
     let mut counts = vec![0usize; n];
     for &s in sigmas {

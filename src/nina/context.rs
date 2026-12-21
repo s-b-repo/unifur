@@ -20,6 +20,24 @@ struct Config {
     sha256: String,
 }
 
+fn valid_subnext_ref(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn valid_hit(hit: &ContextHit) -> bool {
+    hit.version == CONTEXT_HIT_VERSION
+        && valid_subnext_ref(&hit.id)
+        && hit.text.len() <= 4096
+        && hit.score.is_finite()
+        && hit.provenance.source == "subnext"
+        && (hit.provenance.path == hit.id
+            || (hit.provenance.path.starts_with("s_") && valid_subnext_ref(&hit.provenance.path)))
+}
+
 /// Retrieve only from the field's scoped Subnext store. An unconfigured
 /// workspace uses the original prompt.
 pub fn retrieve(paths: &NinaPaths, field: &str, prompt: &str) -> Result<Vec<ContextHit>> {
@@ -100,10 +118,10 @@ pub fn retrieve(paths: &NinaPaths, field: &str, prompt: &str) -> Result<Vec<Cont
         };
         ensure!(status?.success(), "Subnext refused the context request");
         send.join()
-            .map_err(|_| anyhow::anyhow!("Subnext request writer ended unexpectedly"))??;
+            .map_err(|e| anyhow::anyhow!("Subnext request writer ended unexpectedly: {e:?}"))??;
         Ok(read
             .join()
-            .map_err(|_| anyhow::anyhow!("Subnext response reader ended unexpectedly"))??)
+            .map_err(|e| anyhow::anyhow!("Subnext response reader ended unexpectedly: {e:?}"))??)
     })?;
     ensure!(
         bytes.len() <= 65_536,
@@ -112,15 +130,51 @@ pub fn retrieve(paths: &NinaPaths, field: &str, prompt: &str) -> Result<Vec<Cont
     let hits: Vec<ContextHit> =
         serde_json::from_slice(&bytes).context("parse the Subnext working set")?;
     ensure!(
-        hits.len() <= 8
-            && hits.iter().all(|hit| hit.version == CONTEXT_HIT_VERSION
-                && hit.id.len() <= 128
-                && hit.text.len() <= 4096
-                && hit.score.is_finite()
-                && hit.provenance.source == "subnext"
-                && hit.provenance.path == hit.id),
+        hits.len() <= 8 && hits.iter().all(valid_hit),
         "invalid Subnext working set"
     );
     control::check_running(paths)?;
     Ok(hits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interop::Provenance;
+
+    #[test]
+    fn valid_hit_accepts_node_self_and_evidence_span_provenance() {
+        let state_hit = ContextHit {
+            version: CONTEXT_HIT_VERSION,
+            id: "clai_04ffbc98e025".to_string(),
+            text: "state node".to_string(),
+            score: 1.25,
+            provenance: Provenance {
+                source: "subnext".to_string(),
+                path: "clai_04ffbc98e025".to_string(),
+            },
+        };
+        assert!(valid_hit(&state_hit));
+
+        let evidence_hit = ContextHit {
+            version: CONTEXT_HIT_VERSION,
+            id: "evid_db63606b90d8".to_string(),
+            text: "evidence span".to_string(),
+            score: 1.64,
+            provenance: Provenance {
+                source: "subnext".to_string(),
+                path: "s_629f0455023d".to_string(),
+            },
+        };
+        assert!(valid_hit(&evidence_hit));
+
+        let bad_path = ContextHit {
+            provenance: Provenance {
+                source: "subnext".to_string(),
+                path: "../etc/passwd".to_string(),
+            },
+            ..evidence_hit
+        };
+        assert!(!valid_hit(&bad_path));
+    }
 }

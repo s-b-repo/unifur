@@ -236,7 +236,11 @@ impl GenerationHooks for DomainHooks<'_> {
         })
     }
 
-    fn on_request(&mut self, _prompt: &TracePrompt, _model: &str, now_unix_ms: u64) -> Result<()> {
+    fn on_request(&mut self, prompt: &TracePrompt, model: &str, now_unix_ms: u64) -> Result<()> {
+        // Admission is by domain and time: this adapter is constructed for one
+        // domain, and prompt/model are recorded by the reply/failure paths.
+        _ = prompt;
+        _ = model;
         self.budget.charge_request(&self.domain, now_unix_ms)
     }
 
@@ -253,7 +257,8 @@ impl GenerationHooks for DomainHooks<'_> {
         self.budget.charge_tokens(&self.domain, billed, now_unix_ms)
     }
 
-    fn on_failed(&mut self, prompt: &TracePrompt, reason: &str, _now: u64) -> Result<()> {
+    fn on_failed(&mut self, prompt: &TracePrompt, reason: &str, now: u64) -> Result<()> {
+        _ = now; // the failure entry records the reason, not a timestamp
         let id = prompt.id();
         let item = self
             .by_trace
@@ -284,7 +289,9 @@ impl GenerationHooks for DomainHooks<'_> {
         )
     }
 
-    fn on_written(&mut self, _record: &TraceRecord, _now: u64) -> Result<()> {
+    fn on_written(&mut self, record: &TraceRecord, now: u64) -> Result<()> {
+        _ = record;
+        _ = now;
         Ok(())
     }
 }

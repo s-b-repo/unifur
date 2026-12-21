@@ -236,8 +236,10 @@ Related surfaces that do not replace this byte trunk: BPE serves the
 Qwen/geomfusion scene path; the Gated DeltaNet core (`src/deltanet.rs`) is a
 standalone certified reference, not selectable via `--attention`; the
 token-block substrate (`dblocks tblock`), the NCM byte model, the specialist
-student/router and compute-matched baselines (`src/matched.rs`, library-only —
-no trainer hook calls it yet) are separate paths.
+student/router and compute-matched baselines (`src/matched.rs`: the student
+trainer records its `training_compute` in every checkpoint and
+`expert_modules bpb --baseline-score/--checkpoint` attaches the matched row;
+baseline planning for `lm train` remains library-only) are separate paths.
 
 ---
 

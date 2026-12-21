@@ -247,7 +247,7 @@ impl Report {
 }
 
 /// Names of every certificate group, in the order [`run_all`] emits them.
-pub const GROUPS: [&str; 45] = [
+pub const GROUPS: [&str; 46] = [
     "schedule",
     "preconditioning",
     "stats",
@@ -282,6 +282,7 @@ pub const GROUPS: [&str; 45] = [
     "routing",
     "router",
     "ncm",
+    "ncm-byte",
     "ncm-decode",
     "alien",
     "alienset",
@@ -325,7 +326,7 @@ pub fn run_all() -> Report {
     certificates.extend(schedule_certificates());
     certificates.extend(preconditioning_certificates());
     certificates.extend(stats_certificates());
-    certificates.extend(solver_certificates());
+    certificates.extend(checks_or_failed("solver", solver_checks));
     certificates.extend(precision_certificates());
     certificates.extend(quantize_certificates());
     certificates.extend(loopgraph_certificates());
@@ -373,6 +374,10 @@ pub fn run_all() -> Report {
         crate::ncm::generator::certificate_checks,
     ));
     certificates.extend(checks_or_failed(
+        "ncm",
+        crate::ncm::geom_reasoner::certificate_checks,
+    ));
+    certificates.extend(checks_or_failed(
         "student",
         crate::batchrows::certificate_checks,
     ));
@@ -383,6 +388,18 @@ pub fn run_all() -> Report {
     certificates.extend(checks_or_failed(
         "ncm",
         crate::ncm::geodesic::certificate_checks,
+    ));
+    certificates.extend(checks_or_failed(
+        "ncm",
+        crate::ncm::perturbation::certificate_checks,
+    ));
+    certificates.extend(checks_or_failed(
+        "ncm",
+        crate::ncm::perturbation::evaluate::certificate_checks,
+    ));
+    certificates.extend(checks_or_failed(
+        "ncm-byte",
+        crate::ncm::byte_instruction::certificate_checks,
     ));
     certificates.extend(crate::ncm::grounding::certificates());
     certificates.extend(checks_or_failed(
@@ -772,7 +789,11 @@ fn uniform_lambda_grid(sigma_hi: f64, sigma_lo: f64, n_steps: usize) -> Vec<f64>
 }
 
 /// Error of `kind` on a state-independent oracle, against a fine reference.
-fn oracle_error(kind: SolverKind, grid: &[f64], x0_of_lambda: impl Fn(f64) -> f64 + Copy) -> f64 {
+fn oracle_error(
+    kind: SolverKind,
+    grid: &[f64],
+    x0_of_lambda: impl Fn(f64) -> f64 + Copy,
+) -> anyhow::Result<f64> {
     use rand::{rngs::StdRng, SeedableRng};
     let device = Default::default();
     let z0 = 1.7f64;
@@ -783,7 +804,7 @@ fn oracle_error(kind: SolverKind, grid: &[f64], x0_of_lambda: impl Fn(f64) -> f6
         |s, _z| Tensor::<B, 2>::full([1, 1], x0_of_lambda(-s.ln()) as f32, &device),
         kind,
         &mut rng,
-    );
+    )?;
     let got: f32 = z_end.into_scalar();
 
     // Reference: compose the exact one-step update on a very fine grid.
@@ -797,10 +818,10 @@ fn oracle_error(kind: SolverKind, grid: &[f64], x0_of_lambda: impl Fn(f64) -> f6
         z = e * z + (1.0 - e) * x0_of_lambda(lam + 0.5 * dl);
         lam += dl;
     }
-    (got as f64 - z).abs()
+    Ok((got as f64 - z).abs())
 }
 
-fn solver_certificates() -> Vec<Certificate> {
+fn solver_checks() -> anyhow::Result<Vec<Certificate>> {
     use rand::{rngs::StdRng, SeedableRng};
     let mut out = Vec::new();
     let device = Default::default();
@@ -826,7 +847,7 @@ fn solver_certificates() -> Vec<Certificate> {
             |_s, _z| Tensor::<B, 2>::full([2, 4], c as f32, &device),
             kind,
             &mut rng,
-        );
+        )?;
         let expected =
             (z0 - c as f32) * (schedule[schedule.len() - 1] / schedule[0]) as f32 + c as f32;
         let gap: Vec<f32> = (z_end - expected)
@@ -945,16 +966,12 @@ fn solver_certificates() -> Vec<Certificate> {
     let counts = [8usize, 16, 32, 64];
     let mut order_shortfall: f64 = 0.0;
     for kind in SolverKind::deterministic() {
-        let points: Vec<(f64, f64)> = counts
-            .iter()
-            .map(|&n| {
-                let grid = uniform_lambda_grid(schedule[0], schedule[schedule.len() - 1], n);
-                (
-                    (n as f64).log2(),
-                    oracle_error(kind, &grid, oracle).max(1e-12).log2(),
-                )
-            })
-            .collect();
+        let mut points: Vec<(f64, f64)> = Vec::with_capacity(counts.len());
+        for &n in &counts {
+            let grid = uniform_lambda_grid(schedule[0], schedule[schedule.len() - 1], n);
+            let err = oracle_error(kind, &grid, oracle)?;
+            points.push(((n as f64).log2(), err.max(1e-12).log2()));
+        }
         let m = points.len() as f64;
         let mx = points.iter().map(|p| p.0).sum::<f64>() / m;
         let my = points.iter().map(|p| p.1).sum::<f64>() / m;
@@ -1012,7 +1029,7 @@ fn solver_certificates() -> Vec<Certificate> {
         1e-12,
     ));
 
-    out
+    Ok(out)
 }
 
 // -------------------------------------------------------------- precision --
@@ -2264,6 +2281,104 @@ fn mosme_checks() -> anyhow::Result<Vec<Certificate>> {
         sparse_dispatch_err =
             sparse_dispatch_err.max((dense - sparse).abs().max().into_scalar() as f64);
     }
+    // Token-gather/scatter sparse MoSME (`forward_token_sparse`): must match
+    // dense `forward` in both output values and autodiff gradients across a
+    // multi-box ragged layer (3 boxes, top_box = 1, top_expert = 1).
+    let token_sparse_err = {
+        use burn::tensor::backend::Backend;
+        use burn_autodiff::Autodiff;
+        type Ad = Autodiff<B>;
+        let ad_dev: <Ad as burn::tensor::backend::BackendTypes>::Device = Default::default();
+        Ad::seed(&ad_dev, 73);
+        let ragged_spec = MosmeSpec {
+            boxes: vec![
+                crate::expert_index::BoxSpec::new(
+                    "coding",
+                    "Code",
+                    vec![
+                        crate::expert_index::ExpertSpec::new("coding/rust", "Rust"),
+                        crate::expert_index::ExpertSpec::new("coding/python", "Python"),
+                    ],
+                ),
+                crate::expert_index::BoxSpec::new(
+                    "cyber",
+                    "Cyber",
+                    vec![
+                        crate::expert_index::ExpertSpec::new("cyber/net", "Net"),
+                        crate::expert_index::ExpertSpec::new("cyber/rev", "Rev"),
+                    ],
+                ),
+                crate::expert_index::BoxSpec::new(
+                    "math",
+                    "Math",
+                    vec![
+                        crate::expert_index::ExpertSpec::new("math/alg", "Alg"),
+                        crate::expert_index::ExpertSpec::new("math/geo", "Geo"),
+                    ],
+                ),
+            ],
+            top_box: 1,
+            top_expert: 1,
+            route_on_tokens: true,
+            balance: Default::default(),
+        };
+        let cfg = MosmeConfig::new(8, 4, ragged_spec).with_intermediate_size(12);
+        let layer = MosmeFeedForward::<Ad>::new(&cfg, &ad_dev);
+        crate::tensor_ext::force_initialization(&layer);
+        let x_ad = Tensor::<Ad, 3>::random([2, 9, 8], Distribution::Normal(0.0, 1.0), &ad_dev)
+            .require_grad();
+        let cond_ad = Tensor::<Ad, 2>::random([2, 4], Distribution::Normal(0.0, 1.0), &ad_dev);
+        let proj = Tensor::<Ad, 3>::random([2, 9, 8], Distribution::Normal(0.0, 1.0), &ad_dev);
+        let dense_out = layer.forward(x_ad.clone(), cond_ad.clone()).output;
+        let sparse_out = layer.forward_token_sparse(x_ad.clone(), cond_ad).output;
+        let fwd_err = f64::from(
+            (dense_out.clone().inner() - sparse_out.clone().inner())
+                .abs()
+                .max()
+                .into_scalar(),
+        );
+        let g_dense = (dense_out * proj.clone()).sum().backward();
+        let g_sparse = (sparse_out * proj).sum().backward();
+        let mut grad_err = 0.0f64;
+        if let (Some(dx_d), Some(dx_s)) = (x_ad.grad(&g_dense), x_ad.grad(&g_sparse)) {
+            grad_err = grad_err.max(f64::from((dx_d - dx_s).abs().max().into_scalar()));
+        } else {
+            grad_err = f64::INFINITY;
+        }
+        let pd = burn_optim::GradientsParams::from_grads(g_dense, &layer);
+        let ps = burn_optim::GradientsParams::from_grads(g_sparse, &layer);
+        struct GradDiff<'a> {
+            dense: &'a burn_optim::GradientsParams,
+            sparse: &'a burn_optim::GradientsParams,
+            max_err: f64,
+        }
+        impl burn::module::ModuleVisitor<Ad> for GradDiff<'_> {
+            fn visit_float<const D: usize>(&mut self, param: &burn::module::Param<Tensor<Ad, D>>) {
+                match (
+                    self.dense.get::<B, D>(param.id),
+                    self.sparse.get::<B, D>(param.id),
+                ) {
+                    (Some(a), Some(b)) => {
+                        self.max_err = self
+                            .max_err
+                            .max(f64::from((a - b).abs().max().into_scalar()));
+                    }
+                    (None, None) => {}
+                    (Some(a), None) | (None, Some(a)) => {
+                        self.max_err = self.max_err.max(f64::from(a.abs().max().into_scalar()));
+                    }
+                }
+            }
+        }
+        let mut diff = GradDiff {
+            dense: &pd,
+            sparse: &ps,
+            max_err: grad_err,
+        };
+        burn::module::Module::visit(&layer, &mut diff);
+        fwd_err.max(diff.max_err)
+    };
+
     // The layered module format (`crate::modules`): export/import and the
     // absent-module identity on a real student. A setup failure fails all
     // three rows rather than the whole group.
@@ -2412,6 +2527,13 @@ fn mosme_checks() -> anyhow::Result<Vec<Certificate>> {
             "Scaling every shared expert's gate by c scales that expert's contribution by c and leaves the routed mixture untouched, so \"is the shared expert earning its parameters?\" is a one-scalar question rather than a retrain.",
             shared_gate_scale_err,
             1e-6,
+        ),
+        cert(
+            "mosme",
+            "token_sparse_matches_dense_forward_and_grads",
+            "Token-gather/scatter sparse MoSME dispatch evaluates each active expert only on tokens routed to it and matches dense MoSME in both output values and autodiff input/parameter gradients.",
+            token_sparse_err,
+            1e-5,
         ),
     ]
     .into_iter()
@@ -3054,7 +3176,7 @@ fn hybrid_checks() -> anyhow::Result<Vec<Certificate>> {
     let long_gap = max_rel_diff(&long_produced, &long_reference) + past_table + ran_past;
 
     // 7. The routing state is bounded by its tanh and carries history.
-    let state = RoutingState::<B>::new(8, 4, &device);
+    let state = RoutingState::<B>::new(8, 4, &device)?;
     let hidden = Tensor::<B, 3>::random([2, 3, 8], Distribution::Normal(0.0, 5.0), &device);
     let r0 = state.step(&hidden, None);
     let bound: f32 = r0.clone().abs().max().into_scalar();
@@ -3096,9 +3218,9 @@ fn hybrid_checks() -> anyhow::Result<Vec<Certificate>> {
 
     // 8. Routing locality reads as specified.
     let ids_of = |v: &[i64]| Tensor::<B, 1, Int>::from_ints(v, &device).reshape([v.len(), 1]);
-    let alternating = token_stability(&ids_of(&[0, 1, 0, 1]), 1, 4);
-    let constant = token_stability(&ids_of(&[2, 2, 2, 2]), 1, 4);
-    let across = token_stability(&ids_of(&[0, 0, 1, 1]), 2, 2);
+    let alternating = token_stability(&ids_of(&[0, 1, 0, 1]), 1, 4)?;
+    let constant = token_stability(&ids_of(&[2, 2, 2, 2]), 1, 4)?;
+    let across = token_stability(&ids_of(&[0, 0, 1, 1]), 2, 2)?;
     let agreement = layer_agreement(&[0, 1, 2], &[0, 1, 0], 3, 3).unwrap_or(f32::NAN);
     let incomparable = layer_agreement(&[0, 1], &[0, 1], 2, 3).is_none();
     let locality_residual = f64::from(
@@ -3406,8 +3528,8 @@ fn hybrid_checks() -> anyhow::Result<Vec<Certificate>> {
 
 fn deltanet_certificates() -> Vec<Certificate> {
     use crate::deltanet::{
-        causal_depthwise_conv, gated_delta_recurrent, gated_delta_recurrent_batched,
-        gated_delta_step, gated_delta_step_tensor, l2norm_last_dim,
+        causal_depthwise_conv, gated_delta_chunkwise, gated_delta_recurrent,
+        gated_delta_recurrent_batched, gated_delta_step, gated_delta_step_tensor, l2norm_last_dim,
     };
     use burn::tensor::Distribution;
 
@@ -3610,6 +3732,109 @@ fn deltanet_certificates() -> Vec<Certificate> {
         &flat(want_f.reshape([rows * dv, dk])),
     ));
 
+    // 8-9. Chunkwise WY parallel scan matches batched recurrent in both forward
+    // outputs/final states (including non-multiple length and an exact alpha = 0
+    // reset) and Burn autodiff gradients across q, k, v, alpha, beta.
+    let (chunk_fwd_gap, chunk_grad_gap) = {
+        use burn::tensor::backend::Backend;
+        use burn_autodiff::Autodiff;
+        type Ad = Autodiff<B>;
+        let ad_dev: <Ad as burn::tensor::backend::BackendTypes>::Device = Default::default();
+        Ad::seed(&ad_dev, 97);
+        let (cr, cn, cdk, cdv, csz) = (4usize, 19usize, 8usize, 6usize, 8usize);
+        let qc = l2norm_last_dim(Tensor::<Ad, 3>::random(
+            [cr, cn, cdk],
+            Distribution::Normal(0.0, 1.0),
+            &ad_dev,
+        ))
+        .detach()
+        .require_grad();
+        let kc = l2norm_last_dim(Tensor::<Ad, 3>::random(
+            [cr, cn, cdk],
+            Distribution::Normal(0.0, 1.0),
+            &ad_dev,
+        ))
+        .detach()
+        .require_grad();
+        let vc = Tensor::<Ad, 3>::random([cr, cn, cdv], Distribution::Uniform(-1.0, 1.0), &ad_dev)
+            .require_grad();
+        let mut a_vals = Vec::with_capacity(cr * cn);
+        let mut b_vals = Vec::with_capacity(cr * cn);
+        for r in 0..cr {
+            for t in 0..cn {
+                // Inject an exact alpha = 0.0 reset in row 1, t = 5 to pin
+                // zero-decay safety (no ln(0) singularity).
+                let a = if r == 1 && t == 5 {
+                    0.0f32
+                } else {
+                    0.25 + 0.7 * (((r * 17 + t * 7) % 19) as f32 / 19.0) // audit-allow: deterministic test grid in [0.25, 0.95]
+                };
+                let bv = 0.1 + 0.8 * (((r * 13 + t * 11) % 23) as f32 / 23.0); // audit-allow: deterministic test grid in [0.1, 0.9]
+                a_vals.push(a);
+                b_vals.push(bv);
+            }
+        }
+        let ac = Tensor::<Ad, 1>::from_floats(a_vals.as_slice(), &ad_dev)
+            .reshape([cr, cn])
+            .require_grad();
+        let bc = Tensor::<Ad, 1>::from_floats(b_vals.as_slice(), &ad_dev)
+            .reshape([cr, cn])
+            .require_grad();
+        let wo = Tensor::<Ad, 3>::random([cr, cn, cdv], Distribution::Uniform(-1.0, 1.0), &ad_dev);
+        let wf = Tensor::<Ad, 3>::random([cr, cdv, cdk], Distribution::Uniform(-1.0, 1.0), &ad_dev);
+
+        let (ro, rf) = gated_delta_recurrent_batched(
+            qc.clone(),
+            kc.clone(),
+            vc.clone(),
+            ac.clone(),
+            bc.clone(),
+            &ad_dev,
+        );
+        let (co, cf) = gated_delta_chunkwise(
+            qc.clone(),
+            kc.clone(),
+            vc.clone(),
+            ac.clone(),
+            bc.clone(),
+            csz,
+            &ad_dev,
+        );
+        let fwd_err = gap(
+            &flat(co.clone().inner().reshape([cr * cn, cdv])),
+            &flat(ro.clone().inner().reshape([cr * cn, cdv])),
+        )
+        .max(gap(
+            &flat(cf.clone().inner().reshape([cr * cdv, cdk])),
+            &flat(rf.clone().inner().reshape([cr * cdv, cdk])),
+        ));
+        let loss_r = (ro * wo.clone()).sum() + (rf * wf.clone()).sum();
+        let loss_c = (co * wo).sum() + (cf * wf).sum();
+        let gr = loss_r.backward();
+        let gc = loss_c.backward();
+        let mut grad_err = 0.0f64;
+        let check3 = |t: &Tensor<Ad, 3>, err: &mut f64| {
+            if let (Some(a), Some(b)) = (t.grad(&gr), t.grad(&gc)) {
+                *err = err.max(f64::from((a - b).abs().max().into_scalar()));
+            } else {
+                *err = f64::INFINITY;
+            }
+        };
+        let check2 = |t: &Tensor<Ad, 2>, err: &mut f64| {
+            if let (Some(a), Some(b)) = (t.grad(&gr), t.grad(&gc)) {
+                *err = err.max(f64::from((a - b).abs().max().into_scalar()));
+            } else {
+                *err = f64::INFINITY;
+            }
+        };
+        check3(&qc, &mut grad_err);
+        check3(&kc, &mut grad_err);
+        check3(&vc, &mut grad_err);
+        check2(&ac, &mut grad_err);
+        check2(&bc, &mut grad_err);
+        (fwd_err, grad_err)
+    };
+
     vec![
         cert(
             "deltanet",
@@ -3659,6 +3884,20 @@ fn deltanet_certificates() -> Vec<Certificate> {
             "The batched tensor-alpha recurrent rollout, one (k, v) pair per row, reproduces the scalar recurrent rollout per row bit for bit, outputs and final states.",
             batched_gap,
             0.0,
+        ),
+        cert(
+            "deltanet",
+            "chunkwise_matches_recurrent_forward",
+            "Chunkwise WY parallel Gated DeltaNet matches the batched recurrent rollout in outputs and final states over non-multiple chunk lengths, including an exact alpha = 0 reset.",
+            chunk_fwd_gap,
+            1e-5,
+        ),
+        cert(
+            "deltanet",
+            "chunkwise_matches_recurrent_gradients",
+            "Chunkwise WY parallel Gated DeltaNet matches batched recurrent autodiff gradients across q, k, v, alpha, and beta.",
+            chunk_grad_gap,
+            1e-4,
         ),
     ]
 }
@@ -10122,6 +10361,7 @@ mod tests {
                 "mosme",
                 "multisource",
                 "ncm",
+                "ncm-byte",
                 "ncm-decode",
                 "nina-reader",
                 "optim",

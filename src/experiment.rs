@@ -21,6 +21,7 @@ use crate::checkpoint::BuildInfo;
 
 pub mod guard;
 pub mod run;
+pub mod timing;
 
 /// JSON has no NaN. A statistic that does not exist (the standard deviation
 /// of one sample) is written as `null` and read back as NaN, so a record

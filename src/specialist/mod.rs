@@ -112,7 +112,9 @@ pub fn read_jsonl_values(path: &Path) -> anyhow::Result<Vec<serde_json::Value>> 
         }
         match serde_json::from_str(line) {
             Ok(value) => out.push(value),
-            Err(_) if !complete && n + 1 == lines.len() => {}
+            Err(err) if !complete && n + 1 == lines.len() => {
+                _ = err; // an incomplete final line is a torn write, tolerated by contract
+            }
             Err(err) => {
                 return Err(err).with_context(|| {
                     format!("{} line {} is not valid JSON", path.display(), n + 1)

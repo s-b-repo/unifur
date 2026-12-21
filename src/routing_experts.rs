@@ -1870,11 +1870,15 @@ fn zero_expert_mlps<B: Backend<FloatElem = f32>>(
         zeroed: usize,
     }
     impl<B: Backend> ModuleMapper<B> for Zeroer {
-        fn enter_module(&mut self, name: &str, _container_type: &str) {
+        fn enter_module(&mut self, name: &str, container_type: &str) {
+            _ = container_type; // path matching is by module name only
             self.path.push(name.to_owned());
         }
-        fn exit_module(&mut self, _name: &str, _container_type: &str) {
-            self.path.truncate(self.path.len().saturating_sub(1));
+        fn exit_module(&mut self, name: &str, container_type: &str) {
+            _ = container_type;
+            if self.path.last().is_some_and(|last| last.as_str() == name) {
+                self.path.pop();
+            }
         }
         fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
             let strs: Vec<&str> = self.path.iter().map(String::as_str).collect();

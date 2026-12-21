@@ -50,9 +50,9 @@ with an accurate "In this repository" block naming the module, types and flags
 that implement it.
 
 ```bash
-# Build and run the quality gate: 445 numerical certificates at the last
-# recorded gate (2026-12-02, build/gate.json); non-zero exit on any failure.
-# Re-run after rebuilding for the current count (source is ahead of that gate).
+# Build and run the quality gate: 504 / 504 numerical certificates across 46
+# groups at the 2026-12-16 green gate (build/gate.json); non-zero exit on any
+# failure. Re-run after rebuilding for the live count.
 cargo build --release
 ./target/release/dblocks verify
 
@@ -176,6 +176,11 @@ make gate
 | Post-training accuracy: guidance, normalization, ensembling, scaling | `accuracy.rs` |
 | LR schedules, EMA, accumulation, clipping; per-sigma reweighting | `schedule.rs`, `reweight.rs` |
 | Causal language model, byte tokenizer, corpora | `lm.rs`, `tokenizer.rs`, `corpus.rs` |
+| Byte-level NCM runs (hash-sealed manifests) | `ncm/byte_model.rs`, `ncm/cli.rs` (`train-bytes`/`verify-bytes`) |
+| Byte-level geometric reasoner (Sophontic-inspired curriculum + counterfactual eval) | `ncm/geom_reasoner.rs`, `ncm/cli.rs` (`train-geometric-bytes`/`geometric-eval`) |
+| Batched-row student steps (GPU-capable) | `batchrows.rs` |
+| Compute-matched baselines; gate-threshold register | `matched.rs`, `gates.rs` + `gates-v1.json` |
+| Code packer, worked lessons, rotation, evidence features | `tools/nina/pack_code_corpus.py`, `worked_lessons.py`, `balance_rotation.py`, `evidence_features.py` |
 | Attention modes, rotary positions, per-mode decode state | `hybrid.rs` |
 | Routing state, router kinds, routing-locality diagnostics | `routing.rs` |
 | Active parameters, FLOPs and decode state, counted from shapes | `cost.rs` |
@@ -269,9 +274,29 @@ At unchanged data exposure, 20× requires about 1.15 GFLOPs per equivalent batch
 
 Use a document-disjoint held-out split and freeze the quality threshold before each comparison. Record FLOPs per raw target byte and total FLOPs and seconds to reach the threshold. Compare per-level cross-entropy with the same codec, text reconstruction and exact-detail accuracy across codecs, and generated quality with the same decoding budget. Include tokenizer and teacher costs, record all seeds, and run the same fixtures after checkpoint resume.
 
+### Byte-level NCM training
+
+`dblocks ncm train-bytes` trains a byte-level NCM end to end from raw files — one token per byte, the multiscale tokenizer, lexical conversion (finest codes are byte ids, exact by construction), then the concept-field generator, so generation is `K` level calls whose last call emits the whole window's bytes at once. Every stage boundary is hash-verified and the run directory is sealed with `integrity.json`; `dblocks ncm verify-bytes --dir <run>` re-checks sources, corpus, checkpoints, the generator/codec binding and the lexical probe, and names any tampered stage.
+
+```bash
+dblocks ncm train-bytes --corpus notes.txt --corpus code.rs --out byte-run \
+    --tokenizer-steps 300 --steps 300 --prompt "the quick"
+dblocks ncm verify-bytes --dir byte-run
+dblocks ncm generate --tokenizer byte-run/lexical-codec/*.mpk \
+    --generator byte-run/generator/*.mpk --prompt "the quick" --temperature 0
+```
+
+`dblocks ncm train-geometric-bytes` builds on that pipeline: a clean-room byte-level integration of Sophontic's Geometric Reasoner ideas (explicit-trace → latent curriculum stages over computed counterfactual task pairs, scored by strict flips; see `src/ncm/geom_reasoner.rs` for attribution and licence notes). It emits its staged corpus and `pairs.jsonl` into the run directory, trains through `train-bytes` unchanged, and reports per-family/stage strict-flip rates in `geom-eval.json`; `dblocks ncm geometric-eval --dir <run>` re-scores a finished run.
+
+```bash
+dblocks ncm train-geometric-bytes --out geom-run --seed 42 --per-task 16 \
+    --tokenizer-steps 300 --steps 300
+dblocks ncm geometric-eval --dir geom-run
+```
+
 ### Running the training experiments
 
-`ncm train` accepts `--refinement-blocks` for later passes, `--fine-level-start` and `--fine-level-blocks` for shallower fine levels, `--single-pass-probability` for mixed training depth, and `--self-condition-step-probability` for less frequent self-conditioning forwards. `--level-cost-exponent` biases sampling toward less expensive levels and applies importance weights. `--trim-prompt-padding`, `--cache-attractor-norms` and `--cache-codec-windows` exercise three kinds of reuse. The codec window cache is bounded and local to one training run. `--warm-start` loads compatible weights and starts a fresh optimizer. `--paired-batch-sampling` pairs window offsets, prompt lengths and level draws across runs on the same corpus and seed.
+`ncm train` accepts `--refinement-blocks` for later passes, `--fine-level-start` and `--fine-level-blocks` for shallower fine levels, `--single-pass-probability` for mixed training depth, `--continuation-windows` for training on second-window continuations (the multi-window generation distribution; aligned-trained generators measured a +1.04 nats/code continuation gap vs ~0 continuation-trained), and `--self-condition-step-probability` for less frequent self-conditioning forwards. `--level-cost-exponent` biases sampling toward less expensive levels and applies importance weights. `--trim-prompt-padding`, `--cache-attractor-norms` and `--cache-codec-windows` exercise three kinds of reuse. The codec window cache is bounded and local to one training run. `--warm-start` loads compatible weights and starts a fresh optimizer. `--paired-batch-sampling` pairs window offsets, prompt lengths and level draws across runs on the same corpus and seed.
 
 The CPU experiment runs offline on synthetic arithmetic text. It compares a byte codec, two fixed patch widths, within-word BPE, cross-word BPE and variable patches from a fitted byte bigram model. The variable patcher splits after a high-entropy byte context with an eight-byte cap. Every encoding round-trips with single-byte fallback before codec training. The generator uses width 32, two blocks, batch size 4 and a 16-token prompt budget. The baseline uses two relaxation passes and a self-conditioning probability of 0.25. Each run keeps a JSON report with cumulative training work, validation curves, setup and training times, and greedy exact-answer probes. [Benchmark runner](tools/benchmark_ncm_training.py)
 
@@ -337,7 +362,7 @@ All compressed cases below use the combined schedule on seed 42. Target exposure
 
 Cross-word BPE gives **8.72× lower fixed-step trunk FLOPs** against the full byte baseline, including the effect of the combined training schedule. The entropy-based baseline produced 2–8 byte patches and took about 0.035 s to fit its vocabulary and encode the splits. The most direct follow-up for the training path is a narrow local predictor at fine levels. Validate it first on byte-aligned text reconstruction that clears the baseline's exact-detail quality threshold. A true compacted relaxation also needs the active queries gathered before matrix operations and context retained for their keys and values. The pilot does whole-level depth reduction and removes common prompt padding.
 
-The default training traces passed their bit-identical regression check. A step-16 checkpoint resumed through step 32 with a weighted validation CE difference of `6.4e-8` on the paired schedule. Independent repeat runs also showed floating-point rounding differences at that scale. At pilot time the NCM unit suite passed 66 tests and the compiled binary passed all 357 numerical certificates then in the suite; the last recorded gate (2026-12-02, `build/gate.json`) carries 445, and source has since added further groups — re-run `dblocks verify` after rebuilding for the current count.
+The default training traces passed their bit-identical regression check. A step-16 checkpoint resumed through step 32 with a weighted validation CE difference of `6.4e-8` on the paired schedule. Independent repeat runs also showed floating-point rounding differences at that scale. At pilot time the NCM unit suite passed 66 tests and the compiled binary passed all 357 numerical certificates then in the suite; the 2026-12-16 green gate (`build/gate.json`) carries 504 / 504 across 46 groups — re-run `dblocks verify` after rebuilding for the live count.
 
 ## Table of Contents
 

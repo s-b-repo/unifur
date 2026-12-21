@@ -12,14 +12,18 @@ Every load-bearing claim in this repository, classified the way issue #1 asks:
 A mechanism being VERIFIED means it does what its documentation says, to a
 stated tolerance. It does **not** mean it improves accuracy: no converged
 end-to-end quality claim exists for the image/LM trunks on this hardware, and
-every quality claim below is UNKNOWN with its harness named (scoped
-measurements that *were* made are listed as such). The governing rule is
-the one the issue states: an optimization hypothesis does not become a fact
-without a measurement.
+every convergence-scale quality claim below is UNKNOWN with its harness
+named. Scoped CPU measurements made 2026-12-16 (LM held-out convergence,
+CIFAR-100 accuracy curve, NCM byte run, geom replication, routing benches)
+are listed as such in the measured table — they bound the claims at their
+stated scales without settling the convergence-scale ones. The governing
+rule is the one the issue states: an optimization hypothesis does not
+become a fact without a measurement.
 
 > **In this repository.** Certificates: `src/verify.rs` (`dblocks verify`,
-> 43 named groups in `verify::GROUPS`; the last recorded gate carried 445
-> certificates — recount after rebuilding, source is ahead of that gate).
+> 46 emitted groups; the 2026-12-16 green gate in `build/gate.json` carried
+> **504 / 504** certificates — re-run `make gate` after rebuilding for the live
+> count).
 > Measurements: the `Status` paragraphs of `TODO.md`. Harnesses:
 > `dblocks sweep`, `dblocks bench --json`, `dblocks audit propagation`,
 > `dblocks lm bench`, `dblocks experiment compare`.
@@ -75,7 +79,7 @@ without a measurement.
 | Heretic's kernel is a trapezoid, its identity parameters change no bit, an integer direction index is that layer's direction, the reported best is the lowest-scoring trial, the detector matches its phrases | VERIFIED | `ablation` group (Phase 31.6) |
 | The learned metric `G = L Lᵀ` is positive definite by construction for any parameters; geodesic attention rows are distributions; the Lipschitz step never increases the relaxation energy | VERIFIED | `geom` group (Phase 33) |
 | The exact rational kernel computes `1/3 + 1/6 = 1/2` exactly, intersects segments exactly, refuses degenerate figures, derives facts with their rule certificate to a fixed point, and falsification both rejects a false claim and survives a true one | VERIFIED | `geom` group |
-| Attractor relaxation beats a matched-depth transformer on real geometric questions | REJECTED at this scale | `geombaseline.rs` (`dblocks geom baseline` / `geom eval --baseline`): at 8192 scenes, 3000 steps, equal optimizer and held-out split on an RTX 3060, the matched transformer (4 layers, 233k params) reached **0.312** held-out against the reasoner's **0.292** (243k params). A larger budget could move this; the harness is the rerun |
+| Attractor relaxation beats a matched-depth transformer on real geometric questions | REJECTED at this scale | `geombaseline.rs` (`dblocks geom baseline` / `geom eval --baseline`): at 8192 scenes, 3000 steps, equal optimizer and held-out split on an RTX 3060, the matched transformer (4 layers, 233k params) reached **0.312** held-out against the reasoner's **0.292** (243k params). **Replicated on CPU (2026-12-16)** with a fully held-out corpus (train seed 7, eval seed 99, 1024 scenes): baseline **0.2949** vs reasoner **0.2695** at refine depth 2 (0.3047 at depths 3–4, within noise of the baseline) — same direction, independent split and hardware. A larger budget could move this; the harness is the rerun |
 | The depth scaling curve flattens past convergence | VERIFIED (this setting) | `geom eval --refine-sweep` on the same weights: 0.297 / 0.292 / 0.300 / 0.289 at depths 1–4; agree-with-depth-1 drops to ~0.29 at depth 2, so depth changes *which* scenes are right without changing how many |
 | A trained refusal holds under adversarial prompting | UNKNOWN | needs a real model and an evaluation set; `dblocks lm refusal-corpus` + `lm train` build it, the gate holds regardless |
 | An all-dense attention schedule is the Phase 19 trunk bit for bit; a window or retrieval set covering the sequence is dense attention bit for bit | VERIFIED | `hybrid` group (Phase 25) |
@@ -87,12 +91,12 @@ without a measurement.
 | The certificate suite catches plausible defects | VERIFIED, with limits | Mutation sweep (historical): 5 of 9 mutants survived until the certificates were rewritten to call the code; see `TODO.md` |
 | Quality profiles: the legacy defaults table is frozen; a resume keeps its recorded profile; the q1 guard fires on the recorded base divergence at step 1212 and stays quiet on the frozen-router arm | VERIFIED | `defaults` group (8 certs); `src/defaults.rs` |
 | The gate-threshold register matches the constants in force (drift is a certificate) | VERIFIED | `gates` (`src/gates.rs`, `gates-v1.json`; cert in the `cheat` group) |
-| Gated DeltaNet reference core: recurrent step, norms, causal conv, per-pair state as specified | VERIFIED (reference core) | `deltanet` group (7 certs); `src/deltanet.rs` — standalone, not selectable via `--attention` |
+| Gated DeltaNet reference core + exact chunkwise WY parallel scan: recurrent step, norms, causal conv, vectorized batched rollout, and chunkwise WY forward + autodiff gradients | VERIFIED (mechanism + gradients) | `deltanet` group (9 certs, incl. `chunkwise_matches_recurrent_forward` at `5.960e-8` and `chunkwise_matches_recurrent_gradients` at `1.341e-7`); `src/deltanet.rs`, `QwenTrunk::forward_chunkwise` in `src/qwennet.rs` |
 | Token-block substrate certificates (block-causal attention, KV cache, adaptive sizing) | VERIFIED (mechanism) | `tokenblocks` group; `src/tokenblocks.rs`, `dblocks tblock` |
 | Vector readout: logit-lens decoding and causal-validation properties | VERIFIED | `vecread` group (4 certs); `src/vecread.rs` |
 | Hierarchical routing: route weights are distributions; chosen specialists belong to chosen categories; deterministic | VERIFIED | `router` group (4 certs); `src/hrouter.rs` |
-| NCM tokenizer/generator/decode certificates (incl. byte model, stitch, schedule probe) | VERIFIED (mechanisms) | `ncm` and `ncm-decode` groups in `src/verify.rs::run_all`; counts are build-dependent — run `dblocks verify --group ncm` after rebuilding |
-| Cheat scan + gate scoring: suppression/evasion/fraud classes, all-or-nothing score | VERIFIED | `cheat` group (60 at the 2026-12-02 gate); `src/cheat.rs` |
+| NCM tokenizer/generator/decode certificates (incl. byte model, stitch, schedule probe, continuation windows, geometric-reasoner curriculum/pairs/scoring + Python/Rust code oracle) | VERIFIED (mechanisms) | `ncm` (112), `ncm-byte` (8), and `ncm-decode` (18) groups in `src/verify.rs::run_all`; run `dblocks verify --group ncm-byte` after rebuilding. On the 2026-12-16 CPU pilot (92k params, `Normalized` attractor scale, `alpha = 1.0`, 600 steps), `T = 2` beat `T = 1` 5.5× on OOD test exact (`11/288` vs `2/288`) with 42.4% fewer FLOPs (`1.85` vs `3.20 TFLOP`), while parallel finest-level decoding still blended uncertain bytes (`"Taue"`/`"Taee"`) — strict counterfactual qualification (`≥ 80%` flips) remains GPU-scale UNKNOWN |
+| Cheat scan + gate scoring: suppression/evasion/fraud classes, all-or-nothing score | VERIFIED | `cheat` group (61 at the 2026-12-16 gate); `src/cheat.rs` |
 | Contamination-safe eval: 13-gram decontamination, threshold 0.10, split stability | VERIFIED | `codegen_eval` group (19 certs); `src/codegen_eval.rs` |
 
 ## Measurements made here (CPU, ≤ 400 steps)
@@ -108,13 +112,21 @@ without a measurement.
 | Plain training *learns* `except: pass` | VERIFIED | same |
 | Stratification + similarity augmentation improve geom generalization | REJECTED at 3000 steps | own-corpus 0.3457 (inflated by augmented copies in the split) vs 0.2949 cross-eval on the uniform corpus ≈ uniform-trained 0.2920; `docs/Geometric-Reasoning.md` Measured |
 | Loss-free bias balancing / global-batch load on the 400-step MoSME run | see `TODO.md` Phase 23 status | measured with `dblocks train`; entropies reported |
+| The LM trunk learns a real corpus beyond plumbing depth (held-out, single pass) | VERIFIED (this scale) | `dblocks lm train` on the 361M-token scale corpus (`all-fields-scale`, streaming, admission waived and recorded): 1.32M params (hidden 128, 4 layers, ctx 128), 6000 steps × 8 × 128 ≈ 6.1M tokens seen once, cosine lr 1e-3. Held-out NLL (32 windows of the scale val split): 3.41 @30 steps → 2.51 @500 → 2.09 @1000 → 1.32 @2000 → **0.754 @6000** (1.087 bits/token; untrained is ln 259 ≈ 5.56). Train loss 5.53 → 1.48. Wall 5550 s on a contended CPU box; step-time p95 2.72 s vs 1 s budget (disk-contention tail, alert fired and recorded) |
+| The DBlock classifier learns real CIFAR-100 classification (not just synthetic) | VERIFIED above chance, quality poor at this budget | `dblocks train --dataset cifar100` (official train.bin, batch 64, uncertainty 1.0, cosine), accuracy on the first 1000 official test records: **0.011 @20 steps, 0.019 @200, 0.020 @800** (chance 0.010). One epoch-scale CPU run; paper-scale reproduction remains GPU-blocked |
+| NCM byte pipeline trains end-to-end on the scale corpus and re-verifies from disk | VERIFIED (smoke scale) | `dblocks ncm train-bytes` on `coding-scale` (51.8M tokens, lexical): tokenizer val CE@k 5.80 (step 0) → [3.44, 3.23, 2.99, 2.43, 1.38, 0.245] @300 steps; generator loss 5.42 → ~3.2 over 300 steps; run sealed in `integrity.json` and independently re-verified (`ncm verify-bytes`: 10 checks). Specialist quality at tens of millions of tokens remains unmeasured |
+| Routing state / loss-free bias change tiny-LM loss at 60 steps | REJECTED at this scale (null) | `dblocks lm bench` on the scale corpus, 3 seeds, 60 steps: routing-state axis moe 4.939 ± 0.646 vs moe+state8 4.918 ± 0.664 (CIs overlap fully; state costs +3.6% FLOPs/token, +15% ms/step); trunk axis dense 4.914 ± 0.553, moe 4.939 ± 0.646, moe+bias 4.914 ± 0.676. No effect measurable at this budget; convergence-length runs remain the open harness |
+| Isolated MoSME coding specialists improve held-out per-language bpb over a frozen base and serve via Peregrine + Subnext | VERIFIED (pilot scale, 2026-12-16) | Exported 6,000-step 7.95M-param base (`512` wide, `8` layers, `3.52` bpb) into a `ModuleStore` and trained 4 isolated specialists (`1.06M` params each, `--init-expert-from field/general --freeze-degenerate-routers`, 15–20 steps): `coding/python` `3.2347 -> 3.1994` (`-0.0354`), `coding/rust` `3.2402 -> 3.2045` (`-0.0357`), `coding/js_ts` `3.2680 -> 3.2371` (`-0.0309`), `coding/sql` `3.8035 -> 3.7564` (`-0.0471`); `expert_modules verify --roundtrip` residual `0.0`; live `peregrine-serve --nina-modules` (`7.4 MiB` idle RSS) + Subnext `dcr context-read` verified end-to-end. Full-convergence coding fluency remains GPU-scale UNKNOWN |
+| Exact training FLOP optimizations accelerate isolated coding-specialist training without changing gradients | VERIFIED (release CPU, 2026-12-16) | Token-gather/scatter sparse MoSME (`mosme::token_sparse_matches_dense_forward_and_grads`: `0.000e0`), frozen Layer-0 inner-backend `PrefixCache` (`student::prefix_split_matches_full_expert_gradients`: `0.000e0`), fast geometric pass + cached `eta` (`student::fast_geometric_pass_matches_full_forward_and_grads`: `0.000e0`), and single-pass batched `specialist_step_rows` cut 16-row `coding/python` training on the 7.95M store from `212.26 s` (`13.27 s/row`, dense uncached batch-1) to `62.10 s` (`3.88 s/row`, **`3.42×` faster**), and `68.73 s` (`4.30 s/row`) at single-pass `--batch-rows 4` |
 
-## Quality claims (all GPU-blocked)
+## Quality claims (GPU-blocked at full scale; CPU-measured rows above)
 
-Every quality/accuracy row below is UNKNOWN (the one mechanism row, cohort,
-is VERIFIED as a mechanism and says so). The harness column is a single
-command once hardware exists; the records it writes carry environment,
-config, seeds and raw trials.
+Every row below remains UNKNOWN at convergence scale (the one mechanism
+row, cohort, is VERIFIED as a mechanism and says so). The harness column
+is a single command once hardware exists; the records it writes carry
+environment, config, seeds and raw trials. CPU-scale measurements that
+bound several of these claims now live in the measured table above
+(2026-12-16 runs).
 
 | Claim | Harness |
 |---|---|

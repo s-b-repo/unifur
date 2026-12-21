@@ -291,12 +291,14 @@ impl BenchmarkPlan {
     }
 
     pub fn write_frozen(&self, path: &Path) -> Result<()> {
-        let _guard = lock(path)?;
+        let guard = lock(path)?;
         if path.try_exists()? {
             let stored: Self = read_json(path)?;
             ensure!(stored == *self, "a different plan is already frozen");
+            drop(guard);
             return Ok(());
         }
+        drop(guard);
         write_json(path, self)
     }
 
@@ -425,7 +427,7 @@ impl BenchmarkJournal {
         scorer_sha256: &str,
     ) -> Result<Progress> {
         plan.validate(set, scorer_sha256)?;
-        let _guard = lock(path)?;
+        let guard = lock(path)?;
         let mut journal: Self = if path.try_exists()? {
             read_json(path)?
         } else {
@@ -444,6 +446,7 @@ impl BenchmarkJournal {
             journal.batches.push(batch);
             write_json(path, &journal)?;
         }
+        drop(guard);
         Ok(Progress {
             plan_sha256: journal.plan_sha256,
             arm: journal.arm,
@@ -562,7 +565,7 @@ fn summarize(
         .statuses
         .get(&OutcomeStatus::Answered)
         .copied()
-        .unwrap_or_default();
+        .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
     Ok(ArmSummary {
         recorded,
         wall_ms,

@@ -379,7 +379,7 @@ pub fn classify(response: &HttpResponse, now_unix_ms: u64) -> Option<RateLimitSi
     let text_lower = body
         .as_ref()
         .map(|b| b.text.to_lowercase())
-        .unwrap_or_default();
+        .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
     let code = if is_signal_code(response.status) {
         response.status
     } else {

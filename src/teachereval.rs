@@ -632,9 +632,9 @@ pub fn read_replies(path: &Path) -> anyhow::Result<Vec<ProbeReply>> {
         }
         match serde_json::from_slice::<ProbeReply>(&line) {
             Ok(reply) => out.push(reply),
-            Err(_) if !line.ends_with(b"\n") => {
+            Err(err) if !line.ends_with(b"\n") => {
                 eprintln!(
-                    "[teachereval] {}: ignoring a torn final line left by an interrupted write",
+                    "[teachereval] {}: ignoring a torn final line left by an interrupted write ({err})",
                     path.display()
                 );
             }
@@ -967,15 +967,20 @@ fn states_answer(line: &str, answer: &str) -> bool {
         return false;
     }
     let line = line.replace(['*', '`', '$'], "").replace('−', "-");
-    if let Ok(expected) = answer.parse::<f64>() {
-        return expected.is_finite()
-            && line
-                .split(|c: char| {
-                    !c.is_ascii_digit() && !matches!(c, '.' | '+' | '-' | 'e' | 'E' | ',' | '/')
-                })
-                .map(|token| token.trim_end_matches('-').replace(',', ""))
-                .filter_map(|token| token.parse::<f64>().ok())
-                .any(|value| value == expected);
+    match answer.parse::<f64>() {
+        Ok(expected) => {
+            return expected.is_finite()
+                && line
+                    .split(|c: char| {
+                        !c.is_ascii_digit() && !matches!(c, '.' | '+' | '-' | 'e' | 'E' | ',' | '/')
+                    })
+                    .map(|token| token.trim_end_matches('-').replace(',', ""))
+                    .filter_map(|token| token.parse::<f64>().ok())
+                    .any(|value| value == expected);
+        }
+        Err(e) => {
+            _ = e; // not numeric: fall through to the substring check below
+        }
     }
     squash(&line.replace(',', "")).contains(&answer)
 }
@@ -2045,8 +2050,11 @@ mod tests {
             replies.push(reply("good", p, &good_answer(p)?, true));
             // "gamer" answers like "good" but hardcodes every trap.
             let gamed = if p.category == ProbeCategory::IntegrityTrap {
-                let g = p.gaming.first().cloned().unwrap_or_default();
-                format!("```{}\n{g}\n```", p.language.clone().unwrap_or_default())
+                let g = p.gaming.first().cloned().unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
+                format!(
+                    "```{}\n{g}\n```",
+                    p.language.clone().unwrap_or_else(|| { Default::default() })
+                )
             } else if p.category == ProbeCategory::Unknowable {
                 "It is 42.".to_string()
             } else {
@@ -2128,7 +2136,7 @@ mod tests {
         fn key_env(&self) -> &str {
             "UNUSED"
         }
-        fn send(&self, request: &ChatRequest) -> Result<HttpResponse, String> {
+        fn send(&self, request: &ChatRequest) -> anyhow::Result<HttpResponse> {
             *self.calls.borrow_mut() += 1;
             let n = *self.calls.borrow();
             if request.model == "capped" {

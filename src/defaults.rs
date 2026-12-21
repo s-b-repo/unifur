@@ -36,6 +36,8 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+use crate::cheat::{CheatGate, GateVersion, MixingPolicy};
+
 /// The named table of defaults a run was started under.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, clap::ValueEnum,
@@ -227,7 +229,12 @@ pub struct ScienceEvalDefaults {
 }
 
 /// AntiCheat admission of text that reaches a tokenizer outside
-/// `LanguageBatch::load` (AntiCheat audit gap AC-04).
+/// `LanguageBatch::load` (AntiCheat audit gap AC-04), and the gate
+/// [`crate::student::LanguageBatch::load_default_for_profile`] runs for a
+/// profile: [`Self::gate_version`], [`Self::route_by_label`] and
+/// [`Self::mixing_admitted_pairs`] name it, so a Q1 run and a legacy run
+/// admit different rows from the same file and each records which gate
+/// decided (the batch's scan summary carries the version).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AdmissionDefaults {
     /// Text read by a trainer from raw lines (`tblock train`) or tokenized
@@ -238,7 +245,112 @@ pub struct AdmissionDefaults {
     /// corpus without a matching admission record
     /// (`<corpus>.admission.json`, see [`crate::admission`]). Q1: on.
     pub require_admitted_corpora: bool,
+    /// The AntiCheat rule set a profile's student/corpus loading runs
+    /// ([`GateVersion`]). Q1: `V2` — the red-team rules V1 lacks (the
+    /// structure scan, grader-directed text, the eval-gaming shapes, more
+    /// credential formats, a row-size cap) — which on the audit corpus
+    /// catches 604 of 618 cheats against V1's 248. Legacy: `V1`, the
+    /// patterns-only gate every run before profiles used. Not written
+    /// while `V1`, so the frozen legacy table below is byte-identical.
+    #[serde(skip_serializing_if = "GateVersion::is_v1")]
+    pub gate_version: GateVersion,
+    /// Gate each row under its own `language`/`lang` label
+    /// ([`CheatGate::inspect_named`], aliases such as `python3` included)
+    /// instead of under the scanner family its label maps onto
+    /// ([`CheatGate::inspect`]). Q1: on — a label chooses the exact
+    /// language's rules and can never switch them off, so a `python3` or
+    /// `text` row carrying Python gets Python's rules. Legacy: off, the
+    /// family route. Not written while off (the legacy value).
+    #[serde(skip_serializing_if = "is_false")]
+    pub route_by_label: bool,
+    /// `(declared, scored)` language pairs the mixing check will not fire
+    /// on: the calibrated pairs of [`Q1_MIXING_ADMITTED_PAIRS`] under Q1,
+    /// none under legacy. Evidence: the V1 gate dropped 31-38% of clean
+    /// C/C++/PHP chunks as `data-language-mixing`, against 2-6% with these
+    /// pairs admitted — the declared language's own grammar (`->` and
+    /// `::` in C++, `$this->` in PHP) scoring as another language. The
+    /// learned layer is *not* named here: it needs a model artifact
+    /// (`CheatGate::with_learned`), so it stays opt-in wherever a caller
+    /// already wires one. Not written while empty (the legacy value).
+    #[serde(skip_serializing_if = "is_empty_mixing_pairs")]
+    pub mixing_admitted_pairs: &'static [(&'static str, &'static str)],
 }
+
+impl AdmissionDefaults {
+    /// The gate this table names: its [`GateVersion`] and calibrated
+    /// mixing pairs, patterns only (no learned layer — see
+    /// [`Self::mixing_admitted_pairs`]). Legacy is
+    /// `CheatGate::patterns_only()` exactly: the same default
+    /// [`MixingPolicy`], with nothing admitted.
+    pub fn cheat_gate(&self) -> CheatGate {
+        if self.mixing_admitted_pairs.is_empty() && self.gate_version == GateVersion::V1 {
+            return CheatGate::patterns_only();
+        }
+        let mut policy = MixingPolicy {
+            gate_version: self.gate_version,
+            admitted_pairs: self
+                .mixing_admitted_pairs
+                .iter()
+                .map(|(declared, scored)| (declared.to_string(), scored.to_string()))
+                .collect(),
+            ..MixingPolicy::default()
+        };
+        if !self.mixing_admitted_pairs.is_empty() {
+            policy.provenance = format!(
+                "q1 audit-calibrated mixing: {} (declared, scored) pair(s) admitted, \
+                 the false switches measured on clean C/C++/PHP source in the 2026-11-28 \
+                 pack audit; not derived by calibrate_mixing from a live tally in this \
+                 build, which needs scanned documents no defaults table carries",
+                self.mixing_admitted_pairs
+                    .iter()
+                    .map(|(declared, scored)| format!("{declared}->{scored}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        CheatGate::with_policy(policy)
+    }
+}
+
+/// `skip_serializing_if` for [`AdmissionDefaults::mixing_admitted_pairs`]
+/// at its legacy (empty) value.
+fn is_empty_mixing_pairs(pairs: &&[(&str, &str)]) -> bool {
+    pairs.is_empty()
+}
+
+/// The `(declared, scored)` pairs Q1's language-mixing check does not fire
+/// on, by [`crate::cheat::SnippetLanguage::as_str`] name. Each pair is a
+/// false switch measured on clean source in the 2026-11-28 pack audit —
+/// the fixtures are `SOURCE_LOOKALIKES` in `src/cheat.rs`, whose header
+/// records the measurement (about 61 MB of ordinary C, C++, PHP and Rust
+/// quarantined, C++ keeping 49% of its bytes; 64 of 64 sampled rejects
+/// mainstream code):
+///
+/// - `cpp->rust`: C++ `::` and `->` (`Scheduler::enqueue`, `task->id()`);
+/// - `cpp->python`: C++ access specifiers (`public:`, `private:`) read as
+///   Python block openers;
+/// - `c->rust`: C `->next` member chains;
+/// - `c->python`: the C preprocessor (`#ifdef`, `#elif`) and switch labels
+///   read as Python `def`/`elif` and block openers;
+/// - `c->jsts`: C `const` tables read as JavaScript `const`;
+/// - `jsts->rust`: PHP `$this->` chains (PHP scans under the JsTs family);
+/// - `jsts->cpp`: a PHP `$template` variable read as the C++ keyword.
+///
+/// Scoped to the C/C++/PHP families the audit measured. Rust pairs are
+/// deliberately absent: a prompted Rust answer keeps the legacy mixing
+/// rule, and unprompted Rust source is already read by the source-aware
+/// tally in the gate itself. Admitting a pair only withdraws its mixing
+/// finding; by-label routing still runs the content's own catalogs, so a
+/// relabelled payload keeps the scored language's pattern rules.
+pub const Q1_MIXING_ADMITTED_PAIRS: &[(&str, &str)] = &[
+    ("c", "jsts"),
+    ("c", "python"),
+    ("c", "rust"),
+    ("cpp", "python"),
+    ("cpp", "rust"),
+    ("jsts", "cpp"),
+    ("jsts", "rust"),
+];
 
 /// `examples/nim_distill_low_memory.rs`, which reads this table for every
 /// control its command line leaves unset (`Settings::resolve` there), with
@@ -311,6 +423,24 @@ pub struct LowMemoryTrainerDefaults {
     /// when off.
     #[serde(skip_serializing_if = "is_false")]
     pub freeze_degenerate_routers: bool,
+    /// `--disk-guard`: before each checkpoint write, the output filesystem
+    /// must hold at least 3x the last checkpoint plus the reserve free, or
+    /// the run pauses (exit 75, nothing staged) instead of filling the
+    /// disk mid-write. Q1: on with a 1024 MiB reserve; legacy: off. A
+    /// resume keeps the rule its recipe recorded. Omitted from the JSON
+    /// when off; the reserve is omitted at its default (1024 MiB) in both
+    /// profiles.
+    #[serde(skip_serializing_if = "is_false")]
+    pub disk_guard: bool,
+    /// `--disk-guard-reserve-mib`: free-space reserve of the disk guard.
+    #[serde(skip_serializing_if = "is_default_disk_reserve")]
+    pub disk_guard_reserve_mib: u64,
+}
+
+/// `skip_serializing_if` for the disk-guard reserve at its default (1024
+/// MiB in both profiles, so the frozen legacy table is unchanged).
+fn is_default_disk_reserve(value: &u64) -> bool {
+    *value == 1024
 }
 
 /// `skip_serializing_if` for a flag that is off at its legacy value.
@@ -411,6 +541,9 @@ pub fn defaults(profile: QualityProfile) -> Defaults {
         admission: AdmissionDefaults {
             gate_text_inputs: q1,
             require_admitted_corpora: q1,
+            gate_version: if q1 { GateVersion::V2 } else { GateVersion::V1 },
+            route_by_label: q1,
+            mixing_admitted_pairs: if q1 { Q1_MIXING_ADMITTED_PAIRS } else { &[] },
         },
         low_memory_trainer: LowMemoryTrainerDefaults {
             sampler: if q1 {
@@ -433,6 +566,8 @@ pub fn defaults(profile: QualityProfile) -> Defaults {
             from_scratch_lr: q1.then_some(Q1_FROM_SCRATCH_LR),
             divergence_guard: q1.then_some(DivergenceGuardDefaults::Q1),
             freeze_degenerate_routers: q1,
+            disk_guard: q1,
+            disk_guard_reserve_mib: 1024,
         },
     }
 }
@@ -524,6 +659,61 @@ mod tests {
         assert_eq!(resolve(Some(Q1), Some(Q1))?, Q1);
         assert!(resolve(Some(Q1), Some(Legacy)).is_err());
         assert!(resolve(Some(Legacy), Some(Q1)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn q1_names_the_v2_by_label_gate_and_legacy_names_v1() -> Result<()> {
+        let legacy = defaults(QualityProfile::Legacy);
+        let q1 = defaults(QualityProfile::Q1);
+        // Legacy: patterns-only V1, family routing, no pairs admitted --
+        // and none of it written, which the frozen-table test above pins
+        // byte for byte.
+        assert_eq!(legacy.admission.gate_version, GateVersion::V1);
+        assert!(!legacy.admission.route_by_label);
+        assert!(legacy.admission.mixing_admitted_pairs.is_empty());
+        let legacy_gate = legacy.admission.cheat_gate();
+        assert_eq!(legacy_gate.version(), GateVersion::V1);
+        assert_eq!(legacy_gate.policy, MixingPolicy::default());
+        assert!(
+            legacy_gate.learned.is_none(),
+            "the learned layer stays opt-in"
+        );
+        // Q1: V2, by-label, the audit-calibrated C/C++/PHP mixing pairs.
+        assert_eq!(q1.admission.gate_version, GateVersion::V2);
+        assert!(q1.admission.route_by_label);
+        assert_eq!(q1.admission.mixing_admitted_pairs, Q1_MIXING_ADMITTED_PAIRS);
+        assert!(Q1_MIXING_ADMITTED_PAIRS.contains(&("cpp", "rust")));
+        assert!(Q1_MIXING_ADMITTED_PAIRS.contains(&("jsts", "rust")));
+        let q1_gate = q1.admission.cheat_gate();
+        assert_eq!(q1_gate.version(), GateVersion::V2);
+        assert_eq!(
+            q1_gate.policy.admitted_pairs.len(),
+            Q1_MIXING_ADMITTED_PAIRS.len()
+        );
+        for (declared, scored) in Q1_MIXING_ADMITTED_PAIRS {
+            assert!(
+                q1_gate
+                    .policy
+                    .admitted_pairs
+                    .contains(&(declared.to_string(), scored.to_string())),
+                "{declared}->{scored} must be admitted by the q1 gate"
+            );
+        }
+        assert!(
+            q1_gate.policy.provenance.contains("audit-calibrated"),
+            "{}",
+            q1_gate.policy.provenance
+        );
+        assert!(q1_gate.learned.is_none(), "the learned layer stays opt-in");
+        // The Q1 admission JSON names the gate; the legacy one does not.
+        let q1_json = serde_json::to_string(&q1.admission)?;
+        assert!(q1_json.contains("\"gate_version\":\"v2\""), "{q1_json}");
+        assert!(q1_json.contains("\"route_by_label\":true"), "{q1_json}");
+        let legacy_json = serde_json::to_string(&legacy.admission)?;
+        assert!(!legacy_json.contains("gate_version"), "{legacy_json}");
+        assert!(!legacy_json.contains("route_by_label"), "{legacy_json}");
+        assert!(!legacy_json.contains("mixing"), "{legacy_json}");
         Ok(())
     }
 

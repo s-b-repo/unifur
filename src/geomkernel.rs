@@ -1612,6 +1612,13 @@ impl fmt::Display for GeometryError {
 
 impl std::error::Error for GeometryError {}
 
+impl From<std::num::TryFromIntError> for GeometryError {
+    fn from(source: std::num::TryFromIntError) -> Self {
+        _ = source; // ArithmeticOverflow carries no payload by design
+        GeometryError::ArithmeticOverflow
+    }
+}
+
 /// The exact data of an angle: the dot and the 2D cross product of its two
 /// legs, plus the two squared leg norms. Every angle relation the kernel
 /// states -- equal, right, supplementary, equal to a named exact cosine -- is
@@ -1654,8 +1661,8 @@ fn squarefree_rational(value: &Q) -> anyhow::Result<(Q, i64)> {
             detail: format!("a product of squared norms must be positive, got {value}"),
         }
     );
-    let num = i64::try_from(value.num).map_err(|_| GeometryError::ArithmeticOverflow)?;
-    let den = i64::try_from(value.den).map_err(|_| GeometryError::ArithmeticOverflow)?;
+    let num = i64::try_from(value.num)?;
+    let den = i64::try_from(value.den)?;
     let (num_square, num_free) = squarefree_split(num)?;
     let (den_square, den_free) = squarefree_split(den)?;
     let free = num_free

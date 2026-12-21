@@ -180,6 +180,7 @@ impl EvalHarness {
         examples: &[super::dataset::Example],
         predictions: &[Patch],
     ) -> (EvalReport, Vec<ScoreRow>) {
+        // audit-allow: alignment precondition: predictions/examples are aligned by the eval harness that produced them; mismatch is a programming error
         assert_eq!(
             examples.len(),
             predictions.len(),

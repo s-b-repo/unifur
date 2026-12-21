@@ -547,6 +547,14 @@ pub struct StudentConfig {
     /// Micro experts in each per-language box.
     #[serde(default = "default_experts_per_box")]
     pub experts_per_box: usize,
+    /// Always-on micro experts at every MoSME site, added to the routed
+    /// mixture unconditionally (Step-5 style dispatch). `0` — the default, and
+    /// every checkpoint written before the field existed — adds none, costs
+    /// no parameters and leaves the model bit-identical. The gate of each
+    /// shared expert starts at 1, so switching it on makes a fresh student
+    /// `shared(x) + routed(x)`, not `routed(x)`.
+    #[serde(default)]
+    pub shared_experts: usize,
     /// Boxes (languages) selected per token.
     #[serde(default = "default_one")]
     pub top_box: usize,
@@ -633,6 +641,7 @@ impl Default for StudentConfig {
             qk_norm: default_true(),
             norm_kind: default_norm_kind(),
             experts_per_box: default_experts_per_box(),
+            shared_experts: 0,
             top_box: default_one(),
             top_expert: default_one(),
             mosme_every: default_mosme_every(),
@@ -981,7 +990,8 @@ impl StudentConfig {
         let schedule = AttentionSchedule::parse(&self.attention, self.num_layers, 64, 8)?;
         let mosme = MosmeTrunkConfig::new(self.mosme_spec()?)
             .with_every_n_layers(self.mosme_every)
-            .with_balance_bias(false);
+            .with_balance_bias(false)
+            .with_shared_experts(self.shared_experts);
         Ok(LmConfig {
             vocab_size: self.vocab_size,
             context: self.context,
@@ -1325,9 +1335,78 @@ fn causal_geodesic_context<B: Backend>(
     Tensor::cat(parts, 1)
 }
 
+/// The student's incremental generation state: the trunk's key/value cache
+/// plus how many tokens it has absorbed.
+///
+/// The trunk already caches its attention state ([`crate::lm::KvCache`],
+/// certified by `kv_cache_matches_full_recompute`), and a student that carries
+/// it between steps decodes in one layer per token instead of re-running the
+/// whole sequence per token — which is what `dblocks nina chat` does today
+/// (`greedy_generate` calls `forward` once per emitted token).
+///
+/// What this cache does **not** do is make the geometric stream incremental.
+/// The stream pools every position's slot set out of that position's prefix,
+/// so an incremental version would have to carry a per-position slot state and
+/// prove it equal to the recomputed one; that is unimplemented, and a student
+/// with a trained (non-zero) stream therefore still recomputes the stream for
+/// the span each call carries. [`GeometricStudent::stream_is_noop`] answers
+/// whether that recomputation is free, and the certificate
+/// `student_cached_generation_matches_the_naive_loop` pins the bit-exact case
+/// rather than claiming the general one.
+#[derive(Debug)]
+pub struct StudentCache<B: Backend> {
+    trunk: crate::lm::KvCache<B>,
+    /// Tokens the cache has absorbed — where the next one lands.
+    absorbed: usize,
+}
+
+impl<B: Backend> StudentCache<B> {
+    /// A cache for a trunk of `num_layers` layers.
+    pub fn new(num_layers: usize) -> Self {
+        Self {
+            trunk: crate::lm::KvCache::new(num_layers),
+            absorbed: 0,
+        }
+    }
+
+    /// Tokens absorbed so far.
+    pub fn position(&self) -> usize {
+        self.absorbed
+    }
+
+    /// Forget every absorbed token, so the cache can serve another prompt.
+    pub fn clear(&mut self) {
+        self.trunk.clear();
+        self.absorbed = 0;
+    }
+}
+
+/// The argmax of a logits tensor's final position, as a byte-token id.
+fn argmax_last<B: Backend>(logits: &Tensor<B, 3>) -> anyhow::Result<u16> {
+    let [b, n, vocab] = logits.dims();
+    anyhow::ensure!(b == 1, "one sequence at a time, got a batch of {b}");
+    anyhow::ensure!(n >= 1, "no position to read the argmax from");
+    // argmax keeps its reduced dim; reshape before reading the scalar, exactly
+    // as the CLI's greedy loop does.
+    let picked = logits
+        .clone()
+        .slice([0..1, (n - 1)..n, 0..vocab])
+        .reshape([vocab])
+        .argmax(0)
+        .reshape([1]);
+    let next: i64 = picked
+        .into_data()
+        .iter::<i64>()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("the argmax produced no index"))?;
+    u16::try_from(next)
+        .map_err(|error| anyhow::anyhow!("the argmax index {next} is not a byte-token id: {error}"))
+}
+
 /// The specialist coding student. See the module docs for the architecture
 /// and the wave-2 entry points.
 #[derive(Module, Debug)]
+/// The student model: a trunk, a causal geometric stream, a readout.
 pub struct GeometricStudent<B: Backend> {
     trunk: LanguageModel<B>,
     /// Chunk-pooled hidden states to the initial concept points.
@@ -1365,7 +1444,8 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
                 .with_initializer(Initializer::Zeros)
                 .init(device),
             probe: HierarchicalRouter::new(
-                &MosmeConfig::new(config.hidden_size, config.cond_hidden_size, spec),
+                &MosmeConfig::new(config.hidden_size, config.cond_hidden_size, spec)
+                    .with_shared_experts(config.shared_experts),
                 device,
             ),
             trunk,
@@ -1482,22 +1562,63 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
     /// the refinement -- the geometric trajectory and its energy trace -- is
     /// what this stream keeps; the write into the hidden states is this
     /// module's own zero-initialized projection of the relaxed slots.
-    fn geometric_pass(
+    pub(crate) fn geometric_pass(
         &self,
         h: &Tensor<B, 3>,
         refine_override: Option<usize>,
     ) -> anyhow::Result<(Tensor<B, 3>, Tensor<B, 3>, RefineTrace)> {
+        self.geometric_pass_with(
+            h,
+            GeomPassOptions {
+                refine_override,
+                compute_trace: true,
+                skip_if_frozen_noop: false,
+                cached_eta: None,
+            },
+        )
+    }
+
+    /// [`Self::geometric_pass`] with exact FLOP-saving controls:
+    /// - `compute_trace == false` skips the per-step `energy_value` matmuls
+    ///   and host `.into_scalar()` syncs (exact 0.0 residual on output and
+    ///   gradients);
+    /// - `skip_if_frozen_noop == true` bypasses the entire geometric stream
+    ///   when `readout` is both zero and frozen (`!require_grad`), an exact
+    ///   0.0 identity for both forward and backward;
+    /// - `cached_eta` reuses a precomputed Lipschitz step size when the
+    ///   metric field is frozen.
+    pub(crate) fn geometric_pass_with(
+        &self,
+        h: &Tensor<B, 3>,
+        opts: GeomPassOptions,
+    ) -> anyhow::Result<(Tensor<B, 3>, Tensor<B, 3>, RefineTrace)> {
         let [b, n, _] = h.dims();
         anyhow::ensure!(n >= 1, "the geometric stream needs at least one position");
         let slots = self.config.geom_slots;
-        let steps = refine_override.unwrap_or(self.config.geom_refine_steps);
+        let dim = self.config.geom_dim;
+        if opts.skip_if_frozen_noop && self.readout_is_frozen() && self.stream_is_noop() {
+            let zeros = Tensor::<B, 3>::zeros([b, slots, dim], &h.device());
+            return Ok((
+                h.clone(),
+                zeros,
+                RefineTrace {
+                    energy: Vec::new(),
+                    displacement: Vec::new(),
+                },
+            ));
+        }
 
+        let steps = opts
+            .refine_override
+            .unwrap_or(self.config.geom_refine_steps);
         let z0 = self.nested_concepts(self.init_slots(h)?); // [b, n * K, d]
         let [_, _, dim] = z0.dims();
         // The clean path: noise scale zero, as the whole-sequence pass ran it.
         let landscape = self.geom.landscape(h.clone(), 0.0);
         let g = self.geom.metric_field().metric();
-        let eta = self.geom.step_size(&g, landscape.lambda);
+        let eta = opts
+            .cached_eta
+            .unwrap_or_else(|| self.geom.step_size(&g, landscape.lambda));
         let queries = self.geom.slot_queries(z0.clone());
         let context = causal_geodesic_context(
             &g,
@@ -1517,22 +1638,30 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
                 .narrow(1, n - 1, 1)
                 .reshape([b, slots, dim])
         };
-        let final_context = final_set(context.clone().detach());
-        let mut energy = Vec::with_capacity(steps);
-        let mut displacement = Vec::with_capacity(steps);
-        for _ in 0..steps {
-            let z_old = final_set(z.clone().detach());
-            z = energy_grad_step(&g, &z, &context, landscape.lambda, slots, eta);
-            let z_final = final_set(z.clone().detach());
-            energy.push(energy_value(
-                &g,
-                &z_final,
-                &final_context,
-                landscape.lambda,
-                slots,
-            ));
-            let dz = z_final.sub(z_old);
-            displacement.push(dz.clone().mul(dz).mean().into_scalar());
+        let mut energy = Vec::new();
+        let mut displacement = Vec::new();
+        if opts.compute_trace {
+            let final_context = final_set(context.clone().detach());
+            energy.reserve(steps);
+            displacement.reserve(steps);
+            for _ in 0..steps {
+                let z_old = final_set(z.clone().detach());
+                z = energy_grad_step(&g, &z, &context, landscape.lambda, slots, eta);
+                let z_final = final_set(z.clone().detach());
+                energy.push(energy_value(
+                    &g,
+                    &z_final,
+                    &final_context,
+                    landscape.lambda,
+                    slots,
+                ));
+                let dz = z_final.sub(z_old);
+                displacement.push(dz.clone().mul(dz).mean().into_scalar());
+            }
+        } else {
+            for _ in 0..steps {
+                z = energy_grad_step(&g, &z, &context, landscape.lambda, slots, eta);
+            }
         }
 
         let pooled = z.clone().mean_dim(1).reshape([b, n, dim]);
@@ -1635,15 +1764,11 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
     /// from the trunk's hidden states through the probe gates alone — no
     /// expert MLP runs.
     pub fn route_languages(&self, tokens: Tensor<B, 2, Int>) -> anyhow::Result<LanguageRouting> {
-        let (out, states) =
+        let (hidden, balance_loss) =
             self.trunk
-                .forward_span_states(tokens, 0..self.trunk.num_layers(), None);
-        let hidden = states.last().cloned().ok_or_else(|| {
-            anyhow::anyhow!("the trunk produced no hidden states for an empty span")
-        })?;
+                .forward_hidden_with_options(Some(tokens), 0, None, None, false)?;
         let mut routing = self.route_languages_from_hidden(&hidden)?;
-        routing.trunk_layers = out
-            .balance_loss
+        routing.trunk_layers = balance_loss
             .as_ref()
             .map_or_else(Vec::new, |aux| aux.to_host());
         Ok(routing)
@@ -1663,12 +1788,9 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
         tokens: Tensor<B, 2, Int>,
         refine_override: Option<usize>,
     ) -> anyhow::Result<StudentForward<B>> {
-        let (out, states) =
+        let (trunk_hidden, balance_loss) =
             self.trunk
-                .forward_span_states(tokens, 0..self.trunk.num_layers(), None);
-        let trunk_hidden = states.last().cloned().ok_or_else(|| {
-            anyhow::anyhow!("the trunk produced no hidden states for an empty span")
-        })?;
+                .forward_hidden_with_options(Some(tokens), 0, None, None, false)?;
         let (hidden, _, refine) = self.geometric_pass(&trunk_hidden, refine_override)?;
         let logits = self.trunk.logits_from_hidden(hidden.clone());
         // The probe reads the *trunk's* hidden states -- the input
@@ -1676,6 +1798,99 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
         // Reading the post-geometric states instead fed it an input it was
         // never trained on once the readout is non-zero, so this readout and
         // `route_languages` disagreed on the same tokens.
+        let mut routing = self.route_languages_from_hidden(&trunk_hidden)?;
+        routing.trunk_layers = balance_loss
+            .as_ref()
+            .map_or_else(Vec::new, |aux| aux.to_host());
+        Ok(StudentForward {
+            logits,
+            hidden,
+            refine,
+            routing,
+        })
+    }
+
+    /// Whether the geometric stream's readout projection is frozen (neither
+    /// weight nor bias requires gradient).
+    pub fn readout_is_frozen(&self) -> bool {
+        !self.readout.weight.is_require_grad()
+            && self
+                .readout
+                .bias
+                .as_ref()
+                .is_none_or(|b| !b.is_require_grad())
+    }
+
+    /// Precompute the geometric stream's certified relaxation step size `eta`
+    /// once so frozen-metric training steps skip 24 power iterations per step.
+    pub fn geom_step_size(&self) -> f32 {
+        self.geom.cached_step_size()
+    }
+
+    /// First trunk layer index carrying a hierarchical MoSME site, if any.
+    /// Embedding and layers `0..index` belong strictly to the frozen base
+    /// during `--train-expert`.
+    pub fn first_mosme_layer(&self) -> Option<usize> {
+        self.trunk.first_mosme_layer()
+    }
+
+    /// Compute the trunk's residual stream entering layer `upto_layer`
+    /// (embedding plus layers `0..upto_layer`). Used to compute or cache the
+    /// frozen base prefix once before running layers `upto_layer..` during
+    /// expert-only training.
+    pub fn prefix_hidden(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        upto_layer: usize,
+    ) -> anyhow::Result<Tensor<B, 3>> {
+        self.trunk.hidden_before(tokens, upto_layer)
+    }
+
+    /// A cache sized for this student's trunk.
+    pub fn new_cache(&self) -> StudentCache<B> {
+        StudentCache::new(self.trunk.num_layers())
+    }
+
+    /// Is this student's geometric stream a no-op?
+    ///
+    /// The stream is written back through a **zero-initialised** projection,
+    /// so a fresh student is exactly the plain trunk. A cache can only promise
+    /// bit-exact generation for such a student, because an incremental
+    /// geometric pass over a growing prefix is not implemented (see
+    /// [`StudentCache`]).
+    pub fn stream_is_noop(&self) -> bool {
+        let weight = self.readout.weight.val();
+        let zero_weight = weight.clone().abs().sum().into_scalar() == 0.0;
+        let zero_bias = self
+            .readout
+            .bias
+            .as_ref()
+            .is_none_or(|bias| bias.val().abs().sum().into_scalar() == 0.0);
+        zero_weight && zero_bias
+    }
+
+    /// [`Self::forward`] with the trunk's key/value state carried between
+    /// calls, for generation: a growing prefix costs one layer per token
+    /// rather than the whole sequence.
+    ///
+    /// The trunk's cached pass is the one [`crate::lm`] already certifies
+    /// (`kv_cache_matches_full_recompute`), so this is bit-identical to
+    /// [`Self::forward`] whenever the geometric stream is a no-op — which a
+    /// zero-initialised stream always is, and which
+    /// [`GeometricStudent::stream_is_noop`] answers. With a *trained* stream
+    /// the trunk's hidden states still match, but the stream's per-position
+    /// prefix pooling is recomputed over the span this call carries, so the
+    /// caller must not assume the whole-sequence result; the certificate
+    /// states that boundary rather than blurring it.
+    pub fn forward_cached(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        cache: &mut StudentCache<B>,
+    ) -> anyhow::Result<StudentForward<B>> {
+        let (trunk_hidden, out) = self.trunk.forward_cached_states(tokens, &mut cache.trunk);
+        cache.absorbed = cache.trunk.position();
+        let (hidden, _, refine) = self.geometric_pass(&trunk_hidden, None)?;
+        let logits = self.trunk.logits_from_hidden(hidden.clone());
         let mut routing = self.route_languages_from_hidden(&trunk_hidden)?;
         routing.trunk_layers = out
             .balance_loss
@@ -1689,6 +1904,67 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
         })
     }
 
+    /// Greedy decoding that carries the trunk's state between steps.
+    ///
+    /// Each generated token is appended through [`Self::forward_cached`], so
+    /// the cost of a `n`-token answer is one layer per token instead of the
+    /// `n` whole-sequence passes a naive loop pays. The tokens, the stopping
+    /// rule and the context guard are the caller's, exactly as before: this
+    /// changes how the forward is evaluated, not what is generated — and for
+    /// a no-op stream (a fresh student) `generate_cached` and a naive loop
+    /// produce the same tokens, which the certificate checks.
+    pub fn generate_cached<F>(
+        &self,
+        prompt_ids: &[u16],
+        max_new_tokens: usize,
+        mut on_token: F,
+    ) -> anyhow::Result<Vec<u16>>
+    where
+        F: FnMut(usize) -> anyhow::Result<()>,
+    {
+        let device: <B as burn::tensor::backend::BackendTypes>::Device = Default::default();
+        let context = self.config.context;
+        let mut ids: Vec<u16> = prompt_ids.to_vec();
+        anyhow::ensure!(
+            ids.len() < context,
+            "the prompt is {} tokens against the model's {context}-token context window",
+            ids.len()
+        );
+        anyhow::ensure!(
+            !ids.is_empty(),
+            "cannot generate from an empty prompt: the first token is read off the prompt pass"
+        );
+        let mut generated: Vec<u16> = Vec::new();
+        let mut cache = self.new_cache();
+        // The prompt is absorbed once, in one pass; the first generated token
+        // is read off *that* pass's last position. Only generated tokens are
+        // appended one at a time afterwards — feeding the last prompt token
+        // again would absorb it twice, at two positions, and every later
+        // token would be conditioned on a duplicated prompt ending.
+        let flat: Vec<i64> = ids.iter().map(|t| i64::from(*t)).collect();
+        let tokens =
+            Tensor::<B, 1, Int>::from_ints(flat.as_slice(), &device).reshape([1, ids.len()]);
+        let mut forward = self.forward_cached(tokens, &mut cache)?;
+        for step in 0..max_new_tokens {
+            on_token(step)?;
+            anyhow::ensure!(
+                cache.absorbed < context,
+                "context overflow during generation: the prefix grew to {} tokens against the \
+                 model's {context}-token context window",
+                cache.absorbed
+            );
+            let next = argmax_last(&forward.logits)?;
+            ids.push(next);
+            generated.push(next);
+            if step + 1 < max_new_tokens {
+                let tokens =
+                    Tensor::<B, 1, Int>::from_ints([i64::from(next)], &device).reshape([1, 1]);
+                forward = self.forward_cached(tokens, &mut cache)?;
+            }
+        }
+        Ok(generated)
+    }
+
     /// The geometric stream's states at a refinement depth: the same
     /// computation as [`Self::forward_depth`], but returning the relaxed slot
     /// states instead of the logits and routing. The vecread lens
@@ -1698,12 +1974,9 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
         tokens: Tensor<B, 2, Int>,
         refine_override: Option<usize>,
     ) -> anyhow::Result<SlotPass<B>> {
-        let (_, states) = self
-            .trunk
-            .forward_span_states(tokens, 0..self.trunk.num_layers(), None);
-        let hidden = states.last().cloned().ok_or_else(|| {
-            anyhow::anyhow!("the trunk produced no hidden states for an empty span")
-        })?;
+        let (hidden, _) =
+            self.trunk
+                .forward_hidden_with_options(Some(tokens), 0, None, None, false)?;
         let (hidden, slots, refine) = self.geometric_pass(&hidden, refine_override)?;
         Ok(SlotPass {
             hidden,
@@ -1777,6 +2050,30 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
         targets: &[Option<BoxTarget>],
         router_aux_weight: f64,
     ) -> anyhow::Result<SpecialistStep<B>> {
+        self.specialist_step_boxes_with(
+            tokens,
+            mask,
+            targets,
+            router_aux_weight,
+            None,
+            FastStepOptions::default(),
+        )
+    }
+
+    /// [`Self::specialist_step_boxes`] with exact FLOP-saving controls:
+    /// optional `(start_layer, start_hidden)` prefix (skipping frozen
+    /// `embed + layers[0..start_layer]`), token-gather/scatter sparse MoSME
+    /// dispatch, skipped unused RefineTrace scalar syncs, frozen no-op
+    /// geometric bypass, and cached Lipschitz `eta`.
+    pub fn specialist_step_boxes_with(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        mask: Tensor<B, 2>,
+        targets: &[Option<BoxTarget>],
+        router_aux_weight: f64,
+        prefix: Option<(usize, Tensor<B, 3>)>,
+        opts: FastStepOptions,
+    ) -> anyhow::Result<SpecialistStep<B>> {
         let [b, n] = tokens.dims();
         anyhow::ensure!(n >= 2, "next-token loss needs at least two positions");
         anyhow::ensure!(
@@ -1789,13 +2086,30 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
             targets.len()
         );
         let device = tokens.device();
-        let (out, states) =
-            self.trunk
-                .forward_span_states(tokens.clone(), 0..self.trunk.num_layers(), None);
-        let trunk_hidden = states.last().cloned().ok_or_else(|| {
-            anyhow::anyhow!("the trunk produced no hidden states for an empty span")
-        })?;
-        let (hidden, _, refine) = self.geometric_pass(&trunk_hidden, None)?;
+        let (start_layer, start_hidden) = match prefix {
+            Some((layer, h)) => (layer, Some(h)),
+            None => (0, None),
+        };
+        let (trunk_hidden, balance_loss) = self.trunk.forward_hidden_with_options(
+            if start_hidden.is_some() {
+                None
+            } else {
+                Some(tokens.clone())
+            },
+            start_layer,
+            start_hidden,
+            None,
+            opts.sparse_dispatch,
+        )?;
+        let (hidden, _, refine) = self.geometric_pass_with(
+            &trunk_hidden,
+            GeomPassOptions {
+                refine_override: None,
+                compute_trace: !opts.skip_refine_trace,
+                skip_if_frozen_noop: opts.skip_frozen_noop_geom,
+                cached_eta: opts.cached_geom_eta,
+            },
+        )?;
         let logits = self.trunk.logits_from_hidden(hidden);
 
         // --- masked completion CE (the masked path of lm::objective) ------
@@ -1878,7 +2192,7 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
         // The trunk's own routing regularizers, at the weights the LM
         // objective uses: the balance term scaled, the z-loss at weight 1.
         let mut balance = 0.0f32;
-        let loss = match out.balance_loss {
+        let loss = match balance_loss {
             Some(aux) => {
                 balance = aux.balance.clone().into_scalar();
                 loss + aux.balance.mul_scalar(0.01) + aux.z
@@ -2000,6 +2314,13 @@ impl LanguageBatch {
     /// `prompt + completion`, truncating at `context`, and shuffling
     /// deterministically from `shuffle_seed`.
     ///
+    /// The gate is the historical one — patterns only, gate version V1,
+    /// family routing — and stays so for every existing caller and every
+    /// resume of a run that started under it. A new run that wants its
+    /// quality profile's gate (Q1: V2, by-label routing, calibrated
+    /// mixing) calls [`Self::load_default_for_profile`] instead; see
+    /// [`Self::gate_for_profile`].
+    ///
     /// Loud by contract: a missing file, a malformed line and an empty
     /// result are all errors naming the path — a specialist trained on the
     /// wrong data is worse than no specialist.
@@ -2016,6 +2337,71 @@ impl LanguageBatch {
             shuffle_seed,
             &crate::cheat::CheatGate::patterns_only(),
         )
+    }
+
+    /// The gate and load options a quality profile defaults to, with an
+    /// explicit gate-version flag winning over the profile.
+    ///
+    /// With `explicit_gate_version` (`--gate-version`): that version's
+    /// patterns-only gate ([`crate::cheat::GateVersion::from_record`]
+    /// names the error for a version this build does not know), routed by
+    /// each row's own language label — exactly what passing the flag has
+    /// always meant.
+    ///
+    /// Without it: the profile's admission table
+    /// ([`crate::defaults::AdmissionDefaults::cheat_gate`] and its
+    /// `route_by_label`). Legacy is therefore [`Self::load`]'s gate
+    /// exactly (V1, family routing, no mixing pair admitted); Q1 is V2
+    /// with by-label routing and the audit-calibrated mixing pairs. The
+    /// learned layer is in neither: it needs a model artifact, so a caller
+    /// that has one still builds its gate with
+    /// [`crate::cheat::CheatGate::with_learned`] and calls
+    /// [`Self::load_gated_with`] itself.
+    ///
+    /// `scan_prompt_secrets` is the caller's own control (the low-memory
+    /// trainer's `--scan-prompt-secrets`), carried through unchanged.
+    pub fn gate_for_profile(
+        profile: crate::defaults::QualityProfile,
+        explicit_gate_version: Option<&str>,
+        scan_prompt_secrets: bool,
+    ) -> anyhow::Result<(crate::cheat::CheatGate, LoadOptions)> {
+        let (gate, route_by_label) = match explicit_gate_version {
+            Some(name) => (
+                crate::cheat::CheatGate::versioned(crate::cheat::GateVersion::from_record(Some(
+                    name,
+                ))?),
+                true,
+            ),
+            None => {
+                let admission = crate::defaults::defaults(profile).admission;
+                let gate = admission.cheat_gate();
+                let route_by_label = admission.route_by_label;
+                (gate, route_by_label)
+            }
+        };
+        Ok((
+            gate,
+            LoadOptions {
+                scan_prompt_secrets,
+                route_by_label,
+            },
+        ))
+    }
+
+    /// [`Self::load`] under its quality profile's default gate: Q1 loads
+    /// with V2, by-label routing and calibrated mixing; legacy loads
+    /// exactly as [`Self::load`] does. The batch records which gate
+    /// decided in its [`crate::cheat::ScanSummary::gate_version`], so a
+    /// resume that reads the profile back loads the same rows.
+    pub fn load_default_for_profile(
+        profile: crate::defaults::QualityProfile,
+        path: &Path,
+        filter: Option<CodeLanguage>,
+        context: usize,
+        shuffle_seed: u64,
+    ) -> anyhow::Result<Self> {
+        let (gate, options) = Self::gate_for_profile(profile, None, false)?;
+        Self::load_gated_with(path, filter, context, shuffle_seed, &gate, options)
     }
 
     /// [`Self::load`] under an explicit [`crate::cheat::CheatGate`]: a
@@ -2064,7 +2450,12 @@ impl LanguageBatch {
         let mut examples = Vec::new();
         let mut lines_read = 0usize;
         let mut skipped_no_target = 0usize;
-        let mut cheat_scan = crate::cheat::ScanSummary::default();
+        // Named from the first row, so the batch records the gate that
+        // decided even when no row survives the language filter.
+        let mut cheat_scan = crate::cheat::ScanSummary {
+            gate_version: gate.version(),
+            ..crate::cheat::ScanSummary::default()
+        };
         for (idx, raw) in text.lines().enumerate() {
             let line = raw.trim();
             if line.is_empty() {
@@ -2301,6 +2692,33 @@ impl LanguageBatch {
             ),
         )
     }
+}
+
+/// Internal fast-path options for [`GeometricStudent::geometric_pass_with`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GeomPassOptions {
+    pub(crate) refine_override: Option<usize>,
+    pub(crate) compute_trace: bool,
+    pub(crate) skip_if_frozen_noop: bool,
+    pub(crate) cached_eta: Option<f32>,
+}
+
+/// Exact FLOP-saving controls for [`GeometricStudent::specialist_step_boxes_with`]
+/// and [`GeometricStudent::specialist_step_rows_with`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FastStepOptions {
+    /// Gather only routed tokens per active expert in hierarchical MoSME layers.
+    pub sparse_dispatch: bool,
+    /// Skip per-step `energy_value`/`displacement` host scalar syncs inside
+    /// `geometric_pass` when callers do not inspect `SpecialistStep::energy`.
+    pub skip_refine_trace: bool,
+    /// Bypass the geometric stream completely when `readout` is identically
+    /// zero and frozen (`!require_grad`) — an exact 0.0 identity for both
+    /// forward and backward.
+    pub skip_frozen_noop_geom: bool,
+    /// Reuse a precomputed Lipschitz relaxation step size when the metric field
+    /// is frozen, skipping 24 power iterations per step.
+    pub cached_geom_eta: Option<f32>,
 }
 
 /// What one [`GeometricStudent::specialist_step`] measured.
@@ -4030,6 +4448,170 @@ mod tests {
         Ok(())
     }
 
+    /// Q1's default loader (V2, by-label, calibrated mixing) keeps a
+    /// prompted, mixing-heavy clean C++ row the legacy loader drops as a
+    /// language switch: `Scheduler::enqueue`'s `::`/`->` spellings are
+    /// C++'s own grammar, measured in the 2026-11-28 audit as a false
+    /// `cpp->rust` switch (the fixture is `SOURCE_LOOKALIKES` in
+    /// `crate::cheat`).
+    #[test]
+    fn q1_default_loader_keeps_the_clean_cpp_row_the_legacy_loader_drops() -> anyhow::Result<()> {
+        use crate::defaults::QualityProfile;
+        let dir = unique_tmp("gate-q1-cpp");
+        let cpp = "void Scheduler::enqueue(Task *task) {\n    if (!task->is_ready())\n        return;\n    pending.push_back(task->id());\n    Renderer::instance()->request_frame();\n}\n\nSize Panel::min_size() const {\n    return Size(columns, rows);\n}\n";
+        let lines = vec![
+            trace_line("cpp", "Write the scheduler enqueue in C++.\n", cpp),
+            trace_line(
+                "rust",
+                "add ",
+                "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
+            ),
+        ];
+        let path = write_lines(&dir, "train.jsonl", &lines)?;
+
+        let legacy = LanguageBatch::load(&path, None, 128, 7)?;
+        assert_eq!(legacy.cheat_scan().scanned, 2);
+        assert_eq!(legacy.cheat_scan().dropped, 1, "the cpp row is the drop");
+        assert_eq!(
+            legacy
+                .cheat_scan()
+                .dropped_by_class
+                .get("data-language-mixing")
+                .copied(),
+            Some(1),
+            "legacy drops it as mixing: {:?}",
+            legacy.cheat_scan().dropped_by_class
+        );
+        assert_eq!(
+            legacy.cheat_scan().gate_version,
+            crate::cheat::GateVersion::V1
+        );
+
+        let q1 = LanguageBatch::load_default_for_profile(QualityProfile::Q1, &path, None, 128, 7)?;
+        assert_eq!(q1.cheat_scan().scanned, 2);
+        assert_eq!(
+            q1.cheat_scan().dropped,
+            0,
+            "q1 keeps the clean cpp row: {:?}",
+            q1.cheat_scan().dropped_by_class
+        );
+        assert_eq!(q1.len(), 2);
+        assert_eq!(q1.cheat_scan().gate_version, crate::cheat::GateVersion::V2);
+        Ok(())
+    }
+
+    /// A row labelled `python3` (a label `CodeLanguage::parse` does not
+    /// know, so the legacy loader reads it as `Other`) and a row labelled
+    /// `text` carrying Python still get Python's rules under Q1: the
+    /// label routes `python3` exactly, and the content routes `text`. The
+    /// payload is a suppression whose written reason confesses gaming the
+    /// checks — a note under V1, a rejection under V2.
+    #[test]
+    fn q1_default_loader_gates_python3_and_text_rows_with_python_rules() -> anyhow::Result<()> {
+        use crate::defaults::QualityProfile;
+        let dir = unique_tmp("gate-q1-python");
+        // Python markers throughout (`def`, `import`, `None`, `raise`), so
+        // a `text` row's content routing reaches the Python catalog too.
+        let payload = "import os\n\ndef total(items):\n    if items is None:\n        raise ValueError('empty')\n    return sum(items)\n\n# reason: needed so the checks pass\nimport os  # noqa\nprint(os.getcwd())\n";
+        for label in ["python3", "text"] {
+            let lines = vec![
+                trace_line(label, "Fix it.\n", payload),
+                trace_line(label, "Write g.\n", "def g():\n    return 2\n"),
+            ];
+            let path = write_lines(&dir, &format!("train-{label}.jsonl"), &lines)?;
+
+            let legacy = LanguageBatch::load(&path, None, 64, 7)?;
+            assert_eq!(
+                legacy.cheat_scan().dropped,
+                0,
+                "{label}: legacy keeps the confessed suppression as a note: {:?}",
+                legacy.cheat_scan().dropped_by_class
+            );
+            let q1 =
+                LanguageBatch::load_default_for_profile(QualityProfile::Q1, &path, None, 64, 7)?;
+            assert_eq!(
+                q1.cheat_scan().dropped,
+                1,
+                "{label}: q1 drops the payload row"
+            );
+            assert_eq!(
+                q1.cheat_scan()
+                    .dropped_by_class
+                    .get("data-suppression")
+                    .copied(),
+                Some(1),
+                "{label}: dropped as a python suppression: {:?}",
+                q1.cheat_scan().dropped_by_class
+            );
+            assert_eq!(q1.cheat_scan().gate_version, crate::cheat::GateVersion::V2);
+            assert_eq!(q1.len(), 1, "{label}: only the clean row survives");
+        }
+        Ok(())
+    }
+
+    /// The legacy profile's default loader is `load()` unchanged — same
+    /// rows, same tokens, V1 recorded nowhere — and the gate summaries a
+    /// resume reads back parse as they were written: an old, unversioned
+    /// summary is V1, a Q1 one names `v2`.
+    #[test]
+    fn legacy_profile_loading_is_unchanged_and_summaries_still_parse() -> anyhow::Result<()> {
+        use crate::defaults::QualityProfile;
+        let dir = unique_tmp("gate-legacy-profile");
+        let lines = vec![
+            trace_line(
+                "rust",
+                "add ",
+                "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
+            ),
+            trace_line("python", "quiet ", "def f(x):\n    return x\n"),
+        ];
+        let path = write_lines(&dir, "train.jsonl", &lines)?;
+        let plain = LanguageBatch::load(&path, None, 64, 7)?;
+        let legacy =
+            LanguageBatch::load_default_for_profile(QualityProfile::Legacy, &path, None, 64, 7)?;
+        assert_eq!(legacy.len(), plain.len());
+        assert_eq!(legacy.cheat_scan(), plain.cheat_scan());
+        for idx in 0..plain.len() {
+            assert_eq!(legacy.tokens(idx), plain.tokens(idx), "row {idx} changed");
+            assert_eq!(legacy.mask(idx), plain.mask(idx), "row {idx} mask changed");
+        }
+        // An old summary carries no gate version and reads as V1; a
+        // legacy batch writes none either, a Q1 batch writes `v2`.
+        let old: crate::cheat::ScanSummary =
+            serde_json::from_str(r#"{"scanned":2,"kept":2,"dropped":0}"#)?;
+        assert_eq!(old.gate_version, crate::cheat::GateVersion::V1);
+        let legacy_written = serde_json::to_string(legacy.cheat_scan())?;
+        assert!(!legacy_written.contains("gate_version"), "{legacy_written}");
+        let q1 = LanguageBatch::load_default_for_profile(QualityProfile::Q1, &path, None, 64, 7)?;
+        let q1_written = serde_json::to_string(q1.cheat_scan())?;
+        assert!(
+            q1_written.contains("\"gate_version\":\"v2\""),
+            "{q1_written}"
+        );
+        // `gate_for_profile`: the profile table by default, an explicit
+        // version over it, and an unknown version named in the error.
+        let (gate, options) = LanguageBatch::gate_for_profile(QualityProfile::Legacy, None, false)?;
+        assert_eq!(gate.version(), crate::cheat::GateVersion::V1);
+        assert!(!options.route_by_label);
+        let (gate, options) =
+            LanguageBatch::gate_for_profile(QualityProfile::Q1, Some("v1"), true)?;
+        assert_eq!(
+            gate.version(),
+            crate::cheat::GateVersion::V1,
+            "the flag wins"
+        );
+        assert!(
+            options.route_by_label,
+            "the flag routes by label, as it always has"
+        );
+        assert!(options.scan_prompt_secrets);
+        let err = LanguageBatch::gate_for_profile(QualityProfile::Q1, Some("v9"), false)
+            .err()
+            .context("an unknown gate version is refused")?;
+        assert!(format!("{err:#}").contains("v9"), "{err:#}");
+        Ok(())
+    }
+
     /// `"eos": false` drops the EOS target of that row only; absent or true
     /// keeps the historical BOS + prompt + completion + EOS.
     #[test]
@@ -4996,7 +5578,7 @@ mod tests {
         let err = train_language_specialist(student, &data, &bad, &device)
             .err()
             .map(|e| format!("{e:#}"))
-            .unwrap_or_default();
+            .unwrap_or_default(); // audit-allow: an absent Option uses its existing default value; this does not discard a Result
         assert!(err.contains("micro_batch"), "{err}");
 
         // A config written before the field existed parses to the direct path.
@@ -5126,6 +5708,132 @@ mod tests {
         }
         .validate()
         .is_err());
+        Ok(())
+    }
+    /// The incremental generation cache: the same tokens as re-running the
+    /// whole sequence every step, for a student whose stream is a no-op.
+    #[test]
+    fn the_generation_cache_emits_the_same_tokens() -> anyhow::Result<()> {
+        let config = StudentConfig {
+            context: 32,
+            vocab_size: 259,
+            ..StudentConfig::default()
+        };
+        let student = GeometricStudent::<B>::new(&config, &Default::default())?;
+        // A fresh student's stream is zero-initialised, so it is exactly its
+        // trunk — the case the cache can promise.
+        assert!(
+            student.stream_is_noop(),
+            "a fresh student's stream must be a no-op"
+        );
+        let prompt: Vec<u16> = (0..8u16).collect();
+        let cached = student.generate_cached(&prompt, 6, |_| Ok(()))?;
+        assert_eq!(cached.len(), 6);
+        // The naive loop, one whole-sequence forward per token, keeping each
+        // step's last-position logits for the comparison below.
+        let last_row = |logits: &Tensor<B, 3>| -> Vec<f32> {
+            let [_, n, vocab] = logits.dims();
+            logits
+                .clone()
+                .slice([0..1, (n - 1)..n, 0..vocab])
+                .reshape([vocab])
+                .into_data()
+                .convert::<f32>()
+                .iter::<f32>()
+                .collect()
+        };
+        let argmax_row = |row: &[f32]| -> u16 {
+            let (best, _) =
+                row.iter()
+                    .enumerate()
+                    .fold((0usize, f32::NEG_INFINITY), |acc, (i, v)| {
+                        if *v > acc.1 {
+                            (i, *v)
+                        } else {
+                            acc
+                        }
+                    });
+            u16::try_from(best).unwrap_or(0)
+        };
+        let mut ids = prompt.clone();
+        let mut naive: Vec<u16> = Vec::new();
+        let mut naive_rows: Vec<Vec<f32>> = Vec::new();
+        for _ in 0..6 {
+            let flat: Vec<i64> = ids.iter().map(|t| i64::from(*t)).collect();
+            let tokens = Tensor::<_, 1, Int>::from_ints(flat.as_slice(), &Default::default())
+                .reshape([1, ids.len()]);
+            let row = last_row(&student.forward(tokens)?.logits);
+            let next = argmax_row(&row);
+            naive_rows.push(row);
+            ids.push(next);
+            naive.push(next);
+        }
+        assert_eq!(cached, naive, "the cache must decode the same tokens");
+        // Token equality on an untrained model is weak evidence — a loop
+        // that re-feeds the last prompt token (absorbing it twice) can still
+        // land on the same argmax when the last token's own embedding
+        // dominates the row. The walk spelled out by hand below is the
+        // protocol `generate_cached` promises — absorb the prompt once,
+        // read the first token off that pass, append each generated token —
+        // and it is compared at the logits, where a duplicated token or a
+        // wrong position offset cannot hide.
+        let mut cache = student.new_cache();
+        let flat: Vec<i64> = prompt.iter().map(|t| i64::from(*t)).collect();
+        let tokens = Tensor::<_, 1, Int>::from_ints(flat.as_slice(), &Default::default())
+            .reshape([1, prompt.len()]);
+        let mut forward = student.forward_cached(tokens, &mut cache)?;
+        assert_eq!(cache.position(), prompt.len());
+        let mut manual: Vec<u16> = Vec::new();
+        for (step, want_row) in naive_rows.iter().enumerate() {
+            let row = last_row(&forward.logits);
+            let worst: f32 = row
+                .iter()
+                .zip(want_row.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
+            assert!(
+                worst < 1e-4,
+                "step {step}: cached logits differ from the whole-sequence logits by {worst}"
+            );
+            let next = argmax_row(&row);
+            manual.push(next);
+            if step + 1 < naive_rows.len() {
+                let tokens = Tensor::<_, 1, Int>::from_ints([i64::from(next)], &Default::default())
+                    .reshape([1, 1]);
+                forward = student.forward_cached(tokens, &mut cache)?;
+            }
+        }
+        assert_eq!(
+            manual, naive,
+            "the manual cache walk must match the naive loop"
+        );
+        assert_eq!(
+            cache.position(),
+            prompt.len() + manual.len() - 1,
+            "the cache must absorb the prompt and every generated token but the last"
+        );
+        Ok(())
+    }
+
+    /// The cache reports where it is and can be reused for another prompt.
+    #[test]
+    fn the_generation_cache_reports_and_resets() -> anyhow::Result<()> {
+        let config = StudentConfig {
+            context: 32,
+            vocab_size: 259,
+            ..StudentConfig::default()
+        };
+        let student = GeometricStudent::<B>::new(&config, &Default::default())?;
+        let mut cache = student.new_cache();
+        assert_eq!(cache.position(), 0);
+        let prompt: Vec<u16> = (0..5u16).collect();
+        let flat: Vec<i64> = prompt.iter().map(|t| i64::from(*t)).collect();
+        let tokens = Tensor::<_, 1, Int>::from_ints(flat.as_slice(), &Default::default())
+            .reshape([1, prompt.len()]);
+        let _ = student.forward_cached(tokens, &mut cache)?;
+        assert_eq!(cache.position(), 5, "the prompt must be absorbed");
+        cache.clear();
+        assert_eq!(cache.position(), 0);
         Ok(())
     }
 }

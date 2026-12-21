@@ -14,7 +14,7 @@ use burn::tensor::{backend::Backend, Int, Tensor};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
-use crate::ncm::{ConceptCodec, LevelCodes, LevelModel, LevelSchedule};
+use crate::ncm::{ConceptCodec, LevelCodes, LevelModel, LevelSchedule, SoftConceptCodec};
 
 /// The positions of a length-`seq_len` sequence that level segment `seg`
 /// (of `len`) covers: those with `⌊pos · len / seq_len⌋ = seg`.
@@ -254,6 +254,13 @@ impl<B: Backend> ConceptCodec<B> for ToyCodec<B> {
     }
 }
 
+impl<B: Backend> SoftConceptCodec<B> for ToyCodec<B> {
+    fn level_codebook(&self, level: usize) -> Result<Tensor<B, 2>> {
+        let book = self.book(level)?;
+        Ok(Tensor::<B, 1>::from_floats(book, &self.device).reshape([self.codebook, self.dim]))
+    }
+}
+
 /// A level model with known logits: for segment `s` of level `k`,
 /// `bias[k][s] + gain · mix[k] · mean(ẑ over s) + prompt term`. With
 /// `gain = 0` every level's distribution is fixed; with `gain > 0` each level
@@ -429,6 +436,56 @@ impl<B: Backend> LevelModel<B> for ToyModel<B> {
         )
     }
 
+    fn level_attractor_energy(
+        &self,
+        level: usize,
+        zhat_coarser: Tensor<B, 3>,
+        _prompt: Option<Tensor<B, 2, Int>>,
+    ) -> Result<Option<Vec<f32>>> {
+        self.lengths
+            .get(level)
+            .copied()
+            .ok_or_else(|| anyhow!("toy model has no level {level}"))?;
+        let [rows, seq_len, d] = zhat_coarser.dims();
+        ensure!(
+            seq_len == self.seq_len && d == self.dim,
+            "toy model energy: ẑ has shape [{rows}, {seq_len}, {d}], want [_, {}, {}]",
+            self.seq_len,
+            self.dim
+        );
+        let z: Vec<f32> = zhat_coarser
+            .into_data()
+            .convert::<f32>()
+            .iter::<f32>()
+            .collect();
+        // Deterministic stand-in for the mean attractor energy: the mean
+        // squared norm of the row's concept vectors. Rows the decoder
+        // holds apart (particles, previews) generally differ in it.
+        let mut energies = Vec::with_capacity(rows);
+        for row in z.chunks_exact(seq_len * d) {
+            let total: f32 = row.iter().map(|v| v * v).sum();
+            energies.push(total / (seq_len * d) as f32);
+        }
+        Ok(Some(energies))
+    }
+
+    fn preview_level_logits(
+        &self,
+        level: usize,
+        zhat_coarser: Tensor<B, 3>,
+        prompt: Option<Tensor<B, 2, Int>>,
+        perturb: &Tensor<B, 3>,
+    ) -> Result<Option<Tensor<B, 3>>> {
+        ensure!(
+            perturb.dims() == zhat_coarser.dims(),
+            "toy model preview: perturb has shape {:?}, ẑ has {:?}",
+            perturb.dims(),
+            zhat_coarser.dims()
+        );
+        let shifted = zhat_coarser + perturb.clone();
+        Ok(Some(self.level_logits(level, shifted, prompt)?))
+    }
+
     fn batches_levels(&self) -> bool {
         self.batched
     }
@@ -500,6 +557,29 @@ impl<B: Backend> LevelModel<B> for CountingModel<'_, B> {
                 .map(|(level, zhat)| self.level_logits(level, zhat, prompt.clone()))
                 .collect()
         }
+    }
+
+    fn level_attractor_energy(
+        &self,
+        level: usize,
+        zhat_coarser: Tensor<B, 3>,
+        prompt: Option<Tensor<B, 2, Int>>,
+    ) -> Result<Option<Vec<f32>>> {
+        self.inner
+            .level_attractor_energy(level, zhat_coarser, prompt)
+    }
+
+    fn preview_level_logits(
+        &self,
+        level: usize,
+        zhat_coarser: Tensor<B, 3>,
+        prompt: Option<Tensor<B, 2, Int>>,
+        perturb: &Tensor<B, 3>,
+    ) -> Result<Option<Tensor<B, 3>>> {
+        self.single.set(self.single.get() + 1);
+        self.levels.set(self.levels.get() + 1);
+        self.inner
+            .preview_level_logits(level, zhat_coarser, prompt, perturb)
     }
 
     fn batches_levels(&self) -> bool {
