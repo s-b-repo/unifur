@@ -173,6 +173,44 @@ impl<B: Backend> TopKRouter<B> {
         probs: &Tensor<B, 2>,
         k: usize,
     ) -> (Tensor<B, 2>, Tensor<B, 2, Int>) {
+        let [rows, width] = probs.dims();
+        if k == 1 && width == 1 {
+            return (
+                probs.clone(),
+                Tensor::<B, 2, Int>::zeros([rows, 1], &probs.device()),
+            );
+        }
+        if k == 1 {
+            let score = match &self.balance_bias {
+                None => probs.clone(),
+                Some(bias) => logits.clone() + bias.val(),
+            };
+            let idx = score.argmax(1);
+            return (probs.clone().gather(1, idx.clone()), idx);
+        }
+        // Small-k selection via iterative masked argmax avoids Burn 0.21's
+        // CPU-sync sort fallback (`sort.rs:118`) on CUDA/GPU backends.
+        if k <= 4 && k <= width {
+            let mut score = match &self.balance_bias {
+                None => probs.clone(),
+                Some(bias) => logits.clone() + bias.val(),
+            };
+            let mut picked_idx = Vec::with_capacity(k);
+            let device = probs.device();
+            for _ in 0..k {
+                let idx = score.clone().argmax(1);
+                picked_idx.push(idx.clone());
+                let one_hot = Tensor::<B, 2>::zeros([rows, width], &device).scatter(
+                    1,
+                    idx,
+                    Tensor::<B, 2>::ones([rows, 1], &device),
+                    burn::tensor::IndexingUpdateOp::Add,
+                );
+                score = score.mask_fill(one_hot.greater_elem(0.5), f32::NEG_INFINITY);
+            }
+            let idx = Tensor::cat(picked_idx, 1);
+            return (probs.clone().gather(1, idx.clone()), idx);
+        }
         match &self.balance_bias {
             None => probs.clone().topk_with_indices(k, 1),
             Some(bias) => {
@@ -833,7 +871,7 @@ impl<B: Backend> MoELayer<B> {
     /// and cannot be mistaken for a real state, whose width is this router's
     /// `state_size` -- the width check in the router is what rejects a mismatch.
     pub fn no_state(&self, device: &B::Device) -> Tensor<B, 3> {
-        Tensor::<B, 3>::zeros([1, 1, 0], device)
+        Tensor::<B, 3>::empty([1, 1, 0], device)
     }
 
     /// Declare the routing-state width of a layer assembled from parts.

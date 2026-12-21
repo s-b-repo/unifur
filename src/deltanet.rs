@@ -220,7 +220,7 @@ pub fn gated_delta_recurrent_batched<B: Backend>(
     assert_eq!(beta.dims(), [rows, n], "beta shape mismatch");
     let mut state: Tensor<B, 3> = Tensor::zeros([rows, dv, dk], device);
     if n == 0 {
-        return (Tensor::zeros([rows, 0, dv], device), state);
+        return (Tensor::empty([rows, 0, dv], device), state);
     }
     let mut steps: Vec<Tensor<B, 3>> = Vec::with_capacity(n);
     for t in 0..n {
@@ -302,7 +302,7 @@ pub fn gated_delta_chunkwise<B: Backend>(
     assert_eq!(beta.dims(), [rows, n], "beta shape mismatch");
     if n == 0 {
         return (
-            Tensor::zeros([rows, 0, dv], device),
+            Tensor::empty([rows, 0, dv], device),
             Tensor::zeros([rows, dv, dk], device),
         );
     }

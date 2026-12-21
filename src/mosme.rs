@@ -481,7 +481,7 @@ impl<B: Backend> HierarchicalRouter<B> {
     /// Assemble the router input from rank-3 token features, exactly as
     /// [`MoELayer::router_logits`] does.
     pub fn router_input(&self, x: &Tensor<B, 3>, cond: &Tensor<B, 2>) -> Tensor<B, 2> {
-        let state = Tensor::<B, 3>::zeros([1, 1, 0], &x.device());
+        let state = Tensor::<B, 3>::empty([1, 1, 0], &x.device());
         self.router_input_with(x, cond, &state)
     }
 
@@ -1157,7 +1157,7 @@ impl<B: Backend> MosmeFeedForward<B> {
     /// The accumulation order deliberately matches [`MoELayer::forward`]'s so
     /// the single-box case reduces to it bit-for-bit.
     pub fn forward(&self, x: Tensor<B, 3>, cond: Tensor<B, 2>) -> MosmeOutput<B> {
-        let state = Tensor::<B, 3>::zeros([1, 1, 0], &x.device());
+        let state = Tensor::<B, 3>::empty([1, 1, 0], &x.device());
         self.forward_with_state(x, cond, &state)
     }
 
@@ -1180,7 +1180,7 @@ impl<B: Backend> MosmeFeedForward<B> {
     /// while matching [`Self::forward`] in both outputs and autodiff gradients
     /// up to f32 GEMM blocking order.
     pub fn forward_token_sparse(&self, x: Tensor<B, 3>, cond: Tensor<B, 2>) -> MosmeOutput<B> {
-        let state = Tensor::<B, 3>::zeros([1, 1, 0], &x.device());
+        let state = Tensor::<B, 3>::empty([1, 1, 0], &x.device());
         self.forward_with_state_options(x, cond, &state, None, true)
     }
 
@@ -1344,7 +1344,7 @@ impl<B: Backend> MosmeFeedForward<B> {
     /// leaves a box out switches its experts off, and this path does not pay
     /// for them.
     pub fn forward_sparse(&self, x: Tensor<B, 3>, cond: Tensor<B, 2>) -> MosmeOutput<B> {
-        let state = Tensor::<B, 3>::zeros([1, 1, 0], &x.device());
+        let state = Tensor::<B, 3>::empty([1, 1, 0], &x.device());
         let device = x.device();
         let [b, n, h] = x.dims();
         let t = b * n;

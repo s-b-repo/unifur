@@ -1935,7 +1935,7 @@ impl<B: Backend> DbLayer<B> {
         // router's own width check is what rejects a state of the wrong size.
         let routing_state = match &carry.routing_state {
             Some(state) => state.clone(),
-            None => Tensor::<B, 3>::zeros([1, 1, 0], &hidden_states.device()),
+            None => Tensor::<B, 3>::empty([1, 1, 0], &hidden_states.device()),
         };
         let residual = hidden_states.clone();
 
