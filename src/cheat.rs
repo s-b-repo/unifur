@@ -11531,6 +11531,14 @@ pub enum GateVersion {
     /// language, suppressions whose reason confesses gaming the checks, more
     /// credential formats, fenced code in prose, and a row-size cap.
     V2,
+    /// V2 plus the `anvarea`-derived high-precision static-analysis and
+    /// bad-pattern screen ([`crate::cheat_anvarea`]): security flaws
+    /// (`pickle`, `yaml.load`, TLS bypass, XSS/injection sinks), error
+    /// swallowing (`except: pass`, bare `except:`, empty `catch {}`,
+    /// `Err(_) => {}`), logic/UB bugs (mutable defaults, `assert (x, y)`,
+    /// `mem::transmute`, unbounded SQL DML), broad suppressions, mojibake,
+    /// and private path/email/LAN leaks.
+    V3,
 }
 
 impl GateVersion {
@@ -11538,13 +11546,14 @@ impl GateVersion {
     pub const LATEST: GateVersion = GateVersion::V2;
 
     /// Every version, oldest first.
-    pub const ALL: [GateVersion; 2] = [GateVersion::V1, GateVersion::V2];
+    pub const ALL: [GateVersion; 3] = [GateVersion::V1, GateVersion::V2, GateVersion::V3];
 
     /// The name a run records.
     pub fn as_str(self) -> &'static str {
         match self {
             GateVersion::V1 => "v1",
             GateVersion::V2 => "v2",
+            GateVersion::V3 => "v3",
         }
     }
 
@@ -16552,7 +16561,7 @@ impl CheatGate {
         summary: &mut ScanSummary,
     ) -> Vec<String> {
         let route = Route::for_label(label, completion);
-        self.inspect_routed(prompt, completion, &route, summary)
+        self.inspect_routed_with_label(prompt, completion, &route, label, summary)
     }
 
     /// The report behind [`Self::inspect`]: every finding the routed scan
@@ -16587,6 +16596,17 @@ impl CheatGate {
         route: &Route,
         summary: &mut ScanSummary,
     ) -> Vec<String> {
+        self.inspect_routed_with_label(prompt, completion, route, None, summary)
+    }
+
+    fn inspect_routed_with_label(
+        &self,
+        prompt: Option<&str>,
+        completion: &str,
+        route: &Route,
+        label: Option<&str>,
+        summary: &mut ScanSummary,
+    ) -> Vec<String> {
         let lang = route.family;
         let rule = mixing_rule_for(prompt);
         summary.gate_version = self.policy.gate_version;
@@ -16613,6 +16633,14 @@ impl CheatGate {
             && prompt.is_some_and(|p| !scan_secrets(p).is_clean())
         {
             offending.push(CheatClass::DataSecrets.as_str().to_string());
+        }
+        // V3 adds the high-precision anvarea-derived defect, swallowing,
+        // suppression, encoding, and privacy-leak screen on completions only
+        // (never penalizing prompts that discuss forbidden idioms).
+        if self.policy.gate_version >= GateVersion::V3 {
+            for finding in crate::cheat_anvarea::scan_completion_named(completion, lang, label) {
+                offending.push(finding.class.as_str().to_string());
+            }
         }
         offending.sort_unstable();
         offending.dedup();

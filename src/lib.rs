@@ -160,6 +160,7 @@ pub mod boxedmodule;
 pub mod bpe;
 pub mod character;
 pub mod cheat;
+pub mod cheat_anvarea;
 pub mod cheatharness;
 pub mod checkpoint;
 pub mod cifar;
