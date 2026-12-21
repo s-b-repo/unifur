@@ -151,7 +151,7 @@ use crate::{
         validate_deps_box_names, validate_field_box_names, MosmeSpec, CODING_LANGUAGES,
         CYBERSECURITY_BOX, DEPS_BOX,
     },
-    geometry::{energy_grad_step, energy_value, GeomBlock, GeomConfig, RefineTrace},
+    geometry::{energy_value, GeomBlock, GeomConfig, RefineTrace},
     hybrid::{AttentionSchedule, PositionKind},
     lm::{LanguageModel, LmConfig},
     mosme::{HierarchicalRouter, MosmeConfig, TrainableSet},
@@ -1320,12 +1320,16 @@ fn causal_geodesic_context<B: Backend>(
     queries: Tensor<B, 3>,
     keys: Tensor<B, 3>,
     values: Tensor<B, 3>,
-    tau: f32,
+    tau_t: &Tensor<B, 1>,
     slots: usize,
 ) -> Tensor<B, 3> {
     let [b, n, _] = keys.dims();
     let device = keys.device();
-    let scale = 1.0 / tau;
+    let scale = tau_t
+        .clone()
+        .recip()
+        .unsqueeze_dim::<2>(0)
+        .unsqueeze_dim::<3>(0);
     let query_g = metric_product(queries, g); // [b, n * K, d]
     let key_norms = metric_product(keys.clone(), g)
         .mul(keys.clone())
@@ -1354,7 +1358,7 @@ fn causal_geodesic_context<B: Backend>(
             .matmul(keys.clone().narrow(1, 0, visible).swap_dims(1, 2))
             .mul_scalar(2.0)
             .sub(key_norms.clone().narrow(2, 0, visible))
-            .mul_scalar(scale)
+            .mul(scale.clone())
             .add(mask);
         parts.push(softmax(scores, 2).matmul(values.clone().narrow(1, 0, visible)));
         start = visible;
@@ -1652,7 +1656,7 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
             queries,
             landscape.keys,
             landscape.values,
-            landscape.tau,
+            &landscape.tau_t,
             slots,
         )
         .reshape([b * n, slots, dim]);
@@ -1673,7 +1677,14 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
             displacement.reserve(steps);
             for _ in 0..steps {
                 let z_old = final_set(z.clone().detach());
-                z = energy_grad_step(&g, &z, &context, landscape.lambda, slots, eta);
+                z = crate::geometry::energy_grad_step_t(
+                    &g,
+                    &z,
+                    &context,
+                    &landscape.lambda_t,
+                    slots,
+                    eta,
+                );
                 let z_final = final_set(z.clone().detach());
                 energy.push(energy_value(
                     &g,
@@ -1687,7 +1698,14 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
             }
         } else {
             for _ in 0..steps {
-                z = energy_grad_step(&g, &z, &context, landscape.lambda, slots, eta);
+                z = crate::geometry::energy_grad_step_t(
+                    &g,
+                    &z,
+                    &context,
+                    &landscape.lambda_t,
+                    slots,
+                    eta,
+                );
             }
         }
 

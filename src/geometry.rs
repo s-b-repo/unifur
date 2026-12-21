@@ -394,6 +394,20 @@ pub fn bounded_temperature(raw_tau: f32, dim: usize) -> f32 {
     tau.max(1e-3).min(temperature_cap(dim))
 }
 
+/// Differentiable tensor form of [`bounded_temperature`], keeping `raw_tau`
+/// connected to Burn's autodiff graph while producing identical forward values.
+pub(crate) fn bounded_temperature_tensor<B: Backend>(
+    raw_tau: Tensor<B, 1>,
+    dim: usize,
+) -> Tensor<B, 1> {
+    raw_tau
+        .exp()
+        .add_scalar(1.0)
+        .log()
+        .add_scalar(1e-3)
+        .clamp(1e-3, temperature_cap(dim))
+}
+
 /// Geodesic attention: softmax over the *inverse* metric distance, so
 /// attention weights are relations read from the learned geometry rather than
 /// arbitrary learned logits. `q [batch, q_n, dim]`, `k [batch, k_n, dim]` ->
@@ -487,6 +501,33 @@ pub(crate) fn energy_grad_step<B: Backend>(
         .mul_scalar(slots as f32)
         .sub(sums)
         .mul_scalar(2.0 * lambda);
+    let total = z.clone().sub(context.clone()).add(rep);
+    let grad = matmul_g3(total, g);
+    z.clone().sub(grad.mul_scalar(2.0 * eta))
+}
+
+/// Autodiff-attached variant of [`energy_grad_step`]: identical forward math,
+/// but multiplies repulsion by the `[1]` tensor `lambda_t` so gradients flow
+/// back into `repulsion`.
+pub(crate) fn energy_grad_step_t<B: Backend>(
+    g: &Tensor<B, 2>,
+    z: &Tensor<B, 3>,
+    context: &Tensor<B, 3>,
+    lambda_t: &Tensor<B, 1>,
+    slots: usize,
+    eta: f32,
+) -> Tensor<B, 3> {
+    let sums = z.clone().sum_dim(1);
+    let two_lambda = lambda_t
+        .clone()
+        .mul_scalar(2.0)
+        .unsqueeze_dim::<2>(0)
+        .unsqueeze_dim::<3>(0);
+    let rep = z
+        .clone()
+        .mul_scalar(slots as f32)
+        .sub(sums)
+        .mul(two_lambda);
     let total = z.clone().sub(context.clone()).add(rep);
     let grad = matmul_g3(total, g);
     z.clone().sub(grad.mul_scalar(2.0 * eta))
@@ -601,10 +642,12 @@ pub(crate) struct Landscape<B: Backend> {
     /// Geodesic-attention values `[batch, n, dim]`: what a slot's context is
     /// a convex combination of.
     pub(crate) values: Tensor<B, 3>,
-    /// The bounded attention temperature ([`bounded_temperature`]).
-    pub(crate) tau: f32,
+    /// Autodiff-attached `[1]` tensor matching [`bounded_temperature`].
+    pub(crate) tau_t: Tensor<B, 1>,
     /// The repulsion coefficient, `softplus(raw) > 0`.
     pub(crate) lambda: f32,
+    /// Autodiff-attached `[1]` tensor matching `lambda`.
+    pub(crate) lambda_t: Tensor<B, 1>,
 }
 
 /// One refinement block: geodesic attention under the block's own learned
@@ -717,16 +760,20 @@ impl<B: Backend<FloatElem = f32>> GeomBlock<B> {
         let values = self.v_proj.forward(hn);
         // The keys' width is the geometric dim the queries live in too.
         let [_, _, dim] = keys.dims();
-        // Host reads of the two learned scalars; they add no graph nodes, so
-        // reading them here rather than after the queries changes nothing.
-        let tau = bounded_temperature(self.attn_tau.val().into_scalar(), dim);
-        let lambda = (1.0 + self.repulsion.val().into_scalar().exp()).ln();
+        // Keep `tau_t` and `lambda_t` attached to the autodiff graph so the
+        // learned scalars actually receive gradients during training; the host
+        // copies `tau`/`lambda` serve only Lipschitz step-size clamping and
+        // energy trace diagnostics.
+        let tau_t = bounded_temperature_tensor(self.attn_tau.val(), dim);
+        let lambda_t = self.repulsion.val().exp().add_scalar(1.0).log();
+        let lambda = lambda_t.clone().into_scalar();
         Landscape {
             stream,
             keys,
             values,
-            tau,
+            tau_t,
             lambda,
+            lambda_t,
         }
     }
 
@@ -770,8 +817,9 @@ impl<B: Backend<FloatElem = f32>> GeomBlock<B> {
             stream: mut h,
             keys,
             values,
-            tau,
+            tau_t,
             lambda,
+            lambda_t,
         } = self.landscape(h, sigma);
         let queries = self.slot_queries(z_in.clone());
         let d2 = self.metric.sq_dist(queries, keys.clone());
@@ -779,16 +827,22 @@ impl<B: Backend<FloatElem = f32>> GeomBlock<B> {
         let g = self.metric.metric();
         let eta = self.step_size(&g, lambda);
 
-        let context = softmax(d2.clone().mul_scalar(-1.0 / tau), 2).matmul(values);
+        let neg_inv_tau = tau_t
+            .clone()
+            .recip()
+            .mul_scalar(-1.0)
+            .unsqueeze_dim::<2>(0)
+            .unsqueeze_dim::<3>(0);
+        let context = softmax(d2.clone().mul(neg_inv_tau.clone()), 2).matmul(values);
 
         let mut z = z_in;
         let mut energy_trace = Vec::with_capacity(steps);
         let mut displacement_trace = Vec::with_capacity(steps);
         for _ in 0..steps {
             let z_old = z.clone();
-            z = energy_grad_step(&g, &z, &context, lambda, self.slots, eta);
+            z = energy_grad_step_t(&g, &z, &context, &lambda_t, self.slots, eta);
             let d2_refined = self.metric.sq_dist(z.clone(), keys.clone());
-            let read_weights = softmax(d2_refined.swap_dims(1, 2).mul_scalar(-1.0 / tau), 2);
+            let read_weights = softmax(d2_refined.swap_dims(1, 2).mul(neg_inv_tau.clone()), 2);
             let read = read_weights.matmul(self.writer_in.forward(z.clone()));
             h = h.add(self.writer_out.forward(read));
             let z_detached = z.clone().detach();
@@ -3221,5 +3275,53 @@ mod tests {
         // reference; `nearest` labelled the reference as its own nearest.
         assert!(generate_corpus(1, &["direction"], 1, 0).is_err());
         assert!(generate_corpus(1, &["nearest"], 1, 0).is_err());
+    }
+
+    #[test]
+    fn test_attn_tau_and_repulsion_receive_gradients() {
+        type AB = burn_autodiff::Autodiff<B>;
+        let device = Default::default();
+        let cfg = GeomConfig {
+            hidden_size: 16,
+            dim: 8,
+            slots: 4,
+            refine_steps: 2,
+            cond_hidden_size: 8,
+            frequency_embedding_size: 8,
+            repulsion: 0.5,
+            layer_norm_eps: 1e-5,
+            ..Default::default()
+        };
+        let block = GeomBlock::<AB>::new(&cfg, &device);
+        let h = Tensor::<AB, 3>::random([1, 5, 16], Distribution::Normal(0.0, 1.0), &device);
+        let z0 = Tensor::<AB, 3>::random([1, 4, 8], Distribution::Normal(0.0, 1.0), &device);
+        let landscape = block.landscape(h.clone(), 0.0);
+        let tau_scalar = bounded_temperature(block.attn_tau.val().into_scalar(), 8);
+        let tau_val = landscape.tau_t.clone().into_scalar();
+        assert!(
+            (tau_val - tau_scalar).abs() < 1e-6,
+            "tau_t diverged from bounded_temperature: {tau_val} vs {tau_scalar}"
+        );
+        let (h_out, z_out, _) = block.refine(h, z0, 0.0, Some(2));
+        let loss = h_out.powf_scalar(2.0).mean() + z_out.powf_scalar(2.0).mean();
+        let grads = loss.backward();
+        let tau_g = block
+            .attn_tau
+            .grad(&grads)
+            .expect("attn_tau must receive gradients")
+            .into_scalar();
+        let rep_g = block
+            .repulsion
+            .grad(&grads)
+            .expect("repulsion must receive gradients")
+            .into_scalar();
+        assert!(
+            tau_g.is_finite() && tau_g.abs() > 0.0,
+            "attn_tau grad must be finite and non-zero, got {tau_g}"
+        );
+        assert!(
+            rep_g.is_finite() && rep_g.abs() > 0.0,
+            "repulsion grad must be finite and non-zero, got {rep_g}"
+        );
     }
 }

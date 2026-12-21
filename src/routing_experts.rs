@@ -570,6 +570,12 @@ const SECURITY_RULES: &[Rule] = &[
     Rule("cybersecurity/web_security", "csrf", 3.0, Word),
     Rule("cybersecurity/web_security", "sql injection", 3.0, Word),
     Rule("cybersecurity/web_security", "ssrf", 3.0, Word),
+    Rule(
+        "cybersecurity/web_security",
+        "server-side request forgery",
+        3.0,
+        Word,
+    ),
     Rule("cybersecurity/web_security", "owasp", 3.0, Word),
     Rule(
         "cybersecurity/web_security",
@@ -1601,6 +1607,7 @@ pub fn classify(prompt: &str, files: &[String]) -> Classification {
         }
     }
     let mut strong_seen = BTreeSet::new();
+    let mut coding_text_score = 0.0_f64;
     for line in prompt.lines() {
         let trimmed = line.trim_start();
         if let Some(info) = trimmed.strip_prefix("```") {
@@ -1612,6 +1619,9 @@ pub fn classify(prompt: &str, files: &[String]) -> Classification {
                 .to_ascii_lowercase();
             if let Some((_, domain)) = FENCE_TAGS.iter().find(|(t, _)| *t == tag) {
                 if strong_seen.insert(*domain) {
+                    if group_of(domain) == "coding" {
+                        coding_text_score += FENCE_WEIGHT;
+                    }
                     add(
                         &mut scores,
                         domain,
@@ -1623,6 +1633,9 @@ pub fn classify(prompt: &str, files: &[String]) -> Classification {
         }
         if let Some(domain) = shebang_domain(trimmed) {
             if strong_seen.insert(domain) {
+                if group_of(domain) == "coding" {
+                    coding_text_score += SHEBANG_WEIGHT;
+                }
                 add(
                     &mut scores,
                     domain,
@@ -1650,6 +1663,9 @@ pub fn classify(prompt: &str, files: &[String]) -> Classification {
             Mode::Word => word_match(&lower, needle),
         };
         if hit {
+            if group_of(domain) == "coding" {
+                coding_text_score += *weight;
+            }
             add(
                 &mut scores,
                 domain,
@@ -1718,7 +1734,14 @@ pub fn classify(prompt: &str, files: &[String]) -> Classification {
     };
     let security_top = best_in(CYBERSECURITY_BOX);
     let coding_top = best_in("coding");
-    let group = if security_top >= SECURITY_INTENT || (security_top > 0.0 && coding_top == 0.0) {
+    // A bare file extension hint (FILE_HINT_WEIGHT / FILE_IN_TEXT_WEIGHT)
+    // names the medium, not the task: when a prompt carries real security
+    // intent (>= 2.0) and zero coding-text keywords/fences/shebangs, the
+    // security specialist owns it rather than the file extension.
+    let group = if security_top >= SECURITY_INTENT
+        || (security_top >= 2.0 && coding_text_score == 0.0)
+        || (security_top > 0.0 && coding_top == 0.0)
+    {
         Some(CYBERSECURITY_BOX.to_string())
     } else if coding_top > 0.0 {
         Some("coding".to_string())
