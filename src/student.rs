@@ -148,7 +148,8 @@ use crate::{
     checkpoint::{self, DatasetIdentity, TrainState},
     expert_index::{
         coding_spec_for, validate_coding_box_names, validate_cybersecurity_box_names,
-        validate_field_box_names, MosmeSpec, CODING_LANGUAGES, CYBERSECURITY_BOX,
+        validate_deps_box_names, validate_field_box_names, MosmeSpec, CODING_LANGUAGES,
+        CYBERSECURITY_BOX, DEPS_BOX,
     },
     geometry::{energy_grad_step, energy_value, GeomBlock, GeomConfig, RefineTrace},
     hybrid::{AttentionSchedule, PositionKind},
@@ -615,6 +616,12 @@ pub struct StudentConfig {
     /// reads back and serializes byte for byte as it did.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cybersecurity_boxes: Vec<String>,
+    /// Per-language dependency/package-manager specialists, appended after the
+    /// cybersecurity boxes as `deps:{key}`, keys from
+    /// [`crate::expert_index::DEPS_ECOSYSTEMS`]. Empty by default and omitted
+    /// when empty so existing configs serialize byte for byte identically.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deps_boxes: Vec<String>,
     /// Box ids (`coding:rust`, `cybersecurity:hardening`, ...) the box router
     /// may not pick: each gets a `-inf` box logit, so its gate is exactly zero
     /// and every other gate is untouched. This is how an expert module that
@@ -656,6 +663,7 @@ impl Default for StudentConfig {
             coding_boxes: default_coding_boxes(),
             field_boxes: Vec::new(),
             cybersecurity_boxes: Vec::new(),
+            deps_boxes: Vec::new(),
             disabled_boxes: Vec::new(),
         }
     }
@@ -772,7 +780,9 @@ impl StudentConfig {
         // (`crate::modules`, e.g. one cybersecurity expert); any other config
         // keeps the historical rule that `coding_boxes` names a language.
         if !self.coding_boxes.is_empty()
-            || (self.field_boxes.is_empty() && self.cybersecurity_boxes.is_empty())
+            || (self.field_boxes.is_empty()
+                && self.cybersecurity_boxes.is_empty()
+                && self.deps_boxes.is_empty())
         {
             validate_coding_box_names(&self.coding_boxes)?;
         }
@@ -832,6 +842,7 @@ impl StudentConfig {
         );
         validate_field_box_names(&self.field_boxes)?;
         validate_cybersecurity_box_names(&self.cybersecurity_boxes)?;
+        validate_deps_box_names(&self.deps_boxes)?;
         let ids = self.box_ids();
         let mut disabled = std::collections::BTreeSet::new();
         for id in &self.disabled_boxes {
@@ -887,6 +898,11 @@ impl StudentConfig {
         } else {
             spec.with_cybersecurity_boxes(&self.cybersecurity_boxes, self.experts_per_box)?
         };
+        let spec = if self.deps_boxes.is_empty() {
+            spec
+        } else {
+            spec.with_deps_boxes(&self.deps_boxes, self.experts_per_box)?
+        };
         if self.disabled_boxes.is_empty() {
             Ok(spec)
         } else {
@@ -907,11 +923,14 @@ impl StudentConfig {
     /// Total routing boxes: the configured coding boxes plus the field and
     /// cybersecurity boxes.
     pub fn num_boxes(&self) -> usize {
-        self.coding_boxes.len() + self.field_boxes.len() + self.cybersecurity_boxes.len()
+        self.coding_boxes.len()
+            + self.field_boxes.len()
+            + self.cybersecurity_boxes.len()
+            + self.deps_boxes.len()
     }
 
     /// Every box id in router order: `coding:{l}`, then `field:{f}`, then
-    /// `cybersecurity:{k}`.
+    /// `cybersecurity:{k}`, then `deps:{k}`.
     pub fn box_ids(&self) -> Vec<String> {
         self.coding_boxes
             .iter()
@@ -922,6 +941,7 @@ impl StudentConfig {
                     .iter()
                     .map(|k| format!("{CYBERSECURITY_BOX}:{k}")),
             )
+            .chain(self.deps_boxes.iter().map(|k| format!("{DEPS_BOX}:{k}")))
             .collect()
     }
 
@@ -944,6 +964,13 @@ impl StudentConfig {
             .iter()
             .position(|k| k == key)
             .map(|idx| self.coding_boxes.len() + self.field_boxes.len() + idx)
+    }
+
+    /// The box-router index of `deps:{key}`, when configured.
+    pub fn deps_box_index(&self, key: &str) -> Option<usize> {
+        self.deps_boxes.iter().position(|k| k == key).map(|idx| {
+            self.coding_boxes.len() + self.field_boxes.len() + self.cybersecurity_boxes.len() + idx
+        })
     }
 
     /// What one training example supervises in the probe router: its language

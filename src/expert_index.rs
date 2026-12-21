@@ -814,6 +814,41 @@ impl MosmeSpec {
         Ok(next)
     }
 
+    /// Append one routing box per dependency ecosystem, after the existing
+    /// boxes: `deps:{key}` holding `experts_per_box` micro experts
+    /// `deps:{key}/micro_{i}`, enabled. `keys` must be registered
+    /// [`DEPS_ECOSYSTEMS`] keys, each at most once.
+    pub fn with_deps_boxes(
+        &self,
+        keys: &[String],
+        experts_per_box: usize,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            experts_per_box >= 1,
+            "experts_per_box must be at least 1, got {experts_per_box}"
+        );
+        validate_deps_box_names(keys)?;
+        let mut next = self.clone();
+        for key in keys {
+            let label = deps_label(key).unwrap_or(key.as_str());
+            next.boxes.push(BoxSpec::new(
+                format!("{DEPS_BOX}:{key}"),
+                format!("{label} specialist"),
+                (0..experts_per_box)
+                    .map(|i| {
+                        ExpertSpec::new(
+                            format!("{DEPS_BOX}:{key}/micro_{i}"),
+                            format!("{label} micro expert {i}"),
+                        )
+                        .with_tags(&[DEPS_BOX, key])
+                    })
+                    .collect(),
+            ));
+        }
+        next.validate()?;
+        Ok(next)
+    }
+
     /// The same spec with the named boxes disabled at the box level (see
     /// [`BoxSpec::enabled`]). Every id must name a box of the spec, and at
     /// least one box must stay enabled.
@@ -1052,6 +1087,70 @@ pub fn validate_cybersecurity_box_names(keys: &[String]) -> anyhow::Result<()> {
             cybersecurity_index(key).is_some(),
             "cybersecurity box '{key}' is not a field of the domain contract (expected one of {})",
             CYBERSECURITY_FIELDS
+                .iter()
+                .map(|(k, _, _)| *k)
+                .collect::<Vec<_>>()
+                .join("|")
+        );
+    }
+    Ok(())
+}
+
+/// The box-id prefix of per-language dependency/package-manager specialists:
+/// language `k` is the MoSME box `deps:{k}`.
+pub const DEPS_BOX: &str = "deps";
+
+/// The 23 per-language dependency & package-management specialists, matching
+/// `CodeLanguage::REGISTRY` keys (with `js_ts` for the contract spelling):
+/// `(key, label, ecosystem)`. Append-only.
+pub const DEPS_ECOSYSTEMS: [(&str, &str, &str); 23] = [
+    ("rust", "Rust dependencies (Cargo / crates.io)", "cargo"),
+    ("python", "Python dependencies (pyproject / pip / uv / poetry)", "pypi"),
+    ("c", "C dependencies (pkg-config / Make / CMake / vcpkg)", "c-pkg"),
+    ("cpp", "C++ dependencies (CMake / vcpkg / Conan)", "cpp-pkg"),
+    ("js_ts", "JS/TS dependencies (npm / pnpm / yarn / bun)", "npm"),
+    ("web", "Web asset/CDN dependencies (SRI / import maps)", "web-pkg"),
+    ("go", "Go dependencies (go.mod / go.sum / Go proxy)", "gomod"),
+    ("java", "Java dependencies (Maven / Gradle)", "maven"),
+    ("csharp", "C#/.NET dependencies (NuGet / csproj)", "nuget"),
+    ("php", "PHP dependencies (Composer / Packagist)", "composer"),
+    ("ruby", "Ruby dependencies (Bundler / Gemfile / RubyGems)", "rubygems"),
+    ("swift", "Swift dependencies (SwiftPM / Package.swift)", "swiftpm"),
+    ("kotlin", "Kotlin dependencies (Gradle KTS / Maven)", "gradle-kts"),
+    ("sql", "SQL migrations/driver dependencies", "sql-pkg"),
+    ("dart", "Dart/Flutter dependencies (pubspec.yaml / pub.dev)", "pub"),
+    ("scala", "Scala dependencies (sbt / Coursier / Maven)", "sbt"),
+    ("shell", "Shell/OS package dependencies (apt / apk / brew)", "os-pkg"),
+    ("powershell", "PowerShell dependencies (PSGallery / modules)", "psgallery"),
+    ("assembly_x86_64", "x86-64 ABI/linker/libc dependencies", "abi-link"),
+    ("solidity", "Solidity dependencies (Foundry / Hardhat / npm)", "sol-pkg"),
+    ("lua", "Lua dependencies (LuaRocks / rockspec)", "luarocks"),
+    ("r", "R dependencies (renv / CRAN / DESCRIPTION)", "cran"),
+    ("haskell", "Haskell dependencies (Stack / Cabal / Hackage)", "hackage"),
+];
+
+/// The frozen registry index of a dependency specialist key.
+pub fn deps_index(key: &str) -> Option<usize> {
+    DEPS_ECOSYSTEMS.iter().position(|(k, _, _)| *k == key)
+}
+
+/// The label of a dependency specialist key.
+pub fn deps_label(key: &str) -> Option<&'static str> {
+    DEPS_ECOSYSTEMS
+        .iter()
+        .find(|(k, _, _)| *k == key)
+        .map(|(_, label, _)| *label)
+}
+
+/// The naming rule for dependency specialist boxes: unique keys from
+/// [`DEPS_ECOSYSTEMS`].
+pub fn validate_deps_box_names(keys: &[String]) -> anyhow::Result<()> {
+    validate_box_names(DEPS_BOX, keys, true)?;
+    for key in keys {
+        anyhow::ensure!(
+            deps_index(key).is_some(),
+            "deps box '{key}' is not a registered dependency ecosystem (expected one of {})",
+            DEPS_ECOSYSTEMS
                 .iter()
                 .map(|(k, _, _)| *k)
                 .collect::<Vec<_>>()

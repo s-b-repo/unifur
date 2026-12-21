@@ -71,8 +71,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::expert_index::{
-    cybersecurity_index, cybersecurity_label, validate_field_box_names, CODING_LANGUAGES,
-    CYBERSECURITY_BOX, CYBERSECURITY_FIELDS, EXTENDED_CODING_LANGUAGES, PROMOTED_CODING_LANGUAGES,
+    cybersecurity_index, cybersecurity_label, deps_index, deps_label, validate_field_box_names,
+    CODING_LANGUAGES, CYBERSECURITY_BOX, CYBERSECURITY_FIELDS, DEPS_BOX, DEPS_ECOSYSTEMS,
+    EXTENDED_CODING_LANGUAGES, PROMOTED_CODING_LANGUAGES,
 };
 use crate::mosme::TrainableSet;
 use crate::student::{CodeLanguage, GeometricStudent, StudentConfig};
@@ -130,13 +131,26 @@ impl ModuleId {
                 );
                 key.to_string()
             }
+            DEPS_BOX => {
+                let normalized = if key == "jsts" { "js_ts" } else { key };
+                ensure!(
+                    deps_index(normalized).is_some(),
+                    "'{key}' is not a dependency ecosystem (expected one of {})",
+                    DEPS_ECOSYSTEMS
+                        .iter()
+                        .map(|(k, _, _)| *k)
+                        .collect::<Vec<_>>()
+                        .join("|")
+                );
+                normalized.to_string()
+            }
             "field" => {
                 validate_field_box_names(&[key.to_string()])?;
                 key.to_string()
             }
             other => bail!(
-                "unknown module group '{other}' in '{text}' (expected coding, cybersecurity or \
-                 field)"
+                "unknown module group '{other}' in '{text}' (expected coding, cybersecurity, \
+                 deps or field)"
             ),
         };
         Ok(Self {
@@ -168,6 +182,13 @@ impl ModuleId {
                 ensure!(
                     cybersecurity_index(contract_key).is_some(),
                     "'{contract_key}' is not a cybersecurity field of the domain contract"
+                );
+                contract_key.to_string()
+            }
+            DEPS_BOX => {
+                ensure!(
+                    deps_index(contract_key).is_some(),
+                    "'{contract_key}' is not a registered dependency ecosystem"
                 );
                 contract_key.to_string()
             }
@@ -211,6 +232,7 @@ impl ModuleId {
         match self.group.as_str() {
             "coding" => CodeLanguage::parse(&self.key).ok().map(CodeLanguage::index),
             CYBERSECURITY_BOX => cybersecurity_index(&self.key),
+            DEPS_BOX => deps_index(&self.key),
             _ => None,
         }
     }
@@ -225,17 +247,19 @@ impl ModuleId {
                 .find(|(k, _)| *k == self.key)
                 .map(|(_, label)| (*label).to_string()),
             CYBERSECURITY_BOX => cybersecurity_label(&self.key).map(str::to_string),
+            DEPS_BOX => deps_label(&self.key).map(str::to_string),
             _ => None,
         }
     }
 
-    /// Canonical order across groups: coding, field, cybersecurity -- the
+    /// Canonical order across groups: coding, field, cybersecurity, deps -- the
     /// order a [`StudentConfig`] appends its box lists in.
     fn group_rank(&self) -> usize {
         match self.group.as_str() {
             "coding" => 0,
             "field" => 1,
-            _ => 2,
+            CYBERSECURITY_BOX => 2,
+            _ => 3,
         }
     }
 
@@ -278,6 +302,28 @@ pub fn contract_modules() -> Vec<ModuleId> {
             group: CYBERSECURITY_BOX.into(),
             key: (*k).into(),
         }))
+        .collect()
+}
+
+/// Every per-language dependency specialist module (23 ecosystems matching
+/// `CodeLanguage::REGISTRY`). Kept separate from [`contract_modules`] so v1
+/// manifests stay at 41 domains.
+pub fn deps_modules() -> Vec<ModuleId> {
+    DEPS_ECOSYSTEMS
+        .iter()
+        .map(|(k, _, _)| ModuleId {
+            group: DEPS_BOX.into(),
+            key: (*k).into(),
+        })
+        .collect()
+}
+
+/// All 64 specialist modules: the 41 v1 coding/cybersecurity modules plus the
+/// 23 per-language dependency specialists.
+pub fn all_specialist_modules() -> Vec<ModuleId> {
+    contract_modules()
+        .into_iter()
+        .chain(deps_modules())
         .collect()
 }
 
@@ -1405,6 +1451,7 @@ impl ModuleStore {
         config.coding_boxes = ordered("coding", &base_config.coding_boxes);
         config.field_boxes = ordered("field", &base_config.field_boxes);
         config.cybersecurity_boxes = ordered(CYBERSECURITY_BOX, &base_config.cybersecurity_boxes);
+        config.deps_boxes = ordered(DEPS_BOX, &base_config.deps_boxes);
         let present: BTreeSet<String> = wanted.iter().map(ModuleId::box_id).collect();
         config.disabled_boxes = config
             .box_ids()

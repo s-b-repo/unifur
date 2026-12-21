@@ -49,9 +49,10 @@ use burn::tensor::{backend::Backend, Tensor, TensorData};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::expert_index::CYBERSECURITY_BOX;
+use crate::expert_index::{CYBERSECURITY_BOX, DEPS_BOX};
 use crate::modules::{
-    contract_modules, ComposeRequest, LayoutPolicy, Manifest, ModuleId, ModuleStore, MANIFEST_FILE,
+    contract_modules, deps_modules, ComposeRequest, LayoutPolicy, Manifest, ModuleId, ModuleStore,
+    MANIFEST_FILE,
 };
 use crate::student::{GeometricStudent, StudentConfig};
 
@@ -67,6 +68,9 @@ pub const BASE_ONLY_BOX: &str = "base-only";
 /// A security-field score at or above this marks the request as a security
 /// task: the language is then the medium, not the expert.
 const SECURITY_INTENT: f64 = 3.0;
+/// A dependency-ecosystem score at or above this routes a non-security request
+/// to the `deps/*` box instead of `coding/*`.
+const DEPS_INTENT: f64 = 3.0;
 /// Weight of a fenced code block's info string (` ```rust `).
 const FENCE_WEIGHT: f64 = 6.0;
 /// Weight of a shebang interpreter.
@@ -1297,6 +1301,254 @@ fn shebang_domain(line: &str) -> Option<&'static str> {
         .map(|(_, domain)| *domain)
 }
 
+/// Manifest and lockfile names (lowercased) that identify a dependency
+/// specialist ecosystem in [`classify_with_deps`].
+const DEPS_FILE_NAMES: &[(&str, &str)] = &[
+    ("cargo.toml", "deps/rust"),
+    ("cargo.lock", "deps/rust"),
+    ("pyproject.toml", "deps/python"),
+    ("requirements.txt", "deps/python"),
+    ("uv.lock", "deps/python"),
+    ("poetry.lock", "deps/python"),
+    ("pipfile", "deps/python"),
+    ("pipfile.lock", "deps/python"),
+    ("package.json", "deps/js_ts"),
+    ("package-lock.json", "deps/js_ts"),
+    ("pnpm-lock.yaml", "deps/js_ts"),
+    ("yarn.lock", "deps/js_ts"),
+    ("bun.lockb", "deps/js_ts"),
+    ("go.mod", "deps/go"),
+    ("go.sum", "deps/go"),
+    ("pom.xml", "deps/java"),
+    ("build.gradle", "deps/java"),
+    ("build.gradle.kts", "deps/kotlin"),
+    ("gemfile", "deps/ruby"),
+    ("gemfile.lock", "deps/ruby"),
+    ("composer.json", "deps/php"),
+    ("composer.lock", "deps/php"),
+    ("package.swift", "deps/swift"),
+    ("package.resolved", "deps/swift"),
+    ("pubspec.yaml", "deps/dart"),
+    ("pubspec.lock", "deps/dart"),
+    ("build.sbt", "deps/scala"),
+    ("cmakelists.txt", "deps/cpp"),
+    ("vcpkg.json", "deps/cpp"),
+    ("conanfile.txt", "deps/cpp"),
+    ("conanfile.py", "deps/cpp"),
+    ("stack.yaml", "deps/haskell"),
+    ("stack.yaml.lock", "deps/haskell"),
+    ("cabal.project", "deps/haskell"),
+    ("foundry.toml", "deps/solidity"),
+    ("remappings.txt", "deps/solidity"),
+    ("renv.lock", "deps/r"),
+    ("packages.lock.json", "deps/csharp"),
+    ("directory.packages.props", "deps/csharp"),
+];
+
+/// Ecosystem-specific package-manager and dependency-resolution markers for
+/// [`classify_with_deps`].
+const DEPS_RULES: &[Rule] = &[
+    Rule("deps/rust", "crates.io", 4.0, Word),
+    Rule("deps/rust", "cargo add", 4.0, Word),
+    Rule("deps/rust", "cargo update", 4.0, Word),
+    Rule("deps/rust", "cargo tree", 4.0, Word),
+    Rule("deps/rust", "cargo fetch", 4.0, Word),
+    Rule("deps/rust", "cargo.toml", 4.0, Word),
+    Rule("deps/rust", "cargo.lock", 4.0, Word),
+    Rule("deps/rust", "feature flag", 2.0, Word),
+    Rule("deps/rust", "workspace dependencies", 3.5, Word),
+    Rule("deps/python", "pypi", 4.0, Word),
+    Rule("deps/python", "pip install", 4.0, Word),
+    Rule("deps/python", "poetry add", 4.0, Word),
+    Rule("deps/python", "poetry lock", 4.0, Word),
+    Rule("deps/python", "uv sync", 4.0, Word),
+    Rule("deps/python", "uv lock", 4.0, Word),
+    Rule("deps/python", "conda", 3.0, Word),
+    Rule("deps/python", "virtualenv", 2.5, Word),
+    Rule("deps/python", "wheel", 2.0, Word),
+    Rule("deps/js_ts", "npm install", 4.0, Word),
+    Rule("deps/js_ts", "pnpm add", 4.0, Word),
+    Rule("deps/js_ts", "yarn add", 4.0, Word),
+    Rule("deps/js_ts", "node_modules", 3.5, Word),
+    Rule("deps/js_ts", "npmjs", 4.0, Word),
+    Rule("deps/js_ts", "peer dependency", 3.5, Word),
+    Rule("deps/js_ts", "package.json", 4.0, Word),
+    Rule("deps/js_ts", "lockfile", 2.0, Word),
+    Rule("deps/go", "go get", 4.0, Word),
+    Rule("deps/go", "go mod tidy", 4.0, Word),
+    Rule("deps/go", "go.mod", 4.0, Word),
+    Rule("deps/go", "go.sum", 4.0, Word),
+    Rule("deps/go", "proxy.golang.org", 4.0, Word),
+    Rule("deps/java", "maven", 3.5, Word),
+    Rule("deps/java", "gradle", 3.0, Word),
+    Rule("deps/java", "pom.xml", 4.0, Word),
+    Rule("deps/kotlin", "build.gradle.kts", 4.0, Word),
+    Rule("deps/csharp", "nuget", 4.0, Word),
+    Rule("deps/csharp", "dotnet add package", 4.0, Word),
+    Rule("deps/csharp", ".csproj", 3.5, Word),
+    Rule("deps/ruby", "bundler", 4.0, Word),
+    Rule("deps/ruby", "bundle install", 4.0, Word),
+    Rule("deps/ruby", "rubygems", 4.0, Word),
+    Rule("deps/ruby", "gemfile", 4.0, Word),
+    Rule("deps/php", "packagist", 4.0, Word),
+    Rule("deps/php", "composer require", 4.0, Word),
+    Rule("deps/php", "composer.json", 4.0, Word),
+    Rule("deps/swift", "swiftpm", 4.0, Word),
+    Rule("deps/swift", "package.swift", 4.0, Word),
+    Rule("deps/dart", "pub.dev", 4.0, Word),
+    Rule("deps/dart", "pub get", 4.0, Word),
+    Rule("deps/dart", "pubspec.yaml", 4.0, Word),
+    Rule("deps/scala", "coursier", 4.0, Word),
+    Rule("deps/scala", "build.sbt", 4.0, Word),
+    Rule("deps/haskell", "hackage", 4.0, Word),
+    Rule("deps/haskell", "stack.yaml", 4.0, Word),
+    Rule("deps/haskell", "cabal.project", 4.0, Word),
+    Rule("deps/cpp", "vcpkg", 4.0, Word),
+    Rule("deps/cpp", "conan", 4.0, Word),
+    Rule("deps/c", "pkg-config", 4.0, Word),
+    Rule("deps/solidity", "forge install", 4.0, Word),
+    Rule("deps/solidity", "foundry.toml", 4.0, Word),
+    Rule("deps/lua", "luarocks", 4.0, Word),
+    Rule("deps/r", "cran", 4.0, Word),
+    Rule("deps/r", "renv", 4.0, Word),
+    Rule("deps/shell", "apt install", 4.0, Word),
+    Rule("deps/shell", "apk add", 4.0, Word),
+    Rule("deps/shell", "brew install", 4.0, Word),
+    Rule("deps/powershell", "psgallery", 4.0, Word),
+    Rule("deps/powershell", "install-module", 4.0, Word),
+];
+
+/// Every contract domain plus the 23 `deps/*` dependency ecosystems.
+fn domain_order_with_deps() -> Vec<String> {
+    contract_modules()
+        .into_iter()
+        .chain(deps_modules())
+        .map(|m| m.contract_domain())
+        .collect()
+}
+
+fn deps_domain_of_file(name: &str) -> Option<&'static str> {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let lower = base.to_ascii_lowercase();
+    if let Some((_, domain)) = DEPS_FILE_NAMES.iter().find(|(f, _)| *f == lower) {
+        return Some(domain);
+    }
+    if lower.ends_with(".csproj") {
+        return Some("deps/csharp");
+    }
+    if lower.ends_with(".rockspec") {
+        return Some("deps/lua");
+    }
+    None
+}
+
+/// Classify a prompt over all 64 specialist domains: the 41 v1 coding and
+/// cybersecurity domains plus the 23 per-language `deps/*` dependency
+/// specialists. Security intent still wins first (e.g. CVE/supply-chain
+/// triage), then dependency/manifest intent (`deps/*`), then `coding/*`.
+pub fn classify_with_deps(prompt: &str, files: &[String]) -> Classification {
+    let base = classify(prompt, files);
+    let order = domain_order_with_deps();
+    let mut deps_scores: BTreeMap<String, f64> = order
+        .iter()
+        .filter(|d| d.starts_with("deps/"))
+        .map(|d| (d.clone(), 0.0))
+        .collect();
+    let mut signals = base.signals.clone();
+    for file in files {
+        if let Some(domain) = deps_domain_of_file(file) {
+            if let Some(score) = deps_scores.get_mut(domain) {
+                *score += FILE_HINT_WEIGHT;
+                signals.push(format!("dep file hint {file} -> {domain}"));
+            }
+        }
+    }
+    for raw in prompt.split(|c: char| {
+        c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '(' | ')' | ',' | ';' | '<' | '>' | '[' | ']')
+    }) {
+        let token = raw.trim_end_matches(['.', ':', '!', '?']);
+        if let Some(domain) = deps_domain_of_file(token) {
+            if let Some(score) = deps_scores.get_mut(domain) {
+                *score += FILE_IN_TEXT_WEIGHT;
+                signals.push(format!("dep file {token} -> {domain}"));
+            }
+        }
+    }
+    let lower = prompt.to_lowercase();
+    for Rule(domain, needle, weight, mode) in DEPS_RULES {
+        let hit = match mode {
+            Mode::Code => prompt.contains(needle),
+            Mode::Word => word_match(&lower, needle),
+        };
+        if hit {
+            if let Some(score) = deps_scores.get_mut(*domain) {
+                *score += *weight;
+                signals.push(format!("dep {needle:?} -> {domain}"));
+            }
+        }
+    }
+
+    let sec_top = base
+        .top_k
+        .iter()
+        .filter(|s| group_of(&s.domain) == CYBERSECURITY_BOX)
+        .map(|s| s.score)
+        .fold(0.0f64, f64::max);
+    let mut deps_ranked: Vec<(String, f64)> =
+        deps_scores.into_iter().filter(|(_, s)| *s > 0.0).collect();
+    deps_ranked.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| {
+                let ra = order.iter().position(|d| d == &a.0).unwrap_or(usize::MAX);
+                let rb = order.iter().position(|d| d == &b.0).unwrap_or(usize::MAX);
+                ra.cmp(&rb)
+            })
+    });
+    let deps_top = deps_ranked.first().map_or(0.0, |(_, s)| *s);
+    if sec_top >= SECURITY_INTENT || deps_top < DEPS_INTENT {
+        return base;
+    }
+
+    let total: f64 = base.top_k.iter().map(|s| s.score).sum::<f64>()
+        + deps_ranked.iter().map(|(_, s)| *s).sum::<f64>();
+    let share = |s: f64| if total > 0.0 { s / total } else { 0.0 };
+    let (chosen, top_score) = match deps_ranked.first() {
+        Some((d, s)) => (d.clone(), *s),
+        None => return base,
+    };
+    let second = deps_ranked.get(1).map_or(0.0, |(_, s)| *s);
+    let confidence = top_score / (top_score + second + 1.0);
+    let mut top_k: Vec<Scored> = deps_ranked
+        .iter()
+        .take(TOP_K)
+        .map(|(d, s)| Scored {
+            domain: d.clone(),
+            score: *s,
+            share: share(*s),
+        })
+        .collect();
+    for entry in &base.top_k {
+        if top_k.len() >= TOP_K {
+            break;
+        }
+        if !top_k.iter().any(|t| t.domain == entry.domain) {
+            top_k.push(Scored {
+                domain: entry.domain.clone(),
+                score: entry.score,
+                share: share(entry.score),
+            });
+        }
+    }
+    signals.truncate(MAX_SIGNALS);
+    Classification {
+        domain: Some(chosen),
+        confidence,
+        group: Some(DEPS_BOX.to_string()),
+        top_k,
+        signals,
+    }
+}
+
 /// Every contract domain in registry order (the tie-break order).
 fn domain_order() -> Vec<String> {
     contract_modules()
@@ -1731,7 +1983,15 @@ impl ModuleServing {
                     reason: "explicit domain".into(),
                 })
             }
-            DomainChoice::Auto => Ok(self.auto_select(classify(prompt, files), threshold)),
+            DomainChoice::Auto => {
+                let has_deps = self.store.experts.keys().any(|m| m.group == DEPS_BOX);
+                let classification = if has_deps {
+                    classify_with_deps(prompt, files)
+                } else {
+                    classify(prompt, files)
+                };
+                Ok(self.auto_select(classification, threshold))
+            }
         }
     }
 
@@ -1950,6 +2210,7 @@ pub fn fixture_config(modules: &[ModuleId], context: usize) -> Result<StudentCon
         coding_boxes: pick("coding"),
         field_boxes: pick("field"),
         cybersecurity_boxes: pick(CYBERSECURITY_BOX),
+        deps_boxes: pick(DEPS_BOX),
         ..StudentConfig::default()
     };
     config.validate()?;

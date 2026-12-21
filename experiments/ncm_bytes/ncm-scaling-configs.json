@@ -1,0 +1,65 @@
+{
+  "schema": "unifur-ncm-scaling-ladder/1",
+  "purpose": "Public-research VRAM ladder replacing the single 64 GB FP32 4B bottleneck so users can train matched NCM byte/concept models on consumer/cloud GPUs (arXiv:2610.14162 Tables 5-6, AdamW/bf16/QLoRA sizing).",
+  "byte_vocab_size": 259,
+  "specials": { "bos": 256, "eos": 257, "pad": 258 },
+  "tiers": [
+    {
+      "name": "laptop-causal-specialist-8m",
+      "architecture": "GeometricStudent causal byte + MoSME",
+      "base_params": 7949746,
+      "expert_params_each": 1062361,
+      "fp32_adamw_gb": 0.14,
+      "bf16_adamw_gb": 0.08,
+      "target_hardware": "Laptop CPU (i5-1235U, 23 GB RAM) or any GPU",
+      "notes": "Verified local store format (unifur-modules/1). Best local syntax fidelity."
+    },
+    {
+      "name": "ncm-sudoku-25m",
+      "architecture": "NCM generator (8 blocks, hidden 512, 8 heads, T=2)",
+      "params_approx": 25000000,
+      "fp32_adamw_gb": 0.40,
+      "bf16_adamw_gb": 0.25,
+      "target_hardware": "Single T4 (16 GB) / RTX 3060 (12 GB) / RTX 3090 (24 GB)",
+      "notes": "Matches NCM paper's smallest published generator config; recommended first GPU NCM run."
+    },
+    {
+      "name": "ncm-tinystories-97m",
+      "architecture": "NCM generator (12 blocks, hidden 768, 12 heads, frozen codec)",
+      "params_approx": 97000000,
+      "fp32_adamw_gb": 1.55,
+      "bf16_adamw_gb": 0.97,
+      "target_hardware": "Single T4 (16 GB) / RTX 3060 (12 GB) / RTX 3090 (24 GB)",
+      "notes": "Shares one frozen codec across 97M/317M/725M generators."
+    },
+    {
+      "name": "ncm-mid-317m",
+      "architecture": "NCM generator (24 blocks, hidden 1024, 16 heads, frozen codec)",
+      "params_approx": 317000000,
+      "fp32_adamw_gb": 5.07,
+      "bf16_adamw_gb": 3.17,
+      "target_hardware": "Single RTX 3090 (24 GB) with bf16 + activations",
+      "notes": "Fits comfortably in 24 GB VRAM with gradient accumulation."
+    },
+    {
+      "name": "ncm-paper-max-725m",
+      "architecture": "NCM generator (32 blocks, hidden 1280, 20 heads, frozen codec)",
+      "params_approx": 725000000,
+      "fp32_adamw_gb": 11.60,
+      "bf16_adamw_gb": 7.25,
+      "target_hardware": "Single RTX 3090 (24 GB) with bf16/checkpointing or A100 (40/80 GB)",
+      "notes": "Largest generator scale validated in NCM arXiv:2610.14162."
+    },
+    {
+      "name": "triskele-4b-full",
+      "architecture": "TRISKELE NCM generator (35 blocks, hidden 3072, 48 heads, T=2)",
+      "params_approx": 3977714688,
+      "fp32_adamw_gb": 63.64,
+      "bf16_8bit_adamw_gb": 15.91,
+      "qlora_4bit_adapter_gb_approx": 6.50,
+      "target_hardware": "A100/H100 80 GB (FP32 AdamW) or 24 GB RTX 3090 (4-bit QLoRA / 8-bit AdamW if added)",
+      "notes": "Current unifur nina-worker 4B recipe requires FP32 (~64 GB before activations); bf16+8-bit-AdamW or QLoRA shrinks state 4x-10x."
+    }
+  ],
+  "next_command_after_runner": "gh workflow run nina-worker.yml --repo s-b-repo/unifur -f mode=gpu-qualify -f corpus=corpus-triskele-1024-rebuilt -f run_key=ncm-qualify-1 -f stage=codec"
+}
