@@ -4588,6 +4588,134 @@ fn mbr_select(samples: &[Vec<Vec<u32>>], batch: usize) -> Result<MbrChoice> {
     })
 }
 
+/// Select the highest-scoring trajectory per prompt using an external
+/// deterministic verifier (e.g. compiler, AST parser, unit test, AntiCheat V3)
+/// rather than consensus-only [`mbr_select`].
+///
+/// Ties among equally verified trajectories break by lower mean Hamming
+/// distance (preferring agreement only *after* external verification passes);
+/// non-finite scores are treated as `f64::NEG_INFINITY` so NaN never wins.
+pub fn select_verified_trajectory<F>(
+    samples: &[Vec<Vec<u32>>],
+    batch: usize,
+    mut verify: F,
+) -> Result<MbrChoice>
+where
+    F: FnMut(usize, &[u32]) -> f64,
+{
+    let n = samples.len();
+    ensure!(n > 0 && batch > 0, "verified selection needs samples and rows");
+    let mut chosen = Vec::with_capacity(batch);
+    let mut mean_distance = Vec::with_capacity(batch);
+    for row in 0..batch {
+        let candidates: Vec<&[u32]> = samples
+            .iter()
+            .map(|sample| {
+                sample
+                    .get(row)
+                    .map(Vec::as_slice)
+                    .ok_or_else(|| anyhow!("sample has no row {row}"))
+            })
+            .collect::<Result<_>>()?;
+        let mut best = (f64::NEG_INFINITY, f64::INFINITY, 0usize);
+        for (i, a) in candidates.iter().enumerate() {
+            let raw_score = verify(row, a);
+            let score = if raw_score.is_finite() {
+                raw_score
+            } else {
+                f64::NEG_INFINITY
+            };
+            let total_dist: f64 = candidates
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, b)| hamming(a, b))
+                .sum();
+            let better = score > best.0 || (score == best.0 && total_dist < best.1);
+            if better {
+                best = (score, total_dist, i);
+            }
+        }
+        chosen.push(best.2);
+        mean_distance.push(best.1 / (n.saturating_sub(1)).max(1) as f64);
+    }
+    Ok(MbrChoice {
+        samples: n,
+        chosen,
+        mean_distance,
+    })
+}
+
+/// Like [`generate_parallel`], but selects the winning trajectory per row via
+/// an external deterministic verifier ([`select_verified_trajectory`]) so a
+/// minority correct solution beats a majority wrong consensus.
+pub fn generate_parallel_verified<B, C, F>(
+    model: &NcmGenerator<B>,
+    codec: &C,
+    prompt: Option<Tensor<B, 2, Int>>,
+    batch: usize,
+    options: &GenerateOptions,
+    verify: F,
+) -> Result<Generation>
+where
+    B: Backend<FloatElem = f32>,
+    C: SoftConceptCodec<B>,
+    F: FnMut(usize, &[u32]) -> f64,
+{
+    let samples = options.mbr_samples;
+    ensure!(
+        batch > 0 && (2..=32).contains(&samples),
+        "parallel thinking needs 2 to 32 trajectories and at least one input"
+    );
+    ensure!(
+        !options.record_thoughts,
+        "parallel thinking does not record individual steps"
+    );
+    let rows = batch
+        .checked_mul(samples)
+        .context("parallel thinking row count exceeds usize")?;
+    if let Some(input) = &prompt {
+        ensure!(
+            input.dims()[0] == batch,
+            "parallel thinking prompt batch does not match input rows"
+        );
+    }
+    let prompt = prompt.map(|input| input.repeat_dim(0, samples));
+    let mut batched = generate(
+        model,
+        codec,
+        prompt,
+        rows,
+        &GenerateOptions {
+            mbr_samples: 1,
+            ..*options
+        },
+    )?;
+    let proposals: Vec<_> = batched
+        .tokens
+        .chunks_exact(batch)
+        .map(<[_]>::to_vec)
+        .collect();
+    let choice = select_verified_trajectory(&proposals, batch, verify)?;
+    batched.tokens = choice
+        .chosen
+        .iter()
+        .enumerate()
+        .map(|(row, &sample)| proposals[sample][row].clone())
+        .collect();
+    for (codes, &length) in batched.codes.iter_mut().zip(codec.schedule().lengths()) {
+        let mut chosen_codes = Vec::with_capacity(batch * length);
+        for (row, &sample) in choice.chosen.iter().enumerate() {
+            let offset = (sample * batch + row) * length;
+            chosen_codes.extend_from_slice(&codes[offset..offset + length]);
+        }
+        *codes = chosen_codes;
+    }
+    batched.samples = samples;
+    batched.mbr = Some(choice);
+    Ok(batched)
+}
+
 /// The prompt and stopping rule of [`generate_windows`].
 #[derive(Debug, Clone, Copy)]
 pub struct WindowPlan<'a> {
@@ -13474,6 +13602,36 @@ mod tests {
         // The draft did propose, and missed only where it had no predecessor.
         assert!(draft.drafts() > 0, "the draft proposed nothing");
         assert_eq!(draft.misses(), 1, "one miss, at level 0");
+        Ok(())
+    }
+
+    #[test]
+    fn verified_trajectory_selection_beats_wrong_majority_and_rejects_nan() -> Result<()> {
+        // Three identical wrong trajectories vs one verified minority trajectory.
+        let samples = vec![
+            vec![vec![1u32, 1, 1]],
+            vec![vec![1u32, 1, 1]],
+            vec![vec![1u32, 1, 1]],
+            vec![vec![9u32, 8, 7]],
+        ];
+        let mbr = mbr_select(&samples, 1)?;
+        assert_eq!(mbr.chosen, vec![0], "majority consensus picks the wrong answer");
+        let verified = select_verified_trajectory(&samples, 1, |_, toks| {
+            if toks == [9, 8, 7] {
+                1.0
+            } else if toks == [1, 1, 1] {
+                0.0
+            } else {
+                f64::NAN
+            }
+        })?;
+        assert_eq!(verified.chosen, vec![3], "verified minority must beat wrong consensus");
+
+        let nan_case = vec![vec![vec![5u32]], vec![vec![6u32]]];
+        let picked = select_verified_trajectory(&nan_case, 1, |_, toks| {
+            if toks == [5] { f64::NAN } else { 0.0 }
+        })?;
+        assert_eq!(picked.chosen, vec![1], "NaN score must never beat a finite score");
         Ok(())
     }
 }
