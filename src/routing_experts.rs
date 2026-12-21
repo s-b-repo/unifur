@@ -2267,7 +2267,17 @@ pub const LABELLED_FIXTURE: &str = include_str!("routing_experts/labelled-v1.jso
 
 /// Parse a labelled JSONL fixture; every label must be a contract domain.
 pub fn parse_labelled(text: &str) -> Result<Vec<LabelledPrompt>> {
-    let known: BTreeSet<String> = domain_order().into_iter().collect();
+    parse_labelled_allowed(text, &domain_order())
+}
+
+/// Parse a labelled JSONL fixture accepting both v1 contract domains and the
+/// 23 per-language `deps/*` specialist domains.
+pub fn parse_labelled_with_deps(text: &str) -> Result<Vec<LabelledPrompt>> {
+    parse_labelled_allowed(text, &domain_order_with_deps())
+}
+
+fn parse_labelled_allowed(text: &str, allowed: &[String]) -> Result<Vec<LabelledPrompt>> {
+    let known: BTreeSet<String> = allowed.iter().cloned().collect();
     let mut out = Vec::new();
     for (i, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
@@ -2317,7 +2327,21 @@ pub struct EvalReport {
 
 /// Score the classifier (with the base-only threshold) on labelled prompts.
 pub fn evaluate(rows: &[LabelledPrompt], threshold: f64) -> EvalReport {
-    let order = domain_order();
+    evaluate_inner(rows, threshold, domain_order(), classify)
+}
+
+/// Score [`classify_with_deps`] across all 64 `coding/*`, `deps/*`, and
+/// `cybersecurity/*` domains.
+pub fn evaluate_with_deps(rows: &[LabelledPrompt], threshold: f64) -> EvalReport {
+    evaluate_inner(rows, threshold, domain_order_with_deps(), classify_with_deps)
+}
+
+fn evaluate_inner(
+    rows: &[LabelledPrompt],
+    threshold: f64,
+    order: Vec<String>,
+    classifier: fn(&str, &[String]) -> Classification,
+) -> EvalReport {
     let mut per: BTreeMap<String, DomainRow> = order
         .iter()
         .map(|d| {
@@ -2340,7 +2364,7 @@ pub fn evaluate(rows: &[LabelledPrompt], threshold: f64) -> EvalReport {
             continue;
         };
         total += 1;
-        let c = classify(&row.prompt, &row.files);
+        let c = classifier(&row.prompt, &row.files);
         let predicted = c.domain.filter(|_| c.confidence >= threshold);
         let tally = by_difficulty
             .entry(row.difficulty.clone())

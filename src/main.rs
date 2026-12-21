@@ -3238,6 +3238,9 @@ struct StudentClassifyEvalArgs {
     fixture: Option<PathBuf>,
     #[arg(long, default_value_t = diffusionblocks::routing_experts::DEFAULT_THRESHOLD)]
     threshold: f64,
+    /// Evaluate with `classify_with_deps` across all 64 domains incl. `deps/*`.
+    #[arg(long)]
+    with_deps: bool,
     #[arg(long)]
     json: bool,
 }
@@ -8329,9 +8332,12 @@ fn cmd_student(action: StudentAction) -> Result<()> {
         StudentAction::Classify { args } => {
             cmd_student_classify(&args.prompt, &args.files, args.threshold, args.json)
         }
-        StudentAction::ClassifyEval { args } => {
-            cmd_student_classify_eval(args.fixture.as_deref(), args.threshold, args.json)
-        }
+        StudentAction::ClassifyEval { args } => cmd_student_classify_eval(
+            args.fixture.as_deref(),
+            args.threshold,
+            args.with_deps,
+            args.json,
+        ),
         StudentAction::FixtureStore { args } => {
             cmd_student_fixture_store(&args.out, &args.domains, args.context, args.seed)
         }
@@ -8380,9 +8386,15 @@ fn cmd_student_classify(prompt: &str, files: &[String], threshold: f64, json: bo
     Ok(())
 }
 
-fn cmd_student_classify_eval(fixture: Option<&Path>, threshold: f64, json: bool) -> Result<()> {
+fn cmd_student_classify_eval(
+    fixture: Option<&Path>,
+    threshold: f64,
+    with_deps: bool,
+    json: bool,
+) -> Result<()> {
     use diffusionblocks::routing_experts::{
-        evaluate, parse_labelled, render_eval, LABELLED_FIXTURE,
+        evaluate, evaluate_with_deps, parse_labelled, parse_labelled_with_deps, render_eval,
+        LABELLED_FIXTURE,
     };
     ensure!(
         threshold.is_finite() && (0.0..=1.0).contains(&threshold),
@@ -8394,9 +8406,17 @@ fn cmd_student_classify_eval(fixture: Option<&Path>, threshold: f64, json: bool)
         }
         None => LABELLED_FIXTURE.to_string(),
     };
-    let rows = parse_labelled(&text)?;
+    let rows = if with_deps {
+        parse_labelled_with_deps(&text)?
+    } else {
+        parse_labelled(&text)?
+    };
     ensure!(!rows.is_empty(), "the labelled fixture has no rows");
-    let report = evaluate(&rows, threshold);
+    let report = if with_deps {
+        evaluate_with_deps(&rows, threshold)
+    } else {
+        evaluate(&rows, threshold)
+    };
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
