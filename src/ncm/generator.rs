@@ -730,7 +730,7 @@ impl NcmGeneratorConfig {
             step_size: self.step_size,
             attractor: self.attractor,
             adaptive: self.adaptive,
-            cache_attractor_norms: false,
+            cache_attractor_norms: true,
             record_states: false,
             record_prompt: false,
             record_step_logits: false,
@@ -1678,6 +1678,7 @@ struct PromptContext<B: Backend> {
 struct PreparedGeneration<B: Backend> {
     prompt: PromptContext<B>,
     metric: Tensor<B, 2>,
+    whiten: Option<Tensor<B, 4>>,
 }
 
 impl<B: Backend<FloatElem = f32>> NcmGenerator<B> {
@@ -2116,41 +2117,12 @@ impl<B: Backend<FloatElem = f32>> NcmGenerator<B> {
         Ok(PromptContext { embedded, valid })
     }
 
-    fn frame(
-        &self,
-        batch: usize,
-        len: usize,
-        seq_len: usize,
-        prompt_valid: Option<(&[bool], usize)>,
-        metric: &Tensor<B, 2>,
-        device: &B::Device,
-    ) -> Frame<B> {
-        let prompt_len = prompt_valid.map_or(0, |(_, p)| p);
-        let total = prompt_len + len;
-        let mut positions = Vec::with_capacity(total);
-        for s in 0..prompt_len {
-            positions.push(s as f64 - prompt_len as f64);
-        }
-        for i in 0..len {
-            positions.push(window_centre(i, seq_len, len));
-        }
-        let head_dim = self.hidden / self.heads;
-        let (cos, sin) = rope_tables::<B>(&positions, head_dim, self.rope_base, device);
-        let blocks: Vec<Tensor<B, 2>> = (0..self.heads)
-            .map(|h| {
-                metric
-                    .clone()
-                    .narrow(0, h * head_dim, head_dim)
-                    .narrow(1, h * head_dim, head_dim)
-            })
-            .collect();
-        let head_metric =
-            Tensor::stack::<3>(blocks, 0).reshape([1, self.heads, head_dim, head_dim]);
-        // The geodesic rotary's per-head whitening matrices: the Cholesky
-        // factor of each head's metric block, computed once per level call
-        // from the host copy of the metric. `None` under the default, so an
-        // un-whitened generator never pays for this or changes a byte.
-        let whiten = self.rope_geodesic.then(|| {
+    /// Build the geodesic rotary's per-head whitening factors (the Cholesky
+    /// factor of each head's metric block). Returns `None` when
+    /// `rope_geodesic` is disabled.
+    fn whiten_factors(&self, metric: &Tensor<B, 2>, device: &B::Device) -> Option<Tensor<B, 4>> {
+        self.rope_geodesic.then(|| {
+            let head_dim = self.hidden / self.heads;
             let values: Vec<f32> = metric
                 .clone()
                 .into_data()
@@ -2161,11 +2133,11 @@ impl<B: Backend<FloatElem = f32>> NcmGenerator<B> {
             for h in 0..self.heads {
                 // Head `h` owns rows and columns `h * head_dim .. (h + 1) *
                 // head_dim` of the metric — the same block the `narrow`
-                // extraction above feeds `metric_attention_scores`. Indexing
-                // by `h + i` instead would read a shifted, overlapping patch
-                // for every head after the first, and an identity metric
-                // cannot tell the two apart (`I[h + i][h + j]` is `δ_ij`
-                // either way), which is how the error hid.
+                // extraction feeds `metric_attention_scores`. Indexing by
+                // `h + i` instead would read a shifted, overlapping patch for
+                // every head after the first, and an identity metric cannot
+                // tell the two apart (`I[h + i][h + j]` is `δ_ij` either way),
+                // which is how the error hid.
                 let offset = h * head_dim;
                 let mut block = Vec::with_capacity(head_dim * head_dim);
                 for i in 0..head_dim {
@@ -2193,7 +2165,77 @@ impl<B: Backend<FloatElem = f32>> NcmGenerator<B> {
                 rows.extend(factor.into_iter().map(|v| v as f32));
             }
             float_tensor::<B, 4>(&rows, [1, self.heads, head_dim, head_dim], device)
-        });
+        })
+    }
+
+    /// Prepare the prompt context, full metric, and optional geodesic
+    /// whitening factors once for a generation request.
+    fn prepare_generation(
+        &self,
+        prompt: &Tensor<B, 2, Int>,
+        batch: usize,
+    ) -> Result<PreparedGeneration<B>> {
+        let metric = self.full_metric();
+        let whiten = self.whiten_factors(&metric, &prompt.device());
+        Ok(PreparedGeneration {
+            prompt: self.prompt_context(prompt, batch)?,
+            metric,
+            whiten,
+        })
+    }
+
+    fn frame(
+        &self,
+        batch: usize,
+        len: usize,
+        seq_len: usize,
+        prompt_valid: Option<(&[bool], usize)>,
+        metric: &Tensor<B, 2>,
+        device: &B::Device,
+    ) -> Frame<B> {
+        self.frame_with_whiten(batch, len, seq_len, prompt_valid, (metric, None), device)
+    }
+
+    fn frame_with_whiten(
+        &self,
+        batch: usize,
+        len: usize,
+        seq_len: usize,
+        prompt_valid: Option<(&[bool], usize)>,
+        metric_inputs: (&Tensor<B, 2>, Option<&Tensor<B, 4>>),
+        device: &B::Device,
+    ) -> Frame<B> {
+        let (metric, cached_whiten) = metric_inputs;
+        let prompt_len = prompt_valid.map_or(0, |(_, p)| p);
+        let total = prompt_len + len;
+        let mut positions = Vec::with_capacity(total);
+        for s in 0..prompt_len {
+            positions.push(s as f64 - prompt_len as f64);
+        }
+        for i in 0..len {
+            positions.push(window_centre(i, seq_len, len));
+        }
+        let head_dim = self.hidden / self.heads;
+        let (cos, sin) = rope_tables::<B>(&positions, head_dim, self.rope_base, device);
+        let blocks: Vec<Tensor<B, 2>> = (0..self.heads)
+            .map(|h| {
+                metric
+                    .clone()
+                    .narrow(0, h * head_dim, head_dim)
+                    .narrow(1, h * head_dim, head_dim)
+            })
+            .collect();
+        let head_metric =
+            Tensor::stack::<3>(blocks, 0).reshape([1, self.heads, head_dim, head_dim]);
+        // The geodesic rotary's per-head whitening matrices: reused from
+        // `PreparedGeneration` when supplied, otherwise computed once per
+        // level call from the host copy of the metric. `None` under the
+        // default, so an un-whitened generator never pays for this or changes
+        // a byte.
+        let whiten = match cached_whiten {
+            Some(cached) => Some(cached.clone()),
+            None => self.whiten_factors(metric, device),
+        };
         let bias = prompt_valid.map(|(valid, p)| {
             let mut values = vec![0.0f32; batch * total * total];
             for b in 0..batch {
@@ -2405,14 +2447,14 @@ impl<B: Backend<FloatElem = f32>> NcmGenerator<B> {
             None => prompt.map(|p| self.prompt_context(p, batch)).transpose()?,
         };
         let mut frame = self.local_at(level).is_none().then(|| {
-            self.frame(
+            self.frame_with_whiten(
                 batch,
                 len,
                 seq_len,
                 context
                     .as_ref()
                     .map(|c| (c.valid.as_slice(), c.embedded.dims()[1])),
-                &metric,
+                (&metric, prepared.and_then(|input| input.whiten.as_ref())),
                 &device,
             )
         });
@@ -2547,14 +2589,15 @@ impl<B: Backend<FloatElem = f32>> NcmGenerator<B> {
         };
         let device = u0.device();
         let need_logits = relax.attractor || relax.adaptive.is_some() || relax.record_step_logits;
-        // The attractors and metric are fixed for this level. Their norms are
-        // reused when training asks for it, and on every non-autodiff call
-        // (inference), which keeps the autodiff graph and its gradient
-        // reduction order untouched; the reuse is bit-identical on CPU
-        // (certificate `prepare_prompt_and_attractor_norms_preserves_logits`).
-        let norms = (relax.cache_attractor_norms
-            || (!B::ad_enabled(&device) && need_logits && relax.max_rounds() > 0))
-            .then(|| attractor_metric_norms(&attractors, &metric));
+        // The attractors and metric are fixed for this level. Reuse their
+        // norms across relaxation rounds by default (and on every non-autodiff
+        // call); callers can still set `cache_attractor_norms: false` under
+        // autodiff when comparing exact graph reduction order (certificate
+        // `prepare_prompt_and_attractor_norms_preserves_logits`).
+        let norms = (need_logits
+            && relax.max_rounds() > 0
+            && (relax.cache_attractor_norms || !B::ad_enabled(&device)))
+        .then(|| attractor_metric_norms(&attractors, &metric));
         let h = hidden as f64;
         let codes = self.codebook_size as f64;
         let rows = (batch * len) as f64;
@@ -4102,25 +4145,30 @@ fn complete_levels_with_stop<B: Backend, M: LevelModel<B>, C: ConceptCodec<B>>(
             dims == [batch, len, classes],
             "level {level} logits are {dims:?}, expected [{batch}, {len}, {classes}]"
         );
-        let device = logits.device();
-        let host = host_f32(logits.clone())?;
         let special = codec
             .lexical_tokens()
             .filter(|_| level + 1 == schedule.levels() && sampling.temperature == 0.0);
-        let drawn = match special {
-            Some(special) => host
-                .chunks_exact(len * classes)
-                .map(|row| {
-                    super::instruction::lexical_row_with_stop(row, classes, special, stopping)
-                })
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .flatten()
-                .map(i64::from)
-                .collect(),
-            None => sample_rows(&host, classes, sampling, rng)?,
+        let codes = if special.is_none() && sampling.temperature == 0.0 {
+            logits.clone().argmax(2).reshape([batch, len])
+        } else {
+            let device = logits.device();
+            let host = host_f32(logits.clone())?;
+            let drawn = match special {
+                Some(special) => host
+                    .chunks_exact(len * classes)
+                    .map(|row| {
+                        super::instruction::lexical_row_with_stop(row, classes, special, stopping)
+                    })
+                    .collect::<Result<Vec<_>>>()?
+                    .into_iter()
+                    .flatten()
+                    .map(i64::from)
+                    .collect(),
+                None => sample_rows(&host, classes, sampling, rng)?,
+            };
+            int_tensor::<B>(&drawn, batch, len, &device)
         };
-        run.codes.push(int_tensor::<B>(&drawn, batch, len, &device));
+        run.codes.push(codes);
         if record {
             run.inputs.push(zhat);
             run.logits.push(logits);
@@ -4376,12 +4424,10 @@ fn generate_with_stop_inner<B: Backend<FloatElem = f32>, C: SoftConceptCodec<B>>
     relax.record_prompt = false;
     let counting_codec = CountingCodec::new(codec);
     let mut field = ConceptFieldLm::new(model, &counting_codec, relax)?;
-    // Every level and MBR sample sees the same prompt and frozen metric.
+    // Every level and MBR sample sees the same prompt, frozen metric, and
+    // geodesic whitening factors.
     if let Some(prompt) = prompt.as_ref().filter(|p| !B::ad_enabled(&p.device())) {
-        field.prepared = Some(PreparedGeneration {
-            prompt: model.prompt_context(prompt, batch)?,
-            metric: model.full_metric(),
-        });
+        field.prepared = Some(model.prepare_generation(prompt, batch)?);
     }
     let counted = CountingLevelModel::new(&field);
     let mut sample_tokens = Vec::with_capacity(options.mbr_samples);
@@ -4604,7 +4650,10 @@ where
     F: FnMut(usize, &[u32]) -> f64,
 {
     let n = samples.len();
-    ensure!(n > 0 && batch > 0, "verified selection needs samples and rows");
+    ensure!(
+        n > 0 && batch > 0,
+        "verified selection needs samples and rows"
+    );
     let mut chosen = Vec::with_capacity(batch);
     let mut mean_distance = Vec::with_capacity(batch);
     for row in 0..batch {
@@ -5089,7 +5138,7 @@ impl Default for NcmComputeSchedule {
             self_condition_step_probability: 1.0,
             level_cost_exponent: 0.0,
             trim_prompt_padding: false,
-            cache_attractor_norms: false,
+            cache_attractor_norms: true,
             cache_codec_windows: 0,
             paired_batch_sampling: false,
             aligned_records: false,
@@ -5193,8 +5242,10 @@ pub enum LrShape {
     /// Linear warmup, then cosine from `peak_lr` to `min_lr`.
     #[default]
     WarmupCosine,
-    /// Warmup–stable–decay: linear warmup, `peak_lr` until `decay_start`,
-    /// then linear to `min_lr` at the last step.
+    /// Warmup–stable–decay: linear warmup, `peak_lr` through `decay_start`
+    /// inclusive, then linear decay starting at `decay_start + 1` to `min_lr`
+    /// at `steps` (delegates to [`crate::schedule::Wsd`] with `decay_start + 1`,
+    /// since `Wsd` begins decaying *at* its `decay_start`).
     WarmupStableDecay { decay_start: usize },
 }
 
@@ -5599,16 +5650,19 @@ impl NcmTrainConfig {
         match self.lr_shape {
             LrShape::WarmupCosine => self.lr_schedule().at(step),
             LrShape::WarmupStableDecay { decay_start } => {
-                if step < self.warmup_steps {
-                    // The warmup of `crate::schedule`: non-zero at step 0.
-                    return self.peak_lr * ((step + 1) as f64 / self.warmup_steps as f64).min(1.0);
+                // Step convention: `WarmupStableDecay` holds `peak_lr` through
+                // `decay_start` inclusive and first decays at `decay_start + 1`,
+                // reaching `min_lr` at `self.steps`. `crate::schedule::Wsd`
+                // begins decaying *at* its `decay_start` and reaches `min_lr`
+                // at `decay_start + decay_steps - 1`, so shift by 1 step.
+                crate::schedule::Wsd {
+                    peak: self.peak_lr,
+                    min_lr: self.min_lr,
+                    warmup_steps: self.warmup_steps,
+                    decay_start: decay_start.saturating_add(1),
+                    decay_steps: self.steps.saturating_sub(decay_start).max(1),
                 }
-                if step < decay_start {
-                    return self.peak_lr;
-                }
-                let span = self.steps.saturating_sub(decay_start).max(1);
-                let progress = ((step - decay_start) as f64 / span as f64).min(1.0);
-                self.peak_lr + (self.min_lr - self.peak_lr) * progress
+                .at(step)
             }
         }
     }
@@ -6543,7 +6597,7 @@ impl<B: AutodiffBackend<FloatElem = f32>> burn::module::ModuleVisitor<B>
 /// from the identity at 5 iterations and still 0.35 at 10 — a period-2
 /// cycle, not convergence. With Higham's coefficients the same fixture
 /// reaches a Gram error of ~4e-5 in the same five iterations.
-fn newton_schulz5<B: Backend<FloatElem = f32>>(matrix: Tensor<B, 2>) -> Tensor<B, 2> {
+fn newton_schulz5_untransposed<B: Backend<FloatElem = f32>>(matrix: Tensor<B, 2>) -> Tensor<B, 2> {
     let norm: f32 = matrix
         .clone()
         .powf_scalar(2.0)
@@ -6557,10 +6611,19 @@ fn newton_schulz5<B: Backend<FloatElem = f32>>(matrix: Tensor<B, 2>) -> Tensor<B
         let b = a
             .clone()
             .mul_scalar(-10.0 / 8.0)
-            .add(a.clone().matmul(a.clone()).mul_scalar(3.0 / 8.0));
+            .add(a.clone().matmul(a).mul_scalar(3.0 / 8.0));
         x = x.clone().mul_scalar(15.0 / 8.0).add(b.matmul(x));
     }
     x
+}
+
+fn newton_schulz5<B: Backend<FloatElem = f32>>(matrix: Tensor<B, 2>) -> Tensor<B, 2> {
+    let [rows, cols] = matrix.dims();
+    if rows > cols {
+        newton_schulz5_untransposed(matrix.transpose()).transpose()
+    } else {
+        newton_schulz5_untransposed(matrix)
+    }
 }
 
 /// One Muon update of a single 2-D weight (alien idea 12): momentum
@@ -6681,31 +6744,128 @@ fn spectral_norm(matrix: &[f64], rows: usize, cols: usize) -> f64 {
     w.iter().map(|x| x * x).sum::<f64>().sqrt()
 }
 
-/// Rescale one weight to the spectral cap when it exceeds it (alien idea
-/// 12, `W ← W · min(1, cap / σ_max(W))`), preserving its id.
+/// On-device power-iteration iterations on a weight's first sighting
+/// (cold start or after resume).
+const SPECTRAL_COLD_ITERS: usize = 32;
+/// On-device power-iteration iterations per warm training step
+/// (1 iteration = 2 matvecs: `W v` and `Wᵀ û`).
+const SPECTRAL_WARM_ITERS: usize = 1;
+
+/// Per-parameter warm-start right singular vectors kept on device for
+/// [`spectral_cap_apply`]. Starts cold after resume without changing
+/// checkpoint schemas.
+struct SpectralCapState<B: Backend> {
+    vectors: HashMap<burn::module::ParamId, Tensor<B, 2>>,
+}
+
+impl<B: Backend> Default for SpectralCapState<B> {
+    fn default() -> Self {
+        Self {
+            vectors: HashMap::new(),
+        }
+    }
+}
+
+fn init_spectral_vector<B: Backend<FloatElem = f32>>(
+    cols: usize,
+    device: &B::Device,
+) -> Tensor<B, 2> {
+    let values: Vec<f32> = (0..cols)
+        .map(|i| (((i * 7 + 3) as f64 * 0.37).sin() + 0.5) as f32)
+        .collect();
+    let v = float_tensor::<B, 2>(&values, [cols, 1], device);
+    let norm = v.clone().mul(v.clone()).sum().sqrt().clamp_min(1e-12);
+    v.div(norm.reshape([1, 1]))
+}
+
+/// One on-device power-iteration sweep (`u = W v`, `v' = Wᵀ û`) with zero
+/// host transfer. Returns `(v_next, sigma)` where `sigma = ‖Wᵀ û‖₂` stays
+/// linear in `W` and bounds `σ_max` tighter than `‖W v‖₂`.
+fn spectral_power_iter_step<B: Backend<FloatElem = f32>>(
+    weight: &Tensor<B, 2>,
+    v: Tensor<B, 2>,
+) -> (Tensor<B, 2>, Tensor<B, 1>) {
+    let cols = v.dims()[0];
+    let u = weight.clone().matmul(v.clone());
+    let u_norm = u.clone().mul(u.clone()).sum().sqrt();
+    let u_hat = u.div(u_norm.clamp_min(1e-12).reshape([1, 1]));
+    let v_new = weight.clone().transpose().matmul(u_hat);
+    let v_norm = v_new.clone().mul(v_new.clone()).sum().sqrt();
+    let finite_v = (v_norm.clone() - v_norm.clone()).equal_elem(0.0);
+    let nonzero_v = v_norm.clone().greater_elem(1e-12);
+    let valid_v = finite_v
+        .bool_and(nonzero_v)
+        .reshape([1, 1])
+        .repeat_dim(0, cols);
+    let candidate = v_new.div(v_norm.clone().clamp_min(1e-12).reshape([1, 1]));
+    let v_next = v.mask_where(valid_v, candidate);
+    (v_next, v_norm)
+}
+
+/// Warm-started on-device spectral-norm estimate for `weight` (zero D2H).
+fn spectral_norm_warm<B: Backend<FloatElem = f32>>(
+    id: burn::module::ParamId,
+    weight: &Tensor<B, 2>,
+    state: &mut SpectralCapState<B>,
+) -> Tensor<B, 1> {
+    let [_, cols] = weight.dims();
+    let device = weight.device();
+    let (mut v, iters) = match state.vectors.remove(&id) {
+        Some(prev) if prev.dims() == [cols, 1] => (prev, SPECTRAL_WARM_ITERS),
+        _ => (
+            init_spectral_vector::<B>(cols, &device),
+            SPECTRAL_COLD_ITERS,
+        ),
+    };
+    let mut sigma = Tensor::<B, 1>::zeros([1], &device);
+    for _ in 0..iters {
+        let (next, est) = spectral_power_iter_step(weight, v);
+        v = next;
+        sigma = est;
+    }
+    state.vectors.insert(id, v);
+    sigma
+}
+
+/// Rescale one weight on device to the spectral cap when it exceeds it
+/// (`W ← W · min(1, cap / σ_max(W))`), preserving its id and avoiding D2H.
+fn spectral_cap_weight_warm<B: AutodiffBackend<FloatElem = f32>>(
+    weight: &mut Param<Tensor<B, 2>>,
+    cap: f64,
+    state: &mut SpectralCapState<B::InnerBackend>,
+) {
+    let [rows, cols] = weight.val().dims();
+    if rows == 0 || cols == 0 || !cap.is_finite() || cap <= 0.0 {
+        return;
+    }
+    let w = weight.val().inner();
+    let device = w.device();
+    let sigma = spectral_norm_warm::<B::InnerBackend>(weight.id, &w, state);
+    let cap_f32 = cap as f32;
+    let finite = (sigma.clone() - sigma.clone()).equal_elem(0.0);
+    let safe_sigma = sigma.clamp_min(cap_f32);
+    let raw_scale = Tensor::<B::InnerBackend, 1>::full([1], cap_f32, &device).div(safe_sigma);
+    let ones = Tensor::<B::InnerBackend, 1>::ones([1], &device);
+    let scale = ones.mask_where(finite, raw_scale);
+    let scaled = w.mul(scale.reshape([1, 1]));
+    *weight = Param::initialized(weight.id, Tensor::<B, 2>::from_inner(scaled));
+}
+
+/// Cold-start single-weight spectral cap wrapper (used by certificates).
 fn spectral_cap_weight<B: AutodiffBackend<FloatElem = f32>>(
     weight: &mut Param<Tensor<B, 2>>,
     cap: f64,
 ) {
-    let [rows, cols] = weight.val().dims();
-    let host: Vec<f64> = weight
-        .val()
-        .inner()
-        .clone()
-        .into_data()
-        .convert::<f32>()
-        .iter::<f32>()
-        .map(f64::from)
-        .collect();
-    let sigma = spectral_norm(&host, rows, cols);
-    if sigma > cap && sigma.is_finite() && sigma > 0.0 {
-        let scaled = weight.val().inner().mul_scalar((cap / sigma) as f32);
-        *weight = Param::initialized(weight.id, Tensor::<B, 2>::from_inner(scaled));
-    }
+    let mut state = SpectralCapState::<B::InnerBackend>::default();
+    spectral_cap_weight_warm(weight, cap, &mut state);
 }
 
-/// Cap every field-layer weight (and expert weight) at `cap`.
-fn spectral_cap_apply<B: AutodiffBackend<FloatElem = f32>>(model: &mut NcmGenerator<B>, cap: f64) {
+/// Cap every field-layer weight (and expert weight) at `cap` on device.
+fn spectral_cap_apply<B: AutodiffBackend<FloatElem = f32>>(
+    model: &mut NcmGenerator<B>,
+    cap: f64,
+    state: &mut SpectralCapState<B::InnerBackend>,
+) {
     for layer in &mut model.layers {
         for weight in [
             &mut layer.query.weight,
@@ -6715,12 +6875,12 @@ fn spectral_cap_apply<B: AutodiffBackend<FloatElem = f32>>(model: &mut NcmGenera
             &mut layer.up.weight,
             &mut layer.down.weight,
         ] {
-            spectral_cap_weight(weight, cap);
+            spectral_cap_weight_warm(weight, cap, state);
         }
         if let Some(experts) = layer.experts.as_mut() {
             for expert in experts {
-                spectral_cap_weight(&mut expert.up.weight, cap);
-                spectral_cap_weight(&mut expert.down.weight, cap);
+                spectral_cap_weight_warm(&mut expert.up.weight, cap, state);
+                spectral_cap_weight_warm(&mut expert.down.weight, cap, state);
             }
         }
     }
@@ -7065,6 +7225,7 @@ where
             bail!("cannot start verified training: {reason}");
         }
     }
+    let mut spectral_state = SpectralCapState::<B::InnerBackend>::default();
     let batch = config.batch_size;
     let mut step = start_step;
     let mut rejected_forward = 0;
@@ -7925,7 +8086,7 @@ where
         // contribution by rescaling any weight past the cap, after the
         // step whichever path took it.
         if let Some(cap) = config.spectral_cap {
-            spectral_cap_apply::<B>(&mut model, cap);
+            spectral_cap_apply::<B>(&mut model, cap, &mut spectral_state);
         }
         report.compute.optimizer_secs += optimizer_started.elapsed().as_secs_f64();
         if report.steps_taken == 0 {
@@ -11879,6 +12040,10 @@ pub fn certificate_checks() -> Result<Vec<Certificate>> {
     .is_err();
     let refusal_residual =
         f64::from(u8::from(!refused_aligned)).max(f64::from(u8::from(!refused_unconditional)));
+    let ns5_residual = cert_ns5_transposed_matches_untransposed()?;
+    let verified_fast_residual = cert_verified_fast_path_matches_cloned_apply()?;
+    let whiten_cache_residual = cert_whiten_cache_matches_fresh()?;
+    let warm_power_residual = cert_warm_power_iter_tracks_cold_spectral_norm()?;
     Ok(vec![
         ncm_cert(
             "continuation_windows_are_off_by_default",
@@ -11904,7 +12069,264 @@ pub fn certificate_checks() -> Result<Vec<Certificate>> {
             gap.gap.abs(),
             0.0,
         ),
+        ncm_cert(
+            "ns5_transposed_matches_untransposed",
+            "newton_schulz5 transposes tall 4d x d matrices before iterating and transposes back at return, matching the untransposed Higham quintic iteration to tolerance.",
+            ns5_residual,
+            1e-5,
+        ),
+        ncm_cert(
+            "verified_fast_path_matches_cloned_apply",
+            "verified::apply_owned with retries = 0 and no batch-loss gate produces bit-identical weights, AdamW moments, step rate, and rejection count to verified::apply while rejecting non-finite updates and invalid rates.",
+            verified_fast_residual,
+            0.0,
+        ),
+        ncm_cert(
+            "whiten_cache_matches_fresh",
+            "PreparedGeneration caches geodesic per-head whitening factors and produces bit-identical frames and level logits to computing them fresh on a non-identity SPD metric.",
+            whiten_cache_residual,
+            0.0,
+        ),
+        ncm_cert(
+            "warm_power_iter_tracks_cold_spectral_norm",
+            "Warm-started on-device power iteration (1 sweep / 2 matvecs per warm step after cold start) tracks cold host f64 64-iter spectral_norm across drifting matrices within 1% relative error and handles zero/below-cap weights cleanly.",
+            warm_power_residual,
+            1e-2,
+        ),
     ])
+}
+
+fn cert_ns5_transposed_matches_untransposed() -> Result<f64> {
+    let device = Default::default();
+    let (rows, cols) = (16usize, 4usize);
+    let values: Vec<f32> = (0..rows * cols)
+        .map(|i| ((i * 17 + 5) as f32 * 0.31).sin() + ((i % 9) as f32 - 4.0) * 0.15)
+        .collect();
+    let matrix =
+        Tensor::<CertBackend, 2>::from_floats(TensorData::new(values, [rows, cols]), &device);
+    let got = newton_schulz5::<CertBackend>(matrix.clone());
+    let reference = newton_schulz5_untransposed::<CertBackend>(matrix);
+    ensure!(
+        got.dims() == [rows, cols] && reference.dims() == [rows, cols],
+        "newton_schulz5 changed shape: got {:?}, ref {:?}",
+        got.dims(),
+        reference.dims()
+    );
+    max_abs_diff(&got, &reference)
+}
+
+fn cert_verified_fast_path_matches_cloned_apply() -> Result<f64> {
+    let device = Default::default();
+    let config = cert_config();
+    let (codec, _) = cert_fixture(&config)?;
+    let model = NcmGenerator::<CertAutodiff>::new(&config, &CodecShape::of(&codec)?, &device)?;
+    crate::tensor_ext::force_initialization(&model);
+    let optimizer = new_optimizer(&NcmTrainConfig::default());
+    let id_embed = model.level_embed.id;
+    let id_query = model.layers[0].query.weight.id;
+    let embed_grad =
+        Tensor::<CertBackend, 2>::ones(model.level_embed.val().dims(), &device).mul_scalar(0.25);
+    let query_grad =
+        Tensor::<CertBackend, 2>::ones(model.layers[0].query.weight.val().dims(), &device)
+            .mul_scalar(-0.125);
+    let mut fast_grads = GradientsParams::new();
+    fast_grads.register(id_embed, embed_grad.clone());
+    fast_grads.register(id_query, query_grad.clone());
+    let mut ref_grads = GradientsParams::new();
+    ref_grads.register(id_embed, embed_grad);
+    ref_grads.register(id_query, query_grad);
+    let policy = VerifiedUpdates {
+        retries: 0,
+        backoff: 0.5,
+        max_batch_loss_increase: None,
+    };
+    let fast = verified::apply_owned(
+        model.clone(),
+        optimizer.clone(),
+        fast_grads,
+        0.05,
+        policy,
+        |_| bail!("apply_owned fast path must not evaluate batch_loss"),
+    )?;
+    let cloned = verified::apply(&model, &optimizer, &ref_grads, 0.05, policy, |_| {
+        bail!("apply with no batch-loss limit must not evaluate batch_loss")
+    })?;
+    let mut residual = max_abs_diff(
+        &fast.model.level_embed.val(),
+        &cloned.model.level_embed.val(),
+    )?;
+    residual = residual.max(max_abs_diff(
+        &fast.model.layers[0].query.weight.val(),
+        &cloned.model.layers[0].query.weight.val(),
+    )?);
+    let fast_rec = fast.optimizer.to_record();
+    let cloned_rec = cloned.optimizer.to_record();
+    for id in [id_embed, id_query] {
+        let f_mom = fast_rec
+            .get(&id)
+            .context("fast optimizer missing state")?
+            .clone()
+            .into_state::<2>()
+            .momentum;
+        let c_mom = cloned_rec
+            .get(&id)
+            .context("cloned optimizer missing state")?
+            .clone()
+            .into_state::<2>()
+            .momentum;
+        residual = residual.max(f_mom.time.abs_diff(c_mom.time) as f64);
+        residual = residual.max(max_abs_diff(&f_mom.moment_1, &c_mom.moment_1)?);
+        residual = residual.max(max_abs_diff(&f_mom.moment_2, &c_mom.moment_2)?);
+    }
+    residual = residual
+        .max(fast.rejected.abs_diff(cloned.rejected) as f64)
+        .max((fast.rate - cloned.rate).abs());
+
+    // Preserve finiteness and rate rejection on the fast path.
+    let mut nan_grads = GradientsParams::new();
+    nan_grads.register(
+        id_embed,
+        Tensor::<CertBackend, 2>::full(model.level_embed.val().dims(), f32::NAN, &device),
+    );
+    let rejected_nan = verified::apply_owned(
+        model.clone(),
+        optimizer.clone(),
+        nan_grads,
+        0.05,
+        policy,
+        |_| Ok(0.0),
+    );
+    ensure!(
+        rejected_nan.is_err(),
+        "apply_owned must reject a non-finite post-step state"
+    );
+    let rejected_rate = verified::apply_owned(
+        model,
+        optimizer,
+        GradientsParams::new(),
+        0.0,
+        policy,
+        |_| Ok(0.0),
+    );
+    ensure!(
+        rejected_rate.is_err(),
+        "apply_owned must reject a non-positive learning rate"
+    );
+    Ok(residual)
+}
+
+fn cert_whiten_cache_matches_fresh() -> Result<f64> {
+    let mut config = cert_config();
+    config.rope_geodesic = true;
+    let (codec, model) = cert_fixture(&config)?;
+    let device = Default::default();
+    let prompt = cert_prompt(&device);
+    let batch = prompt.dims()[0];
+    let prepared = model.prepare_generation(&prompt, batch)?;
+    ensure!(
+        prepared.whiten.is_some(),
+        "geodesic prepare_generation must cache whitening factors"
+    );
+    let input = codec.reconstruct(&[], batch)?;
+    let relax = config.relax();
+    let mut residual = 0.0f64;
+    for level in 0..codec.schedule().levels() {
+        let fresh = model.forward_level(&codec, level, input.clone(), Some(&prompt), &relax)?;
+        let cached = model.forward_level_prepared(
+            &codec,
+            level,
+            input.clone(),
+            None,
+            Some(&prepared),
+            &relax,
+        )?;
+        residual = residual.max(max_abs_diff(&fresh.logits, &cached.logits)?);
+    }
+    // Also exercise a non-identity metric whose per-head blocks differ.
+    let (hidden, heads) = (config.hidden, config.heads);
+    let head_dim = hidden / heads;
+    let a0: [[f64; 2]; 4] = [[1.0, 0.3], [0.0, 0.8], [0.2, 0.0], [0.1, 0.4]];
+    let a1: [[f64; 2]; 4] = [[0.2, 1.1], [0.7, 0.0], [0.0, 0.3], [0.5, 0.2]];
+    let mut values = vec![0.0f32; hidden * hidden];
+    for (h, a) in [&a0, &a1].iter().enumerate() {
+        let eps = if h == 0 { 0.5 } else { 0.25 };
+        for i in 0..head_dim {
+            for j in 0..head_dim {
+                let mut sum: f64 = (0..2).map(|t| a[i][t] * a[j][t]).sum();
+                if i == j {
+                    sum += eps;
+                }
+                values[(h * head_dim + i) * hidden + (h * head_dim + j)] = sum as f32;
+            }
+        }
+    }
+    let metric = float_tensor::<CertBackend, 2>(&values, [hidden, hidden], &device);
+    let cached_whiten = model
+        .whiten_factors(&metric, &device)
+        .context("geodesic generator must build whitening factors")?;
+    let fresh_frame = model.frame(1, 4, 16, None, &metric, &device);
+    let cached_frame =
+        model.frame_with_whiten(1, 4, 16, None, (&metric, Some(&cached_whiten)), &device);
+    let fresh_w = fresh_frame
+        .whiten
+        .context("fresh geodesic frame missing whitening factors")?;
+    let cached_w = cached_frame
+        .whiten
+        .context("cached geodesic frame missing whitening factors")?;
+    residual = residual.max(max_abs_diff(&fresh_w, &cached_w)?);
+    Ok(residual)
+}
+
+fn cert_warm_power_iter_tracks_cold_spectral_norm() -> Result<f64> {
+    let device = Default::default();
+    let (rows, cols) = (16usize, 8usize);
+    let mut data: Vec<f32> = (0..rows * cols)
+        .map(|i| ((i * 13 + 5) as f32 * 0.29).sin() + ((i % 5) as f32 - 2.0) * 0.3)
+        .collect();
+    let id = burn::module::ParamId::new();
+    let mut state = SpectralCapState::<CertBackend>::default();
+    let mut worst_rel = 0.0f64;
+    for step in 0..12usize {
+        if step > 0 {
+            for (i, v) in data.iter_mut().enumerate() {
+                *v += 0.05 * (((step * 31 + i * 7) as f32) * 0.17).sin();
+            }
+        }
+        let tensor = float_tensor::<CertBackend, 2>(&data, [rows, cols], &device);
+        let warm = f64::from(spectral_norm_warm(id, &tensor, &mut state).into_scalar());
+        let host: Vec<f64> = data.iter().map(|&v| f64::from(v)).collect();
+        let cold = spectral_norm(&host, rows, cols);
+        let rel = (warm - cold).abs() / cold.max(1e-12);
+        worst_rel = worst_rel.max(rel);
+    }
+    // Check zero matrix and below-cap matrix stay untouched and finite.
+    let zero_values = vec![0.0f32; rows * cols];
+    let mut zero_param = Param::from_tensor(float_tensor::<CertAutodiff, 2>(
+        &zero_values,
+        [rows, cols],
+        &device,
+    ));
+    let mut cap_state = SpectralCapState::<CertBackend>::default();
+    spectral_cap_weight_warm::<CertAutodiff>(&mut zero_param, 2.0, &mut cap_state);
+    let zero_after = host_f32(zero_param.val().inner())?;
+    ensure!(
+        zero_after.iter().all(|&v| v == 0.0),
+        "spectral cap altered a zero matrix"
+    );
+    let small_values: Vec<f32> = (0..rows * cols)
+        .map(|i| if i % (cols + 1) == 0 { 0.5 } else { 0.0 })
+        .collect();
+    let mut small_param = Param::from_tensor(float_tensor::<CertAutodiff, 2>(
+        &small_values,
+        [rows, cols],
+        &device,
+    ));
+    spectral_cap_weight_warm::<CertAutodiff>(&mut small_param, 2.0, &mut cap_state);
+    let small_after = host_f32(small_param.val().inner())?;
+    for (got, want) in small_after.iter().zip(&small_values) {
+        worst_rel = worst_rel.max(f64::from((got - want).abs()));
+    }
+    Ok(worst_rel)
 }
 
 /// The self-speculative draft through the **real** decoder: `Speculation`
@@ -12128,10 +12550,7 @@ fn cert_invariant_reuse() -> Result<f64> {
     let device = Default::default();
     let prompt = cert_prompt(&device);
     let batch = prompt.dims()[0];
-    let prepared = PreparedGeneration {
-        prompt: model.prompt_context(&prompt, batch)?,
-        metric: model.full_metric(),
-    };
+    let prepared = model.prepare_generation(&prompt, batch)?;
     let relax = RelaxOptions {
         steps: 3,
         record_states: true,
@@ -12523,12 +12942,13 @@ mod tests {
         Ok(())
     }
 
-    /// The continuation certificates hold exactly: every residual is within
-    /// its (zero) tolerance, including the gap of a window against itself.
+    /// Every certificate returned by `certificate_checks` holds within its
+    /// registered tolerance; the continuation checks and exact-parity fast-path
+    /// checks remain exact (tolerance 0.0).
     #[test]
     fn continuation_certificate_checks_are_exact() -> anyhow::Result<()> {
         let checks = certificate_checks()?;
-        assert_eq!(checks.len(), 4);
+        assert_eq!(checks.len(), 8);
         for check in &checks {
             assert!(
                 check.residual <= check.tolerance,
@@ -12537,9 +12957,14 @@ mod tests {
                 check.residual,
                 check.tolerance
             );
+            let want_tol = match check.name {
+                "ns5_transposed_matches_untransposed" => 1e-5,
+                "warm_power_iter_tracks_cold_spectral_norm" => 1e-2,
+                _ => 0.0,
+            };
             assert_eq!(
-                check.tolerance, 0.0,
-                "{} must be an exact identity",
+                check.tolerance, want_tol,
+                "{} must keep its registered tolerance",
                 check.name
             );
         }
@@ -13615,7 +14040,11 @@ mod tests {
             vec![vec![9u32, 8, 7]],
         ];
         let mbr = mbr_select(&samples, 1)?;
-        assert_eq!(mbr.chosen, vec![0], "majority consensus picks the wrong answer");
+        assert_eq!(
+            mbr.chosen,
+            vec![0],
+            "majority consensus picks the wrong answer"
+        );
         let verified = select_verified_trajectory(&samples, 1, |_, toks| {
             if toks == [9, 8, 7] {
                 1.0
@@ -13625,13 +14054,183 @@ mod tests {
                 f64::NAN
             }
         })?;
-        assert_eq!(verified.chosen, vec![3], "verified minority must beat wrong consensus");
+        assert_eq!(
+            verified.chosen,
+            vec![3],
+            "verified minority must beat wrong consensus"
+        );
 
         let nan_case = vec![vec![vec![5u32]], vec![vec![6u32]]];
-        let picked = select_verified_trajectory(&nan_case, 1, |_, toks| {
-            if toks == [5] { f64::NAN } else { 0.0 }
-        })?;
-        assert_eq!(picked.chosen, vec![1], "NaN score must never beat a finite score");
+        let picked =
+            select_verified_trajectory(
+                &nan_case,
+                1,
+                |_, toks| {
+                    if toks == [5] {
+                        f64::NAN
+                    } else {
+                        0.0
+                    }
+                },
+            )?;
+        assert_eq!(
+            picked.chosen,
+            vec![1],
+            "NaN score must never beat a finite score"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_cache_attractor_norms_default_and_grad_parity() -> Result<()> {
+        assert!(NcmComputeSchedule::default().cache_attractor_norms);
+        let mut config = cert_config();
+        config.thinking_steps = 3;
+        config.dropout = 0.0;
+        assert!(config.relax().cache_attractor_norms);
+
+        let device = Default::default();
+        let schedule = LevelSchedule::new(vec![1, 2, 4, 8])?;
+        let codec = ReferenceCodec::<CertAutodiff>::new(
+            schedule,
+            12,
+            6,
+            crate::tokenizer::VOCAB_SIZE,
+            7,
+            &device,
+        )?;
+        let model = NcmGenerator::<CertAutodiff>::new(&config, &CodecShape::of(&codec)?, &device)?;
+        let prompt = int_tensor::<CertAutodiff>(&[1, 2, 3, 4], 1, 4, &device);
+        let zhat = codec.reconstruct(&[], 1)?;
+
+        let uncached = RelaxOptions {
+            cache_attractor_norms: false,
+            ..config.relax()
+        };
+        let cached = RelaxOptions {
+            cache_attractor_norms: true,
+            ..config.relax()
+        };
+        let out_uncached =
+            model.forward_level(&codec, 2, zhat.clone(), Some(&prompt), &uncached)?;
+        let out_cached = model.forward_level(&codec, 2, zhat, Some(&prompt), &cached)?;
+        assert_eq!(max_abs_diff(&out_uncached.logits, &out_cached.logits)?, 0.0);
+
+        let g_uncached = GradientsParams::from_grads(
+            out_uncached.logits.powf_scalar(2.0).mean().backward(),
+            &model,
+        );
+        let g_cached = GradientsParams::from_grads(
+            out_cached.logits.powf_scalar(2.0).mean().backward(),
+            &model,
+        );
+
+        struct GradDiff<'a> {
+            a: &'a GradientsParams,
+            b: &'a GradientsParams,
+            max_diff: f64,
+            checked: usize,
+        }
+        impl burn::module::ModuleVisitor<CertAutodiff> for GradDiff<'_> {
+            fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<CertAutodiff, D>>) {
+                let ga = self.a.get::<CertBackend, D>(param.id);
+                let gb = self.b.get::<CertBackend, D>(param.id);
+                assert_eq!(ga.is_some(), gb.is_some());
+                if let (Some(ga), Some(gb)) = (ga, gb) {
+                    let va: Vec<f32> = ga.into_data().convert::<f32>().iter::<f32>().collect();
+                    let vb: Vec<f32> = gb.into_data().convert::<f32>().iter::<f32>().collect();
+                    assert_eq!(va.len(), vb.len());
+                    for (x, y) in va.iter().zip(&vb) {
+                        self.max_diff = self.max_diff.max(f64::from((x - y).abs()));
+                    }
+                    self.checked += 1;
+                }
+            }
+        }
+        let mut diff = GradDiff {
+            a: &g_uncached,
+            b: &g_cached,
+            max_diff: 0.0,
+            checked: 0,
+        };
+        model.visit(&mut diff);
+        assert!(diff.checked > 0);
+        assert!(
+            diff.max_diff <= 1e-5,
+            "attractor norm caching drifted gradients by {}",
+            diff.max_diff
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_non_lexical_greedy_matches_host_argmax() -> Result<()> {
+        let config = cert_config();
+        let (codec, model) = cert_fixture(&config)?;
+        let device = Default::default();
+        let prompt = cert_prompt(&device);
+        let batch = prompt.dims()[0];
+        let field = ConceptFieldLm::new(&model, &codec, config.relax())?;
+        let mut rng = ChaCha12Rng::seed_from_u64(0);
+        let run = complete_levels_with_stop(
+            &field,
+            &codec,
+            Some(prompt),
+            Vec::new(),
+            (
+                batch,
+                &CodeSampling::greedy(),
+                true,
+                super::super::instruction::LexicalStop::Natural,
+            ),
+            &mut rng,
+        )?;
+        assert_eq!(run.codes.len(), run.logits.len());
+        let classes = codec.codebook_size();
+        for (codes, logits) in run.codes.iter().zip(&run.logits) {
+            let got = host_i64(codes.clone())?;
+            let want = argmax_rows(&host_f32(logits.clone())?, classes);
+            assert_eq!(got, want);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_wsd_delegation_boundary_cases() -> Result<()> {
+        for (steps, warmup_steps, decay_start) in [
+            (16, 0, 0),
+            (16, 0, 8),
+            (16, 4, 4),
+            (16, 4, 8),
+            (16, 4, 16),
+            (1, 0, 1),
+        ] {
+            let cfg = NcmTrainConfig {
+                steps,
+                warmup_steps,
+                peak_lr: 0.25,
+                min_lr: 0.0625,
+                lr_shape: LrShape::WarmupStableDecay { decay_start },
+                ..NcmTrainConfig::default()
+            };
+            cfg.validate()?;
+            for step in 0..=steps + 2 {
+                let expected = if step < warmup_steps {
+                    cfg.peak_lr * ((step + 1) as f64 / warmup_steps as f64).min(1.0)
+                } else if step < decay_start {
+                    cfg.peak_lr
+                } else {
+                    let span = steps.saturating_sub(decay_start).max(1);
+                    let progress = ((step - decay_start) as f64 / span as f64).min(1.0);
+                    cfg.peak_lr + (cfg.min_lr - cfg.peak_lr) * progress
+                };
+                assert_eq!(
+                    cfg.learning_rate(step),
+                    expected,
+                    "steps={steps} warmup={warmup_steps} decay_start={decay_start} step={step}"
+                );
+            }
+        }
         Ok(())
     }
 }

@@ -2285,12 +2285,18 @@ pub(in crate::ncm) fn train_tokenizer_reporting<B: AutodiffBackend<FloatElem = f
             "step {step}: the gradient norm is {grad_norm}; refusing to apply it"
         );
         let clip_scale = clip_gradients(&mut grads, &trainee, grad_norm, config.clip_norm as f32);
-        let accepted = verified::apply(
-            &trainee,
-            &optim,
-            &grads,
+        // Codec training checks loss and gradient-norm finiteness before the
+        // step and has no batch-loss gate, so take the non-cloning fast path
+        // while keeping post-step state finiteness checking.
+        let accepted = verified::apply_owned(
+            trainee,
+            optim,
+            grads,
             lr,
-            VerifiedUpdates::default(),
+            VerifiedUpdates {
+                retries: 0,
+                ..VerifiedUpdates::default()
+            },
             |_| Ok(0.0),
         )
         .with_context(|| format!("codec step {} was not committed", step + 1))?;

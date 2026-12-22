@@ -57,6 +57,41 @@ pub(in crate::ncm) struct Accepted<B: AutodiffBackend, M: AutodiffModule<B>> {
     pub rejected: usize,
 }
 
+/// Apply a single AdamW update without cloning `model`, `optimizer`, or
+/// `gradients` when no batch-loss gate and no retries are requested.
+///
+/// The post-step finiteness and learning-rate checks still run. Any policy
+/// with retries or a batch-loss limit falls back to [`apply`].
+pub(in crate::ncm) fn apply_owned<B, M, F>(
+    model: M,
+    mut optimizer: Adam<B, M>,
+    gradients: GradientsParams,
+    rate: f64,
+    policy: VerifiedUpdates,
+    batch_loss: F,
+) -> Result<Accepted<B, M>>
+where
+    B: AutodiffBackend<FloatElem = f32>,
+    M: AutodiffModule<B>,
+    F: Fn(&M) -> Result<f64>,
+{
+    if policy.max_batch_loss_increase.is_none() && policy.retries == 0 {
+        let model = optimizer.step(rate, model, gradients);
+        if let Some(reason) = invalid_state(&model, &optimizer).or_else(|| {
+            (!rate.is_finite() || rate <= 0.0).then(|| format!("invalid retry rate {rate}"))
+        }) {
+            bail!("update rejected after 1 attempts: {reason}");
+        }
+        return Ok(Accepted {
+            model,
+            optimizer,
+            rate,
+            rejected: 0,
+        });
+    }
+    apply(&model, &optimizer, &gradients, rate, policy, batch_loss)
+}
+
 pub(in crate::ncm) fn apply<B, M, F>(
     model: &M,
     optimizer: &Adam<B, M>,
