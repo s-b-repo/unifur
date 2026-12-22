@@ -28,11 +28,13 @@ burn-autodiff = { version = "0.21", default-features = false, features = ["std"]
 burn-ndarray = { version = "0.21", features = ["multi-threads", "simd"] }
 burn-nn = { version = "0.21", default-features = false, features = ["std"] }
 burn-optim = { version = "0.21", default-features = false, features = ["std"] }
-burn-wgpu = { version = "0.21", default-features = false, features = ["std"], optional = true }
+burn-wgpu = { version = "0.21", default-features = false, features = ["std", "autotune"], optional = true }
 # The CUDA backend for the GPU box (`--features cuda`). It resolves and builds
 # offline from the locked registry; it needs the NVIDIA driver (and NVRTC) only
-# at run time.
-burn-cuda = { version = "0.21", default-features = false, features = ["std"], optional = true }
+# at run time. `fusion` stays off here because `Cargo.lock` omits `burn-fusion`
+# under `burn-wgpu`/`burn-cuda` (defer until lock update + SM86 soak);
+# `cuda-ptx-wmma` stays off pending SM86 benchmarking.
+burn-cuda = { version = "0.21", default-features = false, features = ["std", "autotune"], optional = true }
 wgpu-types = { version = "29", optional = true }
 clap = { version = "4", features = ["derive"] }
 # Already compiled transitively (via idna): exact \p{L}/\p{M}/\p{N} classes

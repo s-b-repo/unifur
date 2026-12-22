@@ -185,6 +185,8 @@ struct LmArchArgs {
 enum LmBackend {
     Cpu,
     Wgpu,
+    #[cfg(feature = "cuda")]
+    Cuda,
 }
 
 #[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
@@ -209,7 +211,7 @@ impl From<LmAccumulationWeightingArg> for train::LmAccumulationWeighting {
 struct LmRuntimeArgs {
     #[arg(long, value_enum, default_value = "cpu")]
     backend: LmBackend,
-    #[arg(long, value_name = "cpu|discrete:N|integrated:N|virtual:N")]
+    #[arg(long, value_name = "cpu|discrete:N|integrated:N|virtual:N|cuda:N")]
     device: Option<String>,
 }
 
@@ -227,9 +229,54 @@ impl LmRuntimeArgs {
                     "WGPU support is not compiled in; rebuild with cargo build --features wgpu --bin dblocks"
                 );
             }
+            #[cfg(feature = "cuda")]
+            LmBackend::Cuda => {
+                parse_cuda_device(self.device.as_deref().unwrap_or("cuda:0"))?;
+            }
         }
         Ok(())
     }
+}
+
+/// Parse a CUDA device specifier (`cuda:N` or `discrete:N`) into a zero-based
+/// device index bounded to `u16::MAX` to match `CudaDevice::to_id`.
+#[cfg(any(feature = "cuda", test))]
+fn parse_cuda_device(text: &str) -> Result<usize> {
+    let (kind, index) = text
+        .split_once(':')
+        .context("CUDA device must be cuda:N or discrete:N (zero-based index)")?;
+    anyhow::ensure!(
+        matches!(kind, "cuda" | "discrete"),
+        "CUDA device must be cuda:N or discrete:N; CPU, integrated and virtual adapters are not accepted"
+    );
+    let index: usize = index
+        .parse()
+        .context("CUDA device index must be a non-negative integer")?;
+    anyhow::ensure!(
+        index <= u16::MAX as usize,
+        "CUDA device index must be at most {}",
+        u16::MAX
+    );
+    Ok(index)
+}
+
+#[cfg(feature = "cuda")]
+fn lm_cuda_device(args: &LmRuntimeArgs) -> Result<burn_cuda::CudaDevice> {
+    let index = parse_cuda_device(args.device.as_deref().unwrap_or("cuda:0"))?;
+    let device = burn_cuda::CudaDevice::new(index);
+    let init = std::panic::catch_unwind(|| {
+        <burn_cuda::Cuda<f32, i32> as burn::tensor::backend::Backend>::sync(&device)
+    })
+    .map_err(|err| {
+        anyhow::anyhow!(
+            "CUDA initialization failed for cuda:{index}: {}",
+            panic_message(err.as_ref())
+        )
+    })?;
+    init.map_err(|err| anyhow::anyhow!("CUDA initialization failed for cuda:{index}: {err}"))?;
+    let name = <burn_cuda::Cuda<f32, i32> as burn::tensor::backend::Backend>::name(&device);
+    eprintln!("backend=cuda device=cuda:{index} name={name:?}");
+    Ok(device)
 }
 
 /// The adapter classes this crate will drive. A closed set, so the parser
@@ -5249,17 +5296,26 @@ fn cmd_geom(action: GeomAction) -> Result<()> {
         };
     };
     runtime.validate()?;
-    if runtime.backend == LmBackend::Wgpu {
-        #[cfg(feature = "wgpu")]
-        {
-            let device = lm_wgpu_device(runtime)?;
-            return cmd_geom_backend::<burn_wgpu::Wgpu<f32, i32>>(action, device);
+    match runtime.backend {
+        LmBackend::Cpu => {
+            eprintln!("backend=cpu device=NdArray(Cpu) dtype=f32");
+            cmd_geom_backend::<Eval>(action, Default::default())
         }
-        #[cfg(not(feature = "wgpu"))]
-        anyhow::bail!("WGPU support is not compiled in; rebuild with --features wgpu");
+        LmBackend::Wgpu => {
+            #[cfg(feature = "wgpu")]
+            {
+                let device = lm_wgpu_device(runtime)?;
+                cmd_geom_backend::<burn_wgpu::Wgpu<f32, i32>>(action, device)
+            }
+            #[cfg(not(feature = "wgpu"))]
+            anyhow::bail!("WGPU support is not compiled in; rebuild with --features wgpu");
+        }
+        #[cfg(feature = "cuda")]
+        LmBackend::Cuda => {
+            let device = lm_cuda_device(runtime)?;
+            cmd_geom_backend::<burn_cuda::Cuda<f32, i32>>(action, device)
+        }
     }
-    eprintln!("backend=cpu device=NdArray(Cpu) dtype=f32");
-    cmd_geom_backend::<Eval>(action, Default::default())
 }
 
 fn cmd_geom_data(
@@ -6526,6 +6582,15 @@ fn cmd_ncm(action: diffusionblocks::ncm::cli::NcmAction, runtime: &LmRuntimeArgs
             #[cfg(not(feature = "wgpu"))]
             anyhow::bail!("WGPU support is not compiled in; rebuild with --features wgpu");
         }
+        #[cfg(feature = "cuda")]
+        LmBackend::Cuda => {
+            anyhow::ensure!(
+                !matches!(&action, NcmAction::Released(_) | NcmAction::ReleasedTune(_)),
+                "converted release inference and tuning require the CPU runtime"
+            );
+            let device = lm_cuda_device(runtime)?;
+            cli::run_native::<burn_cuda::Cuda<f32, i32>>(action, &device, progress)?
+        }
     };
     print!("{}", report.render());
     Ok(())
@@ -6540,16 +6605,25 @@ fn cmd_lm(action: LmAction) -> Result<()> {
     };
     if let Some(runtime) = runtime {
         runtime.validate()?;
-        if runtime.backend == LmBackend::Wgpu {
-            #[cfg(feature = "wgpu")]
-            {
-                let device = lm_wgpu_device(runtime)?;
-                return cmd_lm_backend::<burn_wgpu::Wgpu<f32, i32>>(action, device);
+        match runtime.backend {
+            LmBackend::Cpu => {
+                eprintln!("backend=cpu device=NdArray(Cpu) dtype=f32");
             }
-            #[cfg(not(feature = "wgpu"))]
-            anyhow::bail!("WGPU support is not compiled in; rebuild with --features wgpu");
+            LmBackend::Wgpu => {
+                #[cfg(feature = "wgpu")]
+                {
+                    let device = lm_wgpu_device(runtime)?;
+                    return cmd_lm_backend::<burn_wgpu::Wgpu<f32, i32>>(action, device);
+                }
+                #[cfg(not(feature = "wgpu"))]
+                anyhow::bail!("WGPU support is not compiled in; rebuild with --features wgpu");
+            }
+            #[cfg(feature = "cuda")]
+            LmBackend::Cuda => {
+                let device = lm_cuda_device(runtime)?;
+                return cmd_lm_backend::<burn_cuda::Cuda<f32, i32>>(action, device);
+            }
         }
-        eprintln!("backend=cpu device=NdArray(Cpu) dtype=f32");
     }
     cmd_lm_backend::<Eval>(action, Default::default())
 }
@@ -13077,5 +13151,180 @@ mod router_cli_tests {
         })?;
         std::fs::remove_dir_all(&dir)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod cuda_cli_tests {
+    use super::*;
+
+    #[test]
+    fn cuda_device_spec_validates_bounds_and_kind() -> Result<()> {
+        assert_eq!(parse_cuda_device("cuda:0")?, 0);
+        assert_eq!(parse_cuda_device("cuda:3")?, 3);
+        assert_eq!(parse_cuda_device("discrete:0")?, 0);
+        assert_eq!(parse_cuda_device("discrete:7")?, 7);
+        assert_eq!(parse_cuda_device("cuda:65535")?, u16::MAX as usize);
+        for bad in [
+            "",
+            "cpu",
+            "cuda",
+            "integrated:0",
+            "virtual:0",
+            "cuda:-1",
+            "cuda:abc",
+            "cuda:65536",
+            "discrete:65536",
+        ] {
+            assert!(
+                parse_cuda_device(bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_backend_flag_parses_and_validates() -> Result<()> {
+        let cli = Cli::try_parse_from([
+            "dblocks",
+            "ncm",
+            "--backend",
+            "cuda",
+            "generate",
+            "--tokenizer",
+            "t",
+            "--generator",
+            "g",
+            "--prompt",
+            "hi",
+        ])?;
+        let Command::Ncm { runtime, .. } = cli.command else {
+            anyhow::bail!("not an ncm command")
+        };
+        assert_eq!(runtime.backend, LmBackend::Cuda);
+        runtime.validate()?;
+
+        let cli = Cli::try_parse_from([
+            "dblocks",
+            "ncm",
+            "--backend",
+            "cuda",
+            "--device",
+            "cuda:1",
+            "generate",
+            "--tokenizer",
+            "t",
+            "--generator",
+            "g",
+            "--prompt",
+            "hi",
+        ])?;
+        let Command::Ncm { runtime, .. } = cli.command else {
+            anyhow::bail!("not an ncm command")
+        };
+        assert_eq!(runtime.backend, LmBackend::Cuda);
+        runtime.validate()?;
+
+        let cli = Cli::try_parse_from([
+            "dblocks",
+            "ncm",
+            "--backend",
+            "cuda",
+            "--device",
+            "discrete:0",
+            "generate",
+            "--tokenizer",
+            "t",
+            "--generator",
+            "g",
+            "--prompt",
+            "hi",
+        ])?;
+        let Command::Ncm { runtime, .. } = cli.command else {
+            anyhow::bail!("not an ncm command")
+        };
+        assert_eq!(runtime.backend, LmBackend::Cuda);
+        runtime.validate()?;
+
+        for bad in ["cpu", "integrated:0", "virtual:0", "cuda:65536"] {
+            let cli = Cli::try_parse_from([
+                "dblocks",
+                "ncm",
+                "--backend",
+                "cuda",
+                "--device",
+                bad,
+                "generate",
+                "--tokenizer",
+                "t",
+                "--generator",
+                "g",
+                "--prompt",
+                "hi",
+            ])?;
+            let Command::Ncm { runtime, .. } = cli.command else {
+                anyhow::bail!("not an ncm command")
+            };
+            assert!(
+                runtime.validate().is_err(),
+                "expected --device {bad} to fail validation"
+            );
+        }
+
+        let cli = Cli::try_parse_from([
+            "dblocks",
+            "lm",
+            "train",
+            "--backend",
+            "cuda",
+            "--device",
+            "cuda:0",
+            "--corpus",
+            "c.bin",
+            "--out-dir",
+            "o",
+        ])?;
+        let Command::Lm { action } = cli.command else {
+            anyhow::bail!("not an lm command")
+        };
+        let LmAction::Train(args) = action else {
+            anyhow::bail!("not lm train")
+        };
+        assert_eq!(args.runtime.backend, LmBackend::Cuda);
+        args.runtime.validate()?;
+        Ok(())
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    #[test]
+    fn cuda_backend_flag_rejected_when_feature_disabled() {
+        assert!(Cli::try_parse_from([
+            "dblocks",
+            "ncm",
+            "--backend",
+            "cuda",
+            "generate",
+            "--tokenizer",
+            "t",
+            "--generator",
+            "g",
+            "--prompt",
+            "hi",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "dblocks",
+            "lm",
+            "train",
+            "--backend",
+            "cuda",
+            "--corpus",
+            "c.bin",
+            "--out-dir",
+            "o",
+        ])
+        .is_err());
     }
 }
