@@ -26,7 +26,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
@@ -39,7 +39,7 @@ jobs:
           mkdir -p runtime
           cp target/release/dblocks target/release/examples/{fused_scene,mosme_image} runtime/
           ./runtime/dblocks verify --group geomfusion
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: fusion-image-runtime
           path: runtime/
@@ -52,10 +52,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 100
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: fusion-image-runtime
           path: runtime
@@ -66,7 +66,7 @@ jobs:
           mkdir -p backbone
           ./runtime/fused_scene warmup --corpus data/scenes/train.geom.bin --steps 1500 --max-seconds 1800 --out backbone \
             | tee backbone/train.log
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: fused-backbone-and-scenes
           path: |
@@ -89,14 +89,14 @@ jobs:
     env:
       OBJECTIVE: ${{ matrix.objective }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: fusion-image-runtime
           path: runtime
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: fused-backbone-and-scenes
           path: inputs
@@ -114,7 +114,7 @@ jobs:
             --meta inputs/data/scenes/train.meta.json --backbone inputs/backbone/qwen-backbone-*.mpk \
             --objective "$OBJECTIVE" --steps "$steps" --out model | tee model/train.log
           bash experiments/model_matrix/evaluate_fusion.sh ./runtime/fused_scene model "$OBJECTIVE"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
           name: model-fusion-${{ matrix.objective }}
@@ -128,10 +128,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 160
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: fusion-image-runtime
           path: runtime
@@ -164,7 +164,7 @@ jobs:
           ./runtime/mosme_image --bundle model | tee model/demo.json
           python3 -c 'import json; r=json.load(open("model/heldout.json")); print("CIFAR-100 top-1", r["correct"], "of", r["cases"])' \
             | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
           name: model-mosme-image
@@ -187,7 +187,7 @@ jobs:
     env:
       OBJECTIVE: ${{ matrix.objective }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Read source training run from the tag
@@ -196,17 +196,17 @@ jobs:
           run_id="${GITHUB_REF_NAME#fusion-replay-}"
           [[ "$run_id" =~ ^[0-9]+$ ]]
           printf 'run_id=%s\n' "$run_id" >> "$GITHUB_OUTPUT"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: fusion-image-runtime
           path: runtime
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: fused-backbone-and-scenes
           path: inputs
           run-id: ${{ steps.source.outputs.run_id }}
           github-token: ${{ github.token }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: model-fusion-${{ matrix.objective }}
           path: model
@@ -218,7 +218,7 @@ jobs:
           cmp inputs/data/scenes/test.jsonl model/test.jsonl
           cp inputs/backbone/qwen-backbone-*.mpk model/backbone.mpk
           bash experiments/model_matrix/evaluate_fusion.sh ./runtime/fused_scene model "$OBJECTIVE"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: model-fusion-${{ matrix.objective }}
           path: model/

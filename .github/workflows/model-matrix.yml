@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
@@ -45,7 +45,7 @@ jobs:
         run: |
           python3 -B experiments/model_matrix/prepare.py runtime/scenes
           python3 -B experiments/model_matrix/worker.py --runtime runtime codec
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: spatial-runtime
           path: runtime/
@@ -72,10 +72,10 @@ jobs:
     env:
       MODEL: ${{ matrix.model }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: spatial-runtime
           path: runtime
@@ -84,7 +84,7 @@ jobs:
           chmod +x runtime/dblocks runtime/scene_predict
           python3 -B experiments/model_matrix/worker.py --runtime runtime train "$MODEL" model
           python3 -B model/use_model.py --runtime runtime use model | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
           name: model-${{ matrix.model }}
@@ -96,7 +96,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install

@@ -30,13 +30,13 @@ jobs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       EPOCHS: ${{ inputs.epochs }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           run-id: ${{ inputs.corpus_run_id }}
@@ -80,7 +80,7 @@ jobs:
             --model weights/nina-1b --adapter result/expert-adapter.json \
             "${prior[@]}" --out result/free-running-qa.json
           sha256sum result/expert-adapter.json result/free-running-qa.json > result/SHA256SUMS
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: nina-expert-adapter-candidate
           path: result

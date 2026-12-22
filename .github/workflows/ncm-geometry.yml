@@ -32,7 +32,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
@@ -56,7 +56,7 @@ jobs:
     outputs:
       steps: ${{ steps.budget.outputs.steps }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
@@ -113,7 +113,7 @@ jobs:
               print(f'steps={steps}', file=output)
           print(json.dumps(plan))
           PY
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
           name: ncm-geometry-tokenizer-and-inputs
@@ -138,7 +138,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: ncm-geometry-tokenizer-and-inputs
           path: run
@@ -162,10 +162,10 @@ jobs:
       THINKING_STEPS: ${{ matrix.thinking-steps }}
       GENERATOR_STEPS: ${{ needs.tokenizer.outputs.steps }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: ncm-geometry-tokenizer-and-inputs
           path: run
@@ -194,7 +194,7 @@ jobs:
             --out results/heldout-answers.json | tee -a "$GITHUB_STEP_SUMMARY"
           printf '\n' >> "$GITHUB_STEP_SUMMARY"
           grep -E '^(concept-field generator:|validation \()' results/train.log >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
           name: ncm-geometry-depth-${{ matrix.thinking-steps }}

@@ -24,10 +24,10 @@ jobs:
       SEED: ${{ matrix.seed }}
       DEPTH: ${{ matrix.depth }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: spatial-runtime
           run-id: 44881475698
@@ -39,7 +39,7 @@ jobs:
           echo 'bf4ebf2034b2ab87790b1f507fcf4dcd6c5be8a891347013c2a45ee4b2c97c2b  runtime/dblocks' | sha256sum -c -
           python3 -B experiments/model_matrix/nina_capacity.py fit --runtime runtime --out trial \
             --seed "$SEED" --depth "$DEPTH"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: capacity-trial-${{ matrix.seed }}-${{ matrix.depth }}
           path: trial/
@@ -51,10 +51,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: capacity-trial-*
           path: trials
@@ -63,7 +63,7 @@ jobs:
           python3 -B experiments/model_matrix/nina_capacity.py summarize trials capacity.json
           jq '{jobs, development_cases, majority_correct, mean_correct_by_depth}' capacity.json \
             | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: capacity-summary
           path: capacity.json

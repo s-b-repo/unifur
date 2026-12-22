@@ -1,6 +1,6 @@
 [package]
 name = "diffusionblocks"
-version = "0.1.0"
+version = "0.1.12"
 edition = "2021"
 # Burn 0.21 requires Rust 1.92. The MSRV job checks this version against Cargo.lock.
 rust-version = "1.92"
@@ -64,7 +64,7 @@ rand = "0.9"
 # directly, with its `serde` feature, so the training loops can snapshot and
 # restore their host RNG exactly: a resumed run must draw the same numbers the
 # uninterrupted run would have (roadmap Phase 28).
-rand_chacha = { version = "0.9", features = ["serde"] }
+rand_chacha = { version = "0.9", features = ["serde"] } # 0.10 moved to rand_core 0.10; code uses rand_core 0.9 SeedableRng via rand 0.9 — keep aligned until call sites migrate
 sha2 = "0.10"
 # Already compiled transitively: NFC/NFD/NFKC/NFKD normalizers for
 # tokenizer.json files that declare them (Qwen declares NFC). Tables are
