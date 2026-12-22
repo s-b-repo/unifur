@@ -625,89 +625,208 @@ impl<M: Clone> Ema<M> {
     /// The backend is a method-level parameter rather than a field: an `Ema`
     /// is just a shadow copy plus two scalars, and threading a `PhantomData<B>`
     /// through it would make every use site spell the backend twice.
+    ///
+    /// Everything stays on the device. Each live parameter is held as a
+    /// rank-typed `Tensor<B, D>` handle -- a reference-counted clone of the
+    /// parameter, not a copy of its data -- and blended into the shadow with
+    /// two scalar multiplies and an add. An earlier version read every
+    /// parameter back to the host (`into_data`), cloned the bytes, and uploaded
+    /// them again (`from_data`): a blocking device round trip and two full
+    /// copies of the model on every step. The arithmetic is unchanged, so the
+    /// result is bit-identical to that version (certificate
+    /// `schedule::ema_on_device_matches_the_host_reference`).
+    ///
+    /// Lazy parameters: collecting the live handles calls `Param::val` on
+    /// every live parameter, which materializes it, *before* the live module
+    /// is cloned below, so the clone shares the materialized values instead
+    /// of drawing new ones. The shadow is the caller's responsibility; see
+    /// [`Self::new`].
     pub fn update<B>(&mut self, live: &M)
     where
         B: Backend<FloatElem = f32>,
         M: Module<B>,
     {
         let decay = self.effective_decay();
-        let live_params = LiveParams::collect(live);
-        let expected = live_params.values.len();
+        let mut live_params = LiveParams::<B>::collect(live);
+        let expected = live_params.len();
+        let fault = live_params.fault.take();
         let mut mapper = EmaMapper::<B> {
             live: live_params,
             cursor: 0,
             decay: decay as f32,
-            _backend: std::marker::PhantomData,
+            fault,
         };
+        // `map` consumes the module, so a placeholder takes its place for the
+        // duration. Cloning a module clones tensor handles (reference counts),
+        // not tensor data, and the placeholder is overwritten on the next line.
         let shadow = std::mem::replace(&mut self.shadow, live.clone());
         self.shadow = shadow.map(&mut mapper);
-        // audit-allow: invariant: the live module is visited through its own parameters; a traversal-count divergence is a programming error
-        assert_eq!(
-            mapper.cursor, expected,
-            "EMA visited {} shadow parameters but the live module has {expected}",
+        // audit-allow: invariant: the shadow and the live module are the same type, so their traversals pair one to one; a divergence is a programming error
+        assert!(
+            mapper.fault.is_none() && mapper.cursor == expected,
+            "EMA shadow and live module diverged in traversal order: {} \
+             (visited {} shadow parameters, the live module has {expected})",
+            mapper
+                .fault
+                .as_deref()
+                .unwrap_or("the parameter counts differ"),
             mapper.cursor
         );
         self.updates += 1;
     }
 }
 
-/// Live parameter values in traversal order.
+/// Live parameter handles in traversal order, bucketed by rank.
 ///
 /// Pairing by **order**, not by `ParamId`. Burn's `load_record` adopts the
 /// record's ids, so an id-keyed pairing would silently stop matching the moment
 /// either side came from a checkpoint — the EMA would quietly freeze and
 /// nothing would look wrong. Traversal order is derived from field declaration
 /// order and is identical for two modules of the same type, so it survives that.
-/// The shape check in the mapper turns any residual mismatch into a panic
-/// rather than a wrong blend.
-struct LiveParams {
-    values: Vec<burn::tensor::TensorData>,
+///
+/// Each bucket is a `Vec<Tensor<B, D>>` holding every rank-`D` parameter in
+/// the order visited. The buckets are type-erased only so that buckets of
+/// different ranks share one collection; reading one back is a checked
+/// downcast to exactly `Vec<Tensor<B, D>>`, so a rank mismatch is a reported
+/// fault, never a reinterpretation. `order` records each parameter's rank in
+/// traversal order and `next` each bucket's read cursor, so the k-th shadow
+/// parameter visited is paired with the k-th live one even where ranks
+/// interleave. Any rank, shape or count mismatch is recorded as a fault, and
+/// [`Ema::update`] turns it into a panic rather than a wrong blend.
+struct LiveParams<B: Backend> {
+    buckets: Vec<Option<Box<dyn std::any::Any>>>,
+    next: Vec<usize>,
+    order: Vec<usize>,
+    fault: Option<String>,
+    _backend: std::marker::PhantomData<B>,
 }
 
-impl LiveParams {
-    fn collect<B: Backend<FloatElem = f32>, M: Module<B>>(module: &M) -> Self {
-        let mut visitor = LiveCollector { values: Vec::new() };
-        module.visit(&mut visitor);
-        Self {
-            values: visitor.values,
+impl<B: Backend> LiveParams<B> {
+    fn collect<M: Module<B>>(module: &M) -> Self {
+        let mut params = Self {
+            buckets: Vec::new(),
+            next: Vec::new(),
+            order: Vec::new(),
+            fault: None,
+            _backend: std::marker::PhantomData,
+        };
+        module.visit(&mut params);
+        params
+    }
+
+    /// How many float parameters were collected.
+    fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    fn push<const D: usize>(&mut self, tensor: Tensor<B, D>) {
+        if self.buckets.len() <= D {
+            self.buckets.resize_with(D + 1, || None);
+            self.next.resize(D + 1, 0);
         }
+        let Some(slot) = self.buckets.get_mut(D) else {
+            self.fault
+                .get_or_insert_with(|| format!("no rank-{D} bucket after growing to it"));
+            return;
+        };
+        let bucket = slot.get_or_insert_with(|| Box::new(Vec::<Tensor<B, D>>::new()));
+        match bucket.downcast_mut::<Vec<Tensor<B, D>>>() {
+            Some(tensors) => {
+                tensors.push(tensor);
+                self.order.push(D);
+            }
+            None => {
+                self.fault.get_or_insert_with(|| {
+                    format!("the rank-{D} bucket holds tensors of another rank")
+                });
+            }
+        }
+    }
+
+    /// The live handle paired with the `index`-th shadow parameter, which has
+    /// rank `D`.
+    fn take<const D: usize>(&mut self, index: usize) -> Result<Tensor<B, D>, String> {
+        let rank = *self.order.get(index).ok_or_else(|| {
+            format!(
+                "the shadow has a parameter {index} but the live module has only {}",
+                self.order.len()
+            )
+        })?;
+        if rank != D {
+            return Err(format!(
+                "parameter {index} has rank {D} in the shadow but rank {rank} in the live module"
+            ));
+        }
+        let tensors = self
+            .buckets
+            .get(D)
+            .and_then(Option::as_ref)
+            .and_then(|bucket| bucket.downcast_ref::<Vec<Tensor<B, D>>>())
+            .ok_or_else(|| format!("no rank-{D} bucket for parameter {index}"))?;
+        let cursor = self
+            .next
+            .get_mut(D)
+            .ok_or_else(|| format!("no rank-{D} cursor for parameter {index}"))?;
+        let tensor = tensors
+            .get(*cursor)
+            .cloned()
+            .ok_or_else(|| format!("the rank-{D} bucket ran out at parameter {index}"))?;
+        *cursor += 1;
+        Ok(tensor)
     }
 }
 
-struct LiveCollector {
-    values: Vec<burn::tensor::TensorData>,
-}
-
-impl<B: Backend<FloatElem = f32>> burn::module::ModuleVisitor<B> for LiveCollector {
+impl<B: Backend> burn::module::ModuleVisitor<B> for LiveParams<B> {
     fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
-        self.values.push(param.val().into_data());
+        // `val` clones the handle (materializing a lazy parameter); `detach`
+        // drops any autodiff graph, so the blend records no backward pass --
+        // which the host round trip this replaces did implicitly.
+        self.push(param.val().detach());
+    }
+
+    fn visit_int<const D: usize>(&mut self, param: &Param<Tensor<B, D, burn::tensor::Int>>) {
+        // Materialize any lazy int parameter before `Ema::update` calls
+        // `live.clone()`; the returned handle is not needed for EMA blending.
+        drop(param.val());
     }
 }
 
 struct EmaMapper<B: Backend> {
-    live: LiveParams,
+    live: LiveParams<B>,
     cursor: usize,
     decay: f32,
-    _backend: std::marker::PhantomData<B>,
+    fault: Option<String>,
 }
 
 impl<B: Backend<FloatElem = f32>> ModuleMapper<B> for EmaMapper<B> {
     fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
-        let Some(data) = self.live.values.get(self.cursor) else {
-            return param;
-        };
+        let index = self.cursor;
         self.cursor += 1;
+        if self.fault.is_some() {
+            return param;
+        }
+        let live = match self.live.take::<D>(index) {
+            Ok(live) => live,
+            Err(fault) => {
+                self.fault = Some(fault);
+                return param;
+            }
+        };
+        if param.shape() != live.shape() {
+            self.fault = Some(format!(
+                "parameter {index} has shape {:?} in the shadow but {:?} in the live module",
+                param.shape(),
+                live.shape()
+            ));
+            return param;
+        }
 
-        let current = param.val();
-        // audit-allow: Burn visitor invariant: a visited param's rank is the module's own; a divergence here is a programming error
-        assert_eq!(
-            current.shape(),
-            data.shape.clone(),
-            "EMA shadow and live module diverged in traversal order at parameter {}",
-            self.cursor - 1
-        );
-
-        let live = Tensor::<B, D>::from_data(data.clone(), &current.device());
+        // Consuming the parameter leaves the shadow as the tensor's only
+        // owner, so a backend that can blend in place may. `detach` matters on
+        // the first update, when the shadow still shares the live module's
+        // tracked tensors.
+        let current = param.into_value().detach();
+        let live = live.to_device(&current.device());
         // `shadow <- decay * shadow + (1 - decay) * live`, exactly as the type
         // documents: `decay` weights the RETAINED shadow. That is the only
         // reading under which the warm-up in `effective_decay` is a bias
@@ -886,6 +1005,22 @@ impl Wsd {
     }
 
     /// The rate ignoring warmup: the plateau, then the linear decay.
+    ///
+    /// Canonical step convention (0-indexed, matching `warmup_factor` and the
+    /// [`Wsd`] type-level closed form):
+    ///
+    /// - `step < decay_start`: returns `peak` (plateau).
+    /// - `decay_steps == 0` and `step >= decay_start`: drops immediately to
+    ///   `min_lr` (step decay).
+    /// - `decay_steps > 0` and `step >= decay_start`: sets
+    ///   `progress = min(1, (step + 1 - decay_start) / decay_steps)` and
+    ///   interpolates `peak + (min_lr - peak) * progress`. The `+ 1` makes the
+    ///   first decay step (`step == decay_start`) take `progress = 1 / decay_steps`
+    ///   — symmetric with `warmup_factor(0, warmup_steps) = 1 / warmup_steps` —
+    ///   and makes `step == decay_start + decay_steps - 1` the first step at
+    ///   `min_lr` (e.g. `total_steps - 1` when `decay_start + decay_steps == total_steps`).
+    ///   Later steps clamp to `min_lr`. Passing a 1-indexed step shifts the
+    ///   entire curve one step earlier.
     fn decayed(&self, step: usize) -> f64 {
         if step < self.decay_start {
             return self.peak;
@@ -1155,7 +1290,207 @@ pub fn wsd_sketch_certificate_checks() -> anyhow::Result<Vec<crate::verify::Cert
             sketch_snr_residual()?,
             0.1,
         ),
+        cert(
+            "ema_on_device_matches_the_host_reference",
+            "On-device rank-bucketed Ema::update is bit-identical (tolerance 0.0) to the host \
+             round-trip reference across reassigned ParamIds and interleaved ranks (2, 1, 3, \
+             2, 1), satisfies shadow <- d * shadow + (1 - d) * live with bias-corrected decay \
+             on both fresh and warmed-up updates, and handles an empty module (control: \
+             swapping decay and 1 - decay differs).",
+            ema_on_device_residual()?,
+            0.0,
+        ),
     ])
+}
+
+fn ema_on_device_residual() -> anyhow::Result<f64> {
+    use burn::module::ParamId;
+    use burn_ndarray::NdArray;
+
+    type N = NdArray<f32>;
+
+    #[derive(Module, Clone, Debug)]
+    struct EmptyModule;
+
+    #[derive(Module, Debug)]
+    struct MultiRank<B: Backend> {
+        r2a: Param<Tensor<B, 2>>,
+        r1a: Param<Tensor<B, 1>>,
+        r3: Param<Tensor<B, 3>>,
+        r2b: Param<Tensor<B, 2>>,
+        r1b: Param<Tensor<B, 1>>,
+    }
+
+    impl<B: Backend<FloatElem = f32>> MultiRank<B> {
+        fn from_offset(offset: f32, device: &B::Device) -> Self {
+            let t1 = |n: usize, base: f32| -> Tensor<B, 1> {
+                let vals: Vec<f32> = (0..n).map(|i| offset + base + i as f32 * 0.25).collect();
+                Tensor::<B, 1>::from_floats(vals.as_slice(), device)
+            };
+            Self {
+                r2a: Param::from_tensor(t1(6, -1.5).reshape([2, 3])),
+                r1a: Param::from_tensor(t1(4, 0.5)),
+                r3: Param::from_tensor(t1(6, 2.0).reshape([2, 1, 3])),
+                r2b: Param::from_tensor(t1(2, -3.25).reshape([1, 2])),
+                r1b: Param::from_tensor(t1(3, 4.125)),
+            }
+        }
+
+        fn ids(&self) -> [ParamId; 5] {
+            [
+                self.r2a.id,
+                self.r1a.id,
+                self.r3.id,
+                self.r2b.id,
+                self.r1b.id,
+            ]
+        }
+
+        fn flatten(&self) -> Vec<f32> {
+            let mut out = Vec::with_capacity(21);
+            for data in [
+                self.r2a.val().into_data(),
+                self.r1a.val().into_data(),
+                self.r3.val().into_data(),
+                self.r2b.val().into_data(),
+                self.r1b.val().into_data(),
+            ] {
+                out.extend(data.convert::<f32>().iter::<f32>());
+            }
+            out
+        }
+
+        fn host_ref_blend(shadow: &Self, live: &Self, decay: f32) -> Vec<f32> {
+            fn blend<const D: usize>(
+                s: burn::tensor::TensorData,
+                l: burn::tensor::TensorData,
+                decay: f32,
+            ) -> Vec<f32> {
+                let dev = Default::default();
+                let st = Tensor::<N, D>::from_data(s.clone(), &dev);
+                let lt = Tensor::<N, D>::from_data(l.clone(), &dev);
+                let out = st.mul_scalar(decay) + lt.mul_scalar(1.0 - decay);
+                out.into_data().convert::<f32>().iter::<f32>().collect()
+            }
+            let mut out = Vec::with_capacity(21);
+            out.extend(blend::<2>(
+                shadow.r2a.val().into_data(),
+                live.r2a.val().into_data(),
+                decay,
+            ));
+            out.extend(blend::<1>(
+                shadow.r1a.val().into_data(),
+                live.r1a.val().into_data(),
+                decay,
+            ));
+            out.extend(blend::<3>(
+                shadow.r3.val().into_data(),
+                live.r3.val().into_data(),
+                decay,
+            ));
+            out.extend(blend::<2>(
+                shadow.r2b.val().into_data(),
+                live.r2b.val().into_data(),
+                decay,
+            ));
+            out.extend(blend::<1>(
+                shadow.r1b.val().into_data(),
+                live.r1b.val().into_data(),
+                decay,
+            ));
+            out
+        }
+    }
+
+    let device = Default::default();
+    let initial = MultiRank::<N>::from_offset(0.0, &device);
+    let live1 = MultiRank::<N>::from_offset(1.75, &device);
+    let live2 = MultiRank::<N>::from_offset(-2.5, &device);
+
+    // Every parameter on the live modules must carry a distinct ParamId from
+    // `initial`, mirroring a checkpoint reload that reassigns every id.
+    let init_ids = initial.ids();
+    if init_ids.iter().zip(live1.ids()).any(|(a, b)| *a == b)
+        || init_ids.iter().zip(live2.ids()).any(|(a, b)| *a == b)
+    {
+        return Ok(f64::INFINITY);
+    }
+
+    let init_vals = initial.flatten();
+    let live1_vals = live1.flatten();
+    let live2_vals = live2.flatten();
+    let mut residual = 0.0f64;
+
+    let max_bit_diff = |actual: &[f32], expected: &[f32]| -> f64 {
+        if actual.len() != expected.len() {
+            return f64::INFINITY;
+        }
+        let mut worst = 0.0f64;
+        for (a, e) in actual.iter().zip(expected) {
+            if a.to_bits() != e.to_bits() {
+                let d = (f64::from(*a) - f64::from(*e)).abs();
+                // Distinguish even a single-ULP or signed-zero difference.
+                worst = worst.max(if d > 0.0 { d } else { f64::EPSILON });
+            }
+        }
+        worst
+    };
+
+    // Fresh EMA: step 0 uses min(0.99, 1/10) = 0.1; step 1 uses min(0.99, 2/11).
+    let mut ema = Ema::new(&initial, 0.99);
+    let d0 = ema.effective_decay();
+    residual = residual.max((d0 - 0.1).abs());
+    let ref1 = MultiRank::<N>::host_ref_blend(ema.shadow(), &live1, d0 as f32);
+    let scalar1: Vec<f32> = init_vals
+        .iter()
+        .zip(&live1_vals)
+        .map(|(s, l)| (d0 as f32) * *s + (1.0 - d0 as f32) * *l)
+        .collect();
+    ema.update::<N>(&live1);
+    let got1 = ema.shadow().flatten();
+    residual = residual.max(max_bit_diff(&got1, &ref1));
+    residual = residual.max(max_bit_diff(&got1, &scalar1));
+
+    let d1 = ema.effective_decay();
+    residual = residual.max((d1 - 2.0 / 11.0).abs());
+    let ref2 = MultiRank::<N>::host_ref_blend(ema.shadow(), &live2, d1 as f32);
+    let scalar2: Vec<f32> = got1
+        .iter()
+        .zip(&live2_vals)
+        .map(|(s, l)| (d1 as f32) * *s + (1.0 - d1 as f32) * *l)
+        .collect();
+    ema.update::<N>(&live2);
+    let got2 = ema.shadow().flatten();
+    residual = residual.max(max_bit_diff(&got2, &ref2));
+    residual = residual.max(max_bit_diff(&got2, &scalar2));
+    if ema.updates() != 2 {
+        return Ok(f64::INFINITY);
+    }
+
+    // Warmed-up EMA: nominal decay 0.99 governs directly.
+    let mut warm = Ema::from_parts(initial.clone(), 0.99, 1_000_000);
+    let dw = warm.effective_decay();
+    residual = residual.max((dw - 0.99).abs());
+    let ref_w = MultiRank::<N>::host_ref_blend(warm.shadow(), &live1, dw as f32);
+    let inverted_w = MultiRank::<N>::host_ref_blend(warm.shadow(), &live1, 1.0 - dw as f32);
+    warm.update::<N>(&live1);
+    let got_w = warm.shadow().flatten();
+    residual = residual.max(max_bit_diff(&got_w, &ref_w));
+    let control = max_bit_diff(&got_w, &inverted_w);
+    if control == 0.0 {
+        return Ok(f64::INFINITY);
+    }
+
+    // Empty module (0 float parameters) must update cleanly without diverging.
+    let empty = EmptyModule;
+    let mut empty_ema = Ema::new(&empty, 0.9);
+    empty_ema.update::<N>(&empty);
+    empty_ema.update::<N>(&empty);
+    if empty_ema.updates() != 2 {
+        return Ok(f64::INFINITY);
+    }
+
+    Ok(residual)
 }
 
 /// The independent statement of the WSD closed form, piece by piece.
@@ -1981,6 +2316,63 @@ mod tests {
             ..GradSketchConfig::default()
         })
         .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_ema_on_device_detaches_autodiff_and_forces_lazy_live_params() -> anyhow::Result<()> {
+        use burn::module::ModuleVisitor;
+        use burn_autodiff::Autodiff;
+        use burn_ndarray::NdArray;
+        use burn_nn::{Linear, LinearConfig};
+
+        type A = Autodiff<NdArray<f32>>;
+
+        #[derive(Module, Debug)]
+        struct Tiny<B: Backend> {
+            bias: Param<Tensor<B, 1>>,
+            proj: Linear<B>,
+        }
+
+        struct RequiresGradCheck {
+            any_requires_grad: bool,
+        }
+
+        impl<B: Backend> ModuleVisitor<B> for RequiresGradCheck {
+            fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
+                if param.val().is_require_grad() {
+                    self.any_requires_grad = true;
+                }
+            }
+        }
+
+        let device = Default::default();
+        let initial = Tiny::<A> {
+            bias: Param::from_tensor(Tensor::<A, 1>::zeros([4], &device)).set_require_grad(true),
+            proj: LinearConfig::new(4, 3).init(&device),
+        };
+        crate::tensor_ext::force_initialization(&initial);
+        let mut ema = Ema::new(&initial, 0.5);
+
+        // Build a live module with unforced lazy parameters; `Ema::update`
+        // must materialize them before cloning `live` as its temporary
+        // placeholder, and the resulting shadow must not require gradients.
+        let live = Tiny::<A> {
+            bias: Param::from_tensor(Tensor::<A, 1>::ones([4], &device)).set_require_grad(true),
+            proj: LinearConfig::new(4, 3).init(&device),
+        };
+        let mut before_init = live.proj.weight.is_initialized();
+        assert!(!before_init || !live.proj.bias.as_ref().is_none_or(|b| b.is_initialized()));
+        ema.update::<A>(&live);
+        assert!(live.proj.weight.is_initialized());
+        before_init = ema.shadow().proj.weight.is_initialized();
+        assert!(before_init);
+
+        let mut check = RequiresGradCheck {
+            any_requires_grad: false,
+        };
+        ema.shadow().visit(&mut check);
+        assert!(!check.any_requires_grad, "EMA shadow must stay detached");
         Ok(())
     }
 }
