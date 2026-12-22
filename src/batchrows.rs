@@ -135,12 +135,18 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
             "every row needs 2..={n} real positions, got {lengths:?}"
         );
         let device = tokens.device();
-        let mut valid_data = Vec::with_capacity(b * n);
-        for &len in lengths {
-            valid_data.extend(std::iter::repeat_n(1.0f32, len));
-            valid_data.extend(std::iter::repeat_n(0.0f32, n - len));
-        }
-        let valid = Tensor::<B, 1>::from_floats(valid_data.as_slice(), &device).reshape([b, n]);
+        let all_full = lengths.iter().all(|&len| len == n);
+        let valid = if all_full {
+            Tensor::<B, 2>::ones([b, n], &device)
+        } else {
+            let lens_i64: Vec<i64> = lengths
+                .iter()
+                .map(|&len| i64::try_from(len).context("row length overflows i64"))
+                .collect::<Result<_>>()?;
+            let positions = Tensor::<B, 1, Int>::arange(0..n as i64, &device).reshape([1, n]);
+            let lens = Tensor::<B, 1, Int>::from_ints(lens_i64.as_slice(), &device).reshape([b, 1]);
+            positions.lower(lens).float()
+        };
         let (start_layer, start_hidden) = match prefix {
             Some((layer, h)) => (layer, Some(h)),
             None => (0, None),
@@ -153,7 +159,7 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
             },
             start_layer,
             start_hidden,
-            Some(valid.clone()),
+            Some(valid),
             opts.sparse_dispatch,
         )?;
         let (hidden, _, _) = self.geometric_pass_with(
@@ -165,20 +171,67 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
                 cached_eta: opts.cached_geom_eta,
             },
         )?;
-        let logits = self.trunk().logits_from_hidden(hidden);
-
-        let logits_next = logits.narrow(1, 0, n - 1); // [b, n - 1, vocab]
-        let next_tokens = tokens.narrow(1, 1, n - 1); // [b, n - 1]
-        let log_probs = burn::tensor::activation::log_softmax(logits_next, 2);
-        let nll = -log_probs
-            .gather(2, next_tokens.clone().unsqueeze_dim::<3>(2))
-            .reshape([b, n - 1]);
-        let pad = Tensor::<B, 2, Int>::full([b, n - 1], i64::from(Special::Pad.id()), &device);
-        let pad_keep = next_tokens.equal(pad).bool_not().float();
-        let valid_next = valid.narrow(1, 1, n - 1);
-        let keep = mask.narrow(1, 1, n - 1).clamp_min(0.0) * pad_keep * valid_next;
-        let row_ce = (nll * keep.clone()).sum_dim(1).reshape([b])
-            / keep.sum_dim(1).reshape([b]).clamp_min(1.0);
+        let pad_id = i64::from(Special::Pad.id());
+        let row_ce = if all_full {
+            // Drop the unused last position before `lm_head` and `log_softmax`.
+            let logits_next = self.trunk().logits_from_hidden(hidden.narrow(1, 0, n - 1));
+            let next_tokens = tokens.narrow(1, 1, n - 1);
+            let log_probs = burn::tensor::activation::log_softmax(logits_next, 2);
+            let nll = -log_probs
+                .gather(2, next_tokens.clone().unsqueeze_dim::<3>(2))
+                .reshape([b, n - 1]);
+            let pad_keep = next_tokens.not_equal_elem(pad_id).float();
+            let keep = mask.narrow(1, 1, n - 1).clamp_min(0.0) * pad_keep;
+            (nll * keep.clone()).sum_dim(1).reshape([b])
+                / keep.sum_dim(1).reshape([b]).clamp_min(1.0)
+        } else {
+            // Pack only real positions `0..lengths[r]-1` across rows before
+            // `lm_head` and `log_softmax`: padding never enters the head or
+            // softmax, and no host sync is required because `lengths` is
+            // already on the host.
+            let total_valid: usize = lengths.iter().map(|&len| len - 1).sum();
+            let mut valid_positions = Vec::with_capacity(total_valid);
+            for (r, &len) in lengths.iter().enumerate() {
+                let base = i64::try_from(r * (n - 1)).context("valid index overflows i64")?;
+                let count = i64::try_from(len - 1).context("row length overflows i64")?;
+                valid_positions.extend(base..base + count);
+            }
+            let valid_idx = Tensor::<B, 1, Int>::from_ints(valid_positions.as_slice(), &device);
+            let d = hidden.dims()[2];
+            let packed_hidden = hidden
+                .narrow(1, 0, n - 1)
+                .reshape([b * (n - 1), d])
+                .select(0, valid_idx.clone())
+                .unsqueeze_dim::<3>(0);
+            let packed_logits = self.trunk().logits_from_hidden(packed_hidden);
+            let vocab = packed_logits.dims()[2];
+            let logits_flat = packed_logits.reshape([total_valid, vocab]);
+            let next_flat = tokens
+                .narrow(1, 1, n - 1)
+                .reshape([b * (n - 1)])
+                .select(0, valid_idx.clone());
+            let mask_flat = mask
+                .narrow(1, 1, n - 1)
+                .reshape([b * (n - 1)])
+                .select(0, valid_idx);
+            let log_probs = burn::tensor::activation::log_softmax(logits_flat, 1);
+            let nll_flat = -log_probs
+                .gather(1, next_flat.clone().unsqueeze_dim::<2>(1))
+                .reshape([total_valid]);
+            let pad_keep = next_flat.not_equal_elem(pad_id).float();
+            let keep = mask_flat.clamp_min(0.0) * pad_keep;
+            let weighted = nll_flat * keep.clone();
+            let mut nums = Vec::with_capacity(b);
+            let mut dens = Vec::with_capacity(b);
+            let mut offset = 0usize;
+            for &len in lengths {
+                let count = len - 1;
+                nums.push(weighted.clone().narrow(0, offset, count).sum());
+                dens.push(keep.clone().narrow(0, offset, count).sum().clamp_min(1.0));
+                offset += count;
+            }
+            Tensor::cat(nums, 0) / Tensor::cat(dens, 0)
+        };
         let ce = row_ce.clone().mean();
         let loss = match balance_loss {
             Some(aux) => ce + aux.balance.mul_scalar(0.01) + aux.z,
@@ -258,17 +311,24 @@ impl<B: Backend> HierarchicalGates<B> {
     }
 }
 
-/// `[T, 1]` top-1 indices as a `[b, n, E]` one-hot.
+/// `[T, 1]` top-1 indices as a `[b, n, E]` one-hot via `scatter` (avoids
+/// allocating an `arange` and tiling it to `[T, E]`).
 fn onehot_rows<B: Backend>(
     top1: &Tensor<B, 2, Int>,
     num_experts: usize,
     b: usize,
     n: usize,
 ) -> Tensor<B, 3> {
-    let ids = Tensor::<B, 1, Int>::arange(0..num_experts as i64, &top1.device())
-        .reshape([1, num_experts])
-        .repeat_dim(0, b * n); // [T, E]
-    top1.clone().equal(ids).float().reshape([b, n, num_experts])
+    let device = top1.device();
+    let total = b * n;
+    Tensor::<B, 2>::zeros([total, num_experts], &device)
+        .scatter(
+            1,
+            top1.clone(),
+            Tensor::<B, 2>::ones([total, 1], &device),
+            burn::tensor::IndexingUpdateOp::Add,
+        )
+        .reshape([b, n, num_experts])
 }
 
 /// Each row's Switch loss `E * sum_e f_re p_re`, `[b]`, from `[b, n, E]`
@@ -823,6 +883,106 @@ fn fast_path_residuals() -> Result<(f64, f64)> {
     Ok((geom_err, prefix_err))
 }
 
+/// Verify `scatter`-based [`onehot_rows`] matches the historical
+/// `arange().repeat_dim` broadcast bit-for-bit, and that packing valid
+/// positions before `lm_head` + `log_softmax` matches the full-logits CE loss,
+/// row CEs, and gradients on a padded batch.
+fn wave1_batchrows_residuals() -> Result<(f64, f64)> {
+    let device = Default::default();
+    let (b, n, experts) = (3usize, 5usize, 4usize);
+    let idx: Vec<i64> = (0..b * n).map(|i| (i % experts) as i64).collect();
+    let top1 = Tensor::<Inner, 1, Int>::from_ints(idx.as_slice(), &device).reshape([b * n, 1]);
+    let got_oh = onehot_rows(&top1, experts, b, n);
+    let ref_ids = Tensor::<Inner, 1, Int>::arange(0..experts as i64, &device)
+        .reshape([1, experts])
+        .repeat_dim(0, b * n);
+    let want_oh = top1.equal(ref_ids).float().reshape([b, n, experts]);
+    let onehot_err = f64::from((got_oh - want_oh).abs().max().into_scalar());
+
+    Ad::seed(&device, 19);
+    let model = GeometricStudent::<Ad>::new(&config(), &device)?;
+    let shapes = [(7usize, 3usize), (12, 5), (16, 9)];
+    let width = 16usize;
+    let lengths: Vec<usize> = shapes.iter().map(|&(len, _)| len).collect();
+    let mut ids = Vec::new();
+    let mut masks = Vec::new();
+    let mut valid_data = Vec::new();
+    let pad = i64::from(Special::Pad.id());
+    for (salt, &(len, prompt)) in (1u64..).zip(&shapes) {
+        let (tokens, mask) = row(len, prompt, salt);
+        ids.extend_from_slice(&tokens);
+        ids.extend(std::iter::repeat_n(pad, width - len));
+        masks.extend_from_slice(&mask);
+        masks.extend(std::iter::repeat_n(0.0f32, width - len));
+        valid_data.extend(std::iter::repeat_n(1.0f32, len));
+        valid_data.extend(std::iter::repeat_n(0.0f32, width - len));
+    }
+    let input = Tensor::<Ad, 1, Int>::from_ints(ids.as_slice(), &device).reshape([b, width]);
+    let keep = Tensor::<Ad, 1>::from_floats(masks.as_slice(), &device).reshape([b, width]);
+    let valid = Tensor::<Ad, 1>::from_floats(valid_data.as_slice(), &device).reshape([b, width]);
+
+    let fast = model.specialist_step_rows(input.clone(), keep.clone(), &lengths)?;
+    let fast_loss = scalar(fast.loss.clone());
+    let fast_ce: Vec<f32> = fast
+        .row_ce
+        .into_data()
+        .convert::<f32>()
+        .iter::<f32>()
+        .collect();
+    let fast_grads = gradients(&model, fast.loss);
+
+    let (trunk_hidden, balance_loss) = model.trunk().forward_hidden_with_options(
+        Some(input.clone()),
+        0,
+        None,
+        Some(valid.clone()),
+        true,
+    )?;
+    let (hidden, _, _) = model.geometric_pass_with(
+        &trunk_hidden,
+        GeomPassOptions {
+            refine_override: None,
+            compute_trace: false,
+            skip_if_frozen_noop: true,
+            cached_eta: None,
+        },
+    )?;
+    let logits = model.trunk().logits_from_hidden(hidden);
+    let logits_next = logits.narrow(1, 0, width - 1);
+    let next_tokens = input.narrow(1, 1, width - 1);
+    let log_probs = burn::tensor::activation::log_softmax(logits_next, 2);
+    let nll = -log_probs
+        .gather(2, next_tokens.clone().unsqueeze_dim::<3>(2))
+        .reshape([b, width - 1]);
+    let pad_t = Tensor::<Ad, 2, Int>::full([b, width - 1], pad, &device);
+    let pad_keep = next_tokens.equal(pad_t).bool_not().float();
+    let ref_keep =
+        keep.narrow(1, 1, width - 1).clamp_min(0.0) * pad_keep * valid.narrow(1, 1, width - 1);
+    let ref_ce_t = (nll * ref_keep.clone()).sum_dim(1).reshape([b])
+        / ref_keep.sum_dim(1).reshape([b]).clamp_min(1.0);
+    let ref_ce_loss = ref_ce_t.clone().mean();
+    let ref_loss_t = match balance_loss {
+        Some(aux) => ref_ce_loss + aux.balance.mul_scalar(0.01) + aux.z,
+        None => ref_ce_loss,
+    };
+    let ref_loss = scalar(ref_loss_t.clone());
+    let ref_ce: Vec<f32> = ref_ce_t
+        .into_data()
+        .convert::<f32>()
+        .iter::<f32>()
+        .collect();
+    let ref_grads = gradients(&model, ref_loss_t);
+
+    let ce_err = fast_ce
+        .iter()
+        .zip(&ref_ce)
+        .map(|(a, b)| f64::from((a - b).abs()))
+        .fold(0.0, worst);
+    let (grad_err, _) = gradient_gap(&ref_grads, &fast_grads);
+    let sliced_err = worst(worst((fast_loss - ref_loss).abs(), ce_err), grad_err);
+    Ok((onehot_err, sliced_err))
+}
+
 /// The certificates of the module docs.
 pub fn certificate_checks() -> Result<Vec<Certificate>> {
     let cert =
@@ -835,6 +995,7 @@ pub fn certificate_checks() -> Result<Vec<Certificate>> {
         };
     let r = residuals()?;
     let (fast_geom_err, prefix_split_err) = fast_path_residuals()?;
+    let (onehot_err, sliced_err) = wave1_batchrows_residuals()?;
     // Each control must separate, or its claim would pass vacuously.
     let separated = |residual: f64, control: f64, floor: f64| {
         if control > floor {
@@ -920,6 +1081,21 @@ pub fn certificate_checks() -> Result<Vec<Certificate>> {
              the full forward pass's loss and every trainable expert gradient bit-for-bit.",
             prefix_split_err,
             0.0,
+        ),
+        cert(
+            "onehot_scatter_matches_broadcast",
+            "Constructing [b, n, E] router one-hots with scatter matches the historical \
+             arange().repeat_dim broadcast bit-for-bit.",
+            onehot_err,
+            0.0,
+        ),
+        cert(
+            "sliced_logits_match_full_logits_and_grads",
+            "Packing only real positions 0..lengths[r]-1 before lm_head and log_softmax in \
+             specialist_step_rows reproduces the full-[b, n] logits loss, per-row CEs, and \
+             parameter gradients.",
+            sliced_err,
+            1e-5,
         ),
     ])
 }

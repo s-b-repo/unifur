@@ -46,7 +46,7 @@ use crate::checkpoint::{self, StateFile, TrainState};
 use crate::quality::{global_grad_norm, non_finite_parameters};
 use crate::quantize::LoraAdapter;
 use crate::qwennet::{QwenDecoderLayer, QwenLinear, QwenLoraConfig, QwenMixer, QwenTrunk};
-use crate::schedule::{clip_gradients, Ema, GradientAccumulator};
+use crate::schedule::{clip_gradients, Ema, GradientAccumulator, LrSchedule};
 use crate::train::step_seed;
 
 fn default_lr() -> f64 {
@@ -85,6 +85,20 @@ pub struct QwenTrainConfig {
     /// resumed run bit-identical to an uninterrupted one).
     #[serde(default)]
     pub seed: u64,
+    /// AdamW second-moment decay. `None` keeps burn's `AdamWConfig` default
+    /// (0.999), which is what every run before this field existed used.
+    #[serde(default)]
+    pub beta2: Option<f32>,
+    /// AdamW decoupled weight decay. `None` keeps burn's `AdamWConfig`
+    /// default (1e-4), the legacy value.
+    #[serde(default)]
+    pub weight_decay: Option<f32>,
+    /// Learning-rate schedule over optimizer steps. `None` keeps the legacy
+    /// constant [`Self::lr`] at every step; `Some` ignores `lr` and asks the
+    /// schedule for the rate at the trainer's optimizer-step counter (which
+    /// resume restores, so a resumed schedule continues where it stopped).
+    #[serde(default)]
+    pub lr_schedule: Option<LrSchedule>,
 }
 
 impl Default for QwenTrainConfig {
@@ -96,7 +110,95 @@ impl Default for QwenTrainConfig {
             ema_decay: Some(0.99),
             lora: QwenLoraConfig::default(),
             seed: 0,
+            beta2: None,
+            weight_decay: None,
+            lr_schedule: None,
         }
+    }
+}
+
+impl QwenTrainConfig {
+    /// Refuse a configuration whose optimizer or schedule fields cannot mean
+    /// what they say, naming the field at fault. The legacy fields keep their
+    /// historical acceptance (only a non-finite or negative `lr` is new to
+    /// refuse, and no run could have trained on one).
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.lr.is_finite() && self.lr >= 0.0,
+            "lr ({}) must be finite and non-negative",
+            self.lr
+        );
+        if let Some(beta2) = self.beta2 {
+            ensure!(
+                beta2.is_finite() && (0.0..1.0).contains(&beta2),
+                "beta2 ({beta2}) must lie in [0, 1): at 1 the second moment never forgets"
+            );
+        }
+        if let Some(wd) = self.weight_decay {
+            ensure!(
+                wd.is_finite() && wd >= 0.0,
+                "weight_decay ({wd}) must be finite and non-negative"
+            );
+        }
+        match self.lr_schedule {
+            None => {}
+            Some(LrSchedule::Constant { lr }) => ensure!(
+                lr.is_finite() && lr >= 0.0,
+                "lr_schedule constant lr ({lr}) must be finite and non-negative"
+            ),
+            Some(LrSchedule::WarmupConstant { peak, .. }) => ensure!(
+                peak.is_finite() && peak >= 0.0,
+                "lr_schedule warmup peak ({peak}) must be finite and non-negative"
+            ),
+            Some(LrSchedule::WarmupCosine {
+                peak,
+                min_lr,
+                total_steps,
+                ..
+            }) => {
+                ensure!(
+                    peak.is_finite() && peak >= 0.0,
+                    "lr_schedule cosine peak ({peak}) must be finite and non-negative"
+                );
+                ensure!(
+                    min_lr.is_finite() && (0.0..=peak).contains(&min_lr),
+                    "lr_schedule cosine min_lr ({min_lr}) must lie in [0, peak = {peak}]"
+                );
+                ensure!(
+                    total_steps >= 1,
+                    "lr_schedule cosine total_steps must be at least 1, got {total_steps}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The learning rate of optimizer step `step`: the schedule's when one
+    /// is set, else the constant `lr` (bit-identical to the legacy path).
+    pub fn lr_at(&self, step: usize) -> f64 {
+        match self.lr_schedule {
+            Some(schedule) => schedule.at(step),
+            None => self.lr,
+        }
+    }
+
+    /// The AdamW configuration these fields describe. With `beta2` and
+    /// `weight_decay` unset this is exactly `AdamWConfig::new()`, the
+    /// optimizer every earlier run and checkpoint used.
+    pub fn adamw(&self) -> AdamWConfig {
+        let mut adamw = AdamWConfig::new();
+        if let Some(beta2) = self.beta2 {
+            adamw = adamw.with_beta_2(beta2);
+        }
+        if let Some(wd) = self.weight_decay {
+            adamw = adamw.with_weight_decay(wd);
+        }
+        adamw
+    }
+
+    /// A fresh optimizer built from [`Self::adamw`].
+    pub fn optimizer<B: AutodiffBackend>(&self) -> QwenOptim<B> {
+        self.adamw().init()
     }
 }
 
@@ -167,13 +269,13 @@ pub fn attach_lora<B: Backend>(
     let mut attached = 0;
     for layer in &mut trunk.layers {
         for slot in layer_adapter_slots_mut(layer) {
-            let placeholder = QwenLinear::F32(crate::boxedmodule::BoxedModule::new(
-                burn_nn::LinearConfig::new(1, 1)
-                    .with_bias(false)
-                    .init(device),
-            ));
-            let old = std::mem::replace(slot, placeholder);
-            *slot = old.with_lora(config, device)?;
+            // Force any lazy parameter before cloning (AGENTS.md). Cloning the
+            // slot is O(1): the NF4 base is `Arc`-backed and any `Param` it
+            // holds is a shared tensor handle. Unlike swapping a throwaway
+            // 1x1 `Linear` in, a failed attach leaves the slot holding its
+            // original projection rather than a placeholder.
+            crate::tensor_ext::force_initialization(slot);
+            *slot = slot.clone().with_lora(config, device)?;
             attached += 1;
         }
     }
@@ -366,10 +468,18 @@ impl<B: Backend> QwenAdapterBank<B> {
 /// Merge `from` into `into`, parameter by parameter (schedule.rs's
 /// SumVisitor pattern: a visitor because the rank differs per parameter
 /// and only the module traversal knows it).
-fn merge_gradients<B: AutodiffBackend<FloatElem = f32>>(
+///
+/// Only parameters of `scope` are visited, so `from` must hold gradients
+/// for `scope`'s parameters alone (anything else stays in `from` and is
+/// dropped). The segmented backward passes the one decoder layer whose
+/// segment produced `from`: visiting the whole trunk per layer made the
+/// backward `O(L^2)` in parameter visits (4096 trunk-wide visits per step
+/// on a 64-layer trunk instead of 64 layer-wide ones), certified equal by
+/// `qwentrain/merge_gradients_single_layer_matches_full`.
+fn merge_gradients<B: AutodiffBackend<FloatElem = f32>, M: Module<B>>(
     into: GradientsParams,
     from: GradientsParams,
-    trunk: &QwenTrunk<B>,
+    scope: &M,
 ) -> GradientsParams {
     struct SumVisitor<'a, B: AutodiffBackend> {
         into: &'a mut GradientsParams,
@@ -389,7 +499,7 @@ fn merge_gradients<B: AutodiffBackend<FloatElem = f32>>(
         }
     }
     let mut into = into;
-    trunk.visit(&mut SumVisitor {
+    scope.visit(&mut SumVisitor {
         into: &mut into,
         from,
         _backend: std::marker::PhantomData,
@@ -397,20 +507,48 @@ fn merge_gradients<B: AutodiffBackend<FloatElem = f32>>(
     into
 }
 
-/// Next-token cross-entropy on the trunk's logits (`[b, n, vocab]`,
-/// gathered log-softmax over positions `0..n-1` against tokens `1..n`).
-/// Token ids are `i64` Int tensors throughout: the 248320-entry vocab
-/// never touches the crate's u16-based helpers.
+/// Next-token cross-entropy on the trunk's logits (gathered log-softmax over
+/// positions `0..n-1` against tokens `1..n`). Token ids are `i64` Int
+/// tensors throughout: the 248320-entry vocab never touches the crate's
+/// u16-based helpers.
+///
+/// The last position predicts nothing, so its hidden row is dropped BEFORE
+/// `lm_head`: the head runs on `[b, n - 1, d]` and never materializes the
+/// wasted `[b, 1, vocab]` slice (certified against the full-logits form by
+/// `qwentrain/lm_head_sliced_loss_and_grad_exact`).
 pub fn next_token_loss<B: AutodiffBackend<FloatElem = f32>>(
     trunk: &QwenTrunk<B>,
     tokens: Tensor<B, 2, Int>,
 ) -> Tensor<B, 1> {
-    let [b, n] = tokens.dims();
-    let logits = trunk.forward(tokens.clone());
+    let n = tokens.dims()[1];
+    let hidden = trunk.forward_hidden(tokens.clone());
+    sliced_next_token_nll(trunk, hidden, tokens, n)
+}
+
+/// Mean next-token NLL from the final-normed `hidden [b, n, d]`: `lm_head`
+/// on positions `0..n-1` only, gathered against tokens `1..n`.
+fn sliced_next_token_nll<B: AutodiffBackend<FloatElem = f32>>(
+    trunk: &QwenTrunk<B>,
+    hidden: Tensor<B, 3>,
+    tokens: Tensor<B, 2, Int>,
+    n: usize,
+) -> Tensor<B, 1> {
+    let b = tokens.dims()[0];
+    let logits = trunk.logits_from_hidden(hidden.narrow(1, 0, n - 1));
     let vocab = logits.dims()[2];
-    let flat = logits.narrow(1, 0, n - 1).reshape([b * (n - 1), vocab]);
+    let flat = logits.reshape([b * (n - 1), vocab]);
     let targets = tokens.narrow(1, 1, n - 1).reshape([b * (n - 1), 1]);
     -log_softmax(flat, 1).gather(1, targets).mean()
+}
+
+/// Which module the segmented backward visits to collect and merge each
+/// layer segment's gradients. [`MergeScope::Layer`] is the production path;
+/// [`MergeScope::Trunk`] is the historical whole-trunk visit, kept as the
+/// certificate's reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MergeScope {
+    Layer,
+    Trunk,
 }
 
 /// The segment-checkpointed backward (see module docs). Returns the
@@ -428,7 +566,16 @@ pub fn segmented_next_token_backward<B: AutodiffBackend<FloatElem = f32>>(
     tokens: Tensor<B, 2, Int>,
     loss_scale: f64,
 ) -> Result<(f32, GradientsParams)> {
-    let [b, n] = tokens.dims();
+    segmented_backward_scoped(trunk, tokens, loss_scale, MergeScope::Layer)
+}
+
+fn segmented_backward_scoped<B: AutodiffBackend<FloatElem = f32>>(
+    trunk: &QwenTrunk<B>,
+    tokens: Tensor<B, 2, Int>,
+    loss_scale: f64,
+    scope: MergeScope,
+) -> Result<(f32, GradientsParams)> {
+    let n = tokens.dims()[1];
     ensure!(n >= 2, "next-token loss needs at least two positions");
 
     // ---- no-grad forward, storing each layer's input boundary ----
@@ -442,11 +589,7 @@ pub fn segmented_next_token_backward<B: AutodiffBackend<FloatElem = f32>>(
     // ---- loss segment: final norm + lm_head + CE, with grad ----
     let final_input = x.require_grad();
     let hidden = trunk.final_norm.forward(final_input.clone());
-    let logits = trunk.lm_head.forward(hidden);
-    let vocab = logits.dims()[2];
-    let flat = logits.narrow(1, 0, n - 1).reshape([b * (n - 1), vocab]);
-    let targets = tokens.narrow(1, 1, n - 1).reshape([b * (n - 1), 1]);
-    let nll = -log_softmax(flat, 1).gather(1, targets).mean();
+    let nll = sliced_next_token_nll(trunk, hidden, tokens, n);
     let loss_value = nll.clone().into_scalar();
     let scaled = if (loss_scale - 1.0).abs() > f64::EPSILON {
         nll.mul_scalar(loss_scale)
@@ -468,8 +611,19 @@ pub fn segmented_next_token_backward<B: AutodiffBackend<FloatElem = f32>>(
         upstream = input
             .grad_remove(&mut grads)
             .with_context(|| format!("layer {idx} boundary produced no gradient"))?;
-        let segment = GradientsParams::from_grads(grads, trunk);
-        merged = merge_gradients(merged, segment, trunk);
+        // Only this layer's parameters can carry a gradient here: the
+        // segment's graph starts at a fresh leaf boundary, so collecting and
+        // merging over `layer` alone is complete and keeps the loop O(L).
+        merged = match scope {
+            MergeScope::Layer => {
+                let segment = GradientsParams::from_grads(grads, layer);
+                merge_gradients(merged, segment, layer)
+            }
+            MergeScope::Trunk => {
+                let segment = GradientsParams::from_grads(grads, trunk);
+                merge_gradients(merged, segment, trunk)
+            }
+        };
     }
     Ok((loss_value, merged))
 }
@@ -626,11 +780,12 @@ impl<B: AutodiffBackend<FloatElem = f32>> QwenTrainer<B> {
         config: QwenTrainConfig,
         device: &B::Device,
     ) -> Result<Self> {
+        config.validate()?;
         attach_lora(&mut trunk, &config.lora, device)?;
         freeze_non_adapter_params(&mut trunk);
         let bank = QwenAdapterBank::from_trunk(&trunk)?;
         let pager = OptimPager::for_trunk(&trunk)?;
-        let optim: QwenOptim<B> = AdamWConfig::new().init();
+        let optim = config.optimizer::<B>();
         let ema = config.ema_decay.map(|decay| Ema::new(&bank, decay));
         Ok(Self {
             trunk,
@@ -678,7 +833,9 @@ impl<B: AutodiffBackend<FloatElem = f32>> QwenTrainer<B> {
             let scale = clip_gradients(&mut summed, &self.trunk, total_norm, max_norm);
             clipped = scale < 1.0;
         }
-        let lr = self.config.lr;
+        let lr = self.config.lr_at(self.step);
+        // O(1): the packed NF4 bases are `Arc`-shared, so this clone copies
+        // handles, not the resident weights.
         self.trunk = self.optim.step(lr, self.trunk.clone(), summed);
         self.bank = QwenAdapterBank::from_trunk(&self.trunk)?;
         if let Some(ema) = self.ema.as_mut() {
@@ -731,8 +888,7 @@ impl<B: AutodiffBackend<FloatElem = f32>> QwenTrainer<B> {
                 checkpoint::save_record::<B, _>(record, dir, &format!("qwen-optim-page-{page}"))?;
             files.push((page, file));
         }
-        let fresh: QwenOptim<B> = AdamWConfig::new().init();
-        self.optim = fresh;
+        self.optim = self.config.optimizer::<B>();
         Ok(files)
     }
 
@@ -748,8 +904,7 @@ impl<B: AutodiffBackend<FloatElem = f32>> QwenTrainer<B> {
             let record: QwenOptimRecord<B> = checkpoint::load_record(dir, file, &self.device)?;
             merged.extend(record);
         }
-        let fresh: QwenOptim<B> = AdamWConfig::new().init();
-        self.optim = fresh.load_record(merged);
+        self.optim = self.config.optimizer::<B>().load_record(merged);
         Ok(())
     }
 
@@ -814,6 +969,7 @@ impl<B: AutodiffBackend<FloatElem = f32>> QwenTrainer<B> {
         config: QwenTrainConfig,
         device: &B::Device,
     ) -> Result<(Self, ChaCha12Rng)> {
+        config.validate()?;
         let state = TrainState::for_model(model_path)?
             .with_context(|| format!("no training state next to {}", model_path.display()))?;
         ensure!(
@@ -842,7 +998,7 @@ impl<B: AutodiffBackend<FloatElem = f32>> QwenTrainer<B> {
         freeze_non_adapter_params(&mut trunk);
         let bank = QwenAdapterBank::from_trunk(&trunk)?;
         let pager = OptimPager::for_trunk(&trunk)?;
-        let mut optim: QwenOptim<B> = AdamWConfig::new().init();
+        let mut optim = config.optimizer::<B>();
         if let Some(file) = &state.optimizer {
             let record = checkpoint::load_record(&state_dir, file, device)?;
             optim = optim.load_record(record);
@@ -879,6 +1035,174 @@ impl<B: AutodiffBackend<FloatElem = f32>> QwenTrainer<B> {
         };
         Ok((trainer, rng))
     }
+}
+
+/// Wave 1 numerical certificates for this module:
+///
+/// - `qwentrain/merge_gradients_single_layer_matches_full` (tolerance `0.0`):
+///   per-layer gradient collection and merging inside
+///   [`segmented_next_token_backward`] is bit-identical to the historical
+///   whole-trunk visit while visiting each layer's parameters once per step
+///   instead of `L` times;
+/// - `qwentrain/lm_head_sliced_loss_and_grad_exact` (tolerance `1e-5`):
+///   dropping the unused final position before `lm_head` in
+///   [`next_token_loss`] reproduces the full-logits loss and every adapter
+///   gradient.
+pub fn wave1_certificate_checks() -> Result<Vec<crate::verify::Certificate>> {
+    use crate::qwen::QwenArchDims;
+    use crate::qwennet::QwenTrunkConfig;
+    use crate::tensor_ext::force_initialization;
+    use burn_autodiff::Autodiff;
+    use burn_ndarray::NdArray;
+
+    type CertB = Autodiff<NdArray<f32>>;
+
+    let build = |seed: u64| -> Result<(QwenTrunk<CertB>, Tensor<CertB, 2, Int>)> {
+        let device = Default::default();
+        <CertB as Backend>::seed(&device, seed);
+        let dims = QwenArchDims {
+            num_layers: 5,
+            hidden_size: 64,
+            intermediate_size: 96,
+            vocab_size: 128,
+            num_q_heads: 4,
+            num_kv_heads: 2,
+            head_dim: 16,
+            linear_k_groups: 2,
+            linear_v_heads: 4,
+            linear_head_dim: 16,
+            conv_kernel: 4,
+            full_attention_interval: 4,
+            attn_output_gate: true,
+        };
+        let mut trunk = QwenTrunk::<CertB>::new(
+            QwenTrunkConfig {
+                dims,
+                num_layers: None,
+                rope_base: 10_000_000.0,
+                eps: 1e-6,
+            },
+            &device,
+        );
+        trunk.to_nf4()?;
+        force_initialization(&trunk);
+        attach_lora(
+            &mut trunk,
+            &QwenLoraConfig {
+                rank: 4,
+                alpha: 4.0,
+            },
+            &device,
+        )?;
+        freeze_non_adapter_params(&mut trunk);
+        let tokens = Tensor::<CertB, 1, Int>::from_ints(
+            [3i64, 17, 42, 7, 105, 61, 11, 29, 88, 5, 73, 19].as_slice(),
+            &device,
+        )
+        .reshape([2, 6]);
+        Ok((trunk, tokens))
+    };
+
+    let grad_gap = |trunk: &QwenTrunk<CertB>, a: &GradientsParams, b: &GradientsParams| -> f64 {
+        struct Diff<'a> {
+            a: &'a GradientsParams,
+            b: &'a GradientsParams,
+            compared: usize,
+            mismatched: usize,
+            worst: f64,
+        }
+        impl ModuleVisitor<CertB> for Diff<'_> {
+            fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<CertB, D>>) {
+                match (
+                    self.a.get::<NdArray<f32>, D>(param.id),
+                    self.b.get::<NdArray<f32>, D>(param.id),
+                ) {
+                    (Some(ga), Some(gb)) => {
+                        self.compared += 1;
+                        let diff = f64::from((ga - gb).abs().max().into_scalar());
+                        self.worst = if self.worst.is_nan() || diff.is_nan() {
+                            f64::NAN
+                        } else {
+                            self.worst.max(diff)
+                        };
+                    }
+                    (None, None) => {}
+                    _ => self.mismatched += 1,
+                }
+            }
+        }
+        let mut diff = Diff {
+            a,
+            b,
+            compared: 0,
+            mismatched: 0,
+            worst: 0.0,
+        };
+        trunk.visit(&mut diff);
+        if diff.compared == 0 || diff.mismatched != 0 {
+            f64::INFINITY
+        } else {
+            diff.worst
+        }
+    };
+
+    // 1. Single-layer merge_gradients matches whole-trunk visit bit-for-bit.
+    let (trunk, tokens) = build(0x5EED_0001)?;
+    let (loss_layer, grads_layer) =
+        segmented_backward_scoped(&trunk, tokens.clone(), 1.0, MergeScope::Layer)?;
+    let (loss_trunk, grads_trunk) =
+        segmented_backward_scoped(&trunk, tokens.clone(), 1.0, MergeScope::Trunk)?;
+    let merge_loss_gap = f64::from((loss_layer - loss_trunk).abs());
+    let merge_grad_gap = grad_gap(&trunk, &grads_layer, &grads_trunk);
+    let merge_residual = if merge_loss_gap.is_nan() || merge_grad_gap.is_nan() {
+        f64::NAN
+    } else {
+        merge_loss_gap.max(merge_grad_gap)
+    };
+
+    // 2. Slicing hidden to 0..n-1 before lm_head matches full-logits loss and grads.
+    let [b, n] = tokens.dims();
+    let full_logits = trunk.forward(tokens.clone());
+    let vocab = full_logits.dims()[2];
+    let full_flat = full_logits
+        .narrow(1, 0, n - 1)
+        .reshape([b * (n - 1), vocab]);
+    let targets = tokens.clone().narrow(1, 1, n - 1).reshape([b * (n - 1), 1]);
+    let full_loss = -log_softmax(full_flat, 1).gather(1, targets).mean();
+    let full_loss_val = f64::from(full_loss.clone().into_scalar());
+    let full_grads = GradientsParams::from_grads(full_loss.backward(), &trunk);
+
+    let sliced_loss = next_token_loss(&trunk, tokens);
+    let sliced_loss_val = f64::from(sliced_loss.clone().into_scalar());
+    let sliced_grads = GradientsParams::from_grads(sliced_loss.backward(), &trunk);
+    let slice_loss_gap = (full_loss_val - sliced_loss_val).abs();
+    let slice_grad_gap = grad_gap(&trunk, &full_grads, &sliced_grads);
+    let slice_residual = if slice_loss_gap.is_nan() || slice_grad_gap.is_nan() {
+        f64::NAN
+    } else {
+        slice_loss_gap.max(slice_grad_gap)
+    };
+
+    Ok(vec![
+        crate::verify::Certificate {
+            group: "qwentrain",
+            name: "merge_gradients_single_layer_matches_full",
+            theorem: "Collecting and merging each backward segment's gradients over its single \
+                      decoder layer (O(L) visits) reproduces the whole-trunk visit (O(L^2) visits) \
+                      bit-for-bit on loss and every adapter gradient.",
+            residual: merge_residual,
+            tolerance: 0.0,
+        },
+        crate::verify::Certificate {
+            group: "qwentrain",
+            name: "lm_head_sliced_loss_and_grad_exact",
+            theorem: "Dropping the unused final token position before lm_head in next_token_loss \
+                      matches computing logits on all n positions and slicing afterward, on both \
+                      the loss scalar and every adapter gradient.",
+            residual: slice_residual,
+            tolerance: 1e-5,
+        },
+    ])
 }
 
 #[cfg(test)]
@@ -982,7 +1306,7 @@ mod tests {
             pager: OptimPager::for_trunk(&trunk).map_err(|e| anyhow::anyhow!("pager: {e:#}"))?,
             ema: config.ema_decay.map(|decay| Ema::new(&bank, decay)),
             accumulator: GradientAccumulator::new(config.accumulate),
-            optim: AdamWConfig::new().init(),
+            optim: config.optimizer::<B>(),
             trunk,
             bank,
             config,
@@ -1005,6 +1329,7 @@ mod tests {
                 alpha: 4.0,
             },
             seed,
+            ..QwenTrainConfig::default()
         }
     }
 
@@ -1594,6 +1919,146 @@ mod tests {
         assert_eq!(pa, pb, "adapter params diverged after the page round trip");
         std::fs::remove_dir_all(&dir)
             .map_err(|e| anyhow::anyhow!("clean {}: {e}", dir.display()))?;
+        Ok(())
+    }
+
+    #[test]
+    fn wave1_certificates_pass() -> anyhow::Result<()> {
+        for cert in wave1_certificate_checks()? {
+            assert!(
+                cert.passed(),
+                "{}/{}: residual {:e} > {:e}",
+                cert.group,
+                cert.name,
+                cert.residual,
+                cert.tolerance
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn config_validation_and_legacy_defaults() -> anyhow::Result<()> {
+        let default = QwenTrainConfig::default();
+        assert_eq!(default.beta2, None);
+        assert_eq!(default.weight_decay, None);
+        assert_eq!(default.lr_schedule, None);
+        default.validate()?;
+        for step in [0, 1, 100] {
+            assert_eq!(default.lr_at(step), default.lr);
+        }
+        let legacy: QwenTrainConfig = serde_json::from_str(r#"{"lr": 0.0005}"#)?;
+        assert_eq!(legacy.beta2, None);
+        assert_eq!(legacy.weight_decay, None);
+        assert_eq!(legacy.lr_schedule, None);
+        assert_eq!(legacy.lr_at(7), 0.0005);
+
+        let bad_cases = [
+            (
+                QwenTrainConfig {
+                    lr: -1e-4,
+                    ..default.clone()
+                },
+                "lr",
+            ),
+            (
+                QwenTrainConfig {
+                    lr: f64::NAN,
+                    ..default.clone()
+                },
+                "lr",
+            ),
+            (
+                QwenTrainConfig {
+                    beta2: Some(1.0),
+                    ..default.clone()
+                },
+                "beta2",
+            ),
+            (
+                QwenTrainConfig {
+                    beta2: Some(-0.1),
+                    ..default.clone()
+                },
+                "beta2",
+            ),
+            (
+                QwenTrainConfig {
+                    beta2: Some(f32::NAN),
+                    ..default.clone()
+                },
+                "beta2",
+            ),
+            (
+                QwenTrainConfig {
+                    weight_decay: Some(-1e-3),
+                    ..default.clone()
+                },
+                "weight_decay",
+            ),
+            (
+                QwenTrainConfig {
+                    weight_decay: Some(f32::INFINITY),
+                    ..default.clone()
+                },
+                "weight_decay",
+            ),
+            (
+                QwenTrainConfig {
+                    lr_schedule: Some(LrSchedule::WarmupCosine {
+                        peak: 1e-3,
+                        min_lr: 2e-3,
+                        warmup_steps: 1,
+                        total_steps: 10,
+                    }),
+                    ..default.clone()
+                },
+                "min_lr",
+            ),
+            (
+                QwenTrainConfig {
+                    lr_schedule: Some(LrSchedule::WarmupCosine {
+                        peak: 1e-3,
+                        min_lr: 1e-4,
+                        warmup_steps: 0,
+                        total_steps: 0,
+                    }),
+                    ..default.clone()
+                },
+                "total_steps",
+            ),
+        ];
+        for (cfg, field) in bad_cases {
+            let err = cfg
+                .validate()
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("expected validation failure for {field}"))?;
+            assert!(
+                err.to_string().contains(field),
+                "expected error mentioning {field}, got {err}"
+            );
+        }
+
+        let scheduled = QwenTrainConfig {
+            beta2: Some(0.95),
+            weight_decay: Some(0.01),
+            lr_schedule: Some(LrSchedule::WarmupCosine {
+                peak: 2e-3,
+                min_lr: 2e-4,
+                warmup_steps: 2,
+                total_steps: 6,
+            }),
+            ..tiny_train_config(71)
+        };
+        scheduled.validate()?;
+        let device = Default::default();
+        let mut trainer = QwenTrainer::new(nf4_trunk(&device)?, scheduled.clone(), &device)?;
+        let tokens = sample_tokens(&mut ChaCha12Rng::seed_from_u64(73), 1, 6, 128);
+        let r0 = trainer.train_step(tokens)?;
+        assert!(r0.stepped && r0.loss.is_finite());
+        assert_eq!(scheduled.lr_at(0), 1e-3);
+        assert_eq!(scheduled.lr_at(1), 2e-3);
+        assert_eq!(scheduled.lr_at(6), 2e-4);
         Ok(())
     }
 }
