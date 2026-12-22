@@ -1949,11 +1949,39 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
         })
     }
 
+    /// [`Self::forward_cached`] returning only the logits tensor, skipping
+    /// [`Self::route_languages_from_hidden`], the trunk's `balance_loss` host
+    /// readout, and the geometric stream's per-step [`RefineTrace`] host
+    /// syncs.
+    ///
+    /// Bit-identical to `forward_cached(tokens, cache)?.logits` (even when the
+    /// geometric readout is non-zero), because only discarded diagnostics and
+    /// probe routing are skipped.
+    pub fn forward_cached_logits(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        cache: &mut StudentCache<B>,
+    ) -> anyhow::Result<Tensor<B, 3>> {
+        let (trunk_hidden, _) = self.trunk.forward_cached_states(tokens, &mut cache.trunk);
+        cache.absorbed = cache.trunk.position();
+        let (hidden, _, _) = self.geometric_pass_with(
+            &trunk_hidden,
+            GeomPassOptions {
+                refine_override: None,
+                compute_trace: false,
+                skip_if_frozen_noop: false,
+                cached_eta: None,
+            },
+        )?;
+        Ok(self.trunk.logits_from_hidden(hidden))
+    }
+
     /// Greedy decoding that carries the trunk's state between steps.
     ///
-    /// Each generated token is appended through [`Self::forward_cached`], so
-    /// the cost of a `n`-token answer is one layer per token instead of the
-    /// `n` whole-sequence passes a naive loop pays. The tokens, the stopping
+    /// Each generated token is appended through [`Self::forward_cached_logits`],
+    /// so the cost of an `n`-token answer is one layer per token instead of the
+    /// `n` whole-sequence passes a naive loop pays, without computing discarded
+    /// probe routing or refinement-trace host syncs. The tokens, the stopping
     /// rule and the context guard are the caller's, exactly as before: this
     /// changes how the forward is evaluated, not what is generated — and for
     /// a no-op stream (a fresh student) `generate_cached` and a naive loop
@@ -1989,7 +2017,7 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
         let flat: Vec<i64> = ids.iter().map(|t| i64::from(*t)).collect();
         let tokens =
             Tensor::<B, 1, Int>::from_ints(flat.as_slice(), &device).reshape([1, ids.len()]);
-        let mut forward = self.forward_cached(tokens, &mut cache)?;
+        let mut logits = self.forward_cached_logits(tokens, &mut cache)?;
         for step in 0..max_new_tokens {
             on_token(step)?;
             anyhow::ensure!(
@@ -1998,13 +2026,13 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
                  model's {context}-token context window",
                 cache.absorbed
             );
-            let next = argmax_last(&forward.logits)?;
+            let next = argmax_last(&logits)?;
             ids.push(next);
             generated.push(next);
             if step + 1 < max_new_tokens {
                 let tokens =
                     Tensor::<B, 1, Int>::from_ints([i64::from(next)], &device).reshape([1, 1]);
-                forward = self.forward_cached(tokens, &mut cache)?;
+                logits = self.forward_cached_logits(tokens, &mut cache)?;
             }
         }
         Ok(generated)
@@ -2119,6 +2147,52 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
         prefix: Option<(usize, Tensor<B, 3>)>,
         opts: FastStepOptions,
     ) -> anyhow::Result<SpecialistStep<B>> {
+        self.specialist_step_boxes_with_metrics(
+            tokens,
+            mask,
+            targets,
+            router_aux_weight,
+            StepControls {
+                prefix,
+                opts,
+                collect_metrics: true,
+                host_counted: None,
+                lengths: None,
+            },
+        )
+    }
+
+    /// [`Self::specialist_step_boxes_with`] with deferred metric collection,
+    /// optional host-side `counted` reuse, and optional per-row real `lengths`
+    /// for length-bucketed dynamic batches.
+    ///
+    /// - When `controls.collect_metrics` is `false`, no diagnostic host sync
+    ///   runs inside this method (and `argmax`/top-1/traffic ops are skipped;
+    ///   `probe.route` is also skipped when `router_aux_weight == 0.0`).
+    ///   Diagnostic scalars are returned as `NaN`, and `tokens_counted` is
+    ///   `controls.host_counted.unwrap_or(0)`.
+    /// - When `controls.collect_metrics` is `true`, all requested diagnostic
+    ///   scalars are packed into a single `Tensor::cat(..., 0)` host sync
+    ///   instead of up to six separate `.into_scalar()` stalls.
+    /// - When `controls.lengths` is `Some(lens)` and any row is shorter than
+    ///   the batch width, a `[b, n]` valid-token mask is passed into the trunk
+    ///   so [`crate::mosme::HierarchicalGates::balance_loss_rows`] excludes
+    ///   right-padding from the routing regularizers.
+    pub fn specialist_step_boxes_with_metrics(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        mask: Tensor<B, 2>,
+        targets: &[Option<BoxTarget>],
+        router_aux_weight: f64,
+        controls: StepControls<'_, B>,
+    ) -> anyhow::Result<SpecialistStep<B>> {
+        let StepControls {
+            prefix,
+            opts,
+            collect_metrics,
+            host_counted,
+            lengths,
+        } = controls;
         let [b, n] = tokens.dims();
         anyhow::ensure!(n >= 2, "next-token loss needs at least two positions");
         anyhow::ensure!(
@@ -2131,6 +2205,33 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
             targets.len()
         );
         let device = tokens.device();
+        let valid_mask = match lengths {
+            None => None,
+            Some(lens) => {
+                anyhow::ensure!(
+                    lens.len() == b,
+                    "lengths holds {} rows for a batch of {b}",
+                    lens.len()
+                );
+                anyhow::ensure!(
+                    lens.iter().all(|&len| (2..=n).contains(&len)),
+                    "every row needs 2..={n} real positions, got {lens:?}"
+                );
+                if lens.iter().all(|&len| len == n) {
+                    None
+                } else {
+                    let lens_i64: Vec<i64> = lens
+                        .iter()
+                        .map(|&len| i64::try_from(len).context("row length overflows i64"))
+                        .collect::<anyhow::Result<_>>()?;
+                    let positions =
+                        Tensor::<B, 1, Int>::arange(0..n as i64, &device).reshape([1, n]);
+                    let lens_t = Tensor::<B, 1, Int>::from_ints(lens_i64.as_slice(), &device)
+                        .reshape([b, 1]);
+                    Some(positions.lower(lens_t).float())
+                }
+            }
+        };
         let (start_layer, start_hidden) = match prefix {
             Some((layer, h)) => (layer, Some(h)),
             None => (0, None),
@@ -2143,7 +2244,7 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
             },
             start_layer,
             start_hidden,
-            None,
+            valid_mask,
             opts.sparse_dispatch,
         )?;
         let (hidden, _, refine) = self.geometric_pass_with(
@@ -2180,15 +2281,15 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
             * pad_keep;
         let counted_raw = completion_keep.clone().sum();
         let ce = (nll * completion_keep).sum() / counted_raw.clone().clamp_min(1.0);
-        let tokens_counted = counted_raw.into_scalar() as usize;
-        let completion_ce: f32 = ce.clone().into_scalar();
 
         // --- the router-which-knows auxiliary -----------------------------
         let any_target = targets.iter().any(Option::is_some);
-        let mut loss = ce;
-        let (mut router_aux_value, mut target_traffic, mut target_top1) =
-            (f32::NAN, f32::NAN, f32::NAN);
-        if any_target {
+        let need_router = any_target && (collect_metrics || router_aux_weight > 0.0);
+        let mut loss = ce.clone();
+        let mut router_aux_t: Option<Tensor<B, 1>> = None;
+        let mut target_traffic_t: Option<Tensor<B, 1>> = None;
+        let mut target_top1_t: Option<Tensor<B, 1>> = None;
+        if need_router {
             let cond = Tensor::<B, 2>::zeros([b, self.config.cond_hidden_size], &device);
             let input = self.probe.router_input(&trunk_hidden, &cond);
             let gates = self.probe.route(input);
@@ -2212,38 +2313,105 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
             let box_log_probs = log_softmax(gates.box_logits.clone(), 1);
             let aux_nll = -box_log_probs.gather(1, target.clone()).reshape([b * n]);
             let router_aux = (aux_nll * aux_keep.clone()).sum() / aux_counted.clone();
-            router_aux_value = router_aux.clone().into_scalar();
-            // The readouts the proof reports: soft mass on the true box, and
-            // the top-1 agreement, both over the supervised tokens only.
-            let true_prob = gates
-                .box_probs
-                .clone()
-                .gather(1, target.clone())
-                .reshape([b * n]);
-            target_traffic =
-                ((true_prob * aux_keep.clone()).sum() / aux_counted.clone()).into_scalar();
-            let top1_hit = gates
-                .box_probs
-                .argmax(1)
-                .reshape([b * n])
-                .equal(target.reshape([b * n]))
-                .float();
-            target_top1 = ((top1_hit * aux_keep).sum() / aux_counted).into_scalar();
             if router_aux_weight > 0.0 {
-                loss = loss + router_aux.mul_scalar(router_aux_weight as f32);
+                loss = loss + router_aux.clone().mul_scalar(router_aux_weight as f32);
+            }
+            if collect_metrics {
+                router_aux_t = Some(router_aux.reshape([1]));
+                // The readouts the proof reports: soft mass on the true box,
+                // and the top-1 agreement, both over the supervised tokens
+                // only.
+                let true_prob = gates
+                    .box_probs
+                    .clone()
+                    .gather(1, target.clone())
+                    .reshape([b * n]);
+                target_traffic_t =
+                    Some(((true_prob * aux_keep.clone()).sum() / aux_counted.clone()).reshape([1]));
+                let top1_hit = gates
+                    .box_probs
+                    .argmax(1)
+                    .reshape([b * n])
+                    .equal(target.reshape([b * n]))
+                    .float();
+                target_top1_t = Some(((top1_hit * aux_keep).sum() / aux_counted).reshape([1]));
             }
         }
 
         // The trunk's own routing regularizers, at the weights the LM
         // objective uses: the balance term scaled, the z-loss at weight 1.
-        let mut balance = 0.0f32;
+        let balance_t = balance_loss.as_ref().map(|aux| aux.balance.clone());
         let loss = match balance_loss {
-            Some(aux) => {
-                balance = aux.balance.clone().into_scalar();
-                loss + aux.balance.mul_scalar(0.01) + aux.z
-            }
+            Some(aux) => loss + aux.balance.mul_scalar(0.01) + aux.z,
             None => loss,
         };
+
+        let mut tokens_counted = host_counted.unwrap_or(0);
+        let mut completion_ce = f32::NAN;
+        let mut router_aux_value = f32::NAN;
+        let mut target_traffic = f32::NAN;
+        let mut target_top1 = f32::NAN;
+        let mut balance = if balance_t.is_some() {
+            f32::NAN
+        } else {
+            0.0f32
+        };
+
+        if collect_metrics {
+            let mut scalars: Vec<Tensor<B, 1>> = Vec::with_capacity(6);
+            scalars.push(ce.reshape([1]));
+            let need_count = host_counted.is_none();
+            if need_count {
+                scalars.push(counted_raw.reshape([1]));
+            }
+            let has_aux_metrics =
+                router_aux_t.is_some() && target_traffic_t.is_some() && target_top1_t.is_some();
+            if let (Some(aux), Some(traffic), Some(top1)) =
+                (router_aux_t, target_traffic_t, target_top1_t)
+            {
+                scalars.push(aux);
+                scalars.push(traffic);
+                scalars.push(top1);
+            }
+            let has_balance = balance_t.is_some();
+            if let Some(bal) = balance_t {
+                scalars.push(bal.reshape([1]));
+            }
+            let packed: Vec<f32> = Tensor::cat(scalars, 0)
+                .into_data()
+                .convert::<f32>()
+                .iter::<f32>()
+                .collect();
+            let mut cursor = 0usize;
+            completion_ce = *packed
+                .get(cursor)
+                .ok_or_else(|| anyhow::anyhow!("missing completion_ce in metric sync"))?;
+            cursor += 1;
+            if need_count {
+                let raw_count = *packed
+                    .get(cursor)
+                    .ok_or_else(|| anyhow::anyhow!("missing tokens_counted in metric sync"))?;
+                tokens_counted = raw_count as usize;
+                cursor += 1;
+            }
+            if has_aux_metrics {
+                router_aux_value = *packed
+                    .get(cursor)
+                    .ok_or_else(|| anyhow::anyhow!("missing router_aux in metric sync"))?;
+                target_traffic = *packed
+                    .get(cursor + 1)
+                    .ok_or_else(|| anyhow::anyhow!("missing target_traffic in metric sync"))?;
+                target_top1 = *packed
+                    .get(cursor + 2)
+                    .ok_or_else(|| anyhow::anyhow!("missing target_top1 in metric sync"))?;
+                cursor += 3;
+            }
+            if has_balance {
+                balance = *packed
+                    .get(cursor)
+                    .ok_or_else(|| anyhow::anyhow!("missing balance in metric sync"))?;
+            }
+        }
         Ok(SpecialistStep {
             loss,
             completion_ce,
@@ -2278,13 +2446,101 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
 // the refinement (the `GeomObjective` variants are answer/diffusion/
 // consistency losses of the standalone reasoner), so none is invented.
 
-/// One tokenized trace: `<bos> prompt completion <eos>`, truncated at
-/// `context` and padded with `<pad>`, with the next-token loss mask that
-/// restricts supervision to the completion (and its closing `<eos>`).
+/// Storage and truncation policy for `LanguageBatch::load_internal`.
+#[derive(Debug, Clone, Copy)]
+struct BatchStorage {
+    pad_to_context: bool,
+    truncation: TruncationPolicy,
+}
+
+/// How [`LanguageBatch::load_bucketed`] handles traces whose tokenized length
+/// (`<bos> + prompt + completion (+ <eos>)`) exceeds `context`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TruncationPolicy {
+    /// Keep truncated traces, but explicitly set `closes_document = false`
+    /// whenever truncation cuts off the closing `<eos>` (no silent missing EOS).
+    #[default]
+    MarkNoEos,
+    /// Drop any trace that would be truncated (preserving only complete
+    /// documents that fit inside `context`).
+    Drop,
+}
+
+/// One dynamically padded batch collated from [`LanguageBatch`] rows.
+///
+/// Single-document dynamic padding pads rows only to the longest unpadded
+/// trace in this batch (`width <= batch.context()`), rather than to the full
+/// `context`. Multi-trace block-diagonal packing with per-document RoPE
+/// position reset is intentionally deferred because
+/// `crate::lm::LanguageModel::forward_hidden_with_options`, `crate::vit`,
+/// `crate::hybrid`, and `causal_geodesic_context` do not yet accept
+/// per-token `position_ids` or a 2D document-isolation attention mask.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DynamicBatch {
+    /// `[batch_size, width]` token ids, row-major, right-padded with `<pad>`.
+    pub ids: Vec<i64>,
+    /// `[batch_size, width]` completion loss mask, zero on padding.
+    pub mask: Vec<f32>,
+    /// Exact unpadded length of each row (`2 <= lengths[r] <= width`).
+    pub lengths: Vec<usize>,
+    /// Source example indices in [`LanguageBatch`], aligned with `lengths`.
+    pub indices: Vec<usize>,
+    /// Padded sequence width of this batch (`max(lengths)`).
+    pub width: usize,
+}
+
+impl DynamicBatch {
+    /// Number of rows in this batch.
+    pub fn batch_size(&self) -> usize {
+        self.lengths.len()
+    }
+
+    /// Total allocated token slots (`batch_size * width`).
+    pub fn total_slots(&self) -> usize {
+        self.lengths.len() * self.width
+    }
+
+    /// Sum of unpadded real token lengths across all rows.
+    pub fn real_tokens(&self) -> usize {
+        self.lengths.iter().sum()
+    }
+
+    /// Number of right-padding slots in this batch.
+    pub fn pad_tokens(&self) -> usize {
+        self.total_slots() - self.real_tokens()
+    }
+
+    /// Exact supervised (completion, non-`<pad>`) target count computed on the
+    /// host, mirroring `specialist_step_boxes_with_metrics`.
+    pub fn host_counted(&self) -> usize {
+        let pad_id = i64::from(Special::Pad.id());
+        let mut count = 0usize;
+        for (row, &len) in self.lengths.iter().enumerate() {
+            let base = row * self.width;
+            for t in 1..len {
+                if self.mask[base + t] > 0.0 && self.ids[base + t] != pad_id {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+}
+
+/// One tokenized trace: `<bos> prompt completion [<eos>]`, truncated at
+/// `context`. Unpadded loaders ([`LanguageBatch::load_bucketed`]) leave
+/// `tokens` and `mask` at `raw_len` without `resize(context, Pad)`.
 #[derive(Debug, Clone, PartialEq)]
 struct TokenizedTrace {
     tokens: Vec<u16>,
     mask: Vec<f32>,
+    /// Exact unpadded length of this trace (`2 <= raw_len <= context`).
+    raw_len: usize,
+    /// Explicitly `true` only when the row requested EOS and `<eos>` fit
+    /// inside `context` without truncation.
+    closes_document: bool,
+    /// Whether the full tokenized trace exceeded `context`.
+    truncated: bool,
     language: Option<CodeLanguage>,
     /// The raw `"field"` string, when the line carried a non-empty one.
     /// Resolution to a configured field box happens against the training
@@ -2344,6 +2600,17 @@ pub struct LanguageBatch {
     /// Examples dropped because the prompt alone filled the context, leaving
     /// no supervised completion token.
     skipped_no_target: usize,
+    /// Examples dropped by [`TruncationPolicy::Drop`] because the tokenized
+    /// record exceeded `context`.
+    skipped_truncated: usize,
+    /// Kept examples whose closing `<eos>` was cut off by `context`
+    /// truncation (explicitly recorded with `closes_document == false`).
+    truncated_no_eos: usize,
+    /// Whether stored `tokens`/`mask` vectors were padded to `context`.
+    /// Legacy `load`/`load_gated`/`load_gated_with` keep `true` because
+    /// `crate::nina::eval_model` assumes `tokens(i).len() == context()`;
+    /// [`Self::load_bucketed`] sets `false` (zero `resize(context, Pad)`).
+    padded_storage: bool,
     /// `(raw language string or "unknown", count)` over every line read,
     /// before filtering — what the "no examples" error reports.
     languages_seen: Vec<(String, usize)>,
@@ -2476,6 +2743,14 @@ impl LanguageBatch {
 
     /// [`Self::load_gated`] with [`LoadOptions`]; the default options are
     /// exactly [`Self::load_gated`].
+    ///
+    /// Keeps fixed-`context` backing storage for callers such as
+    /// `crate::nina::eval_model` that index `tokens(i)` assuming length
+    /// `context()`; use [`Self::load_bucketed`] to avoid padding storage
+    /// altogether, and [`Self::collate_dynamic`] / [`Self::bucketed_batches`]
+    /// to avoid padding waste in forward/backward passes even on batches
+    /// loaded here. Truncated records that lose `<eos>` are explicitly
+    /// recorded with [`Self::closes_document`] set to `false`.
     pub fn load_gated_with(
         path: &Path,
         filter: Option<CodeLanguage>,
@@ -2484,6 +2759,65 @@ impl LanguageBatch {
         gate: &crate::cheat::CheatGate,
         options: LoadOptions,
     ) -> anyhow::Result<Self> {
+        Self::load_internal(
+            path,
+            filter,
+            context,
+            shuffle_seed,
+            gate,
+            options,
+            BatchStorage {
+                pad_to_context: true,
+                truncation: TruncationPolicy::MarkNoEos,
+            },
+        )
+    }
+
+    /// Load traces without unconditional `resize(context, Pad)` storage, ready
+    /// for length-bucketed dynamic batching via [`Self::bucketed_batches`] and
+    /// [`Self::collate_dynamic`].
+    ///
+    /// Truncation is never silent: [`TruncationPolicy::Drop`] drops rows
+    /// that exceed `context` (counting them in [`Self::skipped_truncated`]),
+    /// while [`TruncationPolicy::MarkNoEos`] keeps them with
+    /// [`Self::closes_document`] set to `false` and [`Self::is_truncated`] set
+    /// to `true` (counting EOS losses in [`Self::truncated_no_eos`]).
+    pub fn load_bucketed(
+        path: &Path,
+        filter: Option<CodeLanguage>,
+        context: usize,
+        shuffle_seed: u64,
+        gate: &crate::cheat::CheatGate,
+        options: LoadOptions,
+        truncation: TruncationPolicy,
+    ) -> anyhow::Result<Self> {
+        Self::load_internal(
+            path,
+            filter,
+            context,
+            shuffle_seed,
+            gate,
+            options,
+            BatchStorage {
+                pad_to_context: false,
+                truncation,
+            },
+        )
+    }
+
+    fn load_internal(
+        path: &Path,
+        filter: Option<CodeLanguage>,
+        context: usize,
+        shuffle_seed: u64,
+        gate: &crate::cheat::CheatGate,
+        options: LoadOptions,
+        storage: BatchStorage,
+    ) -> anyhow::Result<Self> {
+        let BatchStorage {
+            pad_to_context,
+            truncation,
+        } = storage;
         anyhow::ensure!(
             context >= 2,
             "context must cover at least 2 positions, got {context}"
@@ -2495,6 +2829,8 @@ impl LanguageBatch {
         let mut examples = Vec::new();
         let mut lines_read = 0usize;
         let mut skipped_no_target = 0usize;
+        let mut skipped_truncated = 0usize;
+        let mut truncated_no_eos = 0usize;
         // Named from the first row, so the batch records the gate that
         // decided even when no row survives the language filter.
         let mut cheat_scan = crate::cheat::ScanSummary {
@@ -2537,8 +2873,10 @@ impl LanguageBatch {
             // `"eos": false` marks a completion that does not end its
             // document (a chunk cut from the middle of a file): no EOS target
             // is appended. Absent or true is the historical row: EOS closes
-            // the completion and is supervised.
-            let closes_document = value
+            // the completion and is supervised — unless truncation cuts it off,
+            // in which case `closes_document` is explicitly set to `false` (or
+            // the row is dropped under `TruncationPolicy::Drop`).
+            let requested_eos = value
                 .get("eos")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(true);
@@ -2580,9 +2918,10 @@ impl LanguageBatch {
 
             let prompt_tokens = tokenizer.encode(prompt);
             let completion_tokens = tokenizer.encode(completion);
-            let mut tokens = Vec::with_capacity(
-                (2 + prompt_tokens.len() + completion_tokens.len()).min(context),
-            );
+            let full_len =
+                1 + prompt_tokens.len() + completion_tokens.len() + usize::from(requested_eos);
+            let truncated = full_len > context;
+            let mut tokens = Vec::with_capacity(full_len.min(context));
             let mut mask = Vec::with_capacity(tokens.capacity());
             tokens.push(Special::Bos.id());
             mask.push(0.0);
@@ -2590,7 +2929,7 @@ impl LanguageBatch {
             mask.extend(std::iter::repeat_n(0.0, prompt_tokens.len()));
             tokens.extend_from_slice(&completion_tokens);
             mask.extend(std::iter::repeat_n(1.0, completion_tokens.len()));
-            if closes_document {
+            if requested_eos {
                 tokens.push(Special::Eos.id());
                 mask.push(1.0);
             }
@@ -2602,11 +2941,25 @@ impl LanguageBatch {
                 skipped_no_target += 1;
                 continue;
             }
-            tokens.resize(context, Special::Pad.id());
-            mask.resize(context, 0.0);
+            if truncated && truncation == TruncationPolicy::Drop {
+                skipped_truncated += 1;
+                continue;
+            }
+            let closes_document = requested_eos && !truncated;
+            if truncated && requested_eos {
+                truncated_no_eos += 1;
+            }
+            let raw_len = tokens.len();
+            if pad_to_context {
+                tokens.resize(context, Special::Pad.id());
+                mask.resize(context, 0.0);
+            }
             examples.push(TokenizedTrace {
                 tokens,
                 mask,
+                raw_len,
+                closes_document,
+                truncated,
                 language,
                 field,
                 line: line_no,
@@ -2622,11 +2975,12 @@ impl LanguageBatch {
         anyhow::ensure!(
             !examples.is_empty(),
             "{} holds no usable {}examples ({} lines read, {} skipped with no supervised \
-             completion token, {} dropped by the cheat gate; languages seen: {})",
+             completion token, {} dropped as truncated, {} dropped by the cheat gate; languages seen: {})",
             path.display(),
             filter.map_or(String::new(), |l| format!("'{}' ", l.name())),
             lines_read,
             skipped_no_target,
+            skipped_truncated,
             cheat_scan.dropped,
             languages_seen
                 .iter()
@@ -2645,6 +2999,9 @@ impl LanguageBatch {
             path: path.to_path_buf(),
             lines_read,
             skipped_no_target,
+            skipped_truncated,
+            truncated_no_eos,
+            padded_storage: pad_to_context,
             languages_seen,
             cheat_scan,
         })
@@ -2687,6 +3044,122 @@ impl LanguageBatch {
 
     pub fn skipped_no_target(&self) -> usize {
         self.skipped_no_target
+    }
+
+    /// Examples dropped by [`TruncationPolicy::Drop`] because they exceeded `context`.
+    pub fn skipped_truncated(&self) -> usize {
+        self.skipped_truncated
+    }
+
+    /// Kept examples whose closing `<eos>` was cut off by truncation.
+    pub fn truncated_no_eos(&self) -> usize {
+        self.truncated_no_eos
+    }
+
+    /// Whether backing token/mask vectors were padded to `context`.
+    pub fn is_padded_storage(&self) -> bool {
+        self.padded_storage
+    }
+
+    /// Exact unpadded length of example `idx` (`2 <= raw_len <= context`).
+    pub fn raw_len(&self, idx: usize) -> usize {
+        self.examples[idx].raw_len
+    }
+
+    /// Whether example `idx` actually ends with a supervised closing `<eos>`.
+    pub fn closes_document(&self, idx: usize) -> bool {
+        self.examples[idx].closes_document
+    }
+
+    /// Whether example `idx` exceeded `context` and was truncated.
+    pub fn is_truncated(&self, idx: usize) -> bool {
+        self.examples[idx].truncated
+    }
+
+    /// Unpadded token ids of example `idx` (`raw_len(idx)` long).
+    pub fn tokens_unpadded(&self, idx: usize) -> &[u16] {
+        let trace = &self.examples[idx];
+        &trace.tokens[..trace.raw_len]
+    }
+
+    /// Unpadded loss mask of example `idx` (`raw_len(idx)` long).
+    pub fn mask_unpadded(&self, idx: usize) -> &[f32] {
+        let trace = &self.examples[idx];
+        &trace.mask[..trace.raw_len]
+    }
+
+    /// Collate `indices` into a single-document [`DynamicBatch`] padded only
+    /// to the longest unpadded trace among `indices` (not `self.context`).
+    pub fn collate_dynamic(&self, indices: &[usize]) -> anyhow::Result<DynamicBatch> {
+        anyhow::ensure!(!indices.is_empty(), "cannot collate an empty batch");
+        let mut lengths = Vec::with_capacity(indices.len());
+        let mut width = 0usize;
+        for &idx in indices {
+            let trace = self.examples.get(idx).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "batch index {idx} is out of bounds for {} examples",
+                    self.examples.len()
+                )
+            })?;
+            anyhow::ensure!(
+                trace.raw_len >= 2,
+                "trace {idx} has raw_len {} (< 2)",
+                trace.raw_len
+            );
+            lengths.push(trace.raw_len);
+            width = width.max(trace.raw_len);
+        }
+        let pad_id = i64::from(Special::Pad.id());
+        let mut ids = Vec::with_capacity(indices.len() * width);
+        let mut mask = Vec::with_capacity(indices.len() * width);
+        for (&idx, &len) in indices.iter().zip(&lengths) {
+            let trace = &self.examples[idx];
+            ids.extend(trace.tokens[..len].iter().copied().map(i64::from));
+            ids.extend(std::iter::repeat_n(pad_id, width - len));
+            mask.extend_from_slice(&trace.mask[..len]);
+            mask.extend(std::iter::repeat_n(0.0f32, width - len));
+        }
+        Ok(DynamicBatch {
+            ids,
+            mask,
+            lengths,
+            indices: indices.to_vec(),
+            width,
+        })
+    }
+
+    /// Group `indices` into length-bucketed [`DynamicBatch`]es by sorting each
+    /// megabatch of `batch_size * mega_batch_mult.max(1)` rows stably by
+    /// `raw_len` before splitting into `batch_size` batches.
+    pub fn bucketed_batches(
+        &self,
+        indices: &[usize],
+        batch_size: usize,
+        mega_batch_mult: usize,
+    ) -> anyhow::Result<Vec<DynamicBatch>> {
+        anyhow::ensure!(batch_size > 0, "batch_size must be positive");
+        let mega = batch_size
+            .saturating_mul(mega_batch_mult.max(1))
+            .max(batch_size);
+        let mut out = Vec::with_capacity(indices.len().div_ceil(batch_size));
+        for chunk in indices.chunks(mega) {
+            let mut ranked: Vec<(usize, usize, usize)> = Vec::with_capacity(chunk.len());
+            for (pos, &idx) in chunk.iter().enumerate() {
+                let trace = self.examples.get(idx).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "batch index {idx} is out of bounds for {} examples",
+                        self.examples.len()
+                    )
+                })?;
+                ranked.push((trace.raw_len, pos, idx));
+            }
+            ranked.sort_unstable_by_key(|&(len, pos, _)| (len, pos));
+            for batch in ranked.chunks(batch_size) {
+                let batch_indices: Vec<usize> = batch.iter().map(|&(_, _, idx)| idx).collect();
+                out.push(self.collate_dynamic(&batch_indices)?);
+            }
+        }
+        Ok(out)
     }
 
     /// `(raw language string or "unknown", count)` over the lines read.
@@ -2746,6 +3219,25 @@ pub(crate) struct GeomPassOptions {
     pub(crate) compute_trace: bool,
     pub(crate) skip_if_frozen_noop: bool,
     pub(crate) cached_eta: Option<f32>,
+}
+
+/// Deferred metric, host token-count, prefix, and dynamic-length controls for
+/// [`GeometricStudent::specialist_step_boxes_with_metrics`].
+#[derive(Debug)]
+pub struct StepControls<'a, B: Backend> {
+    /// Optional precomputed frozen `(start_layer, start_hidden)` prefix.
+    pub prefix: Option<(usize, Tensor<B, 3>)>,
+    /// Exact FLOP-saving controls (sparse dispatch, refine trace, noop geom, eta).
+    pub opts: FastStepOptions,
+    /// When `true`, pack all diagnostic scalars into one `Tensor::cat` sync;
+    /// when `false`, skip diagnostic syncs (`argmax`/top-1/traffic, and
+    /// `probe.route` when `router_aux_weight == 0.0`).
+    pub collect_metrics: bool,
+    /// Optional host-computed supervised target count to reuse without syncing.
+    pub host_counted: Option<usize>,
+    /// Optional unpadded row lengths `[b]`; when any row is shorter than the
+    /// batch width, forwards a `[b, n]` valid mask to MoSME routing.
+    pub lengths: Option<&'a [usize]>,
 }
 
 /// Exact FLOP-saving controls for [`GeometricStudent::specialist_step_boxes_with`]
@@ -3157,7 +3649,6 @@ pub(crate) fn train_language_specialist_controlled<
     };
 
     let trainable = TrainableSet::all();
-    let context = data.context();
     for step in start_step..config.steps {
         check_running()?;
         // The device stream is a pure function of (seed, step): see
@@ -3166,22 +3657,16 @@ pub(crate) fn train_language_specialist_controlled<
             device,
             crate::train::step_seed(config.seed, step),
         );
-        let mut flat = Vec::with_capacity(config.batch_size * context);
-        let mut mask_flat = Vec::with_capacity(config.batch_size * context);
-        let mut targets = Vec::with_capacity(config.batch_size);
+        let mut indices = Vec::with_capacity(config.batch_size);
         for _ in 0..config.batch_size {
             // With-replacement draws, exactly as CorpusMix samples windows:
             // stateless in everything but the serialized host RNG, which is
             // what makes the resumed run draw what the uninterrupted one did.
-            let idx = rng.random_range(0..data.len());
-            flat.extend(data.tokens(idx).iter().map(|t| i64::from(*t)));
-            mask_flat.extend_from_slice(data.mask(idx));
-            targets.push(
-                model
-                    .config()
-                    .box_target(data.language_of(idx), data.field_of(idx)),
-            );
+            indices.push(rng.random_range(0..data.len()));
         }
+        let collect_metrics = report.steps_taken == 0
+            || step + 1 == config.steps
+            || (config.log_every > 0 && step % config.log_every == 0);
         // The per-step observables the report and the log line read. With one
         // micro-batch these are the step's own numbers; with several they are
         // the token-share-weighted means over the micro-batches that ran.
@@ -3197,12 +3682,34 @@ pub(crate) fn train_language_specialist_controlled<
         }
 
         let (loss_value, obs, grads) = if micro_batch == config.batch_size {
-            let tokens = Tensor::<B, 1, Int>::from_ints(flat.as_slice(), device)
-                .reshape([config.batch_size, context]);
-            let mask = Tensor::<B, 1>::from_floats(mask_flat.as_slice(), device)
-                .reshape([config.batch_size, context]);
-            let out =
-                model.specialist_step_boxes(tokens, mask, &targets, config.router_aux_weight)?;
+            let batch = data.collate_dynamic(&indices)?;
+            let targets: Vec<Option<BoxTarget>> = batch
+                .indices
+                .iter()
+                .map(|&idx| {
+                    model
+                        .config()
+                        .box_target(data.language_of(idx), data.field_of(idx))
+                })
+                .collect();
+            let host_counted = batch.host_counted();
+            let tokens = Tensor::<B, 1, Int>::from_ints(batch.ids.as_slice(), device)
+                .reshape([config.batch_size, batch.width]);
+            let mask = Tensor::<B, 1>::from_floats(batch.mask.as_slice(), device)
+                .reshape([config.batch_size, batch.width]);
+            let out = model.specialist_step_boxes_with_metrics(
+                tokens,
+                mask,
+                &targets,
+                config.router_aux_weight,
+                StepControls {
+                    prefix: None,
+                    opts: FastStepOptions::default(),
+                    collect_metrics,
+                    host_counted: Some(host_counted),
+                    lengths: Some(&batch.lengths),
+                },
+            )?;
             let loss_value: f32 = out.loss.clone().into_scalar();
             let grads = if out.tokens_counted > 0 && loss_value.is_finite() {
                 Some(trainable.gradients::<B, _>(&mut out.loss.backward(), &model))
@@ -3221,31 +3728,18 @@ pub(crate) fn train_language_specialist_controlled<
             };
             (loss_value, obs, grads)
         } else {
-            // Gradient accumulation: the batch runs as k sequential
-            // micro-batch forward/backwards, so peak activation memory is one
-            // micro-batch's. Each micro-batch's loss is scaled by its share
-            // of the batch's supervised completion tokens — counted host-side
-            // with the same keep rule `specialist_step_boxes` applies (mask
-            // positive at t in 1..n, next token not <pad>) and asserted
-            // against the step's own count, so the CE gradient is exactly the
-            // full batch's. A micro-batch with no supervised target or a
-            // non-finite loss is discarded, not folded — the same policy as
-            // the direct path, one level down.
+            // Gradient accumulation: sort the drawn rows by unpadded length so
+            // each micro-batch pads only to its own longest row, then run k
+            // sequential micro-batch forward/backwards. Each micro-batch's loss
+            // is scaled by its share of the batch's supervised completion
+            // tokens — counted host-side and passed straight into
+            // `specialist_step_boxes_with_metrics` (no extra device sync) — so
+            // the CE gradient is exactly the full batch's. A micro-batch with
+            // no supervised target or a non-finite loss is discarded, not
+            // folded — the same policy as the direct path, one level down.
             let k = config.batch_size / micro_batch;
-            let pad_id = i64::from(Special::Pad.id());
-            let mut counted = Vec::with_capacity(k);
-            for m in 0..k {
-                let row0 = m * micro_batch;
-                let mut c = 0usize;
-                for row in row0..row0 + micro_batch {
-                    for t in 1..context {
-                        if mask_flat[row * context + t] > 0.0 && flat[row * context + t] != pad_id {
-                            c += 1;
-                        }
-                    }
-                }
-                counted.push(c);
-            }
+            let micros = data.bucketed_batches(&indices, micro_batch, k)?;
+            let counted: Vec<usize> = micros.iter().map(DynamicBatch::host_counted).collect();
             let total_counted: usize = counted.iter().sum();
             let mut accumulator = crate::schedule::GradientAccumulator::new(k);
             let mut summed: Option<burn_optim::GradientsParams> = None;
@@ -3261,23 +3755,33 @@ pub(crate) fn train_language_specialist_controlled<
             };
             let mut aux_weight = 0.0f32; // share of the batch whose aux was on
             let mut skipped_micros = 0usize;
-            for m in 0..k {
-                let lo = m * micro_batch * context;
-                let hi = lo + micro_batch * context;
-                let tokens = Tensor::<B, 1, Int>::from_ints(flat[lo..hi].as_ref(), device)
-                    .reshape([micro_batch, context]);
-                let mask = Tensor::<B, 1>::from_floats(mask_flat[lo..hi].as_ref(), device)
-                    .reshape([micro_batch, context]);
-                let out = model.specialist_step_boxes(
+            for (m, micro) in micros.iter().enumerate() {
+                let targets: Vec<Option<BoxTarget>> = micro
+                    .indices
+                    .iter()
+                    .map(|&idx| {
+                        model
+                            .config()
+                            .box_target(data.language_of(idx), data.field_of(idx))
+                    })
+                    .collect();
+                let tokens = Tensor::<B, 1, Int>::from_ints(micro.ids.as_slice(), device)
+                    .reshape([micro_batch, micro.width]);
+                let mask = Tensor::<B, 1>::from_floats(micro.mask.as_slice(), device)
+                    .reshape([micro_batch, micro.width]);
+                let out = model.specialist_step_boxes_with_metrics(
                     tokens,
                     mask,
-                    &targets[m * micro_batch..(m + 1) * micro_batch],
+                    &targets,
                     config.router_aux_weight,
+                    StepControls {
+                        prefix: None,
+                        opts: FastStepOptions::default(),
+                        collect_metrics,
+                        host_counted: Some(counted[m]),
+                        lengths: Some(&micro.lengths),
+                    },
                 )?;
-                assert_eq!(
-                    out.tokens_counted, counted[m],
-                    "the host-side token count must mirror the step's own keep rule"
-                );
                 let micro_loss: f32 = out.loss.clone().into_scalar();
                 if out.tokens_counted == 0 || !micro_loss.is_finite() {
                     // A skip still advances the cycle, and on the k-th
@@ -3293,13 +3797,15 @@ pub(crate) fn train_language_specialist_controlled<
                 }
                 let w = out.tokens_counted as f32 / total_counted.max(1) as f32;
                 obs.loss += w * micro_loss;
-                obs.ce += w * out.completion_ce;
-                obs.balance += w * out.balance;
-                if out.router_aux.is_finite() {
-                    obs.router_aux += w * out.router_aux;
-                    obs.target_traffic += w * out.target_traffic;
-                    obs.target_top1 += w * out.target_top1;
-                    aux_weight += w;
+                if collect_metrics {
+                    obs.ce += w * out.completion_ce;
+                    obs.balance += w * out.balance;
+                    if out.router_aux.is_finite() {
+                        obs.router_aux += w * out.router_aux;
+                        obs.target_traffic += w * out.target_traffic;
+                        obs.target_top1 += w * out.target_top1;
+                        aux_weight += w;
+                    }
                 }
                 obs.energy = out.energy;
                 let scaled = out.loss.mul_scalar(f64::from(w));
@@ -3311,11 +3817,19 @@ pub(crate) fn train_language_specialist_controlled<
                     summed = g;
                 }
             }
-            if aux_weight > 0.0 {
-                obs.router_aux /= aux_weight;
-                obs.target_traffic /= aux_weight;
-                obs.target_top1 /= aux_weight;
+            if collect_metrics {
+                if aux_weight > 0.0 {
+                    obs.router_aux /= aux_weight;
+                    obs.target_traffic /= aux_weight;
+                    obs.target_top1 /= aux_weight;
+                } else {
+                    obs.router_aux = f32::NAN;
+                    obs.target_traffic = f32::NAN;
+                    obs.target_top1 = f32::NAN;
+                }
             } else {
+                obs.ce = f32::NAN;
+                obs.balance = f32::NAN;
                 obs.router_aux = f32::NAN;
                 obs.target_traffic = f32::NAN;
                 obs.target_top1 = f32::NAN;
@@ -3353,10 +3867,12 @@ pub(crate) fn train_language_specialist_controlled<
             report.first_target_top1 = obs.target_top1;
         }
         report.last_loss = loss_value;
-        report.last_ce = obs.ce;
-        report.last_router_aux = obs.router_aux;
-        report.last_target_traffic = obs.target_traffic;
-        report.last_target_top1 = obs.target_top1;
+        if collect_metrics {
+            report.last_ce = obs.ce;
+            report.last_router_aux = obs.router_aux;
+            report.last_target_traffic = obs.target_traffic;
+            report.last_target_top1 = obs.target_top1;
+        }
         report.steps_taken += 1;
         report.tokens_seen += obs.tokens_counted;
         loss_sum += f64::from(loss_value);
@@ -3410,6 +3926,237 @@ pub(crate) fn train_language_specialist_controlled<
         report.elapsed_secs,
     )?;
     Ok((model, report))
+}
+
+/// Wave 1C numerical certificates for `crate::student` (to be wired into
+/// `crate::verify::run_all` by the cert integrator):
+/// - `student/bucketed_batch_loss_matches_padded_fixed` (tol `1e-5`): dynamic
+///   length-bucketed batching (padded only to the batch's longest trace, with
+///   real-length `valid_mask` forwarded to the MoSME routing regularizer)
+///   reproduces the fixed-context padded loss, completion CE, routing aux,
+///   and balance term.
+/// - `student/forward_cached_logits_matches_full` (tol `0.0`):
+///   [`GeometricStudent::forward_cached_logits`] reproduces
+///   [`GeometricStudent::forward_cached`]'s logits bit for bit on prompt
+///   prefill and incremental token decoding while skipping probe routing and
+///   diagnostic host syncs.
+///
+/// Multi-trace block-diagonal packing with RoPE position reset is not added
+/// here because `crate::lm`, `crate::vit`, `crate::hybrid`, and
+/// `causal_geodesic_context` do not yet accept per-token `position_ids` or a
+/// 2D document-isolation attention mask.
+pub fn wave1_certificate_checks() -> anyhow::Result<Vec<crate::verify::Certificate>> {
+    use burn_ndarray::NdArray;
+    type B = NdArray<f32>;
+
+    static CERT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = CERT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("student-w1-cert-{}-{unique}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let cleanup = |dir: &Path| {
+        if dir.exists() {
+            drop(std::fs::remove_dir_all(dir)); // audit-allow: best-effort scratch dir cleanup after cert values are computed
+        }
+    };
+
+    let result = (|| -> anyhow::Result<Vec<crate::verify::Certificate>> {
+        let context = 32usize;
+        let config = StudentConfig {
+            hidden_size: 64,
+            num_layers: 4,
+            num_heads: 4,
+            num_kv_heads: 2,
+            context,
+            intermediate_size: 32,
+            cond_hidden_size: 16,
+            frequency_embedding_size: 16,
+            experts_per_box: 2,
+            geom_slots: 4,
+            geom_dim: 8,
+            geom_refine_steps: 2,
+            geom_cond_hidden: 16,
+            geom_frequency: 8,
+            ..StudentConfig::default()
+        };
+        let device: <B as burn::tensor::backend::BackendTypes>::Device = Default::default();
+        <B as burn::tensor::backend::Backend>::seed(&device, 17);
+        let student = GeometricStudent::<B>::new(&config, &device)?;
+        crate::tensor_ext::force_initialization(&student);
+
+        // --- 1. bucketed_batch_loss_matches_padded_fixed --------------------
+        let traces_path = dir.join("bucket.jsonl");
+        let lines = [
+            serde_json::json!({"prompt": "p:", "completion": "abc", "language": "rust"})
+                .to_string(),
+            serde_json::json!({"prompt": "pp:", "completion": "defghij", "language": "python"})
+                .to_string(),
+            serde_json::json!({"prompt": "ppp:", "completion": "klmnopqrstuvwx", "language": "c"})
+                .to_string(),
+        ];
+        std::fs::write(&traces_path, format!("{}\n", lines.join("\n")))?;
+        let batch = LanguageBatch::load_bucketed(
+            &traces_path,
+            None,
+            context,
+            7,
+            &crate::cheat::CheatGate::patterns_only(),
+            LoadOptions::default(),
+            TruncationPolicy::MarkNoEos,
+        )?;
+        let order: Vec<usize> = (0..batch.len()).collect();
+        let dyn_batches = batch.bucketed_batches(&order, batch.len(), 1)?;
+        let dyn_batch = dyn_batches
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("bucketed_batches returned no batch"))?;
+        anyhow::ensure!(
+            dyn_batch.width < context && !batch.is_padded_storage(),
+            "expected dynamic width < {context} and unpadded storage, got width={} padded={}",
+            dyn_batch.width,
+            batch.is_padded_storage()
+        );
+        let targets: Vec<Option<BoxTarget>> = dyn_batch
+            .indices
+            .iter()
+            .map(|&idx| config.box_target(batch.language_of(idx), batch.field_of(idx)))
+            .collect();
+        let b = dyn_batch.batch_size();
+        let dyn_tokens = Tensor::<B, 1, Int>::from_ints(dyn_batch.ids.as_slice(), &device)
+            .reshape([b, dyn_batch.width]);
+        let dyn_mask = Tensor::<B, 1>::from_floats(dyn_batch.mask.as_slice(), &device)
+            .reshape([b, dyn_batch.width]);
+        let dyn_step = student.specialist_step_boxes_with_metrics(
+            dyn_tokens,
+            dyn_mask,
+            &targets,
+            0.25,
+            StepControls {
+                prefix: None,
+                opts: FastStepOptions::default(),
+                collect_metrics: true,
+                host_counted: None,
+                lengths: Some(&dyn_batch.lengths),
+            },
+        )?;
+        let dyn_loss: f32 = dyn_step.loss.into_scalar();
+
+        // Build the exact fixed-context padded twin from the same rows.
+        let pad_id = i64::from(Special::Pad.id());
+        let mut fixed_ids = Vec::with_capacity(b * context);
+        let mut fixed_mask = Vec::with_capacity(b * context);
+        for &idx in &dyn_batch.indices {
+            let toks = batch.tokens_unpadded(idx);
+            let m = batch.mask_unpadded(idx);
+            fixed_ids.extend(toks.iter().copied().map(i64::from));
+            fixed_ids.extend(std::iter::repeat_n(pad_id, context - toks.len()));
+            fixed_mask.extend_from_slice(m);
+            fixed_mask.extend(std::iter::repeat_n(0.0f32, context - m.len()));
+        }
+        let fixed_tokens =
+            Tensor::<B, 1, Int>::from_ints(fixed_ids.as_slice(), &device).reshape([b, context]);
+        let fixed_mask_t =
+            Tensor::<B, 1>::from_floats(fixed_mask.as_slice(), &device).reshape([b, context]);
+        let fixed_valid_step = student.specialist_step_boxes_with_metrics(
+            fixed_tokens.clone(),
+            fixed_mask_t.clone(),
+            &targets,
+            0.25,
+            StepControls {
+                prefix: None,
+                opts: FastStepOptions::default(),
+                collect_metrics: true,
+                host_counted: None,
+                lengths: Some(&dyn_batch.lengths),
+            },
+        )?;
+        let fixed_valid_loss: f32 = fixed_valid_step.loss.into_scalar();
+        let fixed_plain_step =
+            student.specialist_step_boxes(fixed_tokens, fixed_mask_t, &targets, 0.25)?;
+        let mut bucket_residual = f64::from((dyn_loss - fixed_valid_loss).abs())
+            .max(f64::from(
+                (dyn_step.completion_ce - fixed_valid_step.completion_ce).abs(),
+            ))
+            .max(f64::from(
+                (dyn_step.router_aux - fixed_valid_step.router_aux).abs(),
+            ))
+            .max(f64::from(
+                (dyn_step.target_traffic - fixed_valid_step.target_traffic).abs(),
+            ))
+            .max(f64::from(
+                (dyn_step.target_top1 - fixed_valid_step.target_top1).abs(),
+            ))
+            .max(f64::from(
+                (dyn_step.balance - fixed_valid_step.balance).abs(),
+            ))
+            .max(f64::from(
+                (dyn_step.completion_ce - fixed_plain_step.completion_ce).abs(),
+            ))
+            .max(f64::from(
+                (dyn_step.router_aux - fixed_plain_step.router_aux).abs(),
+            ));
+        if dyn_step.tokens_counted != dyn_batch.host_counted()
+            || dyn_step.tokens_counted != fixed_valid_step.tokens_counted
+            || dyn_step.tokens_counted != fixed_plain_step.tokens_counted
+        {
+            bucket_residual = f64::INFINITY;
+        }
+
+        // --- 2. forward_cached_logits_matches_full --------------------------
+        let prompt: Vec<u16> = (4..12u16).collect();
+        let decode_steps: Vec<u16> = vec![15, 22, 31];
+        let mut cache_fast = student.new_cache();
+        let mut cache_full = student.new_cache();
+        let make_tensor = |ids: &[u16]| {
+            let flat: Vec<i64> = ids.iter().copied().map(i64::from).collect();
+            Tensor::<B, 1, Int>::from_ints(flat.as_slice(), &device).reshape([1, ids.len()])
+        };
+        let mut logits_residual = 0.0f64;
+        let check_pair = |a: Tensor<B, 3>, b: Tensor<B, 3>, worst: &mut f64| {
+            let av: Vec<f32> = a.into_data().convert::<f32>().iter::<f32>().collect();
+            let bv: Vec<f32> = b.into_data().convert::<f32>().iter::<f32>().collect();
+            if av.len() != bv.len() {
+                *worst = f64::INFINITY;
+                return;
+            }
+            for (x, y) in av.iter().zip(bv.iter()) {
+                *worst = worst.max(f64::from((x - y).abs()));
+            }
+        };
+        let fast_prefill = student.forward_cached_logits(make_tensor(&prompt), &mut cache_fast)?;
+        let full_prefill = student.forward_cached(make_tensor(&prompt), &mut cache_full)?;
+        check_pair(fast_prefill, full_prefill.logits, &mut logits_residual);
+        for tok in decode_steps {
+            let fast_step = student.forward_cached_logits(make_tensor(&[tok]), &mut cache_fast)?;
+            let full_step = student.forward_cached(make_tensor(&[tok]), &mut cache_full)?;
+            check_pair(fast_step, full_step.logits, &mut logits_residual);
+        }
+        if cache_fast.position() != cache_full.position() {
+            logits_residual = f64::INFINITY;
+        }
+
+        Ok(vec![
+            crate::verify::Certificate {
+                group: "student",
+                name: "bucketed_batch_loss_matches_padded_fixed",
+                theorem: "A dynamically right-padded bucketed batch (passing real row lengths as \
+                          the MoSME valid mask) reproduces the fixed-context padded loss, \
+                          completion CE, routing auxiliary, balance term, and supervised token \
+                          count to float rounding tolerance.",
+                residual: bucket_residual,
+                tolerance: 1e-5,
+            },
+            crate::verify::Certificate {
+                group: "student",
+                name: "forward_cached_logits_matches_full",
+                theorem: "forward_cached_logits reproduces forward_cached(...).logits bit for bit \
+                          across prompt prefill and incremental decode steps while skipping \
+                          probe routing and diagnostic host syncs.",
+                residual: logits_residual,
+                tolerance: 0.0,
+            },
+        ])
+    })();
+    cleanup(&dir);
+    result
 }
 
 #[cfg(test)]
@@ -5879,6 +6626,243 @@ mod tests {
         assert_eq!(cache.position(), 5, "the prompt must be absorbed");
         cache.clear();
         assert_eq!(cache.position(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_language_batch_bucketed_unpadded_and_truncation_policy() -> anyhow::Result<()> {
+        let dir = unique_tmp("bucketed");
+        let no_eos = serde_json::json!({
+            "prompt": "p:",
+            "completion": "mid",
+            "language": "rust",
+            "eos": false
+        })
+        .to_string();
+        let long_prompt = "x".repeat(40);
+        let lines = vec![
+            trace_line("rust", "a:", "bc"),
+            no_eos,
+            trace_line("python", "d:", &"z".repeat(40)),
+            trace_line("c", &long_prompt, "never"),
+            trace_line("python", "e:", "fghijklmno"),
+        ];
+        let path = write_lines(&dir, "traces.jsonl", &lines)?;
+        let gate = crate::cheat::CheatGate::patterns_only();
+
+        let marked = LanguageBatch::load_bucketed(
+            &path,
+            None,
+            24,
+            7,
+            &gate,
+            LoadOptions::default(),
+            TruncationPolicy::MarkNoEos,
+        )?;
+        assert!(!marked.is_padded_storage());
+        assert_eq!(marked.len(), 4);
+        assert_eq!(marked.skipped_no_target(), 1);
+        assert_eq!(marked.skipped_truncated(), 0);
+        assert_eq!(marked.truncated_no_eos(), 1);
+        for idx in 0..marked.len() {
+            assert_eq!(marked.tokens(idx).len(), marked.raw_len(idx));
+            assert_eq!(marked.mask(idx).len(), marked.raw_len(idx));
+            assert_eq!(marked.tokens_unpadded(idx), marked.tokens(idx));
+            match marked.line_of(idx) {
+                1 => {
+                    assert!(marked.closes_document(idx));
+                    assert!(!marked.is_truncated(idx));
+                    assert_eq!(marked.raw_len(idx), 6);
+                }
+                2 => {
+                    assert!(!marked.closes_document(idx));
+                    assert!(!marked.is_truncated(idx));
+                    assert_eq!(marked.raw_len(idx), 6);
+                }
+                3 => {
+                    assert!(!marked.closes_document(idx));
+                    assert!(marked.is_truncated(idx));
+                    assert_eq!(marked.raw_len(idx), 24);
+                }
+                5 => {
+                    assert!(marked.closes_document(idx));
+                    assert!(!marked.is_truncated(idx));
+                    assert_eq!(marked.raw_len(idx), 14);
+                }
+                other => anyhow::bail!("unexpected source line {other}"),
+            }
+        }
+
+        let order: Vec<usize> = (0..marked.len()).collect();
+        let batches = marked.bucketed_batches(&order, 2, 2)?;
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].width, 6);
+        assert_eq!(batches[1].width, 24);
+        let dyn_slots: usize = batches.iter().map(DynamicBatch::total_slots).sum();
+        assert_eq!(dyn_slots, 60);
+        assert!(dyn_slots < marked.len() * marked.context());
+
+        let dropped = LanguageBatch::load_bucketed(
+            &path,
+            None,
+            24,
+            7,
+            &gate,
+            LoadOptions::default(),
+            TruncationPolicy::Drop,
+        )?;
+        assert!(!dropped.is_padded_storage());
+        assert_eq!(dropped.len(), 3);
+        assert_eq!(dropped.skipped_no_target(), 1);
+        assert_eq!(dropped.skipped_truncated(), 1);
+        assert_eq!(dropped.truncated_no_eos(), 0);
+        for idx in 0..dropped.len() {
+            assert!(!dropped.is_truncated(idx));
+        }
+
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_collect_metrics_deferred_and_single_sync_parity() -> anyhow::Result<()> {
+        let device = Default::default();
+        <B as burn::tensor::backend::Backend>::seed(&device, 13);
+        let student = tiny_student(&device)?;
+        crate::tensor_ext::force_initialization(&student);
+
+        let context = 12usize;
+        let ids: Vec<i64> = vec![
+            Special::Bos.id().into(),
+            b'a'.into(),
+            b'b'.into(),
+            b'c'.into(),
+            Special::Eos.id().into(),
+            Special::Pad.id().into(),
+            Special::Pad.id().into(),
+            Special::Pad.id().into(),
+            Special::Pad.id().into(),
+            Special::Pad.id().into(),
+            Special::Pad.id().into(),
+            Special::Pad.id().into(),
+        ];
+        let mask_vals: Vec<f32> = vec![0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let host_counted = 3usize;
+        let tokens = Tensor::<B, 1, Int>::from_ints(ids.as_slice(), &device).reshape([1, context]);
+        let mask = Tensor::<B, 1>::from_floats(mask_vals.as_slice(), &device).reshape([1, context]);
+        let target = [Some(BoxTarget::Language(0))];
+
+        let full = student.specialist_step_boxes_with_metrics(
+            tokens.clone(),
+            mask.clone(),
+            &target,
+            0.5,
+            StepControls {
+                prefix: None,
+                opts: FastStepOptions::default(),
+                collect_metrics: true,
+                host_counted: None,
+                lengths: None,
+            },
+        )?;
+        let full_loss: f32 = full.loss.into_scalar();
+
+        let with_host = student.specialist_step_boxes_with_metrics(
+            tokens.clone(),
+            mask.clone(),
+            &target,
+            0.5,
+            StepControls {
+                prefix: None,
+                opts: FastStepOptions::default(),
+                collect_metrics: true,
+                host_counted: Some(host_counted),
+                lengths: None,
+            },
+        )?;
+        let host_loss: f32 = with_host.loss.into_scalar();
+
+        let deferred = student.specialist_step_boxes_with_metrics(
+            tokens.clone(),
+            mask.clone(),
+            &target,
+            0.5,
+            StepControls {
+                prefix: None,
+                opts: FastStepOptions::default(),
+                collect_metrics: false,
+                host_counted: Some(host_counted),
+                lengths: None,
+            },
+        )?;
+        let deferred_loss: f32 = deferred.loss.into_scalar();
+
+        assert_eq!(full.tokens_counted, host_counted);
+        assert_eq!(with_host.tokens_counted, host_counted);
+        assert_eq!(deferred.tokens_counted, host_counted);
+        assert_eq!(full_loss.to_bits(), host_loss.to_bits());
+        assert_eq!(full_loss.to_bits(), deferred_loss.to_bits());
+        assert_eq!(
+            full.completion_ce.to_bits(),
+            with_host.completion_ce.to_bits()
+        );
+        assert_eq!(full.router_aux.to_bits(), with_host.router_aux.to_bits());
+        assert_eq!(
+            full.target_traffic.to_bits(),
+            with_host.target_traffic.to_bits()
+        );
+        assert_eq!(full.target_top1.to_bits(), with_host.target_top1.to_bits());
+        assert_eq!(full.balance.to_bits(), with_host.balance.to_bits());
+        assert!(deferred.completion_ce.is_nan());
+        assert!(deferred.router_aux.is_nan());
+        assert!(deferred.target_traffic.is_nan());
+        assert!(deferred.target_top1.is_nan());
+        assert!(deferred.balance.is_nan());
+
+        let zero_aux_full =
+            student.specialist_step_boxes(tokens.clone(), mask.clone(), &target, 0.0)?;
+        let zero_aux_fast = student.specialist_step_boxes_with_metrics(
+            tokens,
+            mask,
+            &target,
+            0.0,
+            StepControls {
+                prefix: None,
+                opts: FastStepOptions::default(),
+                collect_metrics: false,
+                host_counted: Some(host_counted),
+                lengths: None,
+            },
+        )?;
+        assert_eq!(
+            zero_aux_full.loss.into_scalar().to_bits(),
+            zero_aux_fast.loss.into_scalar().to_bits()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_wave1_certificate_checks_pass() -> anyhow::Result<()> {
+        let certs = wave1_certificate_checks()?;
+        assert_eq!(certs.len(), 2);
+        for c in &certs {
+            eprintln!(
+                "cert {}/{}: residual={:.3e} tol={:.3e} passed={}",
+                c.group,
+                c.name,
+                c.residual,
+                c.tolerance,
+                c.passed()
+            );
+            assert!(
+                c.passed(),
+                "cert {}/{} failed: residual={} > tol={}",
+                c.group,
+                c.name,
+                c.residual,
+                c.tolerance
+            );
+        }
         Ok(())
     }
 }
