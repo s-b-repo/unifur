@@ -102,6 +102,15 @@ pub fn evaluate<B: Backend>(
     x0_new: &Tensor<B, 2>,
     probs_new: Option<&Tensor<B, 2>>,
 ) -> GateReport {
+    let n = x0_new.dims()[0];
+    if n == 0 {
+        return GateReport {
+            passed: Vec::new(),
+            mean_cosine: 0.0,
+            mean_mse: 0.0,
+            mean_confidence: probs_new.map(|_| 0.0),
+        };
+    }
     // Per-sample cosine similarity along the embedding dim.
     let dot = (x0_prev.clone() * x0_new.clone()).sum_dim(1);
     let norm_p = x0_prev.clone().powf_scalar(2.0).sum_dim(1).sqrt();
@@ -114,34 +123,28 @@ pub fn evaluate<B: Backend>(
         .sum_dim(1)
         / x0_new.dims()[1] as f32;
 
-    let cos_v = cos
+    // Pull all per-sample metrics in one host transfer.
+    let mut parts = vec![cos.reshape([n]), mse.reshape([n])];
+    let has_probs = probs_new.is_some();
+    if let Some(p) = probs_new {
+        parts.push(p.clone().max_dim(1).reshape([n]));
+    }
+    let flat: Vec<f32> = Tensor::cat(parts, 0)
         .into_data()
         .convert::<f32>()
         .iter::<f32>()
-        .collect::<Vec<_>>();
-    let mse_v = mse
-        .into_data()
-        .convert::<f32>()
-        .iter::<f32>()
-        .collect::<Vec<_>>();
+        .collect();
+    let cos_v = &flat[..n];
+    let mse_v = &flat[n..2 * n];
+    let conf_v = has_probs.then(|| &flat[2 * n..3 * n]);
 
-    let conf_v: Option<Vec<f32>> = probs_new.map(|p| {
-        p.clone()
-            .max_dim(1)
-            .into_data()
-            .convert::<f32>()
-            .iter::<f32>()
-            .collect()
-    });
-
-    let n = cos_v.len();
     let mut passed = Vec::with_capacity(n);
     let (mut sum_cos, mut sum_mse) = (0.0f32, 0.0f32);
     let mut conf_mean = 0.0f32;
     for i in 0..n {
         let ok_cos = cos_v[i] >= config.min_cosine;
         let ok_mse = mse_v[i] <= config.max_mse;
-        let ok_conf = match (&conf_v, config.min_confidence) {
+        let ok_conf = match (conf_v, config.min_confidence) {
             (Some(c), Some(min)) => c[i] >= min,
             _ => true,
         };
@@ -149,18 +152,14 @@ pub fn evaluate<B: Backend>(
         sum_cos += cos_v[i];
         sum_mse += mse_v[i];
     }
-    if let Some(c) = &conf_v {
-        conf_mean = c.iter().sum::<f32>() / n.max(1) as f32;
+    if let Some(c) = conf_v {
+        conf_mean = c.iter().sum::<f32>() / n as f32;
     }
     GateReport {
         passed,
-        mean_cosine: sum_cos / n.max(1) as f32,
-        mean_mse: sum_mse / n.max(1) as f32,
-        mean_confidence: if conf_v.is_some() {
-            Some(conf_mean)
-        } else {
-            None
-        },
+        mean_cosine: sum_cos / n as f32,
+        mean_mse: sum_mse / n as f32,
+        mean_confidence: conf_v.map(|_| conf_mean),
     }
 }
 
@@ -772,17 +771,20 @@ where
 {
     let mut visitor = GradNormVisitor::<B> {
         grads,
-        sum_sq: 0.0,
-        _backend: std::marker::PhantomData,
+        parts: Vec::new(),
     };
     module.visit(&mut visitor);
-    (visitor.sum_sq as f32).sqrt()
+    if visitor.parts.is_empty() {
+        return 0.0;
+    }
+    let data = Tensor::cat(visitor.parts, 0).into_data().convert::<f32>();
+    let sum_sq: f64 = data.iter::<f32>().map(f64::from).sum();
+    sum_sq.sqrt() as f32
 }
 
-struct GradNormVisitor<'a, B: burn::tensor::backend::AutodiffBackend> {
+struct GradNormVisitor<'a, B: burn::tensor::backend::AutodiffBackend<FloatElem = f32>> {
     grads: &'a burn_optim::GradientsParams,
-    sum_sq: f64,
-    _backend: std::marker::PhantomData<B>,
+    parts: Vec<Tensor<B::InnerBackend, 1>>,
 }
 
 impl<B: burn::tensor::backend::AutodiffBackend<FloatElem = f32>> burn::module::ModuleVisitor<B>
@@ -790,8 +792,10 @@ impl<B: burn::tensor::backend::AutodiffBackend<FloatElem = f32>> burn::module::M
 {
     fn visit_float<const D: usize>(&mut self, param: &burn::module::Param<Tensor<B, D>>) {
         if let Some(grad) = self.grads.get::<B::InnerBackend, D>(param.id) {
-            let sq: f32 = grad.powf_scalar(2.0).sum().into_scalar();
-            self.sum_sq += sq as f64;
+            if grad.dims().iter().product::<usize>() == 0 {
+                return;
+            }
+            self.parts.push((grad.clone() * grad).sum().reshape([1]));
         }
     }
 }
@@ -801,32 +805,293 @@ impl<B: burn::tensor::backend::AutodiffBackend<FloatElem = f32>> burn::module::M
 /// Checked *after* the optimizer step: a NaN that reaches the weights is
 /// unrecoverable and poisons every later step, so it must be caught where it
 /// happens rather than inferred from a loss curve that went flat.
+///
+/// On the normal all-finite path all per-tensor probes are concatenated and
+/// pulled in a single host transfer. If any probe flags non-finite, an exact
+/// per-tensor `(v - v).abs().sum()` scan counts the affected tensors so the
+/// returned count stays exact.
 pub fn non_finite_parameters<B, M>(module: &M) -> usize
 where
     B: burn::tensor::backend::Backend<FloatElem = f32>,
     M: burn::module::Module<B>,
 {
-    let mut visitor = FiniteVisitor { non_finite: 0 };
+    let mut visitor = FiniteProbeVisitor::<B> { parts: Vec::new() };
     module.visit(&mut visitor);
-    visitor.non_finite
+    if visitor.parts.is_empty() {
+        return 0;
+    }
+    let probes = Tensor::cat(visitor.parts, 0).into_data().convert::<f32>();
+    if !probes.iter::<f32>().any(|probe| !probe.is_finite()) {
+        return 0;
+    }
+    let mut exact = ExactFiniteVisitor { non_finite: 0 };
+    module.visit(&mut exact);
+    exact.non_finite
 }
 
-struct FiniteVisitor {
+struct FiniteProbeVisitor<B: burn::tensor::backend::Backend<FloatElem = f32>> {
+    parts: Vec<Tensor<B, 1>>,
+}
+
+impl<B: burn::tensor::backend::Backend<FloatElem = f32>> burn::module::ModuleVisitor<B>
+    for FiniteProbeVisitor<B>
+{
+    fn visit_float<const D: usize>(&mut self, param: &burn::module::Param<Tensor<B, D>>) {
+        let v = param.val();
+        if v.dims().iter().product::<usize>() == 0 {
+            return;
+        }
+        // IEEE 754 `x * 0.0` is 0.0/-0.0 for every finite float (including
+        // f32::MAX and f32::MIN) and NaN for NaN, +Inf, and -Inf, avoiding the
+        // extra buffer allocation of `(v.clone() - v).abs()`.
+        self.parts.push(v.mul_scalar(0.0).sum().reshape([1]));
+    }
+}
+
+struct ExactFiniteVisitor {
     non_finite: usize,
 }
 
 impl<B: burn::tensor::backend::Backend<FloatElem = f32>> burn::module::ModuleVisitor<B>
-    for FiniteVisitor
+    for ExactFiniteVisitor
 {
     fn visit_float<const D: usize>(&mut self, param: &burn::module::Param<Tensor<B, D>>) {
+        let v = param.val();
+        if v.dims().iter().product::<usize>() == 0 {
+            return;
+        }
         // `x - x == 0` for every finite x and NaN for both NaN and infinity,
         // so one reduction detects either without a separate pass.
-        let v = param.val();
         let probe: f32 = (v.clone() - v).abs().sum().into_scalar();
         if !probe.is_finite() {
             self.non_finite += 1;
         }
     }
+}
+
+#[derive(burn::module::Module, Debug)]
+struct CertProbeModule<B: Backend> {
+    v: burn::module::Param<Tensor<B, 1>>,
+    w: burn::module::Param<Tensor<B, 2>>,
+    t: burn::module::Param<Tensor<B, 3>>,
+    unused: burn::module::Param<Tensor<B, 2>>,
+}
+
+/// Certificates (group `quality`): batched on-device reductions match the
+/// exact `f64` norm and serial per-tensor non-finite count.
+pub fn certificate_checks() -> anyhow::Result<Vec<crate::verify::Certificate>> {
+    use burn::module::{Module, Param};
+    use burn_autodiff::Autodiff;
+    use burn_ndarray::NdArray;
+
+    type Inner = NdArray<f32>;
+    type Ad = Autodiff<Inner>;
+
+    fn worst(a: f64, b: f64) -> f64 {
+        if a.is_nan() || b.is_nan() {
+            f64::NAN
+        } else {
+            a.max(b)
+        }
+    }
+
+    fn serial_non_finite<B: Backend<FloatElem = f32>, M: Module<B>>(module: &M) -> usize {
+        let mut visitor = ExactFiniteVisitor { non_finite: 0 };
+        module.visit(&mut visitor);
+        visitor.non_finite
+    }
+
+    struct GradF64Visitor<'a, B: burn::tensor::backend::AutodiffBackend<FloatElem = f32>> {
+        grads: &'a burn_optim::GradientsParams,
+        sum_sq: f64,
+        _backend: std::marker::PhantomData<B>,
+    }
+
+    impl<B: burn::tensor::backend::AutodiffBackend<FloatElem = f32>> burn::module::ModuleVisitor<B>
+        for GradF64Visitor<'_, B>
+    {
+        fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
+            if let Some(grad) = self.grads.get::<B::InnerBackend, D>(param.id) {
+                let data = grad.into_data().convert::<f32>();
+                for x in data.iter::<f32>() {
+                    let xf = f64::from(x);
+                    self.sum_sq += xf * xf;
+                }
+            }
+        }
+    }
+
+    let cert = |name: &'static str, theorem: &'static str, residual: f64, tolerance: f64| {
+        crate::verify::Certificate {
+            group: "quality",
+            name,
+            theorem,
+            residual,
+            tolerance,
+        }
+    };
+
+    let device = Default::default();
+    let empty_model = std::marker::PhantomData::<Ad>;
+    let empty_grads = burn_optim::GradientsParams::new();
+
+    // Non-trivial 1D, 2D, and 3D weights; `unused` stays off the loss graph so
+    // absent gradients are covered alongside active ones.
+    let v_vals = [-3.25f32, 0.5, 4.75, -1.5, 2.0, 0.0, -0.125, 6.5];
+    let w_vals = [
+        1.5f32, -2.25, 0.75, 3.0, -0.5, 4.25, -1.75, 2.5, 0.25, -3.5, 1.0, -4.0,
+    ];
+    let t_vals = [
+        0.5f32, -1.0, 1.5, -2.0, 2.5, -3.0, 3.5, -4.0, 4.5, -5.0, 5.5, -6.0,
+    ];
+    let u_vals = [1.0f32, -1.0, 2.0, -2.0];
+    let make_probe = |v: &[f32], w: &[f32], t: &[f32], u: &[f32]| CertProbeModule::<Inner> {
+        v: Param::from_tensor(Tensor::<Inner, 1>::from_floats(v, &device)),
+        w: Param::from_tensor(Tensor::<Inner, 1>::from_floats(w, &device).reshape([3, 4])),
+        t: Param::from_tensor(Tensor::<Inner, 1>::from_floats(t, &device).reshape([2, 2, 3])),
+        unused: Param::from_tensor(Tensor::<Inner, 1>::from_floats(u, &device).reshape([2, 2])),
+    };
+
+    let ad_model = CertProbeModule::<Ad> {
+        v: Param::from_tensor(
+            Tensor::<Ad, 1>::from_floats(v_vals.as_slice(), &device).require_grad(),
+        ),
+        w: Param::from_tensor(
+            Tensor::<Ad, 1>::from_floats(w_vals.as_slice(), &device)
+                .reshape([3, 4])
+                .require_grad(),
+        ),
+        t: Param::from_tensor(
+            Tensor::<Ad, 1>::from_floats(t_vals.as_slice(), &device)
+                .reshape([2, 2, 3])
+                .require_grad(),
+        ),
+        unused: Param::from_tensor(
+            Tensor::<Ad, 1>::from_floats(u_vals.as_slice(), &device)
+                .reshape([2, 2])
+                .require_grad(),
+        ),
+    };
+
+    let cv = Tensor::<Ad, 1>::from_floats(
+        [2.0f32, -3.0, 1.5, 4.0, -2.5, 3.5, -1.0, 0.75].as_slice(),
+        &device,
+    );
+    let cw = Tensor::<Ad, 1>::from_floats(
+        [
+            -1.25f32, 0.5, 2.75, -3.0, 1.5, -0.25, 4.0, -2.0, 3.25, -1.5, 0.75, 2.5,
+        ]
+        .as_slice(),
+        &device,
+    )
+    .reshape([3, 4]);
+    let ct = Tensor::<Ad, 1>::from_floats(
+        [
+            3.0f32, -2.5, 1.25, 0.5, -4.0, 2.0, -1.75, 3.5, -0.5, 2.25, -3.25, 1.0,
+        ]
+        .as_slice(),
+        &device,
+    )
+    .reshape([2, 2, 3]);
+
+    let loss = (ad_model.v.val() * cv).sum()
+        + (ad_model.w.val() * cw).sum()
+        + (ad_model.t.val() * ct).sum();
+    let grads = burn_optim::GradientsParams::from_grads(loss.backward(), &ad_model);
+
+    let mut ref_visitor = GradF64Visitor::<Ad> {
+        grads: &grads,
+        sum_sq: 0.0,
+        _backend: std::marker::PhantomData,
+    };
+    ad_model.visit(&mut ref_visitor);
+    let ref_norm = ref_visitor.sum_sq.sqrt();
+    anyhow::ensure!(
+        ref_norm.is_finite() && ref_norm > 0.0,
+        "certificate reference grad norm must be finite and positive, got {ref_norm}"
+    );
+    let batched_norm = f64::from(global_grad_norm(&ad_model, &grads));
+    let mut norm_residual = (batched_norm - ref_norm).abs() / ref_norm;
+    norm_residual = worst(
+        norm_residual,
+        f64::from(global_grad_norm(&ad_model, &empty_grads)).abs(),
+    );
+    norm_residual = worst(
+        norm_residual,
+        f64::from(global_grad_norm(&empty_model, &empty_grads)).abs(),
+    );
+
+    let mut v_max = v_vals;
+    v_max[0] = f32::MAX;
+    v_max[1] = f32::MIN;
+    v_max[2] = -0.0;
+    let mut w_nan = w_vals;
+    w_nan[5] = f32::NAN;
+    let mut w_pos_inf = w_vals;
+    w_pos_inf[2] = f32::INFINITY;
+    let mut t_neg_inf = t_vals;
+    t_neg_inf[7] = f32::NEG_INFINITY;
+    let mut v_multi = v_vals;
+    v_multi[0] = f32::NAN;
+    v_multi[3] = f32::INFINITY;
+    v_multi[6] = f32::NEG_INFINITY;
+
+    let cases: [(CertProbeModule<Inner>, usize); 7] = [
+        (make_probe(&v_vals, &w_vals, &t_vals, &u_vals), 0),
+        (make_probe(&v_max, &w_vals, &t_vals, &u_vals), 0),
+        (make_probe(&v_vals, &w_nan, &t_vals, &u_vals), 1),
+        (make_probe(&v_vals, &w_pos_inf, &t_vals, &u_vals), 1),
+        (make_probe(&v_vals, &w_vals, &t_neg_inf, &u_vals), 1),
+        (make_probe(&v_multi, &w_vals, &t_vals, &u_vals), 1),
+        (make_probe(&v_multi, &w_nan, &t_neg_inf, &u_vals), 3),
+    ];
+
+    let mut count_residual = 0.0f64;
+    let empty_inner = std::marker::PhantomData::<Inner>;
+    count_residual = worst(count_residual, non_finite_parameters(&empty_inner) as f64);
+
+    for (model, expected) in &cases {
+        let got = non_finite_parameters(model);
+        let serial = serial_non_finite(model);
+        let diff_expected = got.abs_diff(*expected) as f64;
+        let diff_serial = got.abs_diff(serial) as f64;
+        count_residual = worst(count_residual, worst(diff_expected, diff_serial));
+    }
+
+    // Verify `mul_scalar(0.0)` IEEE 754 behavior directly on Burn 0.21.
+    let probe_scalar = |val: f32| -> f32 {
+        Tensor::<Inner, 1>::from_floats([val, 1.0], &device)
+            .mul_scalar(0.0)
+            .sum()
+            .into_scalar()
+    };
+    if probe_scalar(f32::MAX) != 0.0
+        || probe_scalar(f32::MIN) != 0.0
+        || probe_scalar(f32::INFINITY).is_finite()
+        || probe_scalar(f32::NEG_INFINITY).is_finite()
+        || probe_scalar(f32::NAN).is_finite()
+    {
+        count_residual = worst(count_residual, 1.0);
+    }
+
+    Ok(vec![
+        cert(
+            "batched_norm_and_finite_match_serial",
+            "Batched on-device global_grad_norm matches the f64 reference within 1e-5 relative \
+             (with empty params/grads returning 0.0), and batched non_finite_parameters matches \
+             the serial per-tensor count identically across clean, f32::MAX, NaN, +Inf, and -Inf.",
+            worst(norm_residual, count_residual),
+            1e-5,
+        ),
+        cert(
+            "non_finite_probe_exact_count",
+            "Batched mul_scalar(0.0) finite probe flags NaN/+Inf/-Inf as non-finite, leaves \
+             f32::MAX/f32::MIN/-0.0 at 0.0, and returns the exact non-finite tensor count \
+             (0, 1, or 3) matching the serial (v - v).abs().sum() scan.",
+            count_residual,
+            0.0,
+        ),
+    ])
 }
 
 /// Gradient-norm quality check: healthy gradients should stay within
@@ -1247,5 +1512,74 @@ mod tests {
         assert!(!grad_norm_ok(0.0, 1e-6, 100.0), "dead gradient rejected");
         assert!(!grad_norm_ok(f32::NAN, 0.0, 100.0));
         assert!(!grad_norm_ok(1e9, 0.0, 100.0));
+    }
+
+    #[test]
+    fn test_evaluate_empty_batch() {
+        let device = Default::default();
+        let empty = Tensor::<B, 2>::zeros([0, 4], &device);
+        let report_no_probs = evaluate(&QualityGateConfig::strict(), &empty, &empty, None);
+        assert!(report_no_probs.passed.is_empty());
+        assert_eq!(report_no_probs.mean_cosine, 0.0);
+        assert_eq!(report_no_probs.mean_mse, 0.0);
+        assert_eq!(report_no_probs.mean_confidence, None);
+
+        let report_with_probs =
+            evaluate(&QualityGateConfig::strict(), &empty, &empty, Some(&empty));
+        assert!(report_with_probs.passed.is_empty());
+        assert_eq!(report_with_probs.mean_confidence, Some(0.0));
+    }
+
+    #[test]
+    fn test_global_grad_norm_handles_non_finite_and_negative_grads() {
+        use burn::module::Param;
+        use burn_autodiff::Autodiff;
+
+        type Ad = Autodiff<B>;
+        let device = Default::default();
+        let make_model = || CertProbeModule::<Ad> {
+            v: Param::from_tensor(Tensor::<Ad, 1>::zeros([2], &device).require_grad()),
+            w: Param::from_tensor(Tensor::<Ad, 2>::zeros([1, 2], &device).require_grad()),
+            t: Param::from_tensor(Tensor::<Ad, 3>::zeros([1, 1, 2], &device).require_grad()),
+            unused: Param::from_tensor(Tensor::<Ad, 2>::zeros([1, 1], &device).require_grad()),
+        };
+
+        for (poison, expect_inf) in [(f32::NEG_INFINITY, true), (f32::NAN, false)] {
+            let model = make_model();
+            let scale = Tensor::<Ad, 1>::from_floats([poison, -3.0], &device);
+            let loss = (model.v.val() * scale).sum();
+            let grads = burn_optim::GradientsParams::from_grads(loss.backward(), &model);
+            let norm = global_grad_norm(&model, &grads);
+            if expect_inf {
+                assert!(
+                    norm.is_infinite() && norm.is_sign_positive(),
+                    "expected +inf grad norm for {poison}, got {norm}"
+                );
+            } else {
+                assert!(norm.is_nan(), "expected NaN grad norm, got {norm}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_quality_certificate_checks_pass() -> anyhow::Result<()> {
+        let certs = certificate_checks()?;
+        assert_eq!(certs.len(), 2);
+        assert_eq!(certs[0].name, "batched_norm_and_finite_match_serial");
+        assert_eq!(certs[0].tolerance, 1e-5);
+        assert_eq!(certs[1].name, "non_finite_probe_exact_count");
+        assert_eq!(certs[1].tolerance, 0.0);
+        for c in &certs {
+            assert_eq!(c.group, "quality");
+            assert!(
+                c.passed(),
+                "certificate {}/{} failed: residual={} > tolerance={}",
+                c.group,
+                c.name,
+                c.residual,
+                c.tolerance
+            );
+        }
+        Ok(())
     }
 }
