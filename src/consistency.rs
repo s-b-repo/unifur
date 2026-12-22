@@ -150,10 +150,93 @@ pub struct ConsistencyMetrics {
     pub block_idx: usize,
 }
 
+/// Deferred consistency-step diagnostics held on device.
+///
+/// Dropping this value on non-log steps performs zero consistency host
+/// synchronizations. Calling [`Self::into_metrics`] batches all populated
+/// consistency scalars into a single device-to-host read.
+#[derive(Debug, Clone)]
+pub struct DeferredConsistencyMetrics<B: Backend<FloatElem = f32>> {
+    loss: Tensor<B, 1>,
+    ce_loss: f32,
+    balance_loss: f32,
+    boundary_loss: Option<Tensor<B, 1>>,
+    self_loss: Option<Tensor<B, 1>>,
+    trajectory_loss: Option<Tensor<B, 1>>,
+    cross_fork_loss: Option<Tensor<B, 1>>,
+    pub weight: f64,
+    pub block_idx: usize,
+}
+
+impl<B: Backend<FloatElem = f32>> DeferredConsistencyMetrics<B> {
+    /// Materialize all populated consistency scalars with a single host sync.
+    pub fn into_metrics(self) -> ConsistencyMetrics {
+        if self.boundary_loss.is_none()
+            && self.self_loss.is_none()
+            && self.trajectory_loss.is_none()
+            && self.cross_fork_loss.is_none()
+        {
+            return ConsistencyMetrics {
+                loss: self.loss.into_scalar(),
+                ce_loss: self.ce_loss,
+                balance_loss: self.balance_loss,
+                boundary_loss: 0.0,
+                self_loss: 0.0,
+                trajectory_loss: 0.0,
+                cross_fork_loss: 0.0,
+                weight: self.weight,
+                block_idx: self.block_idx,
+            };
+        }
+        let mut parts = vec![self.loss];
+        let boundary_idx = self.boundary_loss.map(|t| {
+            let idx = parts.len();
+            parts.push(t);
+            idx
+        });
+        let self_idx = self.self_loss.map(|t| {
+            let idx = parts.len();
+            parts.push(t);
+            idx
+        });
+        let traj_idx = self.trajectory_loss.map(|t| {
+            let idx = parts.len();
+            parts.push(t);
+            idx
+        });
+        let fork_idx = self.cross_fork_loss.map(|t| {
+            let idx = parts.len();
+            parts.push(t);
+            idx
+        });
+        let values: Vec<f32> = Tensor::cat(parts, 0)
+            .into_data()
+            .convert::<f32>()
+            .iter::<f32>()
+            .collect();
+        let read = |idx: Option<usize>| idx.and_then(|i| values.get(i).copied()).unwrap_or(0.0);
+        ConsistencyMetrics {
+            loss: values.first().copied().unwrap_or(0.0),
+            ce_loss: self.ce_loss,
+            balance_loss: self.balance_loss,
+            boundary_loss: read(boundary_idx),
+            self_loss: read(self_idx),
+            trajectory_loss: read(traj_idx),
+            cross_fork_loss: read(fork_idx),
+            weight: self.weight,
+            block_idx: self.block_idx,
+        }
+    }
+}
+
 impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
     /// One training step = [`DblockClassifier::training_step`]'s loss
     /// (EDM-weighted cross-entropy plus a sparse trunk's balance and z
     /// terms) plus the enabled consistency terms (all differentiable).
+    ///
+    /// Consistency scalars are read back in a single batched host transfer.
+    /// Use [`Self::consistency_step_deferred`] to skip that transfer entirely
+    /// on non-log steps.
     pub fn consistency_step<R: Rng>(
         &self,
         pixel_values: &Tensor<B, 4>,
@@ -162,6 +245,21 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
         step: usize,
         rng: &mut R,
     ) -> (Tensor<B, 1>, ConsistencyMetrics) {
+        let (loss, deferred) =
+            self.consistency_step_deferred(pixel_values, labels, config, step, rng);
+        (loss, deferred.into_metrics())
+    }
+
+    /// [`Self::consistency_step`] with all consistency metric reads deferred on
+    /// device so non-log steps perform zero consistency host synchronizations.
+    pub fn consistency_step_deferred<R: Rng>(
+        &self,
+        pixel_values: &Tensor<B, 4>,
+        labels: Tensor<B, 1, Int>,
+        config: &ConsistencyConfig,
+        step: usize,
+        rng: &mut R,
+    ) -> (Tensor<B, 1>, DeferredConsistencyMetrics<B>) {
         use burn::tensor::Distribution;
 
         let device = pixel_values.device();
@@ -191,10 +289,10 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
         let bounds = self.sampler(config.gamma).block_sigmas;
         let lambda = config.schedule.weight_at(step);
         let n_blocks = self.num_blocks();
-        let mut m_boundary = 0.0f32;
-        let mut m_self = 0.0f32;
-        let mut m_traj = 0.0f32;
-        let mut m_fork = 0.0f32;
+        let mut m_boundary = None;
+        let mut m_self = None;
+        let mut m_traj = None;
+        let mut m_fork = None;
 
         if config.weights.boundary > 0.0 && n_blocks >= 2 {
             // Evaluate both neighbors exactly at their shared boundary sigma.
@@ -210,7 +308,7 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
                 Some(self.layer_range(lo_blk + 1)),
             );
             let l = mse(&lo, &hi);
-            m_boundary = l.clone().into_scalar();
+            m_boundary = Some(l.clone().detach());
             loss = loss + l.mul_scalar((config.weights.boundary * lambda) as f32);
         }
 
@@ -225,7 +323,7 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
             let p_lo = self.x0_estimate(pixel_values, &z_lo, lo_s, Some(span.clone()));
             let p_hi = self.x0_estimate(pixel_values, &z_hi, hi_s, Some(span));
             let l = mse(&p_lo, &p_hi);
-            m_self = l.clone().into_scalar();
+            m_self = Some(l.clone().detach());
             loss = loss + l.mul_scalar((config.weights.self_consistency * lambda) as f32);
         }
 
@@ -254,7 +352,7 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
                     * end_sigma;
             let direct = self.x0_estimate(pixel_values, &z_direct, end_sigma, Some(last));
             let l = mse(&direct, &target);
-            m_traj = l.clone().into_scalar();
+            m_traj = Some(l.clone().detach());
             loss = loss + l.mul_scalar((config.weights.trajectory * lambda) as f32);
         }
 
@@ -289,12 +387,12 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
             let z_par = crate::multi_block::euler_step(sigma_start, sigma_end, &z_fork, &x0_par);
 
             let l = mse(&z_seq, &z_par);
-            m_fork = l.clone().into_scalar();
+            m_fork = Some(l.clone().detach());
             loss = loss + l.mul_scalar((config.weights.cross_fork * lambda) as f32);
         }
 
-        let metrics = ConsistencyMetrics {
-            loss: loss.clone().into_scalar(),
+        let metrics = DeferredConsistencyMetrics {
+            loss: loss.clone().detach(),
             ce_loss: base.metrics.ce_loss,
             balance_loss: base.metrics.balance_loss,
             boundary_loss: m_boundary,
@@ -410,5 +508,58 @@ mod tests {
         // ...and clamped afterwards.
         assert!((s.weight_at(8) - 1.0).abs() < 1e-12);
         assert!((s.weight_at(20) - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_consistency_deferred_metrics_match_eager() -> anyhow::Result<()> {
+        use crate::{dblock::DblockConfig, train::DefaultTrainBackend, vit::ViTDiTConfig};
+        use rand::{rngs::StdRng, SeedableRng};
+        type B = DefaultTrainBackend;
+
+        let device = Default::default();
+        let model = DblockClassifier::<B>::new(
+            &ViTDiTConfig {
+                num_hidden_layers: 6,
+                ..ViTDiTConfig::tiny(10)
+            },
+            &DblockConfig {
+                num_blocks: 3,
+                ..DblockConfig::default()
+            },
+            &device,
+        )?;
+        let pixels = Tensor::<B, 4>::ones([2, 3, 32, 32], &device);
+        let labels = Tensor::<B, 1, Int>::from_ints([1i64, 4].as_slice(), &device);
+        let config = ConsistencyConfig {
+            weights: ConsistencyWeights {
+                boundary: 1.0,
+                self_consistency: 1.0,
+                trajectory: 1.0,
+                cross_fork: 1.0,
+            },
+            ..ConsistencyConfig::default()
+        };
+
+        <B as burn::tensor::backend::Backend>::seed(&device, 31);
+        let (loss_def, deferred) = model.consistency_step_deferred(
+            &pixels,
+            labels.clone(),
+            &config,
+            2,
+            &mut StdRng::seed_from_u64(13),
+        );
+        let grads = loss_def.backward();
+        let m_def = deferred.into_metrics();
+        assert!(!burn_optim::GradientsParams::from_grads(grads, &model).is_empty());
+
+        <B as burn::tensor::backend::Backend>::seed(&device, 31);
+        let (_, m_eag) =
+            model.consistency_step(&pixels, labels, &config, 2, &mut StdRng::seed_from_u64(13));
+        assert!((m_def.loss - m_eag.loss).abs() < 1e-6);
+        assert!((m_def.boundary_loss - m_eag.boundary_loss).abs() < 1e-6);
+        assert!((m_def.self_loss - m_eag.self_loss).abs() < 1e-6);
+        assert!((m_def.trajectory_loss - m_eag.trajectory_loss).abs() < 1e-6);
+        assert!((m_def.cross_fork_loss - m_eag.cross_fork_loss).abs() < 1e-6);
+        Ok(())
     }
 }
