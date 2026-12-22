@@ -1369,7 +1369,7 @@ the phase list is a decision, not an oversight:
 |---|---|
 | NCM tokenizer/generator/decode, byte runs | `src/ncm/`, `dblocks ncm ...` (`ncm`, `ncm-decode` groups) |
 | Token-block substrate | `src/tokenblocks.rs`, `dblocks tblock` (`tokenblocks` group) |
-| Specialist student + vector readout | `src/student.rs`, `src/vecread.rs`, `dblocks student ...` (`vecread` group; batch-rows checks in `src/batchrows.rs` not yet wired into `run_all`) |
+| Specialist student + vector readout | `src/student.rs`, `src/vecread.rs`, `dblocks student ...` (`vecread` group; batch-rows checks in `src/batchrows.rs` wired into `run_all` at `src/verify.rs:382`) |
 | Hierarchical router / routing experts / cohort | `src/hrouter.rs`, `src/routing_experts.rs`, `src/cohort.rs` (`router`, `routing`, `cohort` groups) |
 | Cheat scan, admission, ML-cheat, codegen eval | `src/cheat.rs`, `src/admission.rs`, `src/mlcheat.rs`, `src/codegen_eval.rs` (`cheat`, `codegen_eval` groups) |
 | Quality profiles + q1 divergence guard; gate register | `src/defaults.rs` (`defaults` group), `src/gates.rs` + `gates-v1.json` (drift cert in `cheat` group) |

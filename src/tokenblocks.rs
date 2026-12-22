@@ -2678,8 +2678,8 @@ mod tests {
         let n = 3usize;
         let mut flat = vec![0.0f32; n * TB_VOCAB];
         // Row 0: normal varied logits.
-        for v in 0..TB_VOCAB {
-            flat[v] = ((v as f32) * 0.07).sin() * 3.0;
+        for (v, slot) in flat.iter_mut().take(TB_VOCAB).enumerate() {
+            *slot = ((v as f32) * 0.07).sin() * 3.0;
         }
         // Row 1: MASK_ID dominates strongly so real tokens underflow to 0.0 prob.
         for v in 0..usize::from(MASK_ID) {

@@ -247,7 +247,7 @@ impl Report {
 }
 
 /// Names of every certificate group, in the order [`run_all`] emits them.
-pub const GROUPS: [&str; 46] = [
+pub const GROUPS: [&str; 51] = [
     "schedule",
     "preconditioning",
     "stats",
@@ -294,6 +294,11 @@ pub const GROUPS: [&str; 46] = [
     "lowrank",
     "second-opinion",
     "defaults",
+    "quality",
+    "qwentrain",
+    "train",
+    "cost",
+    "distill",
 ];
 
 /// Run only the certificates in `group`.
@@ -459,6 +464,60 @@ pub fn run_all() -> Report {
         crate::integrity::second_opinion_certificate_checks,
     ));
     certificates.extend(checks_or_failed("defaults", defaults_checks));
+    certificates.extend(checks_or_failed(
+        "quality",
+        crate::quality::certificate_checks,
+    ));
+    certificates.extend(checks_or_failed(
+        "hybrid",
+        crate::vit::qk_norm_certificate_checks,
+    ));
+    certificates.extend(checks_or_failed(
+        "quantize",
+        crate::quantize::wave1_certificate_checks,
+    ));
+    certificates.extend(checks_or_failed(
+        "qwennet",
+        crate::qwennet::wave1_certificate_checks,
+    ));
+    certificates.extend(checks_or_failed(
+        "qwentrain",
+        crate::qwentrain::wave1_certificate_checks,
+    ));
+    certificates.extend(checks_or_failed(
+        "train",
+        crate::train::wave1_certificate_checks,
+    ));
+    certificates.extend(checks_or_failed(
+        "hybrid",
+        crate::hybrid::wave1_certificate_checks,
+    ));
+    certificates.extend(checks_or_failed(
+        "moe",
+        crate::moe::wave1_certificate_checks,
+    ));
+    certificates.extend(checks_or_failed(
+        "mosme",
+        crate::mosme::wave1_certificate_checks,
+    ));
+    certificates.extend(checks_or_failed(
+        "student",
+        crate::student::wave1_certificate_checks,
+    ));
+    certificates.extend(checks_or_failed("lm", crate::lm::wave1_certificate_checks));
+    certificates.extend(checks_or_failed("cost", crate::cost::certificate_checks));
+    certificates.extend(checks_or_failed(
+        "distill",
+        crate::distill::certificate_checks,
+    ));
+    certificates.extend(checks_or_failed(
+        "geom",
+        crate::geometry::wave1_certificate_checks,
+    ));
+    certificates.extend(checks_or_failed(
+        "codegen_eval",
+        crate::codegen_eval::wave1_certificate_checks,
+    ));
     Report { certificates }
 }
 
@@ -10344,9 +10403,11 @@ mod tests {
                 // were) this test could never pass.
                 "codequality",
                 "cohort",
+                "cost",
                 "datasel",
                 "defaults",
                 "deltanet",
+                "distill",
                 "experiment",
                 "geom",
                 "geomfusion",
@@ -10369,8 +10430,10 @@ mod tests {
                 "policy",
                 "precision",
                 "preconditioning",
+                "quality",
                 "quantize",
                 "qwennet",
+                "qwentrain",
                 "router",
                 "routing",
                 "schedule",
@@ -10379,6 +10442,7 @@ mod tests {
                 "stats",
                 "student",
                 "tokenblocks",
+                "train",
                 "vecread",
             ]
         );
