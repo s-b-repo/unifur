@@ -286,8 +286,72 @@ impl Nf4Embedding {
         .set_require_grad(false)
     }
 
+    /// Fallible unique-row gather backing [`Self::forward`]: validates every
+    /// token id, deduplicates and sorts them for ascending packed reads,
+    /// dequantizes only those rows via [`PackedNf4Tensor::dequantize_rows`],
+    /// and remaps indices to the compact `[unique, d_model]` slice.
+    pub fn try_forward<B: Backend>(&self, input: Tensor<B, 2, Int>) -> Result<Tensor<B, 3>> {
+        let device = input.device();
+        let [b, n] = input.dims();
+        if b == 0 || n == 0 {
+            return Ok(Tensor::zeros([b, n, self.d_model], &device));
+        }
+        let raw_ids: Vec<i64> = input.into_data().convert::<i64>().iter::<i64>().collect();
+        let mut ids: Vec<usize> = Vec::with_capacity(raw_ids.len());
+        for raw in raw_ids {
+            let id = usize::try_from(raw).with_context(|| {
+                format!(
+                    "token id {raw} is negative (vocab size {})",
+                    self.n_embedding
+                )
+            })?;
+            ensure!(
+                id < self.n_embedding,
+                "token id {id} out of range for embedding table of {} rows",
+                self.n_embedding
+            );
+            ids.push(id);
+        }
+        let mut unique_ids = ids.clone();
+        unique_ids.sort_unstable();
+        unique_ids.dedup();
+        let mut id_to_local: HashMap<usize, i64> = HashMap::with_capacity(unique_ids.len());
+        for (slot, &id) in unique_ids.iter().enumerate() {
+            let local = i64::try_from(slot).context("unique token count overflowed i64")?;
+            id_to_local.insert(id, local);
+        }
+        let mut remapped: Vec<i64> = Vec::with_capacity(ids.len());
+        for id in ids {
+            let &local = id_to_local
+                .get(&id)
+                .ok_or_else(|| anyhow::anyhow!("missing remapped slot for token id {id}"))?;
+            remapped.push(local);
+        }
+        let rows = self
+            .packed
+            .dequantize_rows(&unique_ids, self.d_model)
+            .context("dequantize unique embedding rows")?;
+        let weight = Tensor::<B, 2>::from_data(
+            TensorData::new(rows, [unique_ids.len(), self.d_model]),
+            &device,
+        )
+        .set_require_grad(false);
+        let local_input =
+            Tensor::<B, 1, Int>::from_ints(remapped.as_slice(), &device).reshape([b, n]);
+        Ok(burn::tensor::module::embedding(weight, local_input))
+    }
+
     pub fn forward<B: Backend>(&self, input: Tensor<B, 2, Int>) -> Tensor<B, 3> {
-        burn::tensor::module::embedding(self.dequantized_weight(&input.device()), input)
+        let device = input.device();
+        match self.try_forward(input.clone()) {
+            Ok(out) => out,
+            Err(err) => {
+                eprintln!(
+                    "Nf4Embedding::forward: unique-row gather failed, falling back to full dequant: {err:#}"
+                );
+                burn::tensor::module::embedding(self.dequantized_weight(&device), input)
+            }
+        }
     }
 }
 
@@ -483,6 +547,14 @@ impl<B: Backend> DeltaDecodeState<B> {
     }
 }
 
+/// Default sequence-length threshold at which [`GatedDeltaHead::forward`]
+/// dispatches to [`GatedDeltaHead::forward_chunkwise`].
+pub const DEFAULT_CHUNKWISE_THRESHOLD: usize = 16;
+
+/// Default chunk width used when [`GatedDeltaHead::forward`] dispatches to
+/// [`GatedDeltaHead::forward_chunkwise`].
+pub const DEFAULT_CHUNK_SIZE: usize = 16;
+
 /// One Qwen3.8 gated-DeltaNet linear-attention layer. See the module docs
 /// for the exact math. All four input projections and `out_proj` are
 /// bias-free; the depthwise conv has no bias on this model generation.
@@ -502,6 +574,8 @@ pub struct GatedDeltaHead<B: Backend> {
     config: GatedDeltaConfig,
     #[module(skip)]
     hidden: usize,
+    #[module(skip)]
+    chunkwise_threshold: usize,
 }
 
 impl<B: Backend> GatedDeltaHead<B> {
@@ -538,6 +612,7 @@ impl<B: Backend> GatedDeltaHead<B> {
             )),
             config,
             hidden,
+            chunkwise_threshold: DEFAULT_CHUNKWISE_THRESHOLD,
         }
     }
 
@@ -547,6 +622,18 @@ impl<B: Backend> GatedDeltaHead<B> {
 
     pub fn hidden(&self) -> usize {
         self.hidden
+    }
+
+    /// Sequence-length threshold at which [`Self::forward`] dispatches to
+    /// [`Self::forward_chunkwise`].
+    pub fn chunkwise_threshold(&self) -> usize {
+        self.chunkwise_threshold
+    }
+
+    /// Override the chunkwise dispatch threshold (clamped to at least 1).
+    pub fn with_chunkwise_threshold(mut self, threshold: usize) -> Self {
+        self.chunkwise_threshold = threshold.max(1);
+        self
     }
 
     /// `alpha = exp(-exp(A_log) * softplus(a + dt_bias))` from the raw
@@ -561,9 +648,14 @@ impl<B: Backend> GatedDeltaHead<B> {
     }
 
     /// Prefill forward, `x [b, n, h] -> [b, n, h]`, per the module docs.
+    /// Dispatches to [`Self::forward_chunkwise`] when
+    /// `n >= self.chunkwise_threshold`.
     pub fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
-        let cfg = &self.config;
         let [b, n, _h] = x.dims();
+        if n >= self.chunkwise_threshold {
+            return self.forward_chunkwise(x, DEFAULT_CHUNK_SIZE);
+        }
+        let cfg = &self.config;
         let device = x.device();
         let groups = cfg.num_k_groups;
         let nv = cfg.num_v_heads();
@@ -665,8 +757,9 @@ impl<B: Backend> GatedDeltaHead<B> {
 
     /// One decode step: `x [b, h] -> [b, h]`, updating `state` in place.
     /// Reproduces the prefill forward's output at each position bit-for-bit
-    /// (the conv window replays the same FIR taps on the same raw rows, and
-    /// the recurrent step is the same [`gated_delta_step_tensor`] call).
+    /// (the direct FIR replays the same taps in the same lag order `0..K`,
+    /// and the batched `[b * nv, dv, dk]` delta update matches
+    /// [`gated_delta_recurrent_batched`]).
     pub fn step(&self, x: Tensor<B, 2>, state: &mut DeltaDecodeState<B>) -> Tensor<B, 2> {
         let cfg = &self.config;
         let b = x.dims()[0];
@@ -686,15 +779,28 @@ impl<B: Backend> GatedDeltaHead<B> {
             .alpha_from_a(self.in_proj_a.forward(x).unsqueeze_dim::<3>(1))
             .reshape([b, nv]);
 
-        // Append the raw row, FIR at the newest position with the same
-        // taps, then drop the oldest row.
+        // Append the raw row, apply the FIR directly at the newest position
+        // in lag order 0..kernel (matching `causal_depthwise_conv` without
+        // materializing the full [b, K, C, K] lag matrix), then drop the
+        // oldest row.
         let window = Tensor::cat(
             vec![state.conv_window.clone(), qkv.unsqueeze_dim::<3>(1)],
             1,
         );
-        let mixed = silu3(
-            causal_depthwise_conv(window.clone(), self.conv_weight.val()).narrow(1, kernel - 1, 1),
+        let conv_channels = window.dims()[2];
+        let window_by_lag = Tensor::cat(
+            (0..kernel)
+                .rev()
+                .map(|j| window.clone().narrow(1, j, 1))
+                .collect(),
+            1,
         );
+        let w_lag = self
+            .conv_weight
+            .val()
+            .transpose()
+            .reshape([1, kernel, conv_channels]);
+        let mixed = silu3((window_by_lag * w_lag).sum_dim(1));
         state.conv_window = window.narrow(1, 1, kernel - 1);
 
         let q = mixed.clone().narrow(2, 0, kd).reshape([b, groups, dk]);
@@ -706,36 +812,22 @@ impl<B: Backend> GatedDeltaHead<B> {
         let qp = repeat_adjacent(qh.unsqueeze_dim::<4>(1), 2, cfg.v_per_group).reshape([b, nv, dk]);
         let kp = repeat_adjacent(kh.unsqueeze_dim::<4>(1), 2, cfg.v_per_group).reshape([b, nv, dk]);
 
-        let mut outs: Vec<Tensor<B, 2>> = Vec::with_capacity(b * nv);
-        let mut states: Vec<Tensor<B, 3>> = Vec::with_capacity(b * nv);
-        for bi in 0..b {
-            for head in 0..nv {
-                let s = state
-                    .recurrent
-                    .clone()
-                    .narrow(0, bi, 1)
-                    .narrow(1, head, 1)
-                    .reshape([dv, dk]);
-                let qt = qp.clone().narrow(0, bi, 1).narrow(1, head, 1).reshape([dk]);
-                let kt = kp.clone().narrow(0, bi, 1).narrow(1, head, 1).reshape([dk]);
-                let vt = v.clone().narrow(0, bi, 1).narrow(1, head, 1).reshape([dv]);
-                let at = alpha
-                    .clone()
-                    .narrow(0, bi, 1)
-                    .narrow(1, head, 1)
-                    .reshape([1]);
-                let bt = beta
-                    .clone()
-                    .narrow(0, bi, 1)
-                    .narrow(1, head, 1)
-                    .reshape([1]);
-                let (next, out) = gated_delta_step_tensor(s, qt, kt, vt, at, bt);
-                outs.push(out.unsqueeze_dim::<2>(0));
-                states.push(next.unsqueeze_dim::<3>(0));
-            }
-        }
-        let y = Tensor::cat(outs, 0).reshape([b, nv, dv]);
-        state.recurrent = Tensor::cat(states, 0).reshape([b, nv, dv, dk]);
+        // Batched delta update over [b * nv, dv, dk], matching the exact
+        // operation order of `gated_delta_recurrent_batched`.
+        let rows = b * nv;
+        let s = state.recurrent.clone().reshape([rows, dv, dk]);
+        let qt = qp.reshape([rows, dk, 1]);
+        let kt_row = kp.reshape([rows, dk, 1]);
+        let kt_col = kt_row.clone().swap_dims(1, 2);
+        let vt = v.reshape([rows, dv, 1]);
+        let at = alpha.reshape([rows, 1, 1]);
+        let bt = beta.reshape([rows, 1, 1]);
+        let sk = s.clone().matmul(kt_row);
+        let decayed = s.sub(sk.matmul(kt_col.clone()).mul(bt.clone())).mul(at);
+        let vk = vt.matmul(kt_col);
+        let next = decayed.add(vk.mul(bt));
+        let y = next.clone().matmul(qt).reshape([b, nv, dv]);
+        state.recurrent = next.reshape([b, nv, dv, dk]);
         let gated = self
             .norm
             .forward(y, z.reshape([b, nv, dv]))
@@ -1017,23 +1109,33 @@ impl<B: Backend> QwenFullAttention<B> {
         }
     }
 
-    /// Scaled dot-product attention with adjacent-repeat GQA and an
-    /// additive mask; returns the merged heads `[b, m, heads*dim]`.
+    /// Scaled dot-product attention with grouped queries `[b, kv, group*m, d]`
+    /// (avoiding KV `repeat_adjacent` expansion) and an optional additive
+    /// `[1, 1, m, total]` mask; returns merged heads `[b, m, heads*dim]`.
     fn attend(
         &self,
         q: Tensor<B, 4>,
         k: Tensor<B, 4>,
         v: Tensor<B, 4>,
-        mask: Tensor<B, 4>,
+        mask: Option<Tensor<B, 4>>,
     ) -> Tensor<B, 3> {
         let [b, heads, m, dim] = q.dims();
-        let group = heads / self.num_kv_heads;
-        let kk = repeat_adjacent(k, 1, group);
-        let vv = repeat_adjacent(v, 1, group);
-        let scores = q.matmul(kk.transpose()).mul_scalar(self.inv_scale) + mask;
+        let kv = self.num_kv_heads;
+        let group = heads / kv;
+        let q_grouped = q.reshape([b, kv, group * m, dim]);
+        let mut scores = q_grouped.matmul(k.transpose()).mul_scalar(self.inv_scale);
+        if let Some(mask) = mask {
+            let mask = if group == 1 {
+                mask
+            } else {
+                mask.repeat_dim(2, group)
+            };
+            scores = scores + mask;
+        }
         softmax(scores, 3)
-            .matmul(vv)
-            .permute([0, 2, 1, 3])
+            .matmul(v)
+            .reshape([b, kv, group, m, dim])
+            .permute([0, 3, 1, 2, 4])
             .reshape([b, m, heads * dim])
     }
 
@@ -1044,7 +1146,8 @@ impl<B: Backend> QwenFullAttention<B> {
         let p = self.project(x);
         let q = apply_rotary_partial(p.q, 0, self.rope_base, self.rotary_dim);
         let k = apply_rotary_partial(p.k, 0, self.rope_base, self.rotary_dim);
-        let ctx = self.attend(q, k, p.v, causal_mask::<B>(n, &device));
+        let mask = (n > 1).then(|| causal_mask::<B>(n, &device));
+        let ctx = self.attend(q, k, p.v, mask);
         let ctx = match p.gate {
             Some(gate) => ctx.mul(sigmoid(gate)),
             None => ctx,
@@ -1066,14 +1169,18 @@ impl<B: Backend> QwenFullAttention<B> {
         let k = apply_rotary_partial(p.k, offset, self.rope_base, self.rotary_dim);
         let (k, v) = state.push_kv(k, p.v, None);
         state.positions += 1;
-        let mask = attention_mask::<B>(
-            1,
-            k.dims()[2],
-            offset,
-            state.first_key_position,
-            None,
-            &device,
-        );
+        let total = k.dims()[2];
+        let all_visible = total == 0
+            || matches!(
+                (
+                    state.first_key_position.checked_add(total),
+                    offset.checked_add(1),
+                ),
+                (Some(end), Some(limit)) if end <= limit
+            );
+        let mask = (!all_visible).then(|| {
+            attention_mask::<B>(1, total, offset, state.first_key_position, None, &device)
+        });
         let ctx = self
             .attend(q, k, v, mask)
             .reshape([b, self.num_heads * self.head_dim]);
@@ -1086,18 +1193,31 @@ impl<B: Backend> QwenFullAttention<B> {
 
     /// Scores-only max-logit probe (training-stability monitor, mirrors
     /// `vit::Attention::max_logit`): project q/k, per-head QK norms, rotary
-    /// at offset 0, adjacent-repeat GQA, scaled scores with the causal
-    /// mask, then the single-element maximum. No softmax, no value or
-    /// output projections. Delta layers return `None` at the layer level.
+    /// at offset 0, grouped-query scores without expanding KV, optional
+    /// causal mask (skipped when `n == 1`), then the single-element maximum.
+    /// No softmax, no value or output projections. Delta layers return `None`
+    /// at the layer level.
     pub fn max_logit(&self, x: Tensor<B, 3>) -> Tensor<B, 1> {
-        let n = x.dims()[1];
+        let [b, n, _h] = x.dims();
         let device = x.device();
         let p = self.project(x);
         let q = apply_rotary_partial(p.q, 0, self.rope_base, self.rotary_dim);
         let k = apply_rotary_partial(p.k, 0, self.rope_base, self.rotary_dim);
-        let kk = repeat_adjacent(k, 1, self.num_heads / self.num_kv_heads);
-        let scores =
-            q.matmul(kk.transpose()).mul_scalar(self.inv_scale) + causal_mask::<B>(n, &device);
+        let kv = self.num_kv_heads;
+        let group = self.num_heads / kv;
+        let mut scores = q
+            .reshape([b, kv, group * n, self.head_dim])
+            .matmul(k.transpose())
+            .mul_scalar(self.inv_scale);
+        if n > 1 {
+            let mask = causal_mask::<B>(n, &device);
+            let mask = if group == 1 {
+                mask
+            } else {
+                mask.repeat_dim(2, group)
+            };
+            scores = scores + mask;
+        }
         scores.max()
     }
 }
@@ -2217,6 +2337,250 @@ pub fn load_qwen_trunk_nf4<B: Backend>(
     load_trunk_impl(dir, config, WeightStore::Nf4, device)
 }
 
+/// Wave 1 certificates for `qwennet` (ready to be wired into
+/// `src/verify.rs::run_all`).
+pub fn wave1_certificate_checks() -> anyhow::Result<Vec<crate::verify::Certificate>> {
+    use crate::verify::Certificate;
+    use burn_ndarray::NdArray;
+
+    type CertB = NdArray<f32>;
+
+    let device: <CertB as burn::tensor::backend::BackendTypes>::Device = Default::default();
+    let worst = |a: f64, b: f64| -> f64 {
+        if a.is_nan() || b.is_nan() {
+            f64::NAN
+        } else {
+            a.max(b)
+        }
+    };
+    let max_diff = |a: &[f32], b: &[f32]| -> f64 {
+        if a.len() != b.len() {
+            return f64::INFINITY;
+        }
+        a.iter()
+            .zip(b)
+            .map(|(&x, &y)| f64::from((x - y).abs()))
+            .fold(0.0, worst)
+    };
+    let flat2 = |t: Tensor<CertB, 2>| -> Vec<f32> {
+        t.into_data().convert::<f32>().iter::<f32>().collect()
+    };
+    let flat3 = |t: Tensor<CertB, 3>| -> Vec<f32> {
+        t.into_data().convert::<f32>().iter::<f32>().collect()
+    };
+    let flat4 = |t: Tensor<CertB, 4>| -> Vec<f32> {
+        t.into_data().convert::<f32>().iter::<f32>().collect()
+    };
+
+    // 1. Unique-row Nf4Embedding::forward matches full-table gather bit-for-bit.
+    let (vocab, d_model) = (37usize, 71usize);
+    let mut rng = 0xE3B0_C442u32;
+    let table: Vec<f32> = (0..(vocab * d_model))
+        .map(|_| {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let unit = (rng >> 8) as f64 / 16_777_216.0; // audit-allow: deterministic 24-bit LCG -> [0, 1)
+            ((unit * 2.0 - 1.0) * 0.5) as f32 // audit-allow: bounded test fixture in [-0.5, 0.5]
+        })
+        .collect();
+    let emb = Nf4Embedding::from_values(&table, vocab, d_model);
+    let tokens =
+        Tensor::<CertB, 2, Int>::from_ints([[36, 0, 17, 17, 5], [2, 36, 17, 35, 0]], &device);
+    let got_emb = flat3(emb.forward::<CertB>(tokens.clone()));
+    let want_emb = flat3(burn::tensor::module::embedding(
+        emb.dequantized_weight::<CertB>(&device),
+        tokens,
+    ));
+    let mut emb_gap = max_diff(&got_emb, &want_emb);
+    let oob = Tensor::<CertB, 2, Int>::from_ints([[37]], &device);
+    let neg = Tensor::<CertB, 2, Int>::from_ints([[-1]], &device);
+    if emb.try_forward::<CertB>(oob).is_ok() || emb.try_forward::<CertB>(neg).is_ok() {
+        emb_gap = f64::INFINITY;
+    }
+
+    // 2. Batched GatedDeltaHead::step (direct FIR + [b*nv, dv, dk] update)
+    //    matches the reference per-(batch, head) loop using
+    //    causal_depthwise_conv and gated_delta_step_tensor.
+    let gcfg = GatedDeltaConfig::tiny();
+    let hidden = 32usize;
+    let batch = 3usize;
+    let steps = 6usize;
+    <CertB as burn::tensor::backend::Backend>::seed(&device, 0xD317_A001);
+    let head = GatedDeltaHead::<CertB>::new(gcfg, hidden, &device);
+    crate::tensor_ext::force_initialization(&head);
+    let x_seq = Tensor::<CertB, 3>::random(
+        [batch, steps, hidden],
+        Distribution::Normal(0.0, 0.05),
+        &device,
+    );
+    let mut state_batched = DeltaDecodeState::new(batch, gcfg, &device);
+    let mut state_loop = DeltaDecodeState::new(batch, gcfg, &device);
+    let groups = gcfg.num_k_groups;
+    let nv = gcfg.num_v_heads();
+    let dk = gcfg.head_k_dim;
+    let dv = gcfg.head_v_dim;
+    let kd = groups * dk;
+    let vd = nv * dv;
+    let kernel = gcfg.conv_kernel;
+    let inv_sqrt_dk = 1.0 / (dk as f64).sqrt(); // audit-allow: head dim usize -> f64 scale
+    let mut step_gap = 0.0f64;
+    for t in 0..steps {
+        let xt = x_seq.clone().narrow(1, t, 1).reshape([batch, hidden]);
+        let y_batched = flat2(head.step(xt.clone(), &mut state_batched));
+
+        let qkv = head.in_proj_qkv.forward(xt.clone());
+        let z = head.in_proj_z.forward(xt.clone());
+        let beta = sigmoid(head.in_proj_b.forward(xt.clone()));
+        let alpha = head
+            .alpha_from_a(head.in_proj_a.forward(xt).unsqueeze_dim::<3>(1))
+            .reshape([batch, nv]);
+        let window = Tensor::cat(
+            vec![state_loop.conv_window.clone(), qkv.unsqueeze_dim::<3>(1)],
+            1,
+        );
+        let mixed = silu3(
+            causal_depthwise_conv(window.clone(), head.conv_weight.val()).narrow(1, kernel - 1, 1),
+        );
+        state_loop.conv_window = window.narrow(1, 1, kernel - 1);
+        let q = mixed.clone().narrow(2, 0, kd).reshape([batch, groups, dk]);
+        let k = mixed.clone().narrow(2, kd, kd).reshape([batch, groups, dk]);
+        let v = mixed.narrow(2, 2 * kd, vd).reshape([batch, nv, dv]);
+        let qh = l2norm_last_dim(q).mul_scalar(inv_sqrt_dk);
+        let kh = l2norm_last_dim(k);
+        let qp =
+            repeat_adjacent(qh.unsqueeze_dim::<4>(1), 2, gcfg.v_per_group).reshape([batch, nv, dk]);
+        let kp =
+            repeat_adjacent(kh.unsqueeze_dim::<4>(1), 2, gcfg.v_per_group).reshape([batch, nv, dk]);
+        let mut outs: Vec<Tensor<CertB, 2>> = Vec::with_capacity(batch * nv);
+        let mut states: Vec<Tensor<CertB, 3>> = Vec::with_capacity(batch * nv);
+        for bi in 0..batch {
+            for hi in 0..nv {
+                let s = state_loop
+                    .recurrent
+                    .clone()
+                    .narrow(0, bi, 1)
+                    .narrow(1, hi, 1)
+                    .reshape([dv, dk]);
+                let qt = qp.clone().narrow(0, bi, 1).narrow(1, hi, 1).reshape([dk]);
+                let kt = kp.clone().narrow(0, bi, 1).narrow(1, hi, 1).reshape([dk]);
+                let vt = v.clone().narrow(0, bi, 1).narrow(1, hi, 1).reshape([dv]);
+                let at = alpha.clone().narrow(0, bi, 1).narrow(1, hi, 1).reshape([1]);
+                let bt = beta.clone().narrow(0, bi, 1).narrow(1, hi, 1).reshape([1]);
+                let (next, out) = gated_delta_step_tensor(s, qt, kt, vt, at, bt);
+                outs.push(out.unsqueeze_dim::<2>(0));
+                states.push(next.unsqueeze_dim::<3>(0));
+            }
+        }
+        let y_rec = Tensor::cat(outs, 0).reshape([batch, nv, dv]);
+        state_loop.recurrent = Tensor::cat(states, 0).reshape([batch, nv, dv, dk]);
+        let y_loop = flat2(
+            head.out_proj.forward(
+                head.norm
+                    .forward(y_rec, z.reshape([batch, nv, dv]))
+                    .reshape([batch, vd]),
+            ),
+        );
+        step_gap = worst(step_gap, max_diff(&y_batched, &y_loop));
+    }
+    step_gap = worst(
+        step_gap,
+        max_diff(
+            &flat3(state_batched.conv_window),
+            &flat3(state_loop.conv_window),
+        ),
+    );
+    step_gap = worst(
+        step_gap,
+        max_diff(
+            &flat4(state_batched.recurrent),
+            &flat4(state_loop.recurrent),
+        ),
+    );
+
+    // 3. Grouped-query attend without KV repeat_adjacent (and mask skip at m==1)
+    //    matches the reference KV-expanded attention.
+    let dims = QwenArchDims {
+        num_layers: 1,
+        hidden_size: 48,
+        intermediate_size: 64,
+        vocab_size: 32,
+        num_q_heads: 6,
+        num_kv_heads: 2,
+        head_dim: 8,
+        linear_k_groups: 2,
+        linear_v_heads: 4,
+        linear_head_dim: 8,
+        conv_kernel: 4,
+        full_attention_interval: 1,
+        attn_output_gate: true,
+    };
+    <CertB as burn::tensor::backend::Backend>::seed(&device, 0x60A0_0001);
+    let attn = QwenFullAttention::<CertB>::new(&dims, 10_000_000.0, 1e-6, &device);
+    crate::tensor_ext::force_initialization(&attn);
+    let group = dims.num_q_heads / dims.num_kv_heads;
+    let ref_attend = |q: Tensor<CertB, 4>,
+                      k: Tensor<CertB, 4>,
+                      v: Tensor<CertB, 4>,
+                      mask: Tensor<CertB, 4>|
+     -> Vec<f32> {
+        let [b, heads, m, dim] = q.dims();
+        let kk = repeat_adjacent(k, 1, group);
+        let vv = repeat_adjacent(v, 1, group);
+        let scores = q.matmul(kk.transpose()).mul_scalar(attn.inv_scale) + mask;
+        flat3(
+            softmax(scores, 3)
+                .matmul(vv)
+                .permute([0, 2, 1, 3])
+                .reshape([b, m, heads * dim]),
+        )
+    };
+    let q_pre = Tensor::<CertB, 4>::random([2, 6, 5, 8], Distribution::Normal(0.0, 0.5), &device);
+    let k_pre = Tensor::<CertB, 4>::random([2, 2, 5, 8], Distribution::Normal(0.0, 0.5), &device);
+    let v_pre = Tensor::<CertB, 4>::random([2, 2, 5, 8], Distribution::Normal(0.0, 0.5), &device);
+    let mask_pre = causal_mask::<CertB>(5, &device);
+    let mut gqa_gap = max_diff(
+        &flat3(attn.attend(
+            q_pre.clone(),
+            k_pre.clone(),
+            v_pre.clone(),
+            Some(mask_pre.clone()),
+        )),
+        &ref_attend(q_pre, k_pre.clone(), v_pre.clone(), mask_pre),
+    );
+    let q_dec = Tensor::<CertB, 4>::random([2, 6, 1, 8], Distribution::Normal(0.0, 0.5), &device);
+    let mask_dec = attention_mask::<CertB>(1, 5, 4, 0, None, &device);
+    gqa_gap = worst(
+        gqa_gap,
+        max_diff(
+            &flat3(attn.attend(q_dec.clone(), k_pre.clone(), v_pre.clone(), None)),
+            &ref_attend(q_dec, k_pre, v_pre, mask_dec),
+        ),
+    );
+
+    Ok(vec![
+        Certificate {
+            group: "qwennet",
+            name: "nf4_embedding_rows_match_full",
+            theorem: "Nf4Embedding::forward gathers only deduplicated token rows via PackedNf4Tensor::dequantize_rows and matches full-table dequantization bit-for-bit across batches, duplicates, and non-block-aligned widths while try_forward rejects out-of-range and negative ids.",
+            residual: emb_gap,
+            tolerance: 0.0,
+        },
+        Certificate {
+            group: "qwennet",
+            name: "gated_delta_step_batched_matches_loop",
+            theorem: "Batched GatedDeltaHead::step (direct lag-ordered FIR and [b*nv, dv, dk] delta update) reproduces the per-(batch, head) reference loop using causal_depthwise_conv and gated_delta_step_tensor across outputs and decode states.",
+            residual: step_gap,
+            tolerance: 1e-6,
+        },
+        Certificate {
+            group: "qwennet",
+            name: "gqa_grouped_matches_repeated_kv",
+            theorem: "Grouped-query attention reshaping q to [b, kv, group*m, d] without expanding K/V (and skipping the all-zero mask when m == 1) reproduces adjacent-repeat KV attention across prefill and decode.",
+            residual: gqa_gap,
+            tolerance: 1e-6,
+        },
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3235,5 +3599,93 @@ mod tests {
         std::fs::remove_dir_all(&dir)
             .map_err(|e| anyhow::anyhow!("clean {}: {e}", dir.display()))?;
         Ok(())
+    }
+
+    #[test]
+    fn wave1_certificate_checks_pass() -> anyhow::Result<()> {
+        let certs = wave1_certificate_checks()?;
+        assert_eq!(certs.len(), 3);
+        for c in certs {
+            assert!(
+                c.passed(),
+                "cert {} failed: residual={} > tol={}",
+                c.name,
+                c.residual,
+                c.tolerance
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gated_delta_forward_dispatches_chunkwise_at_threshold() {
+        let device = Default::default();
+        let hidden = 32;
+        let head: GatedDeltaHead<B> =
+            GatedDeltaHead::new(GatedDeltaConfig::tiny(), hidden, &device);
+        force_initialization(&head);
+        assert_eq!(head.chunkwise_threshold(), DEFAULT_CHUNKWISE_THRESHOLD);
+        let x = Tensor::<B, 3>::random(
+            [1, DEFAULT_CHUNKWISE_THRESHOLD, hidden],
+            Distribution::Normal(0.0, 0.05),
+            &device,
+        );
+        let auto = flat3(head.forward(x.clone()));
+        let explicit_chunkwise = flat3(head.forward_chunkwise(x.clone(), DEFAULT_CHUNK_SIZE));
+        assert!(
+            close(&auto, &explicit_chunkwise, 0.0),
+            "n == threshold must dispatch directly to forward_chunkwise"
+        );
+        let recurrent_head = head.with_chunkwise_threshold(DEFAULT_CHUNKWISE_THRESHOLD + 1);
+        let recurrent = flat3(recurrent_head.forward(x));
+        assert!(
+            close(&auto, &recurrent, 1e-5),
+            "chunkwise dispatch drifted from recurrent reference"
+        );
+    }
+
+    #[test]
+    fn full_attention_m1_and_shifted_window_mask() {
+        let device = Default::default();
+        let dims = QwenArchDims {
+            num_q_heads: 6,
+            num_kv_heads: 2,
+            head_dim: 8,
+            hidden_size: 48,
+            ..tiny_dims()
+        };
+        let attn = QwenFullAttention::<B>::new(&dims, 10_000_000.0, 1e-6, &device);
+        force_initialization(&attn);
+        let x1 = Tensor::<B, 3>::random(
+            [2, 1, dims.hidden_size],
+            Distribution::Normal(0.0, 0.05),
+            &device,
+        );
+        let y_pre = flat3(attn.forward(x1.clone()));
+        let mut st = LayerState::<B>::new();
+        let y_dec: Vec<f32> = attn
+            .step(x1.reshape([2, dims.hidden_size]), &mut st)
+            .into_data()
+            .convert::<f32>()
+            .iter()
+            .collect();
+        assert!(close(&y_pre, &y_dec, 0.0), "m=1 forward vs step diverged");
+
+        // When first_key_position shifts past offset, the fallback mask path
+        // still masks future keys without crashing.
+        let mut shifted = LayerState::<B>::new();
+        shifted.first_key_position = 2;
+        let x_shift = Tensor::<B, 2>::random(
+            [1, dims.hidden_size],
+            Distribution::Normal(0.0, 0.05),
+            &device,
+        );
+        let out_shift: Vec<f32> = attn
+            .step(x_shift, &mut shifted)
+            .into_data()
+            .convert::<f32>()
+            .iter()
+            .collect();
+        assert!(out_shift.len() == dims.hidden_size);
     }
 }

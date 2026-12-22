@@ -27,6 +27,8 @@
 //! `f32` before the matmul, exactly as bitsandbytes does. The saving is in
 //! resident weight memory, not in arithmetic throughput.
 
+use std::sync::Arc;
+
 use burn::{
     module::{Module, ModuleMapper, Param},
     tensor::{backend::Backend, Distribution, Tensor},
@@ -222,12 +224,12 @@ fn nearest_level_code(v: f32) -> u8 {
 #[derive(Debug, Clone, PartialEq)]
 enum PackedScales {
     /// One `f32` absmax per block.
-    F32(Vec<f32>),
+    F32(Arc<[f32]>),
     /// 8-bit codes plus the one shared `f32` scale of scales ("double
     /// quantization", computed exactly as
     /// [`Nf4Tensor::with_double_quantization`]).
     DoubleQuantized {
-        codes: Vec<u8>,
+        codes: Arc<[u8]>,
         scale_of_scales: f32,
     },
 }
@@ -248,7 +250,8 @@ enum PackedScales {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PackedNf4Tensor {
     /// `ceil(len / 2)` bytes, two codes per byte, low nibble first.
-    codes: Vec<u8>,
+    /// Wrapped in `Arc` so cloning a packed tensor is O(1).
+    codes: Arc<[u8]>,
     /// Logical element count (the last block may be short, and the last
     /// byte's high nibble may be unused).
     len: usize,
@@ -271,7 +274,7 @@ impl PackedNf4Tensor {
             }
         }
         Self {
-            codes,
+            codes: Arc::from(codes),
             len: values.len(),
             num_blocks,
             scales: PackedScales::F32(simulated.blocks.iter().map(|b| b.absmax).collect()),
@@ -283,12 +286,12 @@ impl PackedNf4Tensor {
     /// values, so the reconstruction stays bit-identical.
     pub fn with_double_quantization(mut self) -> Self {
         let scales = match &self.scales {
-            PackedScales::F32(scales) => scales.clone(),
+            PackedScales::F32(scales) => Arc::clone(scales),
             // Idempotent: re-doubling changes nothing.
             PackedScales::DoubleQuantized { .. } => return self,
         };
         let max_scale = scales.iter().fold(0.0f32, |acc, s| acc.max(*s));
-        let codes = scales
+        let codes: Arc<[u8]> = scales
             .iter()
             .map(|s| {
                 if max_scale == 0.0 {
@@ -363,6 +366,50 @@ impl PackedNf4Tensor {
             }
         }
         out
+    }
+
+    /// Reconstruct only the requested rows from a packed row-major matrix of
+    /// width `row_width`, in the exact order of `ids`, without allocating the
+    /// full dequantized matrix.
+    ///
+    /// Handles both plain `F32` and `DoubleQuantized` scales and arbitrary
+    /// `row_width` (including widths that do not divide [`BLOCK_SIZE`]),
+    /// producing values bit-identical to slicing [`Self::dequantize`].
+    pub fn dequantize_rows(&self, ids: &[usize], row_width: usize) -> anyhow::Result<Vec<f32>> {
+        anyhow::ensure!(row_width > 0, "row_width must be positive, got 0");
+        anyhow::ensure!(
+            self.len.is_multiple_of(row_width),
+            "packed length {} is not divisible by row_width {row_width}",
+            self.len
+        );
+        let num_rows = self.len / row_width;
+        let total = ids.len().checked_mul(row_width).ok_or_else(|| {
+            anyhow::anyhow!(
+                "dequantize_rows output size overflow: {} * {row_width}",
+                ids.len()
+            )
+        })?;
+        let mut out = Vec::with_capacity(total);
+        for &row_id in ids {
+            anyhow::ensure!(
+                row_id < num_rows,
+                "row id {row_id} out of range for {num_rows} rows (len={}, row_width={row_width})",
+                self.len
+            );
+            let start = row_id * row_width;
+            let end = start + row_width;
+            let mut block = start / BLOCK_SIZE;
+            let mut scale = self.block_scale(block);
+            for i in start..end {
+                let b = i / BLOCK_SIZE;
+                if b != block {
+                    block = b;
+                    scale = self.block_scale(b);
+                }
+                out.push(NF4_LEVELS[usize::from(self.code(i))] * scale);
+            }
+        }
+        Ok(out)
     }
 
     /// Heap bytes actually held (codes + scales), not counting the handful
@@ -515,14 +562,19 @@ where
 }
 
 /// Configuration of a [`LoraAdapter`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct LoraConfig {
     pub in_features: usize,
     pub out_features: usize,
     /// Adapter rank `r`.
     pub rank: usize,
-    /// Scaling numerator; the update is multiplied by `alpha / rank`.
+    /// Scaling numerator; the update is multiplied by `alpha / rank`
+    /// (or `alpha / sqrt(rank)` when `rs_lora` is set).
     pub alpha: f64,
+    /// Rank-stabilized LoRA scaling (`alpha / sqrt(rank)` instead of
+    /// `alpha / rank`). Defaults to `false` to preserve legacy configs.
+    #[serde(default)]
+    pub rs_lora: bool,
 }
 
 impl LoraConfig {
@@ -532,6 +584,7 @@ impl LoraConfig {
             out_features,
             rank: rank.max(1),
             alpha: rank.max(1) as f64,
+            rs_lora: false,
         }
     }
 
@@ -540,9 +593,20 @@ impl LoraConfig {
         self
     }
 
-    /// Effective scaling `alpha / rank`.
+    pub fn with_rs_lora(mut self, rs_lora: bool) -> Self {
+        self.rs_lora = rs_lora;
+        self
+    }
+
+    /// Effective scaling: `alpha / rank`, or `alpha / sqrt(rank)` when
+    /// `rs_lora` is enabled.
     pub fn scaling(&self) -> f64 {
-        self.alpha / self.rank.max(1) as f64
+        let r = self.rank.max(1) as f64;
+        if self.rs_lora {
+            self.alpha / r.sqrt()
+        } else {
+            self.alpha / r
+        }
     }
 
     /// Trainable parameters, versus `in * out` for a full update.
@@ -1203,6 +1267,133 @@ pub fn quantize_decision_gptq(
     ))
 }
 
+/// Wave 1 certificates for `quantize` (ready to be wired into
+/// `src/verify.rs::run_all`).
+pub fn wave1_certificate_checks() -> anyhow::Result<Vec<crate::verify::Certificate>> {
+    use crate::verify::Certificate;
+
+    let worst = |a: f64, b: f64| -> f64 {
+        if a.is_nan() || b.is_nan() {
+            f64::NAN
+        } else {
+            a.max(b)
+        }
+    };
+
+    // 1. Arc-backed O(1) clone and exact selective row dequantization across
+    //    non-block-aligned rows, an all-zero block, and both scale modes.
+    let rows = 9usize;
+    let row_width = 73usize;
+    let mut state = 0x51A7_E001u32;
+    let mut values: Vec<f32> = (0..(rows * row_width))
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let unit = (state >> 8) as f64 / 16_777_216.0; // audit-allow: deterministic 24-bit LCG -> [0, 1)
+            ((unit * 2.0 - 1.0) * 1.5) as f32 // audit-allow: bounded test fixture in [-1.5, 1.5]
+        })
+        .collect();
+    for v in values.iter_mut().skip(BLOCK_SIZE).take(BLOCK_SIZE) {
+        *v = 0.0;
+    }
+
+    let plain = PackedNf4Tensor::quantize(&values);
+    let plain_clone = plain.clone();
+    let double = plain.clone().with_double_quantization();
+    let double_clone = double.clone();
+
+    let mut row_gap = 0.0f64;
+    let plain_shared = Arc::ptr_eq(&plain.codes, &plain_clone.codes)
+        && matches!(
+            (&plain.scales, &plain_clone.scales),
+            (PackedScales::F32(a), PackedScales::F32(b)) if Arc::ptr_eq(a, b)
+        );
+    let double_shared = Arc::ptr_eq(&double.codes, &double_clone.codes)
+        && matches!(
+            (&double.scales, &double_clone.scales),
+            (
+                PackedScales::DoubleQuantized { codes: a, .. },
+                PackedScales::DoubleQuantized { codes: b, .. }
+            ) if Arc::ptr_eq(a, b)
+        );
+    if !plain_shared || !double_shared {
+        row_gap = f64::INFINITY;
+    }
+
+    let ids = [8usize, 0, 5, 5, 3];
+    for packed in [&plain, &double] {
+        let full = packed.dequantize();
+        let got = packed.dequantize_rows(&ids, row_width)?;
+        let mut expected = Vec::with_capacity(ids.len() * row_width);
+        for &id in &ids {
+            expected.extend_from_slice(&full[id * row_width..(id + 1) * row_width]);
+        }
+        if got.len() != expected.len() {
+            row_gap = f64::INFINITY;
+        } else {
+            for (&g, &e) in got.iter().zip(&expected) {
+                row_gap = worst(row_gap, f64::from((g - e).abs()));
+            }
+        }
+        if !packed.dequantize_rows(&[], row_width)?.is_empty()
+            || packed.dequantize_rows(&[rows], row_width).is_ok()
+            || packed.dequantize_rows(&[0], 0).is_ok()
+            || packed.dequantize_rows(&[0], row_width + 1).is_ok()
+        {
+            row_gap = f64::INFINITY;
+        }
+    }
+
+    // 2. RS-LoRA scaling and serde backward compatibility.
+    let device =
+        <burn_ndarray::NdArray<f32> as burn::tensor::backend::BackendTypes>::Device::default();
+    let mut rs_gap = 0.0f64;
+    for rank in [1usize, 4, 9, 16, 64] {
+        let alpha = 12.0f64;
+        let legacy = LoraConfig::new(32, 16, rank).with_alpha(alpha);
+        let rs = legacy.with_rs_lora(true);
+        if legacy.rs_lora || !rs.rs_lora {
+            rs_gap = f64::INFINITY;
+        }
+        let r = rank as f64; // audit-allow: rank usize -> f64 scaling denominator
+        rs_gap = worst(rs_gap, (legacy.scaling() - alpha / r).abs());
+        rs_gap = worst(rs_gap, (rs.scaling() - alpha / r.sqrt()).abs());
+        let adapter = LoraAdapter::<burn_ndarray::NdArray<f32>>::new(&rs, &device);
+        rs_gap = worst(rs_gap, (adapter.scaling() - rs.scaling()).abs());
+    }
+    let old_json = r#"{"in_features":32,"out_features":16,"rank":16,"alpha":32.0}"#;
+    let parsed_old: LoraConfig = serde_json::from_str(old_json)?;
+    if parsed_old.rs_lora {
+        rs_gap = f64::INFINITY;
+    }
+    rs_gap = worst(rs_gap, (parsed_old.scaling() - 2.0).abs());
+    let roundtrip_rs: LoraConfig = serde_json::from_str(&serde_json::to_string(
+        &LoraConfig::new(32, 16, 16)
+            .with_alpha(32.0)
+            .with_rs_lora(true),
+    )?)?;
+    if !roundtrip_rs.rs_lora {
+        rs_gap = f64::INFINITY;
+    }
+    rs_gap = worst(rs_gap, (roundtrip_rs.scaling() - 8.0).abs());
+
+    Ok(vec![
+        Certificate {
+            group: "quantize",
+            name: "nf4_arc_clone_and_dequant_rows_exact",
+            theorem: "Cloning a PackedNf4Tensor shares its Arc-backed codes and scales in O(1), and dequantize_rows reproduces sliced dequantize() bit-for-bit across both F32 and DoubleQuantized scales and non-block-aligned row widths while rejecting invalid arguments.",
+            residual: row_gap,
+            tolerance: 0.0,
+        },
+        Certificate {
+            group: "quantize",
+            name: "rs_lora_scaling_exact",
+            theorem: "LoraConfig defaults rs_lora to false (including legacy JSON without the field) with scaling alpha / r, and uses alpha / sqrt(r) when rs_lora is true, propagated identically to LoraAdapter.",
+            residual: rs_gap,
+            tolerance: 1e-12,
+        },
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1843,5 +2034,21 @@ mod tests {
             &DecisionQuantConfig::default()
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_wave1_certificate_checks_pass() -> anyhow::Result<()> {
+        let certs = wave1_certificate_checks()?;
+        assert_eq!(certs.len(), 2);
+        for c in certs {
+            assert!(
+                c.passed(),
+                "cert {} failed: residual={} > tol={}",
+                c.name,
+                c.residual,
+                c.tolerance
+            );
+        }
+        Ok(())
     }
 }
