@@ -390,32 +390,119 @@ fn test_deps_module_box_compose_and_source_disjoint_three_box_routing() -> Resul
     assert_eq!(deps_modules().len(), 23);
     assert_eq!(all_specialist_modules().len(), 64);
     assert_eq!(ModuleId::parse("deps/rust")?.box_id(), "deps:rust");
-    assert_eq!(ModuleId::parse("deps/jsts")?.contract_domain(), "deps/js_ts");
+    assert_eq!(
+        ModuleId::parse("deps/jsts")?.contract_domain(),
+        "deps/js_ts"
+    );
 
     // Source-disjoint held-out probes covering coding/*, deps/*, cybersecurity/*,
     // cross-domain disambiguation, and abstention (None).
     let cases: &[(&str, &[&str], Option<&str>)] = &[
-        ("Fix the borrow checker lifetime error in parse_header.", &[], Some("coding/rust")),
-        ("Resolve a conflicting transitive feature flag in Cargo.lock.", &["Cargo.lock"], Some("deps/rust")),
-        ("Audit Cargo.lock for a known CVE and supply chain vulnerability.", &["Cargo.lock"], Some("cybersecurity/vulnerability_triage")),
-        ("Pin exact wheels with uv lock and poetry add for offline CI.", &["pyproject.toml"], Some("deps/python")),
-        ("Write a generator yielding lines lazily in Python.", &["stream.py"], Some("coding/python")),
-        ("Explain peer dependency conflicts after pnpm add in a monorepo.", &["pnpm-lock.yaml"], Some("deps/js_ts")),
-        ("Run go mod tidy and verify checksums in go.sum.", &["go.mod"], Some("deps/go")),
-        ("Update maven dependency version in pom.xml.", &["pom.xml"], Some("deps/java")),
-        ("Configure gradle dependencies in build.gradle.kts.", &["build.gradle.kts"], Some("deps/kotlin")),
-        ("Add a NuGet package reference inside my app.csproj.", &["app.csproj"], Some("deps/csharp")),
-        ("Freeze gems with bundler in Gemfile.lock.", &["Gemfile.lock"], Some("deps/ruby")),
-        ("Require a package in composer.json from packagist.", &["composer.json"], Some("deps/php")),
-        ("Pin a SwiftPM package in Package.resolved.", &["Package.resolved"], Some("deps/swift")),
-        ("Resolve pubspec.yaml conflicts using pub get.", &["pubspec.yaml"], Some("deps/dart")),
-        ("Add a library via coursier in build.sbt.", &["build.sbt"], Some("deps/scala")),
-        ("Select a resolver in stack.yaml from hackage.", &["stack.yaml"], Some("deps/haskell")),
-        ("Install cmake dependencies using vcpkg.json and conan.", &["vcpkg.json"], Some("deps/cpp")),
-        ("Update forge install remappings in foundry.toml.", &["foundry.toml"], Some("deps/solidity")),
-        ("Install a Lua module via luarocks.", &["app-1.0.rockspec"], Some("deps/lua")),
-        ("Restore package versions from renv.lock on CRAN.", &["renv.lock"], Some("deps/r")),
-        ("Check SQL injection in a PHP login handler.", &["login.php"], Some("cybersecurity/web_security")),
+        (
+            "Fix the borrow checker lifetime error in parse_header.",
+            &[],
+            Some("coding/rust"),
+        ),
+        (
+            "Resolve a conflicting transitive feature flag in Cargo.lock.",
+            &["Cargo.lock"],
+            Some("deps/rust"),
+        ),
+        (
+            "Audit Cargo.lock for a known CVE and supply chain vulnerability.",
+            &["Cargo.lock"],
+            Some("cybersecurity/vulnerability_triage"),
+        ),
+        (
+            "Pin exact wheels with uv lock and poetry add for offline CI.",
+            &["pyproject.toml"],
+            Some("deps/python"),
+        ),
+        (
+            "Write a generator yielding lines lazily in Python.",
+            &["stream.py"],
+            Some("coding/python"),
+        ),
+        (
+            "Explain peer dependency conflicts after pnpm add in a monorepo.",
+            &["pnpm-lock.yaml"],
+            Some("deps/js_ts"),
+        ),
+        (
+            "Run go mod tidy and verify checksums in go.sum.",
+            &["go.mod"],
+            Some("deps/go"),
+        ),
+        (
+            "Update maven dependency version in pom.xml.",
+            &["pom.xml"],
+            Some("deps/java"),
+        ),
+        (
+            "Configure gradle dependencies in build.gradle.kts.",
+            &["build.gradle.kts"],
+            Some("deps/kotlin"),
+        ),
+        (
+            "Add a NuGet package reference inside my app.csproj.",
+            &["app.csproj"],
+            Some("deps/csharp"),
+        ),
+        (
+            "Freeze gems with bundler in Gemfile.lock.",
+            &["Gemfile.lock"],
+            Some("deps/ruby"),
+        ),
+        (
+            "Require a package in composer.json from packagist.",
+            &["composer.json"],
+            Some("deps/php"),
+        ),
+        (
+            "Pin a SwiftPM package in Package.resolved.",
+            &["Package.resolved"],
+            Some("deps/swift"),
+        ),
+        (
+            "Resolve pubspec.yaml conflicts using pub get.",
+            &["pubspec.yaml"],
+            Some("deps/dart"),
+        ),
+        (
+            "Add a library via coursier in build.sbt.",
+            &["build.sbt"],
+            Some("deps/scala"),
+        ),
+        (
+            "Select a resolver in stack.yaml from hackage.",
+            &["stack.yaml"],
+            Some("deps/haskell"),
+        ),
+        (
+            "Install cmake dependencies using vcpkg.json and conan.",
+            &["vcpkg.json"],
+            Some("deps/cpp"),
+        ),
+        (
+            "Update forge install remappings in foundry.toml.",
+            &["foundry.toml"],
+            Some("deps/solidity"),
+        ),
+        (
+            "Install a Lua module via luarocks.",
+            &["app-1.0.rockspec"],
+            Some("deps/lua"),
+        ),
+        (
+            "Restore package versions from renv.lock on CRAN.",
+            &["renv.lock"],
+            Some("deps/r"),
+        ),
+        (
+            "Check SQL injection in a PHP login handler.",
+            &["login.php"],
+            Some("cybersecurity/web_security"),
+        ),
         ("What time is dinner tonight?", &[], None),
     ];
 

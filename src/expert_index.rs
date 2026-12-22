@@ -818,11 +818,7 @@ impl MosmeSpec {
     /// boxes: `deps:{key}` holding `experts_per_box` micro experts
     /// `deps:{key}/micro_{i}`, enabled. `keys` must be registered
     /// [`DEPS_ECOSYSTEMS`] keys, each at most once.
-    pub fn with_deps_boxes(
-        &self,
-        keys: &[String],
-        experts_per_box: usize,
-    ) -> anyhow::Result<Self> {
+    pub fn with_deps_boxes(&self, keys: &[String], experts_per_box: usize) -> anyhow::Result<Self> {
         anyhow::ensure!(
             experts_per_box >= 1,
             "experts_per_box must be at least 1, got {experts_per_box}"
@@ -1105,28 +1101,88 @@ pub const DEPS_BOX: &str = "deps";
 /// `(key, label, ecosystem)`. Append-only.
 pub const DEPS_ECOSYSTEMS: [(&str, &str, &str); 23] = [
     ("rust", "Rust dependencies (Cargo / crates.io)", "cargo"),
-    ("python", "Python dependencies (pyproject / pip / uv / poetry)", "pypi"),
-    ("c", "C dependencies (pkg-config / Make / CMake / vcpkg)", "c-pkg"),
+    (
+        "python",
+        "Python dependencies (pyproject / pip / uv / poetry)",
+        "pypi",
+    ),
+    (
+        "c",
+        "C dependencies (pkg-config / Make / CMake / vcpkg)",
+        "c-pkg",
+    ),
     ("cpp", "C++ dependencies (CMake / vcpkg / Conan)", "cpp-pkg"),
-    ("js_ts", "JS/TS dependencies (npm / pnpm / yarn / bun)", "npm"),
-    ("web", "Web asset/CDN dependencies (SRI / import maps)", "web-pkg"),
-    ("go", "Go dependencies (go.mod / go.sum / Go proxy)", "gomod"),
+    (
+        "js_ts",
+        "JS/TS dependencies (npm / pnpm / yarn / bun)",
+        "npm",
+    ),
+    (
+        "web",
+        "Web asset/CDN dependencies (SRI / import maps)",
+        "web-pkg",
+    ),
+    (
+        "go",
+        "Go dependencies (go.mod / go.sum / Go proxy)",
+        "gomod",
+    ),
     ("java", "Java dependencies (Maven / Gradle)", "maven"),
     ("csharp", "C#/.NET dependencies (NuGet / csproj)", "nuget"),
     ("php", "PHP dependencies (Composer / Packagist)", "composer"),
-    ("ruby", "Ruby dependencies (Bundler / Gemfile / RubyGems)", "rubygems"),
-    ("swift", "Swift dependencies (SwiftPM / Package.swift)", "swiftpm"),
-    ("kotlin", "Kotlin dependencies (Gradle KTS / Maven)", "gradle-kts"),
+    (
+        "ruby",
+        "Ruby dependencies (Bundler / Gemfile / RubyGems)",
+        "rubygems",
+    ),
+    (
+        "swift",
+        "Swift dependencies (SwiftPM / Package.swift)",
+        "swiftpm",
+    ),
+    (
+        "kotlin",
+        "Kotlin dependencies (Gradle KTS / Maven)",
+        "gradle-kts",
+    ),
     ("sql", "SQL migrations/driver dependencies", "sql-pkg"),
-    ("dart", "Dart/Flutter dependencies (pubspec.yaml / pub.dev)", "pub"),
-    ("scala", "Scala dependencies (sbt / Coursier / Maven)", "sbt"),
-    ("shell", "Shell/OS package dependencies (apt / apk / brew)", "os-pkg"),
-    ("powershell", "PowerShell dependencies (PSGallery / modules)", "psgallery"),
-    ("assembly_x86_64", "x86-64 ABI/linker/libc dependencies", "abi-link"),
-    ("solidity", "Solidity dependencies (Foundry / Hardhat / npm)", "sol-pkg"),
+    (
+        "dart",
+        "Dart/Flutter dependencies (pubspec.yaml / pub.dev)",
+        "pub",
+    ),
+    (
+        "scala",
+        "Scala dependencies (sbt / Coursier / Maven)",
+        "sbt",
+    ),
+    (
+        "shell",
+        "Shell/OS package dependencies (apt / apk / brew)",
+        "os-pkg",
+    ),
+    (
+        "powershell",
+        "PowerShell dependencies (PSGallery / modules)",
+        "psgallery",
+    ),
+    (
+        "assembly_x86_64",
+        "x86-64 ABI/linker/libc dependencies",
+        "abi-link",
+    ),
+    (
+        "solidity",
+        "Solidity dependencies (Foundry / Hardhat / npm)",
+        "sol-pkg",
+    ),
     ("lua", "Lua dependencies (LuaRocks / rockspec)", "luarocks"),
     ("r", "R dependencies (renv / CRAN / DESCRIPTION)", "cran"),
-    ("haskell", "Haskell dependencies (Stack / Cabal / Hackage)", "hackage"),
+    (
+        "haskell",
+        "Haskell dependencies (Stack / Cabal / Hackage)",
+        "hackage",
+    ),
 ];
 
 /// The frozen registry index of a dependency specialist key.

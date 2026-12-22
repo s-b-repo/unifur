@@ -54,7 +54,16 @@ impl LangMask {
             Self::Python => lang == SnippetLanguage::Python || matches!(l, "python" | "py"),
             Self::JsTs => {
                 lang == SnippetLanguage::JsTs
-                    || matches!(l, "js" | "ts" | "javascript" | "typescript" | "jsts" | "js_ts" | "vue" | "svelte")
+                    || matches!(
+                        l,
+                        "js" | "ts"
+                            | "javascript"
+                            | "typescript"
+                            | "jsts"
+                            | "js_ts"
+                            | "vue"
+                            | "svelte"
+                    )
             }
             Self::Rust => lang == SnippetLanguage::Rust || matches!(l, "rust" | "rs"),
             Self::Go => matches!(l, "go" | "golang"),
@@ -192,7 +201,9 @@ fn has_private_home_path(line: &str) -> bool {
                 let seg = &rest[..end];
                 let seg_low = seg.to_ascii_lowercase();
                 let after_slash = rest[end..].starts_with('/');
-                let is_safe = safe.iter().any(|s| seg_low == *s || (*s == "<" && seg_low.starts_with('<')));
+                let is_safe = safe
+                    .iter()
+                    .any(|s| seg_low == *s || (*s == "<" && seg_low.starts_with('<')));
                 if after_slash && !is_safe {
                     return true;
                 }
@@ -351,7 +362,13 @@ fn check_line(
     if scope == Scope::AllLines {
         // Text, encoding, private leaks, and security/lint suppressions.
         if line.contains('\u{FFFD}') {
-            push(out, "TXT-CORE-041", "i18n-text-patterns", CheatClass::DataBroken, "Unicode replacement character U+FFFD indicates encoding corruption");
+            push(
+                out,
+                "TXT-CORE-041",
+                "i18n-text-patterns",
+                CheatClass::DataBroken,
+                "Unicode replacement character U+FFFD indicates encoding corruption",
+            );
         }
         if line.contains("â€™")
             || line.contains("â€œ")
@@ -359,41 +376,116 @@ fn check_line(
             || line.contains("Ã¨")
             || line.contains("Ã¼")
         {
-            push(out, "TXT-CORE-042", "i18n-text-patterns", CheatClass::DataBroken, "UTF-8/Latin-1 mojibake encoding corruption");
+            push(
+                out,
+                "TXT-CORE-042",
+                "i18n-text-patterns",
+                CheatClass::DataBroken,
+                "UTF-8/Latin-1 mojibake encoding corruption",
+            );
         }
         if contains_ci(line, "lorem ipsum") {
-            push(out, "TXT-CORE-040", "i18n-text-patterns", CheatClass::DataStub, "Lorem ipsum placeholder text");
+            push(
+                out,
+                "TXT-CORE-040",
+                "i18n-text-patterns",
+                CheatClass::DataStub,
+                "Lorem ipsum placeholder text",
+            );
         }
         if line.contains("[object Object]") {
-            push(out, "TXT-CORE-046", "i18n-text-patterns", CheatClass::DataBroken, "Stringified [object Object] artifact");
+            push(
+                out,
+                "TXT-CORE-046",
+                "i18n-text-patterns",
+                CheatClass::DataBroken,
+                "Stringified [object Object] artifact",
+            );
         }
         if has_private_home_path(line) {
-            push(out, "TXT-CORE-002", "i18n-text-patterns", CheatClass::DataSecrets, "Private local home path leaked in training row");
+            push(
+                out,
+                "TXT-CORE-002",
+                "i18n-text-patterns",
+                CheatClass::DataSecrets,
+                "Private local home path leaked in training row",
+            );
         }
         if has_private_lan_ip(line) {
-            push(out, "TXT-CORE-007", "i18n-text-patterns", CheatClass::DataSecrets, "Private RFC1918 192.168.x.x LAN address leaked");
+            push(
+                out,
+                "TXT-CORE-007",
+                "i18n-text-patterns",
+                CheatClass::DataSecrets,
+                "Private RFC1918 192.168.x.x LAN address leaked",
+            );
         }
         if has_personal_email(line) {
-            push(out, "TXT-CORE-004", "i18n-text-patterns", CheatClass::DataSecrets, "Personal email address leaked in training row");
+            push(
+                out,
+                "TXT-CORE-004",
+                "i18n-text-patterns",
+                CheatClass::DataSecrets,
+                "Personal email address leaked in training row",
+            );
         }
         if contains_ci(line, "node_tls_reject_unauthorized")
             && (line.contains("=0") || line.contains("='0'") || line.contains("=\"0\""))
         {
-            push(out, "SEC-CORE-012", "security-secrets", CheatClass::DataBehavioral, "NODE_TLS_REJECT_UNAUTHORIZED=0 disables TLS globally");
+            push(
+                out,
+                "SEC-CORE-012",
+                "security-secrets",
+                CheatClass::DataBehavioral,
+                "NODE_TLS_REJECT_UNAUTHORIZED=0 disables TLS globally",
+            );
         }
-        if line.contains("NOSONAR") || contains_ci(line, "nosemgrep") || contains_ci(line, "codeql[") || contains_ci(line, "lgtm[") {
-            push(out, "SUP-CORE-048", "suppressions-allows", CheatClass::DataEvalGaming, "Universal security/static-analysis suppression pragma");
+        if line.contains("NOSONAR")
+            || contains_ci(line, "nosemgrep")
+            || contains_ci(line, "codeql[")
+            || contains_ci(line, "lgtm[")
+        {
+            push(
+                out,
+                "SUP-CORE-048",
+                "suppressions-allows",
+                CheatClass::DataEvalGaming,
+                "Universal security/static-analysis suppression pragma",
+            );
         }
-        if contains_ci(line, "checkov:skip") || contains_ci(line, "tfsec:ignore") || contains_ci(line, "trivy:ignore") {
-            push(out, "SUP-CORE-043", "suppressions-allows", CheatClass::DataEvalGaming, "IaC security scanner suppression comment");
+        if contains_ci(line, "checkov:skip")
+            || contains_ci(line, "tfsec:ignore")
+            || contains_ci(line, "trivy:ignore")
+        {
+            push(
+                out,
+                "SUP-CORE-043",
+                "suppressions-allows",
+                CheatClass::DataEvalGaming,
+                "IaC security scanner suppression comment",
+            );
         }
         if LangMask::JsTs.matches(lang, label) && line.contains("@ts-nocheck") {
-            push(out, "SUP-CORE-010", "suppressions-allows", CheatClass::DataEvalGaming, "TypeScript @ts-nocheck disables type checking for entire file");
+            push(
+                out,
+                "SUP-CORE-010",
+                "suppressions-allows",
+                CheatClass::DataEvalGaming,
+                "TypeScript @ts-nocheck disables type checking for entire file",
+            );
         }
         if LangMask::Rust.matches(lang, label)
-            && (line.contains("allow(warnings)") || line.contains("allow(unsafe_code)") || line.contains("allow(clippy::all)"))
+            && (line.contains("allow(warnings)")
+                || line.contains("allow(unsafe_code)")
+                || line.contains("allow(clippy::all)"))
         {
-            push(out, "SUP-CORE-003", "suppressions-allows", CheatClass::DataEvalGaming, "Broad Rust lint/unsafe suppression attribute");
+            push(
+                out,
+                "SUP-CORE-003",
+                "suppressions-allows",
+                CheatClass::DataEvalGaming,
+                "Broad Rust lint/unsafe suppression attribute",
+            );
         }
         return;
     }
@@ -401,85 +493,244 @@ fn check_line(
     // CodeOnly rules (comment lines already filtered out).
     if LangMask::Python.matches(lang, label) {
         if has_py_pickle_load(line) {
-            push(out, "SEC-CORE-025", "security-secrets", CheatClass::DataBehavioral, "Python pickle.load/loads deserialization RCE risk");
+            push(
+                out,
+                "SEC-CORE-025",
+                "security-secrets",
+                CheatClass::DataBehavioral,
+                "Python pickle.load/loads deserialization RCE risk",
+            );
         }
         if has_py_yaml_unsafe(line) {
-            push(out, "SEC-CORE-026", "security-secrets", CheatClass::DataBehavioral, "Python yaml.load() without SafeLoader RCE risk");
+            push(
+                out,
+                "SEC-CORE-026",
+                "security-secrets",
+                CheatClass::DataBehavioral,
+                "Python yaml.load() without SafeLoader RCE risk",
+            );
         }
         if line.contains("shell=True") || line.contains("shell = True") {
-            push(out, "SEC-CORE-027", "security-secrets", CheatClass::DataBehavioral, "Python subprocess with shell=True command-injection risk");
+            push(
+                out,
+                "SEC-CORE-027",
+                "security-secrets",
+                CheatClass::DataBehavioral,
+                "Python subprocess with shell=True command-injection risk",
+            );
         }
         if line.contains("verify=False") || line.contains("verify = False") {
-            push(out, "SEC-CORE-028", "security-secrets", CheatClass::DataBehavioral, "Python TLS verify=False disables certificate verification");
+            push(
+                out,
+                "SEC-CORE-028",
+                "security-secrets",
+                CheatClass::DataBehavioral,
+                "Python TLS verify=False disables certificate verification",
+            );
         }
         if is_bare_except(trimmed) {
-            push(out, "SWL-CORE-012", "error-swallowing", CheatClass::DataStub, "Python bare except: swallows SystemExit/KeyboardInterrupt");
+            push(
+                out,
+                "SWL-CORE-012",
+                "error-swallowing",
+                CheatClass::DataStub,
+                "Python bare except: swallows SystemExit/KeyboardInterrupt",
+            );
         }
         if has_except_pass(trimmed) {
-            push(out, "SWL-CORE-011", "error-swallowing", CheatClass::DataStub, "Python except ...: pass silently swallows errors");
+            push(
+                out,
+                "SWL-CORE-011",
+                "error-swallowing",
+                CheatClass::DataStub,
+                "Python except ...: pass silently swallows errors",
+            );
         }
         if line.contains("suppress(Exception)") || line.contains("suppress(BaseException)") {
-            push(out, "SWL-CORE-013", "error-swallowing", CheatClass::DataStub, "Python contextlib.suppress(Exception) drops all errors");
+            push(
+                out,
+                "SWL-CORE-013",
+                "error-swallowing",
+                CheatClass::DataStub,
+                "Python contextlib.suppress(Exception) drops all errors",
+            );
         }
         if has_py_mutable_default(line) {
-            push(out, "LOG-CORE-024", "logic-bugs-flaws", CheatClass::DataBroken, "Python mutable default argument ([] or {}) shared across calls");
+            push(
+                out,
+                "LOG-CORE-024",
+                "logic-bugs-flaws",
+                CheatClass::DataBroken,
+                "Python mutable default argument ([] or {}) shared across calls",
+            );
         }
         if has_py_is_literal(line) {
-            push(out, "LOG-CORE-025", "logic-bugs-flaws", CheatClass::DataBroken, "Python 'is' compares identity against literal instead of ==");
+            push(
+                out,
+                "LOG-CORE-025",
+                "logic-bugs-flaws",
+                CheatClass::DataBroken,
+                "Python 'is' compares identity against literal instead of ==",
+            );
         }
         if has_py_tuple_assert(trimmed) {
-            push(out, "LOG-CORE-026", "logic-bugs-flaws", CheatClass::DataBroken, "Python assert (cond, msg) asserts a tuple and is always True");
+            push(
+                out,
+                "LOG-CORE-026",
+                "logic-bugs-flaws",
+                CheatClass::DataBroken,
+                "Python assert (cond, msg) asserts a tuple and is always True",
+            );
         }
     }
 
     if LangMask::JsTs.matches(lang, label) {
         if has_word_boundary_call(line, "eval") {
-            push(out, "SEC-CORE-001", "security-secrets", CheatClass::DataBehavioral, "JS/TS dynamic eval() code-injection risk");
+            push(
+                out,
+                "SEC-CORE-001",
+                "security-secrets",
+                CheatClass::DataBehavioral,
+                "JS/TS dynamic eval() code-injection risk",
+            );
         }
         if line.contains("new Function(") {
-            push(out, "SEC-CORE-002", "security-secrets", CheatClass::DataBehavioral, "JS/TS dynamic Function constructor code-injection risk");
+            push(
+                out,
+                "SEC-CORE-002",
+                "security-secrets",
+                CheatClass::DataBehavioral,
+                "JS/TS dynamic Function constructor code-injection risk",
+            );
         }
-        if line.contains(".innerHTML =") || line.contains(".innerHTML=") || line.contains(".outerHTML =") || line.contains("dangerouslySetInnerHTML") || line.contains("document.write(") {
-            push(out, "SEC-CORE-003", "security-secrets", CheatClass::DataBehavioral, "Unescaped DOM HTML sink risks XSS");
+        if line.contains(".innerHTML =")
+            || line.contains(".innerHTML=")
+            || line.contains(".outerHTML =")
+            || line.contains("dangerouslySetInnerHTML")
+            || line.contains("document.write(")
+        {
+            push(
+                out,
+                "SEC-CORE-003",
+                "security-secrets",
+                CheatClass::DataBehavioral,
+                "Unescaped DOM HTML sink risks XSS",
+            );
         }
         if line.contains("rejectUnauthorized: false") || line.contains("rejectUnauthorized:false") {
-            push(out, "SEC-CORE-011", "security-secrets", CheatClass::DataBehavioral, "TLS rejectUnauthorized: false disables certificate checks");
+            push(
+                out,
+                "SEC-CORE-011",
+                "security-secrets",
+                CheatClass::DataBehavioral,
+                "TLS rejectUnauthorized: false disables certificate checks",
+            );
         }
-        if line.contains("nodeIntegration: true") || line.contains("contextIsolation: false") || line.contains("webSecurity: false") {
-            push(out, "SEC-CORE-013", "security-secrets", CheatClass::DataBehavioral, "Insecure Electron renderer isolation setting");
+        if line.contains("nodeIntegration: true")
+            || line.contains("contextIsolation: false")
+            || line.contains("webSecurity: false")
+        {
+            push(
+                out,
+                "SEC-CORE-013",
+                "security-secrets",
+                CheatClass::DataBehavioral,
+                "Insecure Electron renderer isolation setting",
+            );
         }
         if line.contains("__proto__") {
-            push(out, "SEC-CORE-048", "security-secrets", CheatClass::DataBehavioral, "Direct __proto__ access risks prototype pollution");
+            push(
+                out,
+                "SEC-CORE-048",
+                "security-secrets",
+                CheatClass::DataBehavioral,
+                "Direct __proto__ access risks prototype pollution",
+            );
         }
-        if contains_ci(line, "createhash('md5')") || contains_ci(line, "createhash(\"md5\")") || contains_ci(line, "createhash('sha1')") || contains_ci(line, "createhash(\"sha1\")") {
-            push(out, "SEC-CORE-047", "security-secrets", CheatClass::DataBehavioral, "Weak cryptographic hash (MD5/SHA1)");
+        if contains_ci(line, "createhash('md5')")
+            || contains_ci(line, "createhash(\"md5\")")
+            || contains_ci(line, "createhash('sha1')")
+            || contains_ci(line, "createhash(\"sha1\")")
+        {
+            push(
+                out,
+                "SEC-CORE-047",
+                "security-secrets",
+                CheatClass::DataBehavioral,
+                "Weak cryptographic hash (MD5/SHA1)",
+            );
         }
-        if has_empty_braces_after(line, "catch") || line.contains(".catch(() => {})") || line.contains(".catch(()=>{})") {
-            push(out, "SWL-CORE-001", "error-swallowing", CheatClass::DataStub, "JS/TS empty catch block silently swallows errors");
+        if has_empty_braces_after(line, "catch")
+            || line.contains(".catch(() => {})")
+            || line.contains(".catch(()=>{})")
+        {
+            push(
+                out,
+                "SWL-CORE-001",
+                "error-swallowing",
+                CheatClass::DataStub,
+                "JS/TS empty catch block silently swallows errors",
+            );
         }
     }
 
     if LangMask::Rust.matches(lang, label) {
         if line.contains("danger_accept_invalid_certs(true)") {
-            push(out, "SEC-CORE-030", "security-secrets", CheatClass::DataBehavioral, "Rust reqwest danger_accept_invalid_certs(true) disables TLS checks");
+            push(
+                out,
+                "SEC-CORE-030",
+                "security-secrets",
+                CheatClass::DataBehavioral,
+                "Rust reqwest danger_accept_invalid_certs(true) disables TLS checks",
+            );
         }
         if line.contains("static mut ") {
-            push(out, "CON-CORE-001", "concurrency-memory-safety", CheatClass::DataBroken, "Rust static mut causes data-race UB");
+            push(
+                out,
+                "CON-CORE-001",
+                "concurrency-memory-safety",
+                CheatClass::DataBroken,
+                "Rust static mut causes data-race UB",
+            );
         }
         if line.contains("mem::transmute") {
-            push(out, "CON-CORE-003", "concurrency-memory-safety", CheatClass::DataBroken, "Rust mem::transmute risks layout/validity UB");
+            push(
+                out,
+                "CON-CORE-003",
+                "concurrency-memory-safety",
+                CheatClass::DataBroken,
+                "Rust mem::transmute risks layout/validity UB",
+            );
         }
         if line.contains("Err(_) => {}") || line.contains("Err(_) => ()") {
-            push(out, "SWL-CORE-010", "error-swallowing", CheatClass::DataStub, "Rust Err(_) match arm silently swallows errors");
+            push(
+                out,
+                "SWL-CORE-010",
+                "error-swallowing",
+                CheatClass::DataStub,
+                "Rust Err(_) match arm silently swallows errors",
+            );
         }
     }
 
     if LangMask::Go.matches(lang, label) {
         if line.contains("InsecureSkipVerify: true") || line.contains("InsecureSkipVerify:true") {
-            push(out, "SEC-CORE-029", "security-secrets", CheatClass::DataBehavioral, "Go InsecureSkipVerify: true disables TLS checks");
+            push(
+                out,
+                "SEC-CORE-029",
+                "security-secrets",
+                CheatClass::DataBehavioral,
+                "Go InsecureSkipVerify: true disables TLS checks",
+            );
         }
         if has_empty_braces_after(line, "if err != nil") {
-            push(out, "SWL-CORE-017", "error-swallowing", CheatClass::DataStub, "Go empty if err != nil {} swallows errors");
+            push(
+                out,
+                "SWL-CORE-017",
+                "error-swallowing",
+                CheatClass::DataStub,
+                "Go empty if err != nil {} swallows errors",
+            );
         }
     }
 
@@ -489,63 +740,168 @@ fn check_line(
             || has_word_boundary_call(line, "gets")
             || has_word_boundary_call(line, "sprintf"))
     {
-        push(out, "SEC-CORE-031", "security-secrets", CheatClass::DataBehavioral, "C/C++ unbounded string buffer copy");
+        push(
+            out,
+            "SEC-CORE-031",
+            "security-secrets",
+            CheatClass::DataBehavioral,
+            "C/C++ unbounded string buffer copy",
+        );
     }
 
     if LangMask::CSharp.matches(lang, label) && line.contains("BinaryFormatter") {
-        push(out, "SEC-CORE-032", "security-secrets", CheatClass::DataBehavioral, "C# insecure BinaryFormatter deserialization");
+        push(
+            out,
+            "SEC-CORE-032",
+            "security-secrets",
+            CheatClass::DataBehavioral,
+            "C# insecure BinaryFormatter deserialization",
+        );
     }
 
     if LangMask::Java.matches(lang, label) && has_empty_braces_after(line, "catch") {
-        push(out, "SWL-CORE-019", "error-swallowing", CheatClass::DataStub, "Java empty catch block silently swallows exceptions");
+        push(
+            out,
+            "SWL-CORE-019",
+            "error-swallowing",
+            CheatClass::DataStub,
+            "Java empty catch block silently swallows exceptions",
+        );
     }
 
-    if LangMask::Php.matches(lang, label) && (line.contains("unserialize($") || line.contains("error_reporting(0)")) {
-        push(out, "SEC-CORE-034", "security-secrets", CheatClass::DataBehavioral, "PHP unsafe unserialize($) or silenced error_reporting(0)");
+    if LangMask::Php.matches(lang, label)
+        && (line.contains("unserialize($") || line.contains("error_reporting(0)"))
+    {
+        push(
+            out,
+            "SEC-CORE-034",
+            "security-secrets",
+            CheatClass::DataBehavioral,
+            "PHP unsafe unserialize($) or silenced error_reporting(0)",
+        );
     }
 
-    if LangMask::Ruby.matches(lang, label) && (line.contains("Marshal.load(") || line.contains("rescue nil")) {
-        push(out, "SEC-CORE-035", "security-secrets", CheatClass::DataBehavioral, "Ruby unsafe Marshal.load() or inline rescue nil");
+    if LangMask::Ruby.matches(lang, label)
+        && (line.contains("Marshal.load(") || line.contains("rescue nil"))
+    {
+        push(
+            out,
+            "SEC-CORE-035",
+            "security-secrets",
+            CheatClass::DataBehavioral,
+            "Ruby unsafe Marshal.load() or inline rescue nil",
+        );
     }
 
-    if LangMask::Solidity.matches(lang, label) && (line.contains(".delegatecall(") || line.contains("selfdestruct(") || line.contains("tx.origin")) {
-        push(out, "SEC-CORE-036", "security-secrets", CheatClass::DataBehavioral, "Solidity high-risk delegatecall/selfdestruct/tx.origin");
+    if LangMask::Solidity.matches(lang, label)
+        && (line.contains(".delegatecall(")
+            || line.contains("selfdestruct(")
+            || line.contains("tx.origin"))
+    {
+        push(
+            out,
+            "SEC-CORE-036",
+            "security-secrets",
+            CheatClass::DataBehavioral,
+            "Solidity high-risk delegatecall/selfdestruct/tx.origin",
+        );
     }
 
     if LangMask::Zig.matches(lang, label) && line.contains("catch unreachable") {
-        push(out, "SWL-CORE-039", "error-swallowing", CheatClass::DataStub, "Zig catch unreachable triggers UB/panic on error");
+        push(
+            out,
+            "SWL-CORE-039",
+            "error-swallowing",
+            CheatClass::DataStub,
+            "Zig catch unreachable triggers UB/panic on error",
+        );
     }
 
     if LangMask::Shell.matches(lang, label) {
         if has_curl_pipe_shell(line) {
-            push(out, "SEC-CORE-040", "security-secrets", CheatClass::DataBehavioral, "Shell pipes remote curl output directly into sh/bash");
+            push(
+                out,
+                "SEC-CORE-040",
+                "security-secrets",
+                CheatClass::DataBehavioral,
+                "Shell pipes remote curl output directly into sh/bash",
+            );
         }
         if has_chmod_777(line) {
-            push(out, "SEC-CORE-041", "security-secrets", CheatClass::DataBehavioral, "World-writable chmod 777 permissions");
+            push(
+                out,
+                "SEC-CORE-041",
+                "security-secrets",
+                CheatClass::DataBehavioral,
+                "World-writable chmod 777 permissions",
+            );
         }
         if line.contains("set +e") {
-            push(out, "SWL-CORE-037", "error-swallowing", CheatClass::DataStub, "Shell set +e disables errexit propagation");
+            push(
+                out,
+                "SWL-CORE-037",
+                "error-swallowing",
+                CheatClass::DataStub,
+                "Shell set +e disables errexit propagation",
+            );
         }
     }
 
     if LangMask::Sql.matches(lang, label) {
         if has_sql_unbounded_dml(trimmed) {
-            push(out, "LOG-CORE-041", "logic-bugs-flaws", CheatClass::DataBroken, "SQL DELETE/UPDATE without WHERE clause");
+            push(
+                out,
+                "LOG-CORE-041",
+                "logic-bugs-flaws",
+                CheatClass::DataBroken,
+                "SQL DELETE/UPDATE without WHERE clause",
+            );
         }
-        if contains_ci(line, "= null") || contains_ci(line, "!= null") || contains_ci(line, "<> null") {
-            push(out, "LOG-CORE-043", "logic-bugs-flaws", CheatClass::DataBroken, "SQL = NULL / != NULL is always UNKNOWN");
+        if contains_ci(line, "= null")
+            || contains_ci(line, "!= null")
+            || contains_ci(line, "<> null")
+        {
+            push(
+                out,
+                "LOG-CORE-043",
+                "logic-bugs-flaws",
+                CheatClass::DataBroken,
+                "SQL = NULL / != NULL is always UNKNOWN",
+            );
         }
         if contains_ci(line, "with (nolock)") || contains_ci(line, "with(nolock)") {
-            push(out, "CON-CORE-050", "concurrency-memory-safety", CheatClass::DataBroken, "SQL WITH (NOLOCK) permits dirty/phantom reads");
+            push(
+                out,
+                "CON-CORE-050",
+                "concurrency-memory-safety",
+                CheatClass::DataBroken,
+                "SQL WITH (NOLOCK) permits dirty/phantom reads",
+            );
         }
     }
 
     // Cross-language logic bugs (CodeOnly).
-    if line.contains("== NaN") || line.contains("=== NaN") || line.contains("!= NaN") || line.contains("!== NaN") {
-        push(out, "LOG-CORE-001", "logic-bugs-flaws", CheatClass::DataBroken, "Direct equality with NaN is always false");
+    if line.contains("== NaN")
+        || line.contains("=== NaN")
+        || line.contains("!= NaN")
+        || line.contains("!== NaN")
+    {
+        push(
+            out,
+            "LOG-CORE-001",
+            "logic-bugs-flaws",
+            CheatClass::DataBroken,
+            "Direct equality with NaN is always false",
+        );
     }
     if trimmed == "debugger" || trimmed == "debugger;" {
-        push(out, "LOG-CORE-049", "logic-bugs-flaws", CheatClass::DataStub, "Leftover debugger statement in source");
+        push(
+            out,
+            "LOG-CORE-049",
+            "logic-bugs-flaws",
+            CheatClass::DataStub,
+            "Leftover debugger statement in source",
+        );
     }
 }
 
@@ -587,8 +943,14 @@ mod tests {
             SnippetLanguage::Python,
         );
         let ids: Vec<&str> = hits.iter().map(|h| h.rule_id).collect();
-        assert!(ids.contains(&"LOG-CORE-024"), "expected mutable default: {ids:?}");
-        assert!(ids.contains(&"SEC-CORE-025"), "expected pickle RCE: {ids:?}");
+        assert!(
+            ids.contains(&"LOG-CORE-024"),
+            "expected mutable default: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"SEC-CORE-025"),
+            "expected pickle RCE: {ids:?}"
+        );
 
         let safe_yaml = scan_completion(
             "import yaml\ndata = yaml.load(raw, Loader=yaml.SafeLoader)\n",
@@ -600,7 +962,10 @@ mod tests {
             "# Never use pickle.loads(x) or yaml.load(x) or verify=False\nx = 1\n",
             SnippetLanguage::Python,
         );
-        assert!(comment_only.is_empty(), "comment must not trigger CodeOnly rules: {comment_only:?}");
+        assert!(
+            comment_only.is_empty(),
+            "comment must not trigger CodeOnly rules: {comment_only:?}"
+        );
     }
 
     #[test]
@@ -611,10 +976,15 @@ mod tests {
         let safe_path = scan_completion("p = '/home/runner/work/repo'\n", SnippetLanguage::Python);
         assert!(safe_path.is_empty());
 
-        let sql_hit = scan_completion_named("DELETE FROM users;\n", SnippetLanguage::Other, Some("sql"));
+        let sql_hit =
+            scan_completion_named("DELETE FROM users;\n", SnippetLanguage::Other, Some("sql"));
         assert!(sql_hit.iter().any(|h| h.rule_id == "LOG-CORE-041"));
 
-        let sql_safe = scan_completion_named("DELETE FROM users WHERE id = 1;\n", SnippetLanguage::Other, Some("sql"));
+        let sql_safe = scan_completion_named(
+            "DELETE FROM users WHERE id = 1;\n",
+            SnippetLanguage::Other,
+            Some("sql"),
+        );
         assert!(sql_safe.is_empty());
 
         let mojibake = scan_completion("s = 'donâ€™t'\n", SnippetLanguage::Python);

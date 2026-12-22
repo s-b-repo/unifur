@@ -804,7 +804,12 @@ const SECURITY_RULES: &[Rule] = &[
     Rule("cybersecurity/cryptography_misuse", "aes", 2.0, Word),
     Rule("cybersecurity/cryptography_misuse", "aes-gcm", 3.0, Word),
     Rule("cybersecurity/cryptography_misuse", "csprng", 3.0, Word),
-    Rule("cybersecurity/cryptography_misuse", "constant-time", 2.5, Word),
+    Rule(
+        "cybersecurity/cryptography_misuse",
+        "constant-time",
+        2.5,
+        Word,
+    ),
     Rule("cybersecurity/cryptography_misuse", "nonce", 2.0, Word),
     Rule("cybersecurity/cryptography_misuse", "rsa", 1.5, Word),
     Rule("cybersecurity/cryptography_misuse", "encryption", 2.0, Word),
@@ -1478,7 +1483,11 @@ pub fn classify_with_deps(prompt: &str, files: &[String]) -> Classification {
         }
     }
     for raw in prompt.split(|c: char| {
-        c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '(' | ')' | ',' | ';' | '<' | '>' | '[' | ']')
+        c.is_whitespace()
+            || matches!(
+                c,
+                '`' | '"' | '\'' | '(' | ')' | ',' | ';' | '<' | '>' | '[' | ']'
+            )
     }) {
         let token = raw.trim_end_matches(['.', ':', '!', '?']);
         if let Some(domain) = deps_domain_of_file(token) {
@@ -1511,12 +1520,11 @@ pub fn classify_with_deps(prompt: &str, files: &[String]) -> Classification {
     let mut deps_ranked: Vec<(String, f64)> =
         deps_scores.into_iter().filter(|(_, s)| *s > 0.0).collect();
     deps_ranked.sort_by(|a, b| {
-        b.1.total_cmp(&a.1)
-            .then_with(|| {
-                let ra = order.iter().position(|d| d == &a.0).unwrap_or(usize::MAX);
-                let rb = order.iter().position(|d| d == &b.0).unwrap_or(usize::MAX);
-                ra.cmp(&rb)
-            })
+        b.1.total_cmp(&a.1).then_with(|| {
+            let ra = order.iter().position(|d| d == &a.0).unwrap_or(usize::MAX);
+            let rb = order.iter().position(|d| d == &b.0).unwrap_or(usize::MAX);
+            ra.cmp(&rb)
+        })
     });
     let deps_top = deps_ranked.first().map_or(0.0, |(_, s)| *s);
     if sec_top >= SECURITY_INTENT || deps_top < DEPS_INTENT {
@@ -2364,7 +2372,12 @@ pub fn evaluate(rows: &[LabelledPrompt], threshold: f64) -> EvalReport {
 /// Score [`classify_with_deps`] across all 64 `coding/*`, `deps/*`, and
 /// `cybersecurity/*` domains.
 pub fn evaluate_with_deps(rows: &[LabelledPrompt], threshold: f64) -> EvalReport {
-    evaluate_inner(rows, threshold, domain_order_with_deps(), classify_with_deps)
+    evaluate_inner(
+        rows,
+        threshold,
+        domain_order_with_deps(),
+        classify_with_deps,
+    )
 }
 
 fn evaluate_inner(

@@ -1063,7 +1063,10 @@ fn bucketed_epoch_row(
 ) -> Result<usize> {
     use rand::{seq::SliceRandom, SeedableRng};
     let rows = data.len();
-    ensure!(rows > 0, "the length-bucketed sampler needs at least one row");
+    ensure!(
+        rows > 0,
+        "the length-bucketed sampler needs at least one row"
+    );
     let epoch = slot / rows;
     if cache.as_ref().map(|(e, _)| *e) != Some(epoch) {
         let mut order: Vec<usize> = (0..rows).collect();
@@ -3424,9 +3427,13 @@ fn run_on<Training: AutodiffBackend<FloatElem = f32>>(
                         Sampler::EpochPermutation => {
                             epoch_row(args.seed, slot, data.len(), &mut epoch_order)?
                         }
-                        Sampler::LengthBucketed => {
-                            bucketed_epoch_row(args.seed, slot, args.batch_rows, &data, &mut epoch_order)?
-                        }
+                        Sampler::LengthBucketed => bucketed_epoch_row(
+                            args.seed,
+                            slot,
+                            args.batch_rows,
+                            &data,
+                            &mut epoch_order,
+                        )?,
                     })
                 })
                 .collect::<Result<Vec<usize>>>()?;
