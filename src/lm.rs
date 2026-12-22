@@ -957,7 +957,17 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         self.specialist_trainable(config, expert_id)?;
         let position = self.specialist_position(config, expert_id)?.0;
         Ok(self
-            .forward_span_states_with(tokens, 0..self.num_layers(), None, Some(position))
+            .forward_span_states_with(
+                tokens,
+                0..self.num_layers(),
+                None,
+                Some(position),
+                SpanForwardOptions {
+                    keep_states: false,
+                    last_only: false,
+                    compute_aux: false,
+                },
+            )
             .0)
     }
 
@@ -973,12 +983,18 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
             0..self.num_layers(),
             None,
             Some(position),
+            SpanForwardOptions {
+                keep_states: true,
+                last_only: false,
+                compute_aux: true,
+            },
         );
         Ok(self.objective_from_output(
             tokens,
             (0..self.num_layers(), output),
             LmExtras::plain(),
             None,
+            true,
         ))
     }
 
@@ -1069,7 +1085,18 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         tokens: Tensor<B, 2, Int>,
         span: std::ops::Range<usize>,
     ) -> LmOutput<B> {
-        self.forward_span_states(tokens, span, None).0
+        self.forward_span_states_with(
+            tokens,
+            span,
+            None,
+            None,
+            SpanForwardOptions {
+                keep_states: false,
+                last_only: false,
+                compute_aux: true,
+            },
+        )
+        .0
     }
 
     /// The conditioning vector every layer sees on the language path: the
@@ -1108,7 +1135,17 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         let device = tokens.device();
         let b = tokens.dims()[0];
         let cond = self.conditioning(b, &device);
-        let (_, states) = self.forward_span_states(tokens.clone(), 0..self.layers.len(), None);
+        let (_, states) = self.forward_span_states_with(
+            tokens.clone(),
+            0..self.layers.len(),
+            None,
+            None,
+            SpanForwardOptions {
+                keep_states: true,
+                last_only: false,
+                compute_aux: false,
+            },
+        );
         let mut hidden = self.embed(tokens);
         let mut out = Vec::with_capacity(self.layers.len());
         for (layer, state) in self.layers.iter().zip(states.iter()) {
@@ -1132,7 +1169,35 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         span: std::ops::Range<usize>,
         ablate: Option<&Tensor<B, 1>>,
     ) -> (LmOutput<B>, Vec<Tensor<B, 3>>) {
-        self.forward_span_states_with(tokens, span, ablate, None)
+        self.forward_span_states_with(
+            tokens,
+            span,
+            ablate,
+            None,
+            SpanForwardOptions {
+                keep_states: true,
+                last_only: false,
+                compute_aux: true,
+            },
+        )
+    }
+
+    fn forward_last_logits(&self, tokens: Tensor<B, 2, Int>) -> Tensor<B, 2> {
+        let b = tokens.dims()[0];
+        self.forward_span_states_with(
+            tokens,
+            0..self.layers.len(),
+            None,
+            None,
+            SpanForwardOptions {
+                keep_states: false,
+                last_only: true,
+                compute_aux: false,
+            },
+        )
+        .0
+        .logits
+        .reshape([b, self.vocab_size])
     }
 
     fn forward_span_states_with(
@@ -1141,6 +1206,7 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         span: std::ops::Range<usize>,
         ablate: Option<&Tensor<B, 1>>,
         specialist: Option<(usize, usize)>,
+        options: SpanForwardOptions,
     ) -> (LmOutput<B>, Vec<Tensor<B, 3>>) {
         let device = tokens.device();
         let b = tokens.dims()[0];
@@ -1153,34 +1219,50 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         if let Some(d) = ablate {
             hidden = crate::ablation::project_out(hidden, d);
         }
-        let mut states = Vec::with_capacity(self.layers.len());
+        let mut states = if options.keep_states && specialist.is_none() {
+            Vec::with_capacity(self.layers.len())
+        } else {
+            Vec::new()
+        };
         let mut balance: Option<crate::vit::RouterAux<B>> = None;
         let mut carry = LayerCarry::at(0);
         carry.specialist = specialist;
+        carry.compute_aux = options.compute_aux;
         for i in span.start..span.end.min(self.layers.len()) {
             let (mut next, aux) = self.layers[i].forward(hidden, &cond, &mut carry);
             if let Some(d) = ablate {
                 next = crate::ablation::project_out(next, d);
             }
             hidden = next;
-            if specialist.is_none() {
+            if options.keep_states && specialist.is_none() {
                 states.push(hidden.clone());
             }
-            if let Some(aux) = aux {
-                balance = Some(match balance {
-                    None => aux,
-                    Some(acc) => acc.combine(aux),
-                });
+            if options.compute_aux {
+                if let Some(aux) = aux {
+                    balance = Some(match balance {
+                        None => aux,
+                        Some(acc) => acc.combine(aux),
+                    });
+                }
             }
         }
+        // `final_norm` (LayerNorm and RmsNorm) acts strictly along the hidden
+        // axis, so narrowing to the last position before both `final_norm` and
+        // the tied `lm_head` avoids work on discarded positions.
+        let [_, n, _] = hidden.dims();
+        let hidden = if options.last_only && n > 1 {
+            hidden.narrow(1, n - 1, 1)
+        } else {
+            hidden
+        };
         let hidden = self.final_norm.forward(hidden);
 
         // Tied output projection: logits against the embedding table itself.
-        let [bb, n, h] = hidden.dims();
+        let [bb, n_out, h] = hidden.dims();
         let logits = hidden
-            .reshape([bb * n, h])
+            .reshape([bb * n_out, h])
             .matmul(self.embedding_weight().transpose())
-            .reshape([bb, n, self.vocab_size]);
+            .reshape([bb, n_out, self.vocab_size]);
 
         (
             LmOutput {
@@ -1283,6 +1365,7 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         let cond = self.conditioning(b, &tokens.device());
         let mut hidden = self.embed(tokens);
         let mut carry = LayerCarry::at(0);
+        carry.compute_aux = false;
         for layer in self.layers.iter().take(start) {
             let (next, _) = layer.forward(hidden, &cond, &mut carry);
             hidden = next;
@@ -1312,6 +1395,7 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         let cond = self.conditioning(b, &hidden.device());
         let mut hidden = hidden;
         let mut carry = LayerCarry::at(0);
+        carry.compute_aux = false;
         for layer in self.layers.iter().skip(start) {
             let (next, _) = layer.forward(hidden, &cond, &mut carry);
             hidden = next;
@@ -1353,8 +1437,18 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
 
     /// Every layer's output for `tokens`, before the final norm.
     pub fn hidden_states(&self, tokens: Tensor<B, 2, Int>) -> Vec<Tensor<B, 3>> {
-        self.forward_span_states(tokens, 0..self.layers.len(), None)
-            .1
+        self.forward_span_states_with(
+            tokens,
+            0..self.layers.len(),
+            None,
+            None,
+            SpanForwardOptions {
+                keep_states: true,
+                last_only: false,
+                compute_aux: false,
+            },
+        )
+        .1
     }
 
     /// Final norm plus the tied output projection: hidden states
@@ -1381,8 +1475,18 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         tokens: Tensor<B, 2, Int>,
         direction: &Tensor<B, 1>,
     ) -> LmOutput<B> {
-        self.forward_span_states(tokens, 0..self.layers.len(), Some(direction))
-            .0
+        self.forward_span_states_with(
+            tokens,
+            0..self.layers.len(),
+            Some(direction),
+            None,
+            SpanForwardOptions {
+                keep_states: false,
+                last_only: false,
+                compute_aux: true,
+            },
+        )
+        .0
     }
 
     /// The residual stream at the last position of `ids`, one `[h]` vector
@@ -1422,10 +1526,7 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         let window = &ids[start..];
         let n = window.len();
         let tokens = Tensor::<B, 1, Int>::from_ints(window, device).reshape([1, n]);
-        self.forward(tokens)
-            .logits
-            .narrow(1, n - 1, 1)
-            .reshape([self.vocab_size])
+        self.forward_last_logits(tokens).reshape([self.vocab_size])
     }
 
     /// Next-token probabilities after `ids`, `[vocab]` on the device.
@@ -1439,11 +1540,7 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         let window = &ids[start..];
         let n = window.len();
         let tokens = Tensor::<B, 1, Int>::from_ints(window, device).reshape([1, n]);
-        let logits = self
-            .forward(tokens)
-            .logits
-            .narrow(1, n - 1, 1)
-            .reshape([self.vocab_size]);
+        let logits = self.forward_last_logits(tokens).reshape([self.vocab_size]);
         softmax(logits, 0)
     }
 
@@ -1488,6 +1585,16 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         tokens: Tensor<B, 2, Int>,
         cache: &mut KvCache<B>,
     ) -> (Tensor<B, 3>, LmOutput<B>) {
+        self.forward_cached_states_inner(tokens, cache, false, true)
+    }
+
+    fn forward_cached_states_inner(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        cache: &mut KvCache<B>,
+        last_only: bool,
+        compute_aux: bool,
+    ) -> (Tensor<B, 3>, LmOutput<B>) {
         let device = tokens.device();
         let [b, m] = tokens.dims();
         let offset = cache.position();
@@ -1517,18 +1624,28 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
 
         let mut balance: Option<crate::vit::RouterAux<B>> = None;
         let mut carry = LayerCarry::at(offset);
+        carry.compute_aux = compute_aux;
         for (layer, layer_cache) in self.layers.iter().zip(cache.layers.iter_mut()) {
             let (states, aux) = layer.forward_cached(hidden, &cond, layer_cache, &mut carry);
             hidden = states;
-            if let Some(aux) = aux {
-                balance = Some(match balance {
-                    None => aux,
-                    Some(acc) => acc.combine(aux),
-                });
+            if compute_aux {
+                if let Some(aux) = aux {
+                    balance = Some(match balance {
+                        None => aux,
+                        Some(acc) => acc.combine(aux),
+                    });
+                }
             }
         }
         cache.position += m;
 
+        // `final_norm` acts strictly along the hidden axis, so next-token-only
+        // callers narrow before both `final_norm` and the tied `lm_head`.
+        let hidden = if last_only && m > 1 {
+            hidden.narrow(1, m - 1, 1)
+        } else {
+            hidden
+        };
         let hidden = self.final_norm.forward(hidden);
         let [bb, n, h] = hidden.dims();
         let logits = hidden
@@ -1641,6 +1758,35 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
     /// at least `confidence` sure **and** that token is not the corpus
     /// target -- the corpus is never contradicted -- else `0.0`. Both
     /// `[b, n - 1]`, aligned with the predicting positions.
+    /// [`Self::next_token_step`] with explicit control over whether host-side
+    /// metrics and routing stats are synced this step.
+    ///
+    /// When `collect_metrics` is `false`, every `into_scalar` / `to_host` sync
+    /// is skipped (deferring readback to log or bias-update steps); `loss`,
+    /// `target_weight`, and `cross_entropy_sum` tensors are identical.
+    pub fn next_token_step_with_metrics(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        extras: LmExtras<'_, B>,
+        span: std::ops::Range<usize>,
+        collect_metrics: bool,
+    ) -> LmStep<B> {
+        self.training_step_with_metrics(tokens, span, extras, None, collect_metrics)
+    }
+
+    /// [`Self::next_token_step_masked`] with explicit control over whether
+    /// host-side metrics and routing stats are synced this step.
+    pub fn next_token_step_masked_with_metrics(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        mask: Tensor<B, 2>,
+        extras: LmExtras<'_, B>,
+        span: std::ops::Range<usize>,
+        collect_metrics: bool,
+    ) -> LmStep<B> {
+        self.training_step_with_metrics(tokens, span, extras, Some(mask), collect_metrics)
+    }
+
     pub fn negative_proposals(
         &self,
         tokens: Tensor<B, 2, Int>,
@@ -1649,7 +1795,18 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         let [b, n] = tokens.dims();
         assert!(n >= 2, "proposals need at least two positions");
         let logits = self
-            .forward(tokens.clone())
+            .forward_span_states_with(
+                tokens.clone(),
+                0..self.layers.len(),
+                None,
+                None,
+                SpanForwardOptions {
+                    keep_states: false,
+                    last_only: false,
+                    compute_aux: false,
+                },
+            )
+            .0
             .logits
             .narrow(1, 0, n - 1)
             .detach();
@@ -1710,6 +1867,17 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         extras: LmExtras<'_, B>,
         mask: Option<Tensor<B, 2>>,
     ) -> LmStep<B> {
+        self.training_step_with_metrics(tokens, span, extras, mask, true)
+    }
+
+    pub(crate) fn training_step_with_metrics(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        span: std::ops::Range<usize>,
+        extras: LmExtras<'_, B>,
+        mask: Option<Tensor<B, 2>>,
+        collect_metrics: bool,
+    ) -> LmStep<B> {
         assert!(
             tokens.dims()[1] >= 2,
             "next-token loss needs at least two positions"
@@ -1722,7 +1890,7 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
             false => (self.forward_span(tokens.clone(), span.clone()), Vec::new()),
         };
 
-        self.objective_from_output(tokens, (span, (out, states)), extras, mask)
+        self.objective_from_output(tokens, (span, (out, states)), extras, mask, collect_metrics)
     }
 
     fn objective_masked(
@@ -1750,6 +1918,7 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         output: SpanStates<B>,
         extras: LmExtras<'_, B>,
         loss_mask: Option<Tensor<B, 2>>,
+        collect_metrics: bool,
     ) -> LmStep<B> {
         let LmExtras {
             negatives,
@@ -1799,13 +1968,17 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         // reading the clamped denominator reported one target for a window
         // with none, so the trainer's "no supervised target" guard could never
         // fire and every such window inflated `tokens_seen`.
-        let supervised = loss_keep.clone().greater_elem(0.0).float().sum();
+        let supervised = collect_metrics.then(|| loss_keep.clone().greater_elem(0.0).float().sum());
         // Perplexity is `exp` of the mean NLL over the counted targets -- not of
         // the objective, which also carries the unlikelihood charge, the
         // distillation KL, the direction and MTP terms.
         let cross_entropy_sum = (nll.clone() * loss_keep.clone()).sum();
         let cross_entropy_mean = cross_entropy_sum.clone() / counted.clone();
-        let mean_nll: f32 = cross_entropy_mean.clone().into_scalar();
+        let mean_nll: f32 = if collect_metrics {
+            cross_entropy_mean.clone().into_scalar()
+        } else {
+            0.0
+        };
 
         let mtp_negatives = negatives
             .as_ref()
@@ -1823,13 +1996,23 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
                 // A flagged target is measured whether or not it is charged;
                 // a padded position is neither.
                 let flagged = w.clone().greater_elem(0.0).float() * loss_keep.clone();
-                let count = flagged.clone().greater_elem(0.0).float().sum();
-                let per_flagged = flagged.clone().sum().clamp_min(f32::MIN_POSITIVE);
-                let prob =
-                    (target_log_prob.clone().exp() * flagged.clone()).sum() / per_flagged.clone();
-                let charge =
-                    unlikelihood(target_log_prob, unlikelihood_term.epsilon) * w * flagged.clone();
-                let charge_sum = charge.sum();
+                let charge_sum = (unlikelihood(target_log_prob.clone(), unlikelihood_term.epsilon)
+                    * w
+                    * flagged.clone())
+                .sum();
+                let (penalized_tokens, penalty, penalized_prob) = if collect_metrics {
+                    let count = flagged.clone().greater_elem(0.0).float().sum();
+                    let per_flagged = flagged.clone().sum().clamp_min(f32::MIN_POSITIVE);
+                    let prob =
+                        (target_log_prob.exp() * flagged.clone()).sum() / per_flagged.clone();
+                    (
+                        count.into_scalar() as usize,
+                        (charge_sum.clone() / per_flagged).into_scalar(),
+                        prob.into_scalar(),
+                    )
+                } else {
+                    (0, 0.0, 0.0)
+                };
 
                 // With the penalty off, the objective *is* the plain one: the
                 // flagged targets stay in the likelihood and are merely
@@ -1849,14 +2032,9 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
                 // Both terms share the denominator, so a batch with few
                 // negatives is not dominated by them and a batch with none
                 // reduces to the plain loss exactly.
-                let loss = (likelihood + charge_sum.clone().mul_scalar(unlikelihood_term.alpha))
-                    / counted.clone();
-                (
-                    loss,
-                    count.into_scalar() as usize,
-                    (charge_sum / per_flagged).into_scalar(),
-                    prob.into_scalar(),
-                )
+                let loss =
+                    (likelihood + charge_sum.mul_scalar(unlikelihood_term.alpha)) / counted.clone();
+                (loss, penalized_tokens, penalty, penalized_prob)
             }
         };
 
@@ -1877,14 +2055,19 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
                 let idx = extra.tokens.reshape([b * (n - 1), 1]);
                 let lp = log_probs.gather(1, idx).squeeze_dim::<1>(1);
                 let w = extra.weights.reshape([b * (n - 1)]) * keep_all.clone();
-                let flagged = w.clone().greater_elem(0.0).float();
-                let count = flagged.clone().sum();
-                let prob = (lp.clone().exp() * flagged).sum() / count.clone().clamp_min(1.0);
+                let (negative_teacher_tokens, negative_teacher_prob) = if collect_metrics {
+                    let flagged = w.clone().greater_elem(0.0).float();
+                    let count = flagged.clone().sum();
+                    let prob = (lp.clone().exp() * flagged).sum() / count.clone().clamp_min(1.0);
+                    (count.into_scalar() as usize, prob.into_scalar())
+                } else {
+                    (0, 0.0)
+                };
                 let charge = (unlikelihood(lp, extra.epsilon) * w).sum();
                 (
                     loss + charge.mul_scalar(extra.alpha) / counted.clone(),
-                    count.into_scalar() as usize,
-                    prob.into_scalar(),
+                    negative_teacher_tokens,
+                    negative_teacher_prob,
                 )
             }
         };
@@ -1899,7 +2082,18 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
                     .filter(|(_, weight)| *weight != 0.0)
                     .map(|(teacher, w)| {
                         let t = teacher
-                            .forward(tokens.clone())
+                            .forward_span_states_with(
+                                tokens.clone(),
+                                0..teacher.layers.len(),
+                                None,
+                                None,
+                                SpanForwardOptions {
+                                    keep_states: false,
+                                    last_only: false,
+                                    compute_aux: false,
+                                },
+                            )
+                            .0
                             .logits
                             .narrow(1, 0, n - 1)
                             .reshape([b * (n - 1), self.vocab_size])
@@ -1919,7 +2113,11 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
                     .sum_dim(1)
                     .reshape([b * (n - 1)]);
                 let kl = (per_row * keep_all).sum() / counted.clone() * (t * t);
-                let value: f32 = kl.clone().into_scalar();
+                let value: f32 = if collect_metrics {
+                    kl.clone().into_scalar()
+                } else {
+                    0.0
+                };
                 (loss + kl.mul_scalar(d.weight as f32), value)
             }
             Some(_) => (loss, 0.0),
@@ -1935,7 +2133,11 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
                     .min(states.len().saturating_sub(1));
                 let h = &states[local];
                 let penalty = crate::ablation::projection_penalty(h, d.direction);
-                let value: f32 = penalty.clone().into_scalar();
+                let value: f32 = if collect_metrics {
+                    penalty.clone().into_scalar()
+                } else {
+                    0.0
+                };
                 let term = penalty.mul_scalar(d.weight as f32);
                 (loss + term, value)
             }
@@ -2002,7 +2204,11 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
                     match (acc, depths) {
                         (Some(sum), d) if d > 0 => {
                             let mean = sum / (d as f32);
-                            let value: f32 = mean.clone().into_scalar();
+                            let value: f32 = if collect_metrics {
+                                mean.clone().into_scalar()
+                            } else {
+                                0.0
+                            };
                             (loss + mean.mul_scalar(w as f32), value)
                         }
                         _ => (loss, 0.0),
@@ -2012,16 +2218,21 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
             _ => (loss, 0.0),
         };
 
-        let routing: Vec<crate::moe::RoutingStats> = out
-            .balance_loss
-            .as_ref()
-            .map_or_else(Vec::new, |aux| aux.to_host());
-        let (_, routing_entropy, _, routing_max_load) =
-            crate::moe::RoutingStats::summarize(&routing);
-        let balance_loss = out
-            .balance_loss
-            .as_ref()
-            .map_or(0.0, |aux| aux.balance.clone().into_scalar());
+        let (routing, routing_entropy, routing_max_load, balance_loss) = if collect_metrics {
+            let routing: Vec<crate::moe::RoutingStats> = out
+                .balance_loss
+                .as_ref()
+                .map_or_else(Vec::new, |aux| aux.to_host());
+            let (_, routing_entropy, _, routing_max_load) =
+                crate::moe::RoutingStats::summarize(&routing);
+            let balance_loss = out
+                .balance_loss
+                .as_ref()
+                .map_or(0.0, |aux| aux.balance.clone().into_scalar());
+            (routing, routing_entropy, routing_max_load, balance_loss)
+        } else {
+            (Vec::new(), 0.0, 0.0, 0.0)
+        };
         let loss = match out.balance_loss {
             Some(aux) => {
                 let balance = aux.balance.mul_scalar(0.01);
@@ -2029,21 +2240,40 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
             }
             None => loss,
         };
-        let metrics = LmMetrics {
-            loss: loss.clone().into_scalar(),
-            perplexity: mean_nll.exp(),
-            tokens_counted: supervised.into_scalar() as usize,
-            balance_loss,
-            penalized_tokens,
-            penalty,
-            penalized_prob,
-            routing_entropy,
-            routing_max_load,
-            negative_teacher_tokens,
-            negative_teacher_prob,
-            distill_loss,
-            direction_projection,
-            mtp_loss,
+        let metrics = if collect_metrics {
+            LmMetrics {
+                loss: loss.clone().into_scalar(),
+                perplexity: mean_nll.exp(),
+                tokens_counted: supervised.map_or(0, |t| t.into_scalar() as usize),
+                balance_loss,
+                penalized_tokens,
+                penalty,
+                penalized_prob,
+                routing_entropy,
+                routing_max_load,
+                negative_teacher_tokens,
+                negative_teacher_prob,
+                distill_loss,
+                direction_projection,
+                mtp_loss,
+            }
+        } else {
+            LmMetrics {
+                loss: 0.0,
+                perplexity: 0.0,
+                tokens_counted: 0,
+                balance_loss: 0.0,
+                penalized_tokens: 0,
+                penalty: 0.0,
+                penalized_prob: 0.0,
+                routing_entropy: 0.0,
+                routing_max_load: 0.0,
+                negative_teacher_tokens: 0,
+                negative_teacher_prob: 0.0,
+                distill_loss: 0.0,
+                direction_projection: 0.0,
+                mtp_loss: 0.0,
+            }
         };
 
         LmStep {
@@ -2120,11 +2350,7 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
             let n = window.len();
 
             let tokens = Tensor::<B, 1, Int>::from_ints(window.as_slice(), device).reshape([1, n]);
-            let logits = self
-                .forward(tokens)
-                .logits
-                .narrow(1, n - 1, 1)
-                .reshape([1, self.vocab_size]);
+            let logits = self.forward_last_logits(tokens);
 
             let next = sampling.pick(&logits, rng);
             ids.push(next);
@@ -2178,9 +2404,9 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
             let tokens = Tensor::<B, 1, Int>::from_ints(window.as_slice(), device).reshape([1, n]);
 
             let logits = self
-                .forward_cached(tokens, &mut cache)
+                .forward_cached_states_inner(tokens, &mut cache, true, false)
+                .1
                 .logits
-                .narrow(1, n - 1, 1)
                 .reshape([1, self.vocab_size]);
 
             let next = sampling.pick(&logits, rng);
@@ -2209,11 +2435,7 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         };
 
         let tokens = Tensor::<B, 1, Int>::from_ints(window.as_slice(), device).reshape([1, n]);
-        let logits = self
-            .forward(tokens)
-            .logits
-            .narrow(1, n - 1, 1)
-            .reshape([1, self.vocab_size]);
+        let logits = self.forward_last_logits(tokens);
 
         log_softmax(logits, 1)
             .into_data()
@@ -2345,26 +2567,10 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
                      model with mtp_steps >= 1 (this one has none to draft with)"
                 )
             })?;
-        let argmax = |logits: &Tensor<B, 2>| -> anyhow::Result<u16> {
-            let idx: Vec<i64> = logits
-                .clone()
-                .argmax(1)
-                .squeeze_dim::<1>(1)
-                .into_data()
-                .convert::<i64>()
-                .iter()
-                .collect();
-            let best = idx
-                .first()
-                .copied()
-                .ok_or_else(|| anyhow::anyhow!("a logits row with no entries has no arg-max"))?;
-            u16::try_from(best)
-                .map_err(|err| anyhow::anyhow!("arg-max {best} is not a token id: {err}"))
-        };
-        let window = |seq: &[u16]| -> Vec<i64> {
-            let start = seq.len().saturating_sub(self.context);
-            seq[start..].iter().map(|t| i64::from(*t)).collect()
-        };
+        anyhow::ensure!(
+            !self.layers.is_empty(),
+            "the trunk produced no hidden states for an empty span"
+        );
 
         let mut ids: Vec<u16> = prompt.to_vec();
         if ids.is_empty() {
@@ -2378,6 +2584,12 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
         // the same slot the main head already commits exactly, so the draft
         // chain starts at `heads[1]`.
         let draft_cap = (heads.len() - 1).min(self.context.saturating_sub(1));
+        let modes = self.attention_modes();
+        let kv_rollback_safe = modes
+            .iter()
+            .all(|m| matches!(m, AttentionMode::Dense | AttentionMode::Retrieval { .. }));
+        let mut cache = self.new_cache();
+        let mut pending_start = 0usize;
 
         while stats.committed < max_new {
             // Stop at the context edge, like `generate_cached`: past it the
@@ -2390,15 +2602,20 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
                 break;
             }
             let remaining = max_new - stats.committed;
-            let win = window(&ids);
-            let n = win.len();
-            let tokens = Tensor::<B, 1, Int>::from_ints(win.as_slice(), device).reshape([1, n]);
-            let (out, states) = self.forward_span_states(tokens, 0..self.num_layers(), None);
+            let pending: Vec<i64> = ids[pending_start..].iter().map(|t| i64::from(*t)).collect();
+            let pn = pending.len();
+            let tokens =
+                Tensor::<B, 1, Int>::from_ints(pending.as_slice(), device).reshape([1, pn]);
+            let (hnorm, out) = self.forward_cached_states_inner(tokens, &mut cache, true, false);
+            pending_start = ids.len();
+            let base_len = cache.position();
             stats.model_calls += 1;
             stats.rounds += 1;
-            let last_logits = out.logits.clone().narrow(1, n - 1, 1);
             let [_, _, vocab] = out.logits.dims();
-            let c1 = argmax(&last_logits.reshape([1, vocab]))?;
+            let c1 = batch_argmax_ids(out.logits)?
+                .first()
+                .copied()
+                .ok_or_else(|| anyhow::anyhow!("a logits row with no entries has no arg-max"))?;
 
             if remaining == 1 {
                 ids.push(c1);
@@ -2409,58 +2626,72 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
                 continue;
             }
 
-            // Drafts from the last position's final-norm hidden state,
-            // exactly as the MTP loss reads them.
-            let h_last = states.last().ok_or_else(|| {
-                anyhow::anyhow!("the trunk produced no hidden states for an empty span")
-            })?;
-            let hnorm = self.final_norm.forward(h_last.clone().narrow(1, n - 1, 1));
-            let [_, _, hidden] = hnorm.dims();
-            let embed = self.embedding_weight();
             // Keep the whole verification window inside the context: the
             // appended block fits in the room left after the committed
             // prefix, so nothing is truncated and every position's
             // conditioning matches the greedy pass token for token.
             let room = self.context - ids.len() - 1;
             let drafts_here = draft_cap.min(remaining - 1).min(room);
-            let mut appended: Vec<u16> = vec![c1];
-            for head in heads.iter().skip(1).take(drafts_here) {
-                let pred = hnorm.clone() + head.forward(hnorm.clone());
-                let logits_k = pred.reshape([1, hidden]).matmul(embed.clone().transpose());
-                appended.push(argmax(&logits_k)?);
+            if drafts_here == 0 {
+                ids.push(c1);
+                stats.committed += 1;
+                if c1 == Special::Eos.id() {
+                    break;
+                }
+                continue;
             }
+
+            // Drafts from the last position's final-norm hidden state,
+            // exactly as the MTP loss reads them, projected in one batched
+            // matmul and resolved with one batched arg-max readback.
+            let [_, _, hidden] = hnorm.dims();
+            let embed = self.embedding_weight();
+            let preds: Vec<Tensor<B, 2>> = heads
+                .iter()
+                .skip(1)
+                .take(drafts_here)
+                .map(|head| (hnorm.clone() + head.forward(hnorm.clone())).reshape([1, hidden]))
+                .collect();
+            let draft_logits =
+                Tensor::cat(preds, 0)
+                    .matmul(embed.transpose())
+                    .reshape([1, drafts_here, vocab]);
+            let draft_ids = batch_argmax_ids(draft_logits)?;
+
+            let mut appended: Vec<u16> = Vec::with_capacity(draft_ids.len() + 1);
+            appended.push(c1);
+            appended.extend(draft_ids);
             stats.drafted += appended.len() - 1;
 
-            // Verification: one forward over the committed prefix plus the
-            // appended block; position of `appended[j]` in that window
-            // predicts the slot `appended[j + 1]` was drafted for.
-            let mut combined = ids.clone();
-            combined.extend_from_slice(&appended);
-            let wstart = combined.len().saturating_sub(self.context);
-            let win2 = window(&combined);
-            let n2 = win2.len();
-            let tokens2 = Tensor::<B, 1, Int>::from_ints(win2.as_slice(), device).reshape([1, n2]);
-            let verified = self.forward(tokens2);
+            // For hybrid layers carrying sliding/recurrent state, snapshot the
+            // pre-verify cache so rejection restores exact state without
+            // needing private `LayerState` fields. Pure dense/retrieval caches
+            // trim directly to `base_len + accepted + 1`.
+            let saved_cache = (!kv_rollback_safe).then(|| cache.clone());
+            let verify_ids: Vec<i64> = appended.iter().map(|t| i64::from(*t)).collect();
+            let vlen = verify_ids.len();
+            let verify_tokens =
+                Tensor::<B, 1, Int>::from_ints(verify_ids.as_slice(), device).reshape([1, vlen]);
+            let (_, verified) =
+                self.forward_cached_states_inner(verify_tokens, &mut cache, false, false);
             stats.model_calls += 1;
-            let predict_at = |offset_in_appended: usize| -> anyhow::Result<u16> {
-                // `ids.len() + offset - wstart` is `appended[offset]`'s
-                // position in the verification window.
-                let pos = ids.len() + offset_in_appended - wstart;
-                argmax(
-                    &verified
-                        .logits
-                        .clone()
-                        .narrow(1, pos, 1)
-                        .reshape([1, vocab]),
-                )
-            };
+            let verify_preds = batch_argmax_ids(verified.logits)?;
+            anyhow::ensure!(
+                verify_preds.len() == appended.len(),
+                "verification produced {} predictions for {} appended tokens",
+                verify_preds.len(),
+                appended.len()
+            );
 
-            let mut round_tokens: Vec<u16> = vec![c1];
+            let mut round_tokens: Vec<u16> = Vec::with_capacity(appended.len() + 1);
+            round_tokens.push(c1);
+            let mut accepted = 0usize;
             let mut rejected = false;
             for (j, token) in appended.iter().enumerate().skip(1) {
-                let predicted = predict_at(j - 1)?;
+                let predicted = verify_preds[j - 1];
                 if predicted == *token {
                     round_tokens.push(predicted);
+                    accepted += 1;
                     stats.accepted += 1;
                 } else {
                     round_tokens.push(predicted);
@@ -2469,7 +2700,7 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
                 }
             }
             if !rejected {
-                round_tokens.push(predict_at(appended.len() - 1)?);
+                round_tokens.push(verify_preds[appended.len() - 1]);
             }
 
             for token in round_tokens {
@@ -2482,9 +2713,404 @@ impl<B: Backend<FloatElem = f32>> LanguageModel<B> {
                     return Ok((ids, stats));
                 }
             }
+
+            if rejected {
+                let keep = base_len + accepted + 1;
+                if kv_rollback_safe && rollback_kv_cache(&mut cache, &modes, keep) {
+                    pending_start = keep;
+                } else if let Some(prev) = saved_cache {
+                    cache = prev;
+                    pending_start = base_len;
+                }
+            } else {
+                pending_start = base_len + appended.len();
+            }
         }
         Ok((ids, stats))
     }
+}
+
+/// Options controlling internal trunk passes in [`LanguageModel`].
+#[derive(Clone, Copy)]
+struct SpanForwardOptions {
+    keep_states: bool,
+    last_only: bool,
+    compute_aux: bool,
+}
+
+fn batch_argmax_ids<B: Backend>(logits: Tensor<B, 3>) -> anyhow::Result<Vec<u16>> {
+    let [b, n, _] = logits.dims();
+    let raw: Vec<i64> = logits
+        .argmax(2)
+        .reshape([b * n])
+        .into_data()
+        .convert::<i64>()
+        .iter()
+        .collect();
+    anyhow::ensure!(
+        raw.len() == b * n,
+        "batched arg-max returned {} indices for {} positions",
+        raw.len(),
+        b * n
+    );
+    raw.into_iter()
+        .map(|best| {
+            u16::try_from(best)
+                .map_err(|err| anyhow::anyhow!("arg-max {best} is not a token id: {err}"))
+        })
+        .collect()
+}
+
+fn rollback_kv_cache<B: Backend>(
+    cache: &mut KvCache<B>,
+    modes: &[AttentionMode],
+    keep: usize,
+) -> bool {
+    if !modes
+        .iter()
+        .all(|m| matches!(m, AttentionMode::Dense | AttentionMode::Retrieval { .. }))
+    {
+        return false;
+    }
+    if keep >= cache.position {
+        return true;
+    }
+    // Check all layers before mutating so a failure never leaves a mixed cache.
+    for layer in &cache.layers {
+        let keep_local = keep.saturating_sub(layer.first_key_position);
+        if keep_local > 0 {
+            let Some((k, v)) = layer.kv() else {
+                return false;
+            };
+            if k.dims()[2] < keep_local || v.dims()[2] < keep_local {
+                return false;
+            }
+        }
+    }
+    for layer in &mut cache.layers {
+        let first_pos = layer.first_key_position;
+        let keep_local = keep.saturating_sub(first_pos);
+        let mut rebuilt = LayerState::new();
+        if keep_local > 0 {
+            if let Some((k, v)) = layer.kv() {
+                rebuilt.push_kv(k.narrow(2, 0, keep_local), v.narrow(2, 0, keep_local), None);
+            }
+        }
+        rebuilt.first_key_position = first_pos;
+        rebuilt.positions = keep;
+        *layer = rebuilt;
+    }
+    cache.position = keep;
+    true
+}
+
+/// Wave 1 certificates for `lm` and `dblock` (ready to be wired into
+/// `src/verify.rs::run_all`).
+pub fn wave1_certificate_checks() -> anyhow::Result<Vec<crate::verify::Certificate>> {
+    use crate::dblock::{DblockClassifier, DblockConfig, NegativeLabels, NegativeStep};
+    use crate::verify::Certificate;
+    use crate::vit::{MoeTrunkConfig, ViTDiTConfig};
+    use burn_ndarray::NdArray;
+    use rand::rngs::StdRng;
+    use rand::SeedableRng;
+
+    type CertB = NdArray<f32>;
+    let device: <CertB as burn::tensor::backend::BackendTypes>::Device = Default::default();
+
+    let worst = |a: f64, b: f64| -> f64 {
+        if a.is_nan() || b.is_nan() {
+            f64::NAN
+        } else {
+            a.max(b)
+        }
+    };
+    let max_diff = |a: &[f32], b: &[f32]| -> f64 {
+        if a.len() != b.len() {
+            return f64::INFINITY;
+        }
+        a.iter()
+            .zip(b)
+            .map(|(&x, &y)| {
+                if x.is_infinite()
+                    && y.is_infinite()
+                    && x.is_sign_negative() == y.is_sign_negative()
+                {
+                    0.0
+                } else {
+                    f64::from((x - y).abs())
+                }
+            })
+            .fold(0.0, worst)
+    };
+    let flat_vec = |t: Tensor<CertB, 2>| -> Vec<f32> {
+        t.into_data().convert::<f32>().iter::<f32>().collect()
+    };
+    let flat1 = |t: Tensor<CertB, 1>| -> Vec<f32> {
+        t.into_data().convert::<f32>().iter::<f32>().collect()
+    };
+    let make_tokens = |rows: &[&[u16]]| -> Tensor<CertB, 2, Int> {
+        let b = rows.len();
+        let n = rows.first().map_or(0, |r| r.len());
+        let data: Vec<i64> = rows
+            .iter()
+            .flat_map(|r| r.iter().map(|t| i64::from(*t)))
+            .collect();
+        Tensor::<CertB, 1, Int>::from_ints(data.as_slice(), &device).reshape([b, n])
+    };
+
+    // 1. Narrowing hidden to [b, 1, h] before final_norm + tied lm_head (with
+    //    compute_aux = false) matches the last position of the full-head pass
+    //    across LayerNorm, RmsNorm, MoE, and cached prefill/decode.
+    let mut last_only_gap = 0.0f64;
+    let moe = MoeTrunkConfig {
+        num_experts: 3,
+        top_k: 1,
+        every_n_layers: 2,
+        z_level: 1e-3,
+        balance_bias: false,
+    };
+    let last_configs = [
+        LmConfig::tiny(),
+        LmConfig::tiny().with_norm_kind(NormKind::Rms),
+        LmConfig {
+            moe: Some(moe),
+            ..LmConfig::tiny()
+        },
+    ];
+    let batch = make_tokens(&[&[1, 10, 20, 30, 40], &[1, 5, 15, 25, 35]]);
+    let [b_sz, n_len] = batch.dims();
+    for (idx, cfg) in last_configs.iter().enumerate() {
+        <CertB as Backend>::seed(&device, 101 + idx as u64);
+        let m = LanguageModel::<CertB>::new(cfg, &device)?;
+        let full_last = m
+            .forward(batch.clone())
+            .logits
+            .narrow(1, n_len - 1, 1)
+            .reshape([b_sz, m.vocab_size()]);
+        let narrow_last = m.forward_last_logits(batch.clone());
+        last_only_gap = worst(
+            last_only_gap,
+            max_diff(&flat_vec(narrow_last), &flat_vec(full_last)),
+        );
+
+        let mut cache_full = m.new_cache();
+        let mut cache_narrow = m.new_cache();
+        let cf_last = m
+            .forward_cached_states_inner(batch.clone(), &mut cache_full, false, true)
+            .1
+            .logits
+            .narrow(1, n_len - 1, 1)
+            .reshape([b_sz, m.vocab_size()]);
+        let cn_last = m
+            .forward_cached_states_inner(batch.clone(), &mut cache_narrow, true, false)
+            .1
+            .logits
+            .reshape([b_sz, m.vocab_size()]);
+        last_only_gap = worst(
+            last_only_gap,
+            max_diff(&flat_vec(cn_last), &flat_vec(cf_last)),
+        );
+    }
+
+    // 2. Cached speculative decoding (dense rollback + hybrid snapshot fallback
+    //    + mtp_steps=1 draft_cap=0) matches greedy decoding token-for-token.
+    let mut spec_ok = true;
+    let hybrid_sched = AttentionSchedule::parse("sliding3,linear,dense,retrieval2", 4, 3, 2)?;
+    let spec_configs = [
+        LmConfig::tiny().with_mtp(3, 1.0),
+        LmConfig::tiny().with_mtp(1, 1.0),
+        LmConfig::tiny()
+            .with_attention(hybrid_sched)
+            .with_mtp(3, 1.0),
+    ];
+    let prompt = [Special::Bos.id(), 65, 66, 67];
+    for (idx, cfg) in spec_configs.iter().enumerate() {
+        <CertB as Backend>::seed(&device, 202 + idx as u64);
+        let m = LanguageModel::<CertB>::new(cfg, &device)?;
+        for max_new in [1usize, m.context() - prompt.len()] {
+            let greedy = m.generate(
+                &prompt,
+                max_new,
+                &Sampling::Greedy,
+                &mut StdRng::seed_from_u64(7),
+                &device,
+            );
+            let (spec, stats) = m.generate_speculative(&prompt, max_new, &device)?;
+            let ok = greedy == spec
+                && stats.committed == spec.len() - prompt.len()
+                && stats.accepted <= stats.drafted
+                && stats.model_calls >= stats.rounds
+                && stats.rounds > 0;
+            spec_ok &= ok;
+        }
+    }
+
+    // 3. Deferring host syncs (`collect_metrics = false`) preserves on-device
+    //    losses, target weights, CE numerators, and per-sample/aux tensors
+    //    bit-for-bit on both LanguageModel (MoE + MTP + negatives + extra +
+    //    direction + distill) and DblockClassifier (MoE + negatives).
+    let mut metrics_gap = 0.0f64;
+    let lm_cfg = LmConfig {
+        moe: Some(moe),
+        ..LmConfig::tiny()
+    }
+    .with_mtp(2, 0.5);
+    <CertB as Backend>::seed(&device, 303);
+    let lm = LanguageModel::<CertB>::new(&lm_cfg, &device)?;
+    <CertB as Backend>::seed(&device, 304);
+    let teacher = LanguageModel::<CertB>::new(&LmConfig::tiny(), &device)?;
+    let lm_tokens = make_tokens(&[&[1, 10, 20, 30, 40, 50], &[1, 11, 21, 31, 41, 0]]);
+    let neg_weights = Tensor::<CertB, 1>::from_floats(
+        [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0].as_slice(),
+        &device,
+    )
+    .reshape([2, 6]);
+    let extra_tokens = make_tokens(&[&[3, 4, 5, 6, 7], &[8, 9, 10, 11, 12]]);
+    let extra_weights = Tensor::<CertB, 1>::from_floats(
+        [0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0].as_slice(),
+        &device,
+    )
+    .reshape([2, 5]);
+    let mut dir_vals = vec![0.0f32; lm.hidden_size()];
+    dir_vals[0] = 1.0;
+    let dir = Tensor::<CertB, 1>::from_floats(dir_vals.as_slice(), &device);
+    let teachers = [(&teacher, 1.0)];
+    let mk_extras = || LmExtras {
+        negatives: Some((neg_weights.clone(), Unlikelihood::new(0.5))),
+        extra: Some(ExtraNegatives {
+            tokens: extra_tokens.clone(),
+            weights: extra_weights.clone(),
+            alpha: 0.25,
+            epsilon: 1e-6,
+        }),
+        distill: Some(Distillation {
+            teachers: &teachers,
+            temperature: 2.0,
+            weight: 0.3,
+        }),
+        direction: Some(DirectionPenalty {
+            direction: &dir,
+            layer: 1,
+            weight: 0.2,
+        }),
+    };
+    let on =
+        lm.next_token_step_with_metrics(lm_tokens.clone(), mk_extras(), 0..lm.num_layers(), true);
+    let off = lm.next_token_step_with_metrics(lm_tokens, mk_extras(), 0..lm.num_layers(), false);
+    metrics_gap = worst(metrics_gap, max_diff(&flat1(on.loss), &flat1(off.loss)));
+    metrics_gap = worst(
+        metrics_gap,
+        max_diff(&flat1(on.target_weight), &flat1(off.target_weight)),
+    );
+    metrics_gap = worst(
+        metrics_gap,
+        max_diff(&flat1(on.cross_entropy_sum), &flat1(off.cross_entropy_sum)),
+    );
+    let lm_off_cleared = off.metrics.loss == 0.0
+        && off.metrics.perplexity == 0.0
+        && off.metrics.tokens_counted == 0
+        && off.metrics.balance_loss == 0.0
+        && off.metrics.penalized_tokens == 0
+        && off.metrics.negative_teacher_tokens == 0
+        && off.metrics.distill_loss == 0.0
+        && off.metrics.direction_projection == 0.0
+        && off.metrics.mtp_loss == 0.0
+        && off.routing.is_empty();
+    if !lm_off_cleared {
+        metrics_gap = f64::INFINITY;
+    }
+
+    let vit_cfg = ViTDiTConfig {
+        moe: Some(moe),
+        ..ViTDiTConfig::tiny(10)
+    };
+    let dblock = DblockClassifier::<CertB>::new(
+        &vit_cfg,
+        &DblockConfig {
+            num_blocks: 2,
+            ..DblockConfig::default()
+        },
+        &device,
+    )?;
+    let pixels =
+        Tensor::<CertB, 4>::random([3, 3, 32, 32], Distribution::Uniform(-0.5, 0.5), &device);
+    let labels = Tensor::<CertB, 1, Int>::from_ints([1i64, 4, 7].as_slice(), &device);
+    let sigmas = [0.5, 1.5, 4.0];
+    for mask_vals in [[0.0f32, 0.0, 0.0], [0.0f32, 1.0, 0.0]] {
+        let neg = NegativeLabels {
+            mask: Tensor::<CertB, 1>::from_floats(mask_vals.as_slice(), &device),
+            alpha: 0.4,
+            epsilon: 1e-6,
+        };
+        <CertB as Backend>::seed(&device, 405);
+        let d_on = dblock.training_step_negative_with_metrics(
+            pixels.clone(),
+            labels.clone(),
+            &sigmas,
+            0,
+            NegativeStep {
+                importance: None,
+                negatives: neg.clone(),
+            },
+            true,
+        );
+        <CertB as Backend>::seed(&device, 405);
+        let d_off = dblock.training_step_negative_with_metrics(
+            pixels.clone(),
+            labels.clone(),
+            &sigmas,
+            0,
+            NegativeStep {
+                importance: None,
+                negatives: neg,
+            },
+            false,
+        );
+        metrics_gap = worst(metrics_gap, max_diff(&flat1(d_on.loss), &flat1(d_off.loss)));
+        metrics_gap = worst(
+            metrics_gap,
+            max_diff(&flat1(d_on.per_sample), &flat1(d_off.per_sample)),
+        );
+        if let (Some(a), Some(b)) = (d_on.balance, d_off.balance) {
+            metrics_gap = worst(metrics_gap, max_diff(&flat1(a), &flat1(b)));
+        }
+        if let (Some(a), Some(b)) = (d_on.z, d_off.z) {
+            metrics_gap = worst(metrics_gap, max_diff(&flat1(a), &flat1(b)));
+        }
+        let d_off_cleared = d_off.metrics.loss == 0.0
+            && d_off.metrics.ce_loss == 0.0
+            && d_off.metrics.balance_loss == 0.0
+            && d_off.metrics.negative_samples == 0
+            && d_off.metrics.negative_prob == 0.0
+            && d_off.metrics.routing.is_empty();
+        if !d_off_cleared {
+            metrics_gap = f64::INFINITY;
+        }
+    }
+
+    Ok(vec![
+        Certificate {
+            group: "lm",
+            name: "lm_last_only_matches_full_head_last",
+            theorem: "Narrowing hidden to [b, 1, h] before final_norm and the tied lm_head (with compute_aux = false) reproduces the last position of the full-head pass bit-for-bit across LayerNorm, RmsNorm, MoE, and cached prefill.",
+            residual: last_only_gap,
+            tolerance: 0.0,
+        },
+        Certificate {
+            group: "lm",
+            name: "speculative_cached_matches_greedy",
+            theorem: "KvCache-backed speculative decoding (with dense rollback, hybrid snapshot fallback, and batched arg-max verification) emits the exact greedy sequence token-for-token with consistent draft/accept accounting.",
+            residual: f64::from(u8::from(!spec_ok)),
+            tolerance: 0.0,
+        },
+        Certificate {
+            group: "lm",
+            name: "collect_metrics_false_preserves_loss",
+            theorem: "Deferring host readbacks (collect_metrics = false) skips every into_scalar/to_host sync while leaving on-device losses, target weights, CE numerators, per-sample losses, and auxiliary router tensors bit-for-bit identical.",
+            residual: metrics_gap,
+            tolerance: 0.0,
+        },
+    ])
 }
 
 /// What speculative decoding cost, and whether the drafts earned it.
@@ -4324,6 +4950,23 @@ mod tests {
             plain.metrics.mtp_loss
         );
         assert!((masked.metrics.loss - plain.metrics.loss).abs() < 1e-5);
+        Ok(())
+    }
+
+    #[test]
+    fn test_wave1_certificates_pass() -> anyhow::Result<()> {
+        let certs = wave1_certificate_checks()?;
+        assert_eq!(certs.len(), 3);
+        for cert in certs {
+            assert!(
+                cert.residual <= cert.tolerance,
+                "{}/{}: residual {} > tolerance {}",
+                cert.group,
+                cert.name,
+                cert.residual,
+                cert.tolerance
+            );
+        }
         Ok(())
     }
 }

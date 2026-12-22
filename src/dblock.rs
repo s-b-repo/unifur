@@ -81,6 +81,14 @@ pub struct NegativeLabels<B: Backend> {
     pub epsilon: f32,
 }
 
+/// Per-sample negative labels and optional importance weights for
+/// [`DblockClassifier::training_step_negative_with_metrics`].
+#[derive(Debug, Clone)]
+pub struct NegativeStep<'a, B: Backend> {
+    pub importance: Option<&'a [f64]>,
+    pub negatives: NegativeLabels<B>,
+}
+
 /// The pieces of one training step, kept separate so a caller can reweight
 /// them independently.
 ///
@@ -490,7 +498,39 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
         block_idx: usize,
         importance: Option<&[f64]>,
     ) -> StepParts<B> {
-        self.step_core(pixel_values, labels, sigmas, block_idx, importance, None)
+        self.training_step_on_with_metrics(
+            pixel_values,
+            labels,
+            sigmas,
+            block_idx,
+            importance,
+            true,
+        )
+    }
+
+    /// [`Self::training_step_on`] with explicit control over whether host-side
+    /// metrics and routing stats are synced this step.
+    ///
+    /// When `collect_metrics` is `false`, every `into_scalar` / `to_host`
+    /// sync is skipped (deferring host readback to log or bias-update steps);
+    /// the returned on-device `loss`, `per_sample`, `balance`, `z`,
+    /// `importance`, and `routing` tensors are identical.
+    pub fn training_step_on_with_metrics(
+        &self,
+        pixel_values: Tensor<B, 4>,
+        labels: Tensor<B, 1, Int>,
+        sigmas: &[f64],
+        block_idx: usize,
+        importance: Option<&[f64]>,
+        collect_metrics: bool,
+    ) -> StepParts<B> {
+        self.step_core(
+            pixel_values,
+            labels,
+            sigmas,
+            block_idx,
+            (importance, None, collect_metrics),
+        )
     }
 
     /// [`Self::training_step_on`] with per-sample negative labels
@@ -504,17 +544,57 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
         importance: Option<&[f64]>,
         negatives: NegativeLabels<B>,
     ) -> StepParts<B> {
-        let any: f32 = negatives.mask.clone().sum().into_scalar();
-        if any <= 0.0 {
-            return self.step_core(pixel_values, labels, sigmas, block_idx, importance, None);
+        self.training_step_negative_with_metrics(
+            pixel_values,
+            labels,
+            sigmas,
+            block_idx,
+            NegativeStep {
+                importance,
+                negatives,
+            },
+            true,
+        )
+    }
+
+    /// [`Self::training_step_negative`] with explicit control over whether
+    /// host-side metrics, routing stats, and the all-zero negative-mask
+    /// shortcut sync to the host.
+    ///
+    /// When `collect_metrics` is `false`, no `into_scalar` / `to_host` sync
+    /// runs; the masked negative expression reduces identically to the plain
+    /// loss wherever `negatives.mask` is zero.
+    pub fn training_step_negative_with_metrics(
+        &self,
+        pixel_values: Tensor<B, 4>,
+        labels: Tensor<B, 1, Int>,
+        sigmas: &[f64],
+        block_idx: usize,
+        step: NegativeStep<'_, B>,
+        collect_metrics: bool,
+    ) -> StepParts<B> {
+        let NegativeStep {
+            importance,
+            negatives,
+        } = step;
+        if collect_metrics {
+            let any: f32 = negatives.mask.clone().sum().into_scalar();
+            if any <= 0.0 {
+                return self.step_core(
+                    pixel_values,
+                    labels,
+                    sigmas,
+                    block_idx,
+                    (importance, None, true),
+                );
+            }
         }
         self.step_core(
             pixel_values,
             labels,
             sigmas,
             block_idx,
-            importance,
-            Some(negatives),
+            (importance, Some(negatives), collect_metrics),
         )
     }
 
@@ -524,9 +604,9 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
         labels: Tensor<B, 1, Int>,
         sigmas: &[f64],
         block_idx: usize,
-        importance: Option<&[f64]>,
-        negatives: Option<NegativeLabels<B>>,
+        options: (Option<&[f64]>, Option<NegativeLabels<B>>, bool),
     ) -> StepParts<B> {
+        let (importance, negatives, collect_metrics) = options;
         let device = pixel_values.device();
         let b = pixel_values.dims()[0];
         // audit-allow: shape precondition: sigmas/labels are built per sample by the same caller from one batch; a length mismatch is a programming error
@@ -577,13 +657,18 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
                 let positive = neg.mask.clone().neg().add_scalar(1.0);
                 let charge = crate::lm::unlikelihood(label_log_prob.clone(), neg.epsilon)
                     .mul_scalar(neg.alpha);
-                let count = neg.mask.clone().sum();
-                let prob = (label_log_prob.clone().exp() * neg.mask.clone()).sum()
-                    / count.clone().clamp_min(1.0);
+                let (negative_samples, negative_prob) = if collect_metrics {
+                    let count = neg.mask.clone().sum();
+                    let prob = (label_log_prob.clone().exp() * neg.mask.clone()).sum()
+                        / count.clone().clamp_min(1.0);
+                    (count.into_scalar() as usize, prob.into_scalar())
+                } else {
+                    (0, 0.0)
+                };
                 (
                     -label_log_prob * positive + charge * neg.mask.clone(),
-                    count.into_scalar() as usize,
-                    prob.into_scalar(),
+                    negative_samples,
+                    negative_prob,
                 )
             }
         };
@@ -641,7 +726,9 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
 
         let mut m_balance = 0.0f32;
         if let Some(aux) = balance.clone() {
-            m_balance = aux.clone().into_scalar();
+            if collect_metrics {
+                m_balance = aux.clone().into_scalar();
+            }
             loss = loss + aux.mul_scalar(self.moe_aux_weight as f32);
         }
         // The z-loss already carries its own `z_level`, so it is added at
@@ -651,17 +738,29 @@ impl<B: Backend<FloatElem = f32>> DblockClassifier<B> {
             loss = loss + z;
         }
 
-        let metrics = StepMetrics {
-            loss: loss.clone().into_scalar(),
-            ce_loss: ce_loss.into_scalar(),
-            block_idx,
-            balance_loss: m_balance,
-            routing: routing
-                .iter()
-                .map(crate::moe::LayerRouting::to_host)
-                .collect(),
-            negative_samples,
-            negative_prob,
+        let metrics = if collect_metrics {
+            StepMetrics {
+                loss: loss.clone().into_scalar(),
+                ce_loss: ce_loss.into_scalar(),
+                block_idx,
+                balance_loss: m_balance,
+                routing: routing
+                    .iter()
+                    .map(crate::moe::LayerRouting::to_host)
+                    .collect(),
+                negative_samples,
+                negative_prob,
+            }
+        } else {
+            StepMetrics {
+                loss: 0.0,
+                ce_loss: 0.0,
+                block_idx,
+                balance_loss: 0.0,
+                routing: Vec::new(),
+                negative_samples: 0,
+                negative_prob: 0.0,
+            }
         };
         StepParts {
             loss,
