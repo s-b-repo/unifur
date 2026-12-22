@@ -741,11 +741,18 @@ struct Attention<B: Backend> {
     /// the trunk was built without `--gated-attention`.
     gate: Option<Linear<B>>,
     /// QK-Norm (Qwen3, GLM-4.5, LLaMA-4 Scout): per-head RMSNorm on queries
-    /// and keys before rotary, bounding attention scores by the head dim no
-    /// matter how large the projections drift (the Kimi K2 postmortem is
-    /// logits past 100). `None` when built without `--qk-norm`.
+    /// and keys before rotary, bounding attention scores by `sqrt(head_dim)`
+    /// once `qk_scale` is applied, no matter how large the projections drift
+    /// (the Kimi K2 postmortem is logits past 100). `None` when built without
+    /// `--qk-norm`.
     q_norm: Option<RmsNorm<B>>,
     k_norm: Option<RmsNorm<B>>,
+    /// Attention score scale applied after `norm_qk` when QK-Norm is enabled
+    /// (`1/sqrt(head_dim)`). Equals `1.0` when QK-Norm is disabled because the
+    /// factor is folded directly into `query.weight` and `query.bias`, keeping
+    /// non-`qk_norm` checkpoints bitwise unchanged.
+    #[module(skip)]
+    qk_scale: f32,
     /// Mixing logits for [`AttentionMode::Learned`]. Zero-initialized, so a
     /// fresh learned layer mixes its two branches evenly. Not an `Option`:
     /// every attention layer carries the two logits, and a mode other than
@@ -803,20 +810,28 @@ impl<B: Backend> Attention<B> {
         let mut query = LinearConfig::new(hidden_size, hidden_size)
             .with_bias(true)
             .init(device);
-        // Fold the 1/sqrt(head_dim) attention scale into the Q projection so
-        // the forward pass needs no extra elementwise multiply per layer.
-        // Numerically identical to scaling q after projection.
         let scale = head_dim as f64;
         let inv_sqrt = (1.0 / scale.sqrt()) as f32;
-        // set_require_grad(false): the scaled tensor must be an untracked
-        // root before it can become a fresh parameter (detach() alone would
-        // keep require_grad and make the product a non-leaf).
-        let weight = query.weight.val().set_require_grad(false) * inv_sqrt;
-        query.weight = Param::from_tensor(weight);
-        if let Some(bias) = query.bias {
-            let bias = bias.val().set_require_grad(false) * inv_sqrt;
-            query.bias = Some(Param::from_tensor(bias));
-        }
+        let qk_scale = if qk_norm {
+            // Do not fold 1/sqrt(head_dim) into Q when QK-Norm is active:
+            // per-head RMSNorm is scale-invariant and would silently cancel it,
+            // inflating logit variance by head_dim. Apply qk_scale after norm_qk.
+            inv_sqrt
+        } else {
+            // Fold the 1/sqrt(head_dim) attention scale into the Q projection so
+            // the forward pass needs no extra elementwise multiply per layer.
+            // Numerically identical to scaling q after projection.
+            // set_require_grad(false): the scaled tensor must be an untracked
+            // root before it can become a fresh parameter (detach() alone would
+            // keep require_grad and make the product a non-leaf).
+            let weight = query.weight.val().set_require_grad(false) * inv_sqrt;
+            query.weight = Param::from_tensor(weight);
+            if let Some(bias) = query.bias {
+                let bias = bias.val().set_require_grad(false) * inv_sqrt;
+                query.bias = Some(Param::from_tensor(bias));
+            }
+            1.0
+        };
 
         // Zero logits, so `softmax` starts at an even 50/50 mixture; every mode
         // carries them and only `Learned` reads them.
@@ -843,8 +858,9 @@ impl<B: Backend> Attention<B> {
         });
         // Fresh RMSNorm carries weight exactly one: normalizing queries and
         // keys that are already unit-RMS is a no-op, so enabling the flag on
-        // a normalized trunk starts close to it, and the scores can never
-        // exceed the head dim whatever the projections learn.
+        // a normalized trunk starts close to it, and after scaling by
+        // 1/sqrt(head_dim) the scores can never exceed sqrt(head_dim) whatever
+        // the projections learn.
         let (q_norm, k_norm) = match qk_norm {
             true => {
                 let eps = 1e-6;
@@ -878,6 +894,7 @@ impl<B: Backend> Attention<B> {
             gate,
             q_norm,
             k_norm,
+            qk_scale,
             mix,
         }
     }
@@ -929,13 +946,24 @@ impl<B: Backend> Attention<B> {
 
     /// Per-head RMSNorm on queries and keys when the trunk was built with
     /// `--qk-norm`, pass-through otherwise. Runs before rotary, matching
-    /// Qwen3/GLM-4.5/LLaMA-4: with unit-RMS queries and keys every attention
-    /// score is bounded by the head dim, so drifting projections cannot blow
-    /// logits past 100 the way Kimi K2's postmortem describes.
+    /// Qwen3/GLM-4.5/LLaMA-4: with unit-RMS queries and keys scaled by
+    /// `1/sqrt(head_dim)`, every attention score is bounded by
+    /// `sqrt(head_dim)`, so drifting projections cannot blow logits past 100
+    /// the way Kimi K2's postmortem describes.
     fn norm_qk(&self, q: Tensor<B, 4>, k: Tensor<B, 4>) -> (Tensor<B, 4>, Tensor<B, 4>) {
         match (&self.q_norm, &self.k_norm) {
             (Some(qn), Some(kn)) => (qn.forward_4d(q), kn.forward_4d(k)),
             _ => (q, k),
+        }
+    }
+
+    /// Apply `1/sqrt(head_dim)` after `norm_qk` when QK-Norm is enabled; a
+    /// pass-through when `!qk_norm` because the factor is folded into `query`.
+    fn scale_q(&self, q: Tensor<B, 4>) -> Tensor<B, 4> {
+        if self.qk_scale != 1.0 {
+            q.mul_scalar(self.qk_scale)
+        } else {
+            q
         }
     }
 
@@ -993,12 +1021,14 @@ impl<B: Backend> Attention<B> {
             "only dense attention is defined bidirectionally; this layer is {:?}",
             self.mode
         );
-        let n = normed.dims()[1];
+        let [b, n, _] = normed.dims();
         let q = self.split_q(self.query.forward(normed.clone()));
         let k = self.split_kv(self.key.forward(normed));
         let (q, k) = self.norm_qk(q, k);
         let (q, k) = self.rotate(q, k, offset);
-        let k = self.repeat_kv(k);
+        let q = self.scale_q(q);
+        let groups = self.num_heads / self.num_kv_heads;
+        let q = group_q_for_kv(q, self.num_kv_heads);
         let device = q.device();
         let mask = match self.mode {
             AttentionMode::Dense => causal.then(|| causal_mask::<B>(n, &device)),
@@ -1015,16 +1045,21 @@ impl<B: Backend> Attention<B> {
             ),
             AttentionMode::Linear => return None,
         };
-        let mut scores = q.matmul(k.swap_dims(2, 3));
-        if let Some(mask) = mask {
-            scores = scores + mask;
-        }
-        Some(scores.max())
+        let scores = q.matmul(k.swap_dims(2, 3));
+        let max = match mask {
+            Some(mask) if groups > 1 => (scores.reshape([b, self.num_kv_heads, groups, n, n])
+                + mask.unsqueeze_dim::<5>(2))
+            .max(),
+            Some(mask) => (scores + mask).max(),
+            None => scores.max(),
+        };
+        Some(max)
     }
 
-    /// Softmax attention of `q` `[b, heads, m, d]` over `k`/`v`
-    /// `[b, heads, total, d]`, with an additive mask and, for retrieval, a
-    /// per-row top-k restriction.
+    /// Softmax attention of `q` `[b, num_heads, m, d]` over `k`/`v`
+    /// `[b, num_kv_heads, total, d]`, grouping queries onto their tiled KV head
+    /// (`h % num_kv_heads`) without expanding `k` or `v`, with an additive mask
+    /// and, for retrieval, a per-row top-k restriction.
     fn softmax_attend(
         &self,
         q: Tensor<B, 4>,
@@ -1033,20 +1068,33 @@ impl<B: Backend> Attention<B> {
         mask: Option<Tensor<B, 4>>,
         top_k: Option<usize>,
     ) -> Tensor<B, 4> {
-        // The 1/sqrt(head_dim) scale is folded into the Q projection weights.
-        let mut scores = q.matmul(k.swap_dims(2, 3)); // [b, heads, m, total]
+        let [b, num_q_heads, m, d] = q.dims();
+        let num_kv_heads = k.dims()[1];
+        let groups = num_q_heads / num_kv_heads;
+        // Non-`qk_norm` layers fold 1/sqrt(head_dim) into the Q projection
+        // weights; `qk_norm` layers scale after per-head RMSNorm.
+        let q = self.scale_q(q);
+        let q = group_q_for_kv(q, num_kv_heads);
+        let mut scores = q.matmul(k.swap_dims(2, 3)); // [b, kv, groups * m, total]
         if let Some(mask) = mask {
             // Additive -inf, so exp() gives exactly 0 there and a masked key
             // gets no weight whatsoever. Masking the *scores* rather than the
             // probabilities is what makes that exact: zeroing after the
             // softmax would leave the denominator polluted by the future.
-            scores = scores + mask;
+            scores = if groups > 1 {
+                let total = scores.dims()[3];
+                (scores.reshape([b, num_kv_heads, groups, m, total]) + mask.unsqueeze_dim::<5>(2))
+                    .reshape([b, num_kv_heads, groups * m, total])
+            } else {
+                scores + mask
+            };
         }
         if let Some(k) = top_k {
             scores = crate::hybrid::keep_top_k(scores, k);
         }
         let probs = self.attn_dropout.forward(softmax(scores, 3));
-        probs.matmul(v)
+        let ctx = probs.matmul(v);
+        ungroup_from_kv(ctx, num_kv_heads, groups, m, d)
     }
 
     /// Softmax weights of the learned dense/linear mixture, `[2]`.
@@ -1072,10 +1120,6 @@ impl<B: Backend> Attention<B> {
         let v = self.split_kv(self.value.forward(x));
         let (q, k) = self.norm_qk(q, k);
         let (q, k) = self.rotate(q, k, offset);
-        // Grouped-query heads read the repeated keys/values; with full MHA
-        // the repeat is a no-op returning its input.
-        let k = self.repeat_kv(k);
-        let v = self.repeat_kv(v);
         let device = q.device();
         let mode = self.mode;
         // audit-allow: shape precondition: dims/offset derive from this module's own configured widths and the caller's forward pass; mismatch is a programming error
@@ -1099,6 +1143,8 @@ impl<B: Backend> Attention<B> {
                 self.softmax_attend(q, k, v, Some(mask), Some(top_k))
             }
             AttentionMode::Linear => {
+                let k = self.repeat_kv(k);
+                let v = self.repeat_kv(v);
                 let (ctx, _) =
                     linear_attention(feature_map(q), feature_map(k), v, None, LINEAR_EPS);
                 ctx
@@ -1106,6 +1152,8 @@ impl<B: Backend> Attention<B> {
             AttentionMode::Learned => {
                 let mask = attention_mask::<B>(n, n, 0, 0, None, &device);
                 let dense = self.softmax_attend(q.clone(), k.clone(), v.clone(), Some(mask), None);
+                let k = self.repeat_kv(k);
+                let v = self.repeat_kv(v);
                 let (linear, _) =
                     linear_attention(feature_map(q), feature_map(k), v, None, LINEAR_EPS);
                 self.mix_pair(dense, linear)
@@ -1141,7 +1189,8 @@ impl<B: Backend> Attention<B> {
         let (q, k_new) = self.rotate(q, k_new, offset);
         let device = q.device();
         // The cache keeps the narrow KV heads (that is the whole saving);
-        // every read below repeats them for the query groups first.
+        // softmax attention groups queries without expanding KV, while linear
+        // attention repeats them to match the query head count.
         let repeat = |t: Tensor<B, 4>| self.repeat_kv(t);
 
         let ctx = match self.mode {
@@ -1157,7 +1206,7 @@ impl<B: Backend> Attention<B> {
                 // not triangular: the cached prefix is entirely in the past.
                 let mask =
                     attention_mask::<B>(m, total, offset, state.first_key_position, None, &device);
-                self.softmax_attend(q, repeat(k), repeat(v), Some(mask), top_k)
+                self.softmax_attend(q, k, v, Some(mask), top_k)
             }
             AttentionMode::Sliding { window } => {
                 let (k, v) = state.push_kv(k_new, v_new, None);
@@ -1170,7 +1219,7 @@ impl<B: Backend> Attention<B> {
                     Some(window),
                     &device,
                 );
-                let ctx = self.softmax_attend(q, repeat(k), repeat(v), Some(mask), None);
+                let ctx = self.softmax_attend(q, k, v, Some(mask), None);
                 // Only the last `window - 1` positions can be read by any
                 // future query; the rest is forgotten, position included.
                 state.trim(window.saturating_sub(1));
@@ -1192,7 +1241,7 @@ impl<B: Backend> Attention<B> {
                 let total = k.dims()[2];
                 let mask =
                     attention_mask::<B>(m, total, offset, state.first_key_position, None, &device);
-                let dense = self.softmax_attend(q.clone(), repeat(k), repeat(v), Some(mask), None);
+                let dense = self.softmax_attend(q.clone(), k, v, Some(mask), None);
                 let (linear, next) = linear_attention(
                     feature_map(q),
                     feature_map(repeat(k_new)),
@@ -1207,6 +1256,38 @@ impl<B: Backend> Attention<B> {
         state.positions += m;
         self.merge_heads(ctx, gate_input)
     }
+}
+
+/// Pack query heads `[b, groups * kv, m, d]` into `[b, kv, groups * m, d]`
+/// under the tiled head mapping (`h` reads KV head `h % kv`, matching
+/// `Tensor::repeat_dim(1, groups)`), avoiding KV tensor expansion.
+fn group_q_for_kv<B: Backend>(q: Tensor<B, 4>, num_kv_heads: usize) -> Tensor<B, 4> {
+    let [b, num_q_heads, m, d] = q.dims();
+    let groups = num_q_heads / num_kv_heads;
+    if groups <= 1 {
+        return q;
+    }
+    q.reshape([b, groups, num_kv_heads, m, d])
+        .swap_dims(1, 2)
+        .reshape([b, num_kv_heads, groups * m, d])
+}
+
+/// Inverse of [`group_q_for_kv`]: restore `[b, kv, groups * m, d]` back to
+/// `[b, groups * kv, m, d]`.
+fn ungroup_from_kv<B: Backend>(
+    ctx: Tensor<B, 4>,
+    num_kv_heads: usize,
+    groups: usize,
+    m: usize,
+    d: usize,
+) -> Tensor<B, 4> {
+    if groups <= 1 {
+        return ctx;
+    }
+    let b = ctx.dims()[0];
+    ctx.reshape([b, num_kv_heads, groups, m, d])
+        .swap_dims(1, 2)
+        .reshape([b, groups * num_kv_heads, m, d])
 }
 
 /// Per-layer decode-time state (roadmap 25.3). Keys and values for a dense,
@@ -1403,16 +1484,16 @@ impl<B: Backend> FeedForward<B> {
         x: Tensor<B, 3>,
         conditioning: &Tensor<B, 2>,
         state: &Tensor<B, 3>,
-        specialist: Option<(usize, usize)>,
-        valid_mask: Option<&Tensor<B, 2>>,
-        sparse_dispatch: bool,
+        carry: &LayerCarry<B>,
     ) -> (Tensor<B, 3>, Option<RouterAux<B>>) {
-        let [b, n, _] = x.dims();
         match self {
             Self::Dense(mlp) => (mlp.forward(x), None),
             Self::DenseSwiGlu(mlp) => (mlp.forward(x), None),
             Self::Sparse(moe) => {
                 let out = moe.forward_with_state(x, conditioning.clone(), state);
+                if !carry.compute_aux {
+                    return (out.output, None);
+                }
                 let z = out.z_loss.mul_scalar(moe.z_level() as f32);
                 (
                     out.output,
@@ -1424,16 +1505,20 @@ impl<B: Backend> FeedForward<B> {
                 )
             }
             Self::Hierarchical(mosme) => {
-                if let Some((bi, ei)) = specialist {
+                if let Some((bi, ei)) = carry.specialist {
                     return (mosme.forward_specialist(x, bi, ei), None);
                 }
+                let [b, n, _] = x.dims();
                 let out = mosme.forward_with_state_options(
                     x,
                     conditioning.clone(),
                     state,
-                    valid_mask,
-                    sparse_dispatch,
+                    carry.valid_mask.as_ref(),
+                    carry.sparse_dispatch,
                 );
+                if !carry.compute_aux {
+                    return (out.output, None);
+                }
                 let z = out
                     .balance
                     .z_loss
@@ -1470,6 +1555,9 @@ pub(crate) struct LayerCarry<B: Backend> {
     /// When `true`, hierarchical MoSME layers gather only routed tokens per
     /// active expert instead of evaluating every expert on every token.
     pub sparse_dispatch: bool,
+    /// When `false`, sparse feed-forward layers skip constructing `RouterAux`
+    /// and per-layer routing statistics (`layer_routing`).
+    pub compute_aux: bool,
 }
 
 impl<B: Backend> Default for LayerCarry<B> {
@@ -1480,6 +1568,7 @@ impl<B: Backend> Default for LayerCarry<B> {
             specialist: None,
             valid_mask: None,
             sparse_dispatch: false,
+            compute_aux: true,
         }
     }
 }
@@ -1492,6 +1581,7 @@ impl<B: Backend> LayerCarry<B> {
             specialist: None,
             valid_mask: None,
             sparse_dispatch: false,
+            compute_aux: true,
         }
     }
 }
@@ -1628,6 +1718,11 @@ impl<B: Backend> DbLayer<B> {
             "unsupported specialist layer"
         );
         let kv_dim = config.kv_heads() * self.attention.head_dim;
+        let expected_qk_scale = if config.qk_norm {
+            (1.0 / (self.attention.head_dim as f64).sqrt()) as f32
+        } else {
+            1.0
+        };
         anyhow::ensure!(
             self.attention.num_heads == config.num_attention_heads
                 && self.attention.num_kv_heads == config.kv_heads()
@@ -1642,6 +1737,7 @@ impl<B: Backend> DbLayer<B> {
                 && self.attention.gate.is_some() == config.gated_attention
                 && self.attention.q_norm.is_some() == config.qk_norm
                 && self.attention.k_norm.is_some() == config.qk_norm
+                && self.attention.qk_scale == expected_qk_scale
                 && self.attention.attn_dropout.prob == config.attention_probs_dropout_prob
                 && self.attention.output_dropout.prob == config.hidden_dropout_prob,
             "specialist attention configuration mismatch"
@@ -1964,14 +2060,9 @@ impl<B: Backend> DbLayer<B> {
             shift_mlp,
             scale_mlp,
         );
-        let (layer_output, balance_loss) = self.mlp.forward(
-            layer_output,
-            conditioning,
-            &routing_state,
-            carry.specialist,
-            carry.valid_mask.as_ref(),
-            carry.sparse_dispatch,
-        );
+        let (layer_output, balance_loss) =
+            self.mlp
+                .forward(layer_output, conditioning, &routing_state, carry);
         (layer_output * gate_mlp + hidden_states, balance_loss)
     }
 }
@@ -2086,11 +2177,24 @@ impl<B: Backend> ViTDiTModel<B> {
     fn run_layers(
         &self,
         range: std::ops::Range<usize>,
-        mut hidden_states: Tensor<B, 3>,
+        hidden_states: Tensor<B, 3>,
         conditioning: &Tensor<B, 2>,
     ) -> (Tensor<B, 3>, Option<RouterAux<B>>) {
+        self.run_layers_with_aux(range, hidden_states, conditioning, true)
+    }
+
+    fn run_layers_with_aux(
+        &self,
+        range: std::ops::Range<usize>,
+        mut hidden_states: Tensor<B, 3>,
+        conditioning: &Tensor<B, 2>,
+        compute_aux: bool,
+    ) -> (Tensor<B, 3>, Option<RouterAux<B>>) {
         let mut aux_total: Option<RouterAux<B>> = None;
-        let mut carry = LayerCarry::default();
+        let mut carry = LayerCarry {
+            compute_aux,
+            ..LayerCarry::default()
+        };
         for i in range.start..range.end.min(self.layers.len()) {
             let (states, aux) = self.layers[i].forward(hidden_states, conditioning, &mut carry);
             hidden_states = states;
@@ -2247,7 +2351,8 @@ impl<B: Backend> ViTDiTForImageClassification<B> {
     }
 
     /// Run only the layers in `layer_indices` and produce class logits
-    /// (CLS pooling inside).
+    /// (CLS pooling inside). Skips constructing auxiliary routing stats since
+    /// this entry point discards them.
     pub fn forward_block(
         &self,
         layer_indices: std::ops::Range<usize>,
@@ -2255,11 +2360,12 @@ impl<B: Backend> ViTDiTForImageClassification<B> {
         noisy_embeds: Tensor<B, 2>,
         timesteps: Tensor<B, 1>,
     ) -> Tensor<B, 2> {
-        let out = self
+        let (emb, cond) = self.vit.embed(pixel_values, noisy_embeds, timesteps);
+        let (hidden, _) = self
             .vit
-            .forward_block(layer_indices, pixel_values, noisy_embeds, timesteps);
-        let pooled = out.last_hidden_state.narrow(1, 0, 1); // CLS token slot
-        self.head.forward(pooled, out.conditioning)
+            .run_layers_with_aux(layer_indices, emb, &cond, false);
+        let pooled = hidden.narrow(1, 0, 1); // CLS token slot
+        self.head.forward(pooled, cond)
     }
 
     /// Like [`Self::forward_block`] but returns the adaLN-modulated CLS
@@ -2271,11 +2377,12 @@ impl<B: Backend> ViTDiTForImageClassification<B> {
         noisy_embeds: Tensor<B, 2>,
         timesteps: Tensor<B, 1>,
     ) -> Tensor<B, 2> {
-        let out = self
+        let (emb, cond) = self.vit.embed(pixel_values, noisy_embeds, timesteps);
+        let (hidden, _) = self
             .vit
-            .forward_block(layer_indices, pixel_values, noisy_embeds, timesteps);
-        let pooled = out.last_hidden_state.narrow(1, 0, 1);
-        self.head.modulated_cls(pooled, out.conditioning)
+            .run_layers_with_aux(layer_indices, emb, &cond, false);
+        let pooled = hidden.narrow(1, 0, 1);
+        self.head.modulated_cls(pooled, cond)
     }
 
     /// Full forward through every layer.
@@ -2332,6 +2439,256 @@ fn zero_linear_params<B: Backend>(linear: &mut burn_nn::LinearRecord<B>) {
         let sb = bias.shape();
         linear.bias = Some(Param::from_tensor(Tensor::zeros(sb, &dev)));
     }
+}
+
+fn cert_worst(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else {
+        a.max(b)
+    }
+}
+
+fn det_tensor<B: Backend, const D: usize>(
+    shape: [usize; D],
+    phase: f32,
+    device: &B::Device,
+) -> Tensor<B, D> {
+    let len: usize = shape.iter().product();
+    let data: Vec<f32> = (0..len)
+        .map(|i| ((i as f32 + 1.0) * 0.37 + phase).sin())
+        .collect();
+    Tensor::<B, 1>::from_floats(data.as_slice(), device).reshape(shape)
+}
+
+/// Numerical certificates for QK-Norm attention scaling and grouped GQA matmul
+/// (wired into `src/verify.rs` by the integrator).
+pub fn qk_norm_certificate_checks() -> anyhow::Result<Vec<crate::verify::Certificate>> {
+    use burn_ndarray::NdArray;
+    type C = NdArray<f32>;
+
+    let device = Default::default();
+    let cert = |name: &'static str, theorem: &'static str, residual: f64, tolerance: f64| {
+        crate::verify::Certificate {
+            group: "hybrid",
+            name,
+            theorem,
+            residual,
+            tolerance,
+        }
+    };
+
+    // 1. QK-Norm max logit equals sqrt(head_dim), not head_dim.
+    let head_dim = 16usize;
+    let num_heads = 2usize;
+    let num_kv_heads = 1usize;
+    let hidden_size = num_heads * head_dim;
+    let kv_dim = num_kv_heads * head_dim;
+    let mut attn = Attention::<C>::new(
+        AttentionConfig {
+            hidden_size,
+            num_heads,
+            num_kv_heads,
+            attn_dropout: 0.0,
+            output_dropout: 0.0,
+            mode: AttentionMode::Dense,
+            rotary: false,
+            rotary_dim: head_dim,
+            gated: false,
+            qk_norm: true,
+        },
+        &device,
+    );
+    let mut q_eye = vec![0.0f32; hidden_size * hidden_size];
+    for i in 0..hidden_size {
+        q_eye[i * hidden_size + i] = 1.0;
+    }
+    let mut k_proj = vec![0.0f32; hidden_size * kv_dim];
+    for i in 0..kv_dim {
+        k_proj[i * kv_dim + i] = 1.0;
+    }
+    let mut v_proj = vec![0.0f32; hidden_size * kv_dim];
+    for i in 0..kv_dim {
+        v_proj[i * kv_dim + i] = 1.0;
+    }
+    let mut o_eye = vec![0.0f32; hidden_size * hidden_size];
+    for i in 0..hidden_size {
+        o_eye[i * hidden_size + i] = 1.0;
+    }
+    attn.query.weight = Param::from_tensor(
+        Tensor::<C, 1>::from_floats(q_eye.as_slice(), &device).reshape([hidden_size, hidden_size]),
+    );
+    attn.query.bias = Some(Param::from_tensor(Tensor::<C, 1>::zeros(
+        [hidden_size],
+        &device,
+    )));
+    attn.key.weight = Param::from_tensor(
+        Tensor::<C, 1>::from_floats(k_proj.as_slice(), &device).reshape([hidden_size, kv_dim]),
+    );
+    attn.key.bias = Some(Param::from_tensor(Tensor::<C, 1>::zeros([kv_dim], &device)));
+    attn.value.weight = Param::from_tensor(
+        Tensor::<C, 1>::from_floats(v_proj.as_slice(), &device).reshape([hidden_size, kv_dim]),
+    );
+    attn.value.bias = Some(Param::from_tensor(Tensor::<C, 1>::zeros([kv_dim], &device)));
+    attn.dense.weight = Param::from_tensor(
+        Tensor::<C, 1>::from_floats(o_eye.as_slice(), &device).reshape([hidden_size, hidden_size]),
+    );
+    attn.dense.bias = Some(Param::from_tensor(Tensor::<C, 1>::zeros(
+        [hidden_size],
+        &device,
+    )));
+
+    let expected_max = (head_dim as f64).sqrt();
+    let x_aligned = Tensor::<C, 3>::full([1, 2, hidden_size], 10.0, &device);
+    let max_logit_val = attn
+        .max_logit(x_aligned.clone(), true, 0)
+        .map(|t| f64::from(t.into_scalar()))
+        .ok_or_else(|| anyhow::anyhow!("dense attention must return max_logit"))?;
+    let max_logit_err = (max_logit_val - expected_max).abs();
+
+    // Negative control: unscaled head_dim (and qk_scale = 1.0) must violate tolerance.
+    let tol = 1e-4;
+    let mut unscaled_attn = attn.clone();
+    unscaled_attn.qk_scale = 1.0;
+    let unscaled_max = unscaled_attn
+        .max_logit(x_aligned, true, 0)
+        .map(|t| f64::from(t.into_scalar()))
+        .ok_or_else(|| anyhow::anyhow!("dense attention must return max_logit"))?;
+    let control_err = if ((head_dim as f64) - expected_max).abs() > tol
+        && (unscaled_max - expected_max).abs() > tol
+    {
+        0.0
+    } else {
+        1.0
+    };
+
+    // 2. Verify softmax_attend applies the same 1/sqrt(head_dim) scaling.
+    // Token 0 has all +10 (unit-RMS ~ +1); token 1 flips the last coordinate
+    // in head 0 to -10, giving dot(q0, k0) - dot(q0, k1) = 2 before scaling.
+    let mut x_two = vec![10.0f32; 2 * hidden_size];
+    x_two[hidden_size + head_dim - 1] = -10.0;
+    let x_two_t =
+        Tensor::<C, 1>::from_floats(x_two.as_slice(), &device).reshape([1, 2, hidden_size]);
+    let out_two: Vec<f32> = attn
+        .forward(x_two_t, false, 0)
+        .into_data()
+        .convert::<f32>()
+        .iter::<f32>()
+        .collect();
+    // Coordinate head_dim - 1 has v0 = +10, v1 = -10, so output = 10*(p0 - p1).
+    let delta_dot = 2.0f64 / expected_max;
+    let p0 = 1.0 / (1.0 + (-delta_dot).exp());
+    let expected_coord = 10.0 * (2.0 * p0 - 1.0);
+    let softmax_scale_err = (f64::from(out_two[head_dim - 1]) - expected_coord).abs();
+
+    // 3. Grouped GQA matmul matches explicit repeated-KV attention without expanding K/V.
+    let mut gqa_err = 0.0f64;
+    let mut gqa_max_err = 0.0f64;
+    for (q_heads, kv_heads) in [(4usize, 4usize), (4, 2), (6, 2), (4, 1)] {
+        let d = 8usize;
+        let b = 2usize;
+        let total = 7usize;
+        let gqa_attn = Attention::<C>::new(
+            AttentionConfig {
+                hidden_size: q_heads * d,
+                num_heads: q_heads,
+                num_kv_heads: kv_heads,
+                attn_dropout: 0.0,
+                output_dropout: 0.0,
+                mode: AttentionMode::Dense,
+                rotary: false,
+                rotary_dim: d,
+                gated: false,
+                qk_norm: true,
+            },
+            &device,
+        );
+        crate::tensor_ext::force_initialization(&gqa_attn);
+
+        for (m, offset, top_k) in [(total, 0usize, None), (total, 0, Some(3)), (1, 4, None)] {
+            let q = det_tensor::<C, 4>([b, q_heads, m, d], 0.1, &device);
+            let k = det_tensor::<C, 4>([b, kv_heads, total, d], 1.3, &device);
+            let v = det_tensor::<C, 4>([b, kv_heads, total, d], 2.7, &device);
+            let mask = (m == total)
+                .then(|| crate::hybrid::attention_mask::<C>(m, total, offset, 0, None, &device));
+
+            let got = gqa_attn.softmax_attend(q.clone(), k.clone(), v.clone(), mask.clone(), top_k);
+
+            let q_scaled = gqa_attn.scale_q(q);
+            let k_rep = gqa_attn.repeat_kv(k);
+            let v_rep = gqa_attn.repeat_kv(v);
+            let mut ref_scores = q_scaled.matmul(k_rep.swap_dims(2, 3));
+            if let Some(mask) = mask {
+                ref_scores = ref_scores + mask;
+            }
+            if let Some(tk) = top_k {
+                ref_scores = crate::hybrid::keep_top_k(ref_scores, tk);
+            }
+            let expected = softmax(ref_scores, 3).matmul(v_rep);
+
+            let got_vals: Vec<f32> = got.into_data().convert::<f32>().iter::<f32>().collect();
+            let exp_vals: Vec<f32> = expected
+                .into_data()
+                .convert::<f32>()
+                .iter::<f32>()
+                .collect();
+            anyhow::ensure!(
+                got_vals.len() == exp_vals.len(),
+                "GQA shape mismatch: {} vs {}",
+                got_vals.len(),
+                exp_vals.len()
+            );
+            for (a, b_val) in got_vals.into_iter().zip(exp_vals) {
+                gqa_err = cert_worst(gqa_err, (f64::from(a) - f64::from(b_val)).abs());
+            }
+        }
+
+        // Also check max_logit matches repeated-KV scores.
+        let x = det_tensor::<C, 3>([b, 5, q_heads * d], 0.5, &device);
+        let got_max = gqa_attn
+            .max_logit(x.clone(), true, 0)
+            .map(|t| f64::from(t.into_scalar()))
+            .ok_or_else(|| anyhow::anyhow!("dense attention must return max_logit"))?;
+        let q = gqa_attn.split_q(gqa_attn.query.forward(x.clone()));
+        let k = gqa_attn.split_kv(gqa_attn.key.forward(x));
+        let (q, k) = gqa_attn.norm_qk(q, k);
+        let (q, k) = gqa_attn.rotate(q, k, 0);
+        let q = gqa_attn.scale_q(q);
+        let k_rep = gqa_attn.repeat_kv(k);
+        let ref_max = f64::from(
+            (q.matmul(k_rep.swap_dims(2, 3)) + causal_mask::<C>(5, &device))
+                .max()
+                .into_scalar(),
+        );
+        gqa_max_err = cert_worst(gqa_max_err, (got_max - ref_max).abs());
+    }
+
+    Ok(vec![
+        cert(
+            "qk_norm_max_logit_equals_sqrt_head_dim",
+            "With QK-Norm enabled, aligned unit-RMS queries and keys have maximum attention logit sqrt(head_dim), not head_dim.",
+            max_logit_err,
+            tol,
+        ),
+        cert(
+            "qk_norm_head_dim_fails_sqrt_control",
+            "Negative control: unscaled head_dim and qk_scale=1.0 both fail the sqrt(head_dim) tolerance.",
+            control_err,
+            0.0,
+        ),
+        cert(
+            "qk_norm_softmax_attend_uses_inv_sqrt_scale",
+            "With QK-Norm enabled, softmax_attend applies 1/sqrt(head_dim) after RMSNorm rather than letting normalization cancel the temperature.",
+            softmax_scale_err,
+            1e-5,
+        ),
+        cert(
+            "gqa_grouped_matches_repeated_kv",
+            "Grouped-query attention via tiled query reshaping matches explicit repeat_dim KV expansion across head groupings, masks, top-k, and decode.",
+            cert_worst(gqa_err, gqa_max_err),
+            1e-6,
+        ),
+    ])
 }
 
 #[cfg(test)]
@@ -2975,6 +3332,145 @@ mod tests {
         let w = model.label_embedding_weight();
         let w_abs = w.abs().max().into_scalar();
         assert!(w_abs > 0.001 && w_abs < 0.15, "embedding std off: {w_abs}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_qk_norm_certificate_checks_pass() -> anyhow::Result<()> {
+        let certs = qk_norm_certificate_checks()?;
+        assert_eq!(certs.len(), 4);
+        for c in certs {
+            assert!(
+                c.passed(),
+                "certificate {}/{} failed: residual {} > tolerance {} ({})",
+                c.group,
+                c.name,
+                c.residual,
+                c.tolerance,
+                c.theorem
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_non_qk_norm_preserves_fold_and_record_compat() {
+        let device = Default::default();
+        let mk = |qk_norm: bool| {
+            Attention::<B>::new(
+                AttentionConfig {
+                    hidden_size: 32,
+                    num_heads: 4,
+                    num_kv_heads: 2,
+                    attn_dropout: 0.0,
+                    output_dropout: 0.0,
+                    mode: AttentionMode::Dense,
+                    rotary: false,
+                    rotary_dim: 8,
+                    gated: false,
+                    qk_norm,
+                },
+                &device,
+            )
+        };
+        let plain = mk(false);
+        crate::tensor_ext::force_initialization(&plain);
+        assert_eq!(plain.qk_scale, 1.0);
+        assert!(plain.q_norm.is_none() && plain.k_norm.is_none());
+        let plain_rec = plain.clone().into_record();
+        let plain_reloaded = mk(false).load_record(plain_rec);
+        assert_eq!(plain_reloaded.qk_scale, 1.0);
+
+        let normed = mk(true);
+        crate::tensor_ext::force_initialization(&normed);
+        let expected_scale = (1.0 / (8.0f64).sqrt()) as f32;
+        assert_eq!(normed.qk_scale, expected_scale);
+        let normed_rec = normed.clone().into_record();
+        let normed_reloaded = mk(true).load_record(normed_rec);
+        assert_eq!(normed_reloaded.qk_scale, expected_scale);
+
+        // Verify query scale is still folded into weights/bias when !qk_norm
+        // and not folded when qk_norm is true.
+        let x = det_tensor::<B, 3>([1, 3, 32], 0.2, &device);
+        let plain_q_scale = plain.forward(x.clone(), true, 0);
+        let plain_reloaded_q_scale = plain_reloaded.forward(x.clone(), true, 0);
+        assert_eq!(
+            (plain_q_scale - plain_reloaded_q_scale)
+                .abs()
+                .max()
+                .into_scalar(),
+            0.0
+        );
+        let mut folded_check = plain;
+        folded_check.qk_scale = expected_scale;
+        let double_scaled = folded_check.forward(x.clone(), true, 0);
+        let gap = (plain_reloaded.forward(x, true, 0) - double_scaled)
+            .abs()
+            .max()
+            .into_scalar();
+        assert!(
+            gap > 1e-4,
+            "non-qk_norm must keep 1/sqrt(head_dim) folded with qk_scale=1.0, gap={gap}"
+        );
+    }
+
+    #[test]
+    fn test_compute_aux_false_skips_router_aux_preserving_output() -> anyhow::Result<()> {
+        use crate::expert_index::{BoxSpec, ExpertSpec, MosmeSpec};
+
+        let device = Default::default();
+        let x = det_tensor::<B, 3>([2, 4, 32], 0.4, &device);
+        let cond = det_tensor::<B, 2>([2, ViTDiTConfig::tiny(10).cond_hidden_size], 1.1, &device);
+        let state = Tensor::<B, 3>::empty([1, 1, 0], &device);
+
+        let moe_cfg = ViTDiTConfig::tiny(10).with_moe(MoeTrunkConfig {
+            num_experts: 4,
+            top_k: 2,
+            every_n_layers: 1,
+            z_level: 1e-3,
+            balance_bias: false,
+        });
+        let moe_layer = DbLayer::<B>::new(&moe_cfg, 0, &device)?;
+        crate::tensor_ext::force_initialization(&moe_layer);
+        let carry_with = LayerCarry::default();
+        let carry_without = LayerCarry {
+            compute_aux: false,
+            ..LayerCarry::default()
+        };
+        let (y_with, aux_with) = moe_layer.mlp.forward(x.clone(), &cond, &state, &carry_with);
+        let (y_without, aux_without) =
+            moe_layer
+                .mlp
+                .forward(x.clone(), &cond, &state, &carry_without);
+        assert!(aux_with.is_some());
+        assert!(aux_without.is_none());
+        assert_eq!((y_with - y_without).abs().max().into_scalar(), 0.0);
+
+        let spec = MosmeSpec {
+            boxes: vec![BoxSpec::new(
+                "coding",
+                "Code",
+                vec![
+                    ExpertSpec::new("coding/rust", "Rust"),
+                    ExpertSpec::new("coding/python", "Python"),
+                ],
+            )],
+            top_box: 1,
+            top_expert: 1,
+            route_on_tokens: true,
+            balance: Default::default(),
+        };
+        let mosme_cfg =
+            ViTDiTConfig::tiny(10).with_mosme(MosmeTrunkConfig::new(spec).with_every_n_layers(1));
+        let mosme_layer = DbLayer::<B>::new(&mosme_cfg, 0, &device)?;
+        crate::tensor_ext::force_initialization(&mosme_layer);
+        let (y_with, aux_with) = mosme_layer
+            .mlp
+            .forward(x.clone(), &cond, &state, &carry_with);
+        let (y_without, aux_without) = mosme_layer.mlp.forward(x, &cond, &state, &carry_without);
+        assert!(aux_with.is_some());
+        assert!(aux_without.is_none());
+        assert_eq!((y_with - y_without).abs().max().into_scalar(), 0.0);
         Ok(())
     }
 }
