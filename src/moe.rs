@@ -188,36 +188,14 @@ impl<B: Backend> TopKRouter<B> {
             let idx = score.argmax(1);
             return (probs.clone().gather(1, idx.clone()), idx);
         }
-        // Small-k selection via iterative masked argmax avoids Burn 0.21's
-        // CPU-sync sort fallback (`sort.rs:118`) on CUDA/GPU backends.
-        if k <= 4 && k <= width {
-            let mut score = match &self.balance_bias {
-                None => probs.clone(),
-                Some(bias) => logits.clone() + bias.val(),
-            };
-            let mut picked_idx = Vec::with_capacity(k);
-            let device = probs.device();
-            for _ in 0..k {
-                let idx = score.clone().argmax(1);
-                picked_idx.push(idx.clone());
-                let one_hot = Tensor::<B, 2>::zeros([rows, width], &device).scatter(
-                    1,
-                    idx,
-                    Tensor::<B, 2>::ones([rows, 1], &device),
-                    burn::tensor::IndexingUpdateOp::Add,
-                );
-                score = score.mask_fill(one_hot.greater_elem(0.5), f32::NEG_INFINITY);
-            }
-            let idx = Tensor::cat(picked_idx, 1);
-            return (probs.clone().gather(1, idx.clone()), idx);
-        }
-        match &self.balance_bias {
-            None => probs.clone().topk_with_indices(k, 1),
-            Some(bias) => {
-                let (_, idx) = (logits.clone() + bias.val()).topk_with_indices(k, 1);
-                (probs.clone().gather(1, idx.clone()), idx)
-            }
-        }
+        // Delegate multi-k selection to the guarded helper: reused-mask
+        // iterative argmax for small k, argtopk only when k < width on
+        // non-NdArray backends, and topk_with_indices fallback otherwise.
+        let idx = match &self.balance_bias {
+            None => crate::hybrid::topk_indices_no_sort(probs.clone(), k, 1),
+            Some(bias) => crate::hybrid::topk_indices_no_sort(logits.clone() + bias.val(), k, 1),
+        };
+        (probs.clone().gather(1, idx.clone()), idx)
     }
 
     /// Attach a zero selection bias if there is none.
@@ -405,14 +383,15 @@ pub fn scatter_gates<B: Backend>(
 ) -> Tensor<B, 2> {
     let device = values.device();
     let [t, k] = values.dims();
-    let ids = Tensor::<B, 1, Int>::arange(0..width as i64, &device)
-        .reshape([1, 1, width])
-        .repeat_dim(0, t)
-        .repeat_dim(1, k); // [T, K, width]
-    let selected = indices.unsqueeze_dim::<3>(2).equal(ids).float(); // [T, K, width]
-    (values.unsqueeze_dim::<3>(2) * selected)
-        .sum_dim(1)
-        .squeeze_dim::<2>(1)
+    if t == 0 || k == 0 {
+        return Tensor::<B, 2>::zeros([t, width], &device);
+    }
+    Tensor::<B, 2>::zeros([t, width], &device).scatter(
+        1,
+        indices,
+        values,
+        burn::tensor::IndexingUpdateOp::Add,
+    )
 }
 
 /// Switch-style load-balancing loss with per-token weights.
@@ -454,13 +433,26 @@ pub fn switch_loss_parts<B: Backend>(
 ) -> (Tensor<B, 2>, Tensor<B, 2>) {
     let device = probs.device();
     let t = probs.dims()[0];
-    let ids = Tensor::<B, 1, Int>::arange(0..num_experts as i64, &device)
-        .reshape([1, num_experts])
-        .repeat_dim(0, t); // [T, E]
-
     let mass = weights.clone().sum().clamp_min(1e-12);
-    let onehot = top1.clone().equal(ids).float(); // [T, E]
-    let f = (onehot * weights.clone()).sum_dim(0) / mass.clone().unsqueeze_dim::<2>(0);
+    let weighted_f = if t == 0 || top1.dims()[1] == 0 {
+        Tensor::<B, 2>::zeros([1, num_experts], &device)
+    } else if top1.dims()[1] == 1 && weights.dims()[1] == 1 {
+        Tensor::<B, 2>::zeros([1, num_experts], &device).scatter(
+            1,
+            top1.clone().reshape([1, t]),
+            weights.clone().reshape([1, t]),
+            burn::tensor::IndexingUpdateOp::Add,
+        )
+    } else {
+        let onehot = Tensor::<B, 2>::zeros([t, num_experts], &device).scatter(
+            1,
+            top1.clone(),
+            Tensor::<B, 2>::ones([t, top1.dims()[1]], &device),
+            burn::tensor::IndexingUpdateOp::Add,
+        );
+        (onehot * weights.clone()).sum_dim(0)
+    };
+    let f = weighted_f / mass.clone().unsqueeze_dim::<2>(0);
     let p = (probs.clone() * weights.clone()).sum_dim(0) / mass.unsqueeze_dim::<2>(0);
     (f, p)
 }
@@ -1041,6 +1033,237 @@ impl<B: Backend> MoELayer<B> {
     }
 }
 
+/// Wave 1 certificates for `moe` (ready to be wired into
+/// `src/verify.rs::run_all`).
+pub fn wave1_certificate_checks() -> anyhow::Result<Vec<crate::verify::Certificate>> {
+    use crate::verify::Certificate;
+    use burn_autodiff::Autodiff;
+    use burn_ndarray::NdArray;
+
+    type CertB = NdArray<f32>;
+    type AutoB = Autodiff<CertB>;
+
+    let device: <CertB as burn::tensor::backend::BackendTypes>::Device = Default::default();
+    let worst = |a: f64, b: f64| -> f64 {
+        if a.is_nan() || b.is_nan() {
+            f64::NAN
+        } else {
+            a.max(b)
+        }
+    };
+    let max_diff = |a: &[f32], b: &[f32]| -> f64 {
+        if a.len() != b.len() {
+            return f64::INFINITY;
+        }
+        a.iter()
+            .zip(b)
+            .map(|(&x, &y)| f64::from((x - y).abs()))
+            .fold(0.0, worst)
+    };
+    let max_diff_i64 = |a: &[i64], b: &[i64]| -> f64 {
+        if a.len() != b.len() {
+            return f64::INFINITY;
+        }
+        a.iter()
+            .zip(b)
+            .map(|(&x, &y)| x.abs_diff(y) as f64)
+            .fold(0.0, worst)
+    };
+    let flat2 = |t: Tensor<CertB, 2>| -> Vec<f32> {
+        t.into_data().convert::<f32>().iter::<f32>().collect()
+    };
+    let flat2_i = |t: Tensor<CertB, 2, Int>| -> Vec<i64> {
+        t.into_data().convert::<i64>().iter::<i64>().collect()
+    };
+    let broadcast_scatter = |values: Tensor<AutoB, 2>,
+                             indices: Tensor<AutoB, 2, Int>,
+                             width: usize|
+     -> Tensor<AutoB, 2> {
+        let [t, k] = values.dims();
+        let ids = Tensor::<AutoB, 1, Int>::arange(0..width as i64, &device)
+            .reshape([1, 1, width])
+            .repeat_dim(0, t)
+            .repeat_dim(1, k);
+        let selected = indices.unsqueeze_dim::<3>(2).equal(ids).float();
+        (values.unsqueeze_dim::<3>(2) * selected)
+            .sum_dim(1)
+            .squeeze_dim::<2>(1)
+    };
+    let broadcast_switch_parts = |probs: &Tensor<AutoB, 2>,
+                                  top1: &Tensor<AutoB, 2, Int>,
+                                  weights: &Tensor<AutoB, 2>,
+                                  num_experts: usize|
+     -> (Tensor<AutoB, 2>, Tensor<AutoB, 2>) {
+        let t = probs.dims()[0];
+        let ids = Tensor::<AutoB, 1, Int>::arange(0..num_experts as i64, &device)
+            .reshape([1, num_experts])
+            .repeat_dim(0, t);
+        let mass = weights.clone().sum().clamp_min(1e-12);
+        let onehot = top1.clone().equal(ids).float();
+        let f = (onehot * weights.clone()).sum_dim(0) / mass.clone().unsqueeze_dim::<2>(0);
+        let p = (probs.clone() * weights.clone()).sum_dim(0) / mass.unsqueeze_dim::<2>(0);
+        (f, p)
+    };
+
+    // 1. scatter_gates and switch_loss_parts match the arange/equal broadcast
+    //    reference bit-for-bit in both forward values and Autodiff gradients,
+    //    including duplicate indices in a row.
+    let mut scatter_gap = 0.0f64;
+    let width = 7usize;
+    let upstream = Tensor::<AutoB, 1>::from_floats(
+        (0..4 * width)
+            .map(|i| ((i * 7 + 3) % 11) as f32 * 0.25 - 1.0)
+            .collect::<Vec<_>>()
+            .as_slice(),
+        &device,
+    )
+    .reshape([4, width]);
+    for idx_data in [
+        [0i64, 3, 6, 1, 2, 4, 5, 0, 2, 2, 6, 1],
+        [2i64, 2, 2, 5, 5, 0, 1, 4, 4, 6, 3, 6],
+    ] {
+        let vals_raw: Vec<f32> = (0..12).map(|i| (i as f32 + 1.0) * 0.125).collect();
+        let vals_got = Tensor::<AutoB, 1>::from_floats(vals_raw.as_slice(), &device)
+            .reshape([4, 3])
+            .require_grad();
+        let vals_ref = Tensor::<AutoB, 1>::from_floats(vals_raw.as_slice(), &device)
+            .reshape([4, 3])
+            .require_grad();
+        let idx = Tensor::<AutoB, 1, Int>::from_ints(idx_data.as_slice(), &device).reshape([4, 3]);
+        let got = scatter_gates(vals_got.clone(), idx.clone(), width);
+        let want = broadcast_scatter(vals_ref.clone(), idx, width);
+        scatter_gap = worst(
+            scatter_gap,
+            max_diff(&flat2(got.clone().inner()), &flat2(want.clone().inner())),
+        );
+        let g_got = (got * upstream.clone()).sum().backward();
+        let g_want = (want * upstream.clone()).sum().backward();
+        match (vals_got.grad(&g_got), vals_ref.grad(&g_want)) {
+            (Some(a), Some(b)) => {
+                scatter_gap = worst(scatter_gap, max_diff(&flat2(a), &flat2(b)));
+            }
+            _ => scatter_gap = f64::INFINITY,
+        }
+    }
+
+    let probs_raw = [
+        0.1f32, 0.2, 0.05, 0.3, 0.15, 0.05, 0.15, 0.4, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.05, 0.05,
+        0.5, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.2, 0.2, 0.2,
+    ];
+    let weights_raw = [0.5f32, 1.5, 2.0, 0.75];
+    let probs_got = Tensor::<AutoB, 1>::from_floats(probs_raw.as_slice(), &device)
+        .reshape([4, width])
+        .require_grad();
+    let probs_ref = Tensor::<AutoB, 1>::from_floats(probs_raw.as_slice(), &device)
+        .reshape([4, width])
+        .require_grad();
+    let weights_got = Tensor::<AutoB, 1>::from_floats(weights_raw.as_slice(), &device)
+        .reshape([4, 1])
+        .require_grad();
+    let weights_ref = Tensor::<AutoB, 1>::from_floats(weights_raw.as_slice(), &device)
+        .reshape([4, 1])
+        .require_grad();
+    let top1 =
+        Tensor::<AutoB, 1, Int>::from_ints([3i64, 0, 2, 2].as_slice(), &device).reshape([4, 1]);
+    let (gf, gp) = switch_loss_parts(&probs_got, &top1, &weights_got, width);
+    let (wf, wp) = broadcast_switch_parts(&probs_ref, &top1, &weights_ref, width);
+    scatter_gap = worst(
+        scatter_gap,
+        max_diff(&flat2(gf.clone().inner()), &flat2(wf.clone().inner())),
+    );
+    scatter_gap = worst(
+        scatter_gap,
+        max_diff(&flat2(gp.clone().inner()), &flat2(wp.clone().inner())),
+    );
+    let up_f = Tensor::<AutoB, 1>::from_floats(
+        [0.5f32, -1.0, 2.0, 0.25, -0.5, 1.5, 0.75].as_slice(),
+        &device,
+    )
+    .reshape([1, width]);
+    let g_got = ((gf * up_f.clone()).sum()
+        + switch_loss_from_parts(Tensor::ones([1, width], &device), gp, width))
+    .backward();
+    let g_want = ((wf * up_f).sum()
+        + switch_loss_from_parts(Tensor::ones([1, width], &device), wp, width))
+    .backward();
+    match (
+        probs_got.grad(&g_got),
+        probs_ref.grad(&g_want),
+        weights_got.grad(&g_got),
+        weights_ref.grad(&g_want),
+    ) {
+        (Some(pa), Some(pb), Some(wa), Some(wb)) => {
+            scatter_gap = worst(scatter_gap, max_diff(&flat2(pa), &flat2(pb)));
+            scatter_gap = worst(scatter_gap, max_diff(&flat2(wa), &flat2(wb)));
+        }
+        _ => scatter_gap = f64::INFINITY,
+    }
+
+    // 2. topk_indices_no_sort and TopKRouter::select handle k == width (and
+    //    k < width across small/large k) on NdArray without hitting argtopk's
+    //    unimplemented! or shape[dim] > k panic.
+    let mut guard_gap = 0.0f64;
+    for w in [1usize, 2, 4, 5, 8] {
+        let mut raw = Vec::with_capacity(3 * w);
+        for r in 0..3usize {
+            for c in 0..w {
+                let perm = (c * 3 + r * 2) % w;
+                raw.push((perm as f32 + 1.0) * 0.1 + r as f32 * 0.01);
+            }
+        }
+        let logits = Tensor::<CertB, 1>::from_floats(raw.as_slice(), &device).reshape([3, w]);
+        let probs = softmax(logits.clone(), 1);
+        let router =
+            TopKRouter::<CertB>::new(4, w, &device)
+                .with_balance_bias(Some(Tensor::<CertB, 2>::zeros([1, w], &device)));
+        let router_plain = TopKRouter::<CertB>::new(4, w, &device);
+        let mut ks = vec![w];
+        if w > 1 {
+            ks.push(1);
+        }
+        if w > 2 {
+            ks.push(2);
+        }
+        if w > 5 {
+            ks.push(5);
+        }
+        for k in ks {
+            let (want_v, want_i) = probs.clone().topk_with_indices(k, 1);
+            let got_i = crate::hybrid::topk_indices_no_sort(probs.clone(), k, 1);
+            guard_gap = worst(
+                guard_gap,
+                max_diff_i64(&flat2_i(got_i), &flat2_i(want_i.clone())),
+            );
+            let (pv, pi) = router_plain.select(&logits, &probs, k);
+            guard_gap = worst(guard_gap, max_diff(&flat2(pv), &flat2(want_v)));
+            guard_gap = worst(guard_gap, max_diff_i64(&flat2_i(pi), &flat2_i(want_i)));
+
+            let (_, want_bi) = logits.clone().topk_with_indices(k, 1);
+            let want_bv = probs.clone().gather(1, want_bi.clone());
+            let (bv, bi) = router.select(&logits, &probs, k);
+            guard_gap = worst(guard_gap, max_diff(&flat2(bv), &flat2(want_bv)));
+            guard_gap = worst(guard_gap, max_diff_i64(&flat2_i(bi), &flat2_i(want_bi)));
+        }
+    }
+
+    Ok(vec![
+        Certificate {
+            group: "moe",
+            name: "scatter_gates_matches_broadcast",
+            theorem: "scatter_gates and switch_loss_parts via scatter(..., IndexingUpdateOp::Add) match the arange/equal broadcast reference bit-for-bit in forward values and Autodiff gradients, including duplicate indices.",
+            residual: scatter_gap,
+            tolerance: 0.0,
+        },
+        Certificate {
+            group: "moe",
+            name: "topk_guard_handles_k_eq_width",
+            theorem: "Guarded topk_indices_no_sort and TopKRouter::select handle k == width and k < width across small and large widths on NdArray without panicking on argtopk, matching topk_with_indices bit-for-bit.",
+            residual: guard_gap,
+            tolerance: 0.0,
+        },
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1604,5 +1827,22 @@ mod tests {
         // Two elements is not degenerate: there the logits do decide something.
         let z: f32 = router_z_loss(&row(&[5.0, 5.0])).into_scalar();
         assert!(z > 0.0);
+    }
+
+    #[test]
+    fn test_wave1_certificates_pass() -> anyhow::Result<()> {
+        let certs = wave1_certificate_checks()?;
+        assert_eq!(certs.len(), 2);
+        for c in certs {
+            assert!(
+                c.passed(),
+                "cert {}/{} failed: residual={} tol={}",
+                c.group,
+                c.name,
+                c.residual,
+                c.tolerance
+            );
+        }
+        Ok(())
     }
 }

@@ -24,7 +24,14 @@
 //! these identities, not beside them. Decode-time state is just `S`
 //! (`[dv, dk]` floats per pair) carried across steps.
 
-use burn::tensor::{backend::Backend, Tensor};
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use burn::tensor::{
+    backend::{Backend, DeviceId, DeviceOps},
+    Tensor, TensorPrimitive,
+};
 
 /// Shape of one Gated DeltaNet layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,9 +247,22 @@ pub fn gated_delta_recurrent_batched<B: Backend>(
     (Tensor::cat(steps, 1), state)
 }
 
-/// Build constant `[1, c, c]` identity, subdiagonal (`(t, t - 1) = 1`), and
-/// strictly-lower-triangular (`i > j`) indicator matrices for chunk size `c`.
-fn chunk_basis_matrices<B: Backend>(
+type BasisCacheKey = (TypeId, DeviceId, usize);
+
+struct CachedBasis {
+    eye: Box<dyn Any + Send + Sync>,
+    sub: Box<dyn Any + Send + Sync>,
+    lower: Box<dyn Any + Send + Sync>,
+}
+
+const BASIS_CACHE_MAX_ENTRIES: usize = 64;
+
+fn basis_cache() -> &'static Mutex<HashMap<BasisCacheKey, CachedBasis>> {
+    static CACHE: OnceLock<Mutex<HashMap<BasisCacheKey, CachedBasis>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn build_chunk_basis_matrices<B: Backend>(
     c: usize,
     device: &B::Device,
 ) -> (Tensor<B, 3>, Tensor<B, 3>, Tensor<B, 3>) {
@@ -261,6 +281,63 @@ fn chunk_basis_matrices<B: Backend>(
     let eye = Tensor::<B, 1>::from_floats(eye_v.as_slice(), device).reshape([1, c, c]);
     let sub = Tensor::<B, 1>::from_floats(sub_v.as_slice(), device).reshape([1, c, c]);
     let lower = Tensor::<B, 1>::from_floats(lower_v.as_slice(), device).reshape([1, c, c]);
+    (eye, sub, lower)
+}
+
+/// Build (and cache per `(backend, device, c)`) constant `[1, c, c]` identity,
+/// subdiagonal (`(t, t - 1) = 1`), and strictly-lower-triangular (`i > j`)
+/// indicator matrices for chunk size `c`.
+fn chunk_basis_matrices<B: Backend>(
+    c: usize,
+    device: &B::Device,
+) -> (Tensor<B, 3>, Tensor<B, 3>, Tensor<B, 3>) {
+    let key: BasisCacheKey = (TypeId::of::<B>(), device.id(), c);
+    {
+        let guard = match basis_cache().lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(entry) = guard.get(&key) {
+            if let (Some(eye), Some(sub), Some(lower)) = (
+                entry.eye.downcast_ref::<B::FloatTensorPrimitive>(),
+                entry.sub.downcast_ref::<B::FloatTensorPrimitive>(),
+                entry.lower.downcast_ref::<B::FloatTensorPrimitive>(),
+            ) {
+                return (
+                    Tensor::<B, 3>::from_primitive(TensorPrimitive::Float(eye.clone())).detach(),
+                    Tensor::<B, 3>::from_primitive(TensorPrimitive::Float(sub.clone())).detach(),
+                    Tensor::<B, 3>::from_primitive(TensorPrimitive::Float(lower.clone())).detach(),
+                );
+            }
+        }
+    }
+
+    let (eye, sub, lower) = build_chunk_basis_matrices::<B>(c, device);
+    if let (
+        TensorPrimitive::Float(eye_p),
+        TensorPrimitive::Float(sub_p),
+        TensorPrimitive::Float(lower_p),
+    ) = (
+        eye.clone().into_primitive(),
+        sub.clone().into_primitive(),
+        lower.clone().into_primitive(),
+    ) {
+        let mut guard = match basis_cache().lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.len() >= BASIS_CACHE_MAX_ENTRIES && !guard.contains_key(&key) {
+            guard.clear();
+        }
+        guard.insert(
+            key,
+            CachedBasis {
+                eye: Box::new(eye_p),
+                sub: Box::new(sub_p),
+                lower: Box::new(lower_p),
+            },
+        );
+    }
     (eye, sub, lower)
 }
 
@@ -425,7 +502,9 @@ pub fn causal_depthwise_conv<B: Backend>(x: Tensor<B, 3>, weight: Tensor<B, 2>) 
         // Built directly, because `narrow` refuses a zero-length window: a
         // prompt shorter than the kernel (1-3 tokens at kernel 4) used to
         // abort here instead of filtering.
-        let shifted = if lag >= n {
+        let shifted = if lag == 0 {
+            x.clone()
+        } else if lag >= n {
             Tensor::<B, 3>::zeros([b, n, d], &device)
         } else {
             let pad: Tensor<B, 3> = Tensor::zeros([b, lag, d], &device);
@@ -691,5 +770,94 @@ mod tests {
             let norm: f64 = row.iter().map(|v| f64::from(*v) * f64::from(*v)).sum();
             assert!((norm.sqrt() - 1.0).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn test_chunk_basis_cache_matches_fresh_and_handles_autodiff() -> anyhow::Result<()> {
+        use burn_autodiff::Autodiff;
+
+        let device = Default::default();
+        for c in [1usize, 4, 7] {
+            let (e1, s1, l1) = chunk_basis_matrices::<B>(c, &device);
+            let (e2, s2, l2) = chunk_basis_matrices::<B>(c, &device);
+            let (ef, sf, lf) = build_chunk_basis_matrices::<B>(c, &device);
+            for (got, want) in [
+                (e1, ef.clone()),
+                (s1, sf.clone()),
+                (l1, lf.clone()),
+                (e2, ef),
+                (s2, sf),
+                (l2, lf),
+            ] {
+                let a: Vec<f32> = got.into_data().convert::<f32>().iter().collect();
+                let b: Vec<f32> = want.into_data().convert::<f32>().iter().collect();
+                assert!(close(&a, &b, 0.0));
+            }
+        }
+
+        // Verify cached basis matrices work across repeated Autodiff backwards.
+        type AB = Autodiff<B>;
+        let q = Tensor::<AB, 3>::random([2, 6, 4], Distribution::Uniform(-0.5, 0.5), &device);
+        let k = l2norm_last_dim(Tensor::<AB, 3>::random(
+            [2, 6, 4],
+            Distribution::Uniform(-0.5, 0.5),
+            &device,
+        ));
+        let v_base = Tensor::<AB, 3>::random([2, 6, 3], Distribution::Uniform(-0.5, 0.5), &device);
+        let a = Tensor::<AB, 2>::full([2, 6], 0.8, &device);
+        let b_t = Tensor::<AB, 2>::full([2, 6], 0.5, &device);
+
+        let v1 = v_base.clone().detach().require_grad();
+        let (out1, _) = gated_delta_chunkwise(
+            q.clone(),
+            k.clone(),
+            v1.clone(),
+            a.clone(),
+            b_t.clone(),
+            3,
+            &device,
+        );
+        let grads1 = out1.sum().backward();
+
+        let v2 = v_base.clone().detach().require_grad();
+        let (out2, _) = gated_delta_chunkwise(
+            q.clone(),
+            k.clone(),
+            v2.clone(),
+            a.clone(),
+            b_t.clone(),
+            3,
+            &device,
+        );
+        let grads2 = out2.sum().backward();
+
+        let vr = v_base.detach().require_grad();
+        let (ref_o, _) = gated_delta_recurrent_batched(q, k, vr.clone(), a, b_t, &device);
+        let grads_r = ref_o.sum().backward();
+
+        let g1: Vec<f32> = v1
+            .grad(&grads1)
+            .ok_or_else(|| anyhow::anyhow!("missing grad on v1"))?
+            .into_data()
+            .convert::<f32>()
+            .iter()
+            .collect();
+        let g2: Vec<f32> = v2
+            .grad(&grads2)
+            .ok_or_else(|| anyhow::anyhow!("missing grad on v2"))?
+            .into_data()
+            .convert::<f32>()
+            .iter()
+            .collect();
+        let gr: Vec<f32> = vr
+            .grad(&grads_r)
+            .ok_or_else(|| anyhow::anyhow!("missing grad on vr"))?
+            .into_data()
+            .convert::<f32>()
+            .iter()
+            .collect();
+        assert!(close(&g1, &g2, 0.0));
+        assert!(close(&g1, &gr, 1e-5));
+        Ok(())
     }
 }

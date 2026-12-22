@@ -46,7 +46,14 @@
 //! model trained on short sequences generalizes to long ones; that is a
 //! quality question for a GPU.
 
-use burn::tensor::{backend::Backend, Bool, Int, Tensor};
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use burn::tensor::{
+    backend::{Backend, DeviceId, DeviceOps},
+    Bool, IndexingUpdateOp, Int, Tensor, TensorPrimitive,
+};
 use serde::{Deserialize, Serialize};
 
 /// How one layer attends.
@@ -345,6 +352,15 @@ pub fn attention_mask<B: Backend>(
     window: Option<usize>,
     device: &B::Device,
 ) -> Tensor<B, 4> {
+    if m == 1
+        && window.is_none()
+        && matches!(
+            (key_offset.checked_add(total), query_offset.checked_add(1)),
+            (Some(end), Some(limit)) if end <= limit
+        )
+    {
+        return Tensor::<B, 4>::zeros([1, 1, 1, total], device);
+    }
     let mut values = Vec::with_capacity(m * total);
     for query in 0..m {
         let q = query_offset + query;
@@ -381,6 +397,58 @@ pub fn causal_keep_mask<B: Backend>(
     Tensor::<B, 1>::from_floats(values.as_slice(), device).reshape([1, 1, m, total])
 }
 
+/// Select the indices of the `k` largest elements along `dim` without a
+/// CPU-synchronizing sort whenever possible:
+/// - `k == 0` returns an empty index tensor along `dim`.
+/// - `k == 1` uses `argmax(dim)` directly.
+/// - Small `k` (`2..=4` and `k <= width`) uses iterative masked `argmax`,
+///   reusing one mask buffer and one unit-value buffer across iterations
+///   instead of allocating fresh `zeros`/`ones` on every step.
+/// - Larger `k` with `k < width` dispatches native `argtopk` only on
+///   non-NdArray backends (`burn-ndarray` leaves `float_argtopk`
+///   unimplemented, and `Tensor::argtopk` asserts `shape[dim] > k`).
+/// - Otherwise falls back to `topk_with_indices`.
+pub fn topk_indices_no_sort<B: Backend, const D: usize>(
+    scores: Tensor<B, D>,
+    k: usize,
+    dim: usize,
+) -> Tensor<B, D, Int> {
+    let dims = scores.dims();
+    let width = dims[dim];
+    let device = scores.device();
+    if k == 0 {
+        let mut out_dims = dims;
+        out_dims[dim] = 0;
+        return Tensor::<B, D, Int>::empty(out_dims, &device);
+    }
+    if k == 1 {
+        return scores.argmax(dim);
+    }
+    if k <= 4 && k <= width {
+        let mut score = scores.detach();
+        let mut one_dims = dims;
+        one_dims[dim] = 1;
+        let ones = Tensor::<B, D>::ones(one_dims, &device);
+        let mut mask_buf = Tensor::<B, D>::zeros(dims, &device);
+        let mut picked = Vec::with_capacity(k);
+        for step in 0..k {
+            let idx = score.clone().argmax(dim);
+            picked.push(idx.clone());
+            if step + 1 < k {
+                mask_buf = mask_buf.scatter(dim, idx, ones.clone(), IndexingUpdateOp::Add);
+                score = score.mask_fill(mask_buf.clone().greater_elem(0.5), f32::NEG_INFINITY);
+            }
+        }
+        return Tensor::cat(picked, dim);
+    }
+    let is_ndarray = B::name(&device).contains("ndarray");
+    if k < width && !is_ndarray {
+        return scores.argtopk(k, dim);
+    }
+    let (_, idx) = scores.topk_with_indices(k, dim);
+    idx
+}
+
 /// Keep only the `top_k` largest entries of every row of `scores`
 /// `[b, h, m, total]`, replacing the rest by `-inf`. Rows with fewer than
 /// `top_k` finite entries keep all of theirs; a `-inf` entry that is chosen
@@ -390,14 +458,14 @@ pub fn keep_top_k<B: Backend>(scores: Tensor<B, 4>, top_k: usize) -> Tensor<B, 4
     if top_k >= total {
         return scores;
     }
-    let (_, idx) = scores.clone().topk_with_indices(top_k, 3); // [b, h, m, k]
+    let idx = topk_indices_no_sort(scores.clone(), top_k, 3); // [b, h, m, k]
     let device = scores.device();
     let ones = Tensor::<B, 4>::ones([b, h, m, top_k], &device);
     let keep = Tensor::<B, 4>::zeros([b, h, m, total], &device).scatter(
         3,
         idx,
         ones,
-        burn::tensor::IndexingUpdateOp::Add,
+        IndexingUpdateOp::Add,
     );
     let dropped: Tensor<B, 4, Bool> = keep.equal_elem(0.0);
     scores.mask_fill(dropped, f32::NEG_INFINITY)
@@ -465,10 +533,24 @@ pub fn linear_attention<B: Backend>(
 
 // ------------------------------------------------------------- rotary --
 
-/// Rotary tables `(cos, sin)` for `n` positions starting at `offset`, each
-/// `[1, 1, n, dim]` with the half-dimension frequencies duplicated so they
-/// broadcast against `[b, heads, n, dim]`. `dim` must be even.
-pub fn rotary_tables<B: Backend>(
+type RopeCacheKey = (TypeId, DeviceId, usize, u64);
+
+struct CachedRopeTables {
+    max_pos: usize,
+    cos: Box<dyn Any + Send + Sync>,
+    sin: Box<dyn Any + Send + Sync>,
+}
+
+const ROPE_CACHE_MAX_POS: usize = 16_384;
+const ROPE_CACHE_MAX_ENTRIES: usize = 64;
+const ROPE_CACHE_MIN_POS: usize = 64;
+
+fn rope_cache() -> &'static Mutex<HashMap<RopeCacheKey, CachedRopeTables>> {
+    static CACHE: OnceLock<Mutex<HashMap<RopeCacheKey, CachedRopeTables>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn build_rotary_tables<B: Backend>(
     offset: usize,
     n: usize,
     dim: usize,
@@ -503,6 +585,90 @@ pub fn rotary_tables<B: Backend>(
         Tensor::<B, 1>::from_floats(cos.as_slice(), device).reshape([1, 1, n, dim]),
         Tensor::<B, 1>::from_floats(sin.as_slice(), device).reshape([1, 1, n, dim]),
     )
+}
+
+/// Rotary tables `(cos, sin)` for `n` positions starting at `offset`, each
+/// `[1, 1, n, dim]` with the half-dimension frequencies duplicated so they
+/// broadcast against `[b, heads, n, dim]`. `dim` must be even.
+///
+/// Tables up to `ROPE_CACHE_MAX_POS` are cached per
+/// `(backend, device, rotary_dim, base_bits)` with doubling capacity and
+/// sliced via `narrow`, sharing one buffer across Q, K, and all layers.
+pub fn rotary_tables<B: Backend>(
+    offset: usize,
+    n: usize,
+    dim: usize,
+    base: f64,
+    device: &B::Device,
+) -> (Tensor<B, 4>, Tensor<B, 4>) {
+    // audit-allow: shape precondition: rotary dims/offset derive from the attention config validated at construction; mismatch is a programming error
+    assert!(
+        dim.is_multiple_of(2),
+        "rotary positions need an even head dimension, got {dim}"
+    );
+    let Some(needed) = offset.checked_add(n) else {
+        return build_rotary_tables::<B>(offset, n, dim, base, device);
+    };
+    if n == 0 || dim == 0 || needed > ROPE_CACHE_MAX_POS {
+        return build_rotary_tables::<B>(offset, n, dim, base, device);
+    }
+
+    let key: RopeCacheKey = (TypeId::of::<B>(), device.id(), dim, base.to_bits());
+    let mut prev_max = 0usize;
+    {
+        let guard = match rope_cache().lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(entry) = guard.get(&key) {
+            prev_max = entry.max_pos;
+            if entry.max_pos >= needed {
+                if let (Some(cos), Some(sin)) = (
+                    entry.cos.downcast_ref::<B::FloatTensorPrimitive>(),
+                    entry.sin.downcast_ref::<B::FloatTensorPrimitive>(),
+                ) {
+                    return (
+                        Tensor::<B, 4>::from_primitive(TensorPrimitive::Float(cos.clone()))
+                            .detach()
+                            .narrow(2, offset, n),
+                        Tensor::<B, 4>::from_primitive(TensorPrimitive::Float(sin.clone()))
+                            .detach()
+                            .narrow(2, offset, n),
+                    );
+                }
+            }
+        }
+    }
+
+    let max_pos = needed
+        .max(prev_max.saturating_mul(2))
+        .clamp(ROPE_CACHE_MIN_POS, ROPE_CACHE_MAX_POS);
+    let (cos, sin) = build_rotary_tables::<B>(0, max_pos, dim, base, device);
+    if let (TensorPrimitive::Float(cos_p), TensorPrimitive::Float(sin_p)) =
+        (cos.clone().into_primitive(), sin.clone().into_primitive())
+    {
+        let mut guard = match rope_cache().lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.len() >= ROPE_CACHE_MAX_ENTRIES && !guard.contains_key(&key) {
+            guard.clear();
+        }
+        let keep_existing = guard
+            .get(&key)
+            .is_some_and(|existing| existing.max_pos > max_pos);
+        if !keep_existing {
+            guard.insert(
+                key,
+                CachedRopeTables {
+                    max_pos,
+                    cos: Box::new(cos_p),
+                    sin: Box::new(sin_p),
+                },
+            );
+        }
+    }
+    (cos.narrow(2, offset, n), sin.narrow(2, offset, n))
 }
 
 /// Apply a rotary embedding to `x` `[b, heads, n, dim]` at absolute positions
@@ -587,6 +753,12 @@ pub struct LayerState<B: Backend> {
     pub linear: Option<LinearState<B>>,
     /// Positions this layer has absorbed.
     pub positions: usize,
+    /// First logical position inside the backing `keys`/`values` buffers.
+    key_head: usize,
+    /// Logical number of keys currently held (`<= key_cap`).
+    key_len: usize,
+    /// Allocated capacity along dim 2 of the backing `keys`/`values` buffers.
+    key_cap: usize,
 }
 
 impl<B: Backend> Default for LayerState<B> {
@@ -597,6 +769,9 @@ impl<B: Backend> Default for LayerState<B> {
             first_key_position: 0,
             linear: None,
             positions: 0,
+            key_head: 0,
+            key_len: 0,
+            key_cap: 0,
         }
     }
 }
@@ -608,11 +783,11 @@ impl<B: Backend> LayerState<B> {
 
     /// Keys currently held.
     pub fn len(&self) -> usize {
-        self.keys.as_ref().map_or(0, |k| k.dims()[2])
+        self.key_len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.linear.is_none() && self.keys.as_ref().is_none_or(|k| k.dims()[2] == 0)
+        self.linear.is_none() && self.key_len == 0
     }
 
     /// Forget everything.
@@ -620,8 +795,9 @@ impl<B: Backend> LayerState<B> {
         *self = Self::default();
     }
 
-    /// Append new keys and values, keep only the last `keep` positions when a
-    /// window is given, and hand back what is now held.
+    /// Append new keys and values into a preallocated doubling buffer via
+    /// `slice_assign`, keep only the last `keep` positions when a window is
+    /// given, and hand back the logical view now held.
     ///
     /// The return value is why there is no separate "read the cache" call that
     /// can fail: a caller that has just pushed cannot be reading an empty cache,
@@ -632,25 +808,146 @@ impl<B: Backend> LayerState<B> {
         v_new: Tensor<B, 4>,
         keep: Option<usize>,
     ) -> (Tensor<B, 4>, Tensor<B, 4>) {
-        let (k, v) = match (self.keys.take(), self.values.take()) {
-            (Some(pk), Some(pv)) => (
-                Tensor::cat(vec![pk, k_new], 2),
-                Tensor::cat(vec![pv, v_new], 2),
-            ),
-            _ => (k_new, v_new),
-        };
-        let total = k.dims()[2];
-        let (k, v) = match keep {
-            Some(keep) if keep < total => {
-                let drop = total - keep;
-                self.first_key_position += drop;
-                (k.narrow(2, drop, keep), v.narrow(2, drop, keep))
+        let [b, h, n, d] = k_new.dims();
+        let device = k_new.device();
+        let old_len = self.key_len;
+        let old_head = self.key_head;
+        let old_cap = self.key_cap;
+        let prev_k = self.keys.take();
+        let prev_v = self.values.take();
+        let dims_match = match (&prev_k, &prev_v) {
+            (Some(pk), Some(pv)) => {
+                let kd = pk.dims();
+                let vd = pv.dims();
+                kd[0] == b
+                    && kd[1] == h
+                    && kd[3] == d
+                    && vd[0] == b
+                    && vd[1] == h
+                    && vd[3] == d
+                    && pk.device() == device
+                    && pv.device() == device
             }
-            _ => (k, v),
+            _ => false,
         };
-        self.keys = Some(k.clone());
-        self.values = Some(v.clone());
-        (k, v)
+        let eff_old_len = if dims_match { old_len } else { 0 };
+        let eff_old_head = if dims_match { old_head } else { 0 };
+        let total = eff_old_len + n;
+
+        if matches!(keep, Some(0)) || total == 0 {
+            self.first_key_position += total;
+            self.key_head = 0;
+            self.key_len = 0;
+            self.key_cap = 0;
+            return (
+                Tensor::<B, 4>::empty([b, h, 0, d], &device),
+                Tensor::<B, 4>::empty([b, h, 0, d], &device),
+            );
+        }
+
+        let (k_buf, v_buf, new_head, new_len, new_cap) = match keep {
+            Some(k_keep) if k_keep < total => {
+                let drop = total - k_keep;
+                self.first_key_position += drop;
+                let (buf_k, buf_v, cap) = if drop >= eff_old_len {
+                    let tail_k = if n > k_keep {
+                        k_new.narrow(2, n - k_keep, k_keep)
+                    } else {
+                        k_new
+                    };
+                    let tail_v = if n > k_keep {
+                        v_new.narrow(2, n - k_keep, k_keep)
+                    } else {
+                        v_new
+                    };
+                    match (prev_k, prev_v) {
+                        (Some(pk), Some(pv)) if dims_match && old_cap >= k_keep => (
+                            pk.slice_assign([0..b, 0..h, 0..k_keep, 0..d], tail_k),
+                            pv.slice_assign([0..b, 0..h, 0..k_keep, 0..d], tail_v),
+                            old_cap,
+                        ),
+                        _ => (tail_k, tail_v, k_keep),
+                    }
+                } else {
+                    let surv = eff_old_len - drop;
+                    let mut out_k = Tensor::<B, 4>::zeros([b, h, k_keep, d], &device);
+                    let mut out_v = Tensor::<B, 4>::zeros([b, h, k_keep, d], &device);
+                    if let (Some(pk), Some(pv)) = (prev_k, prev_v) {
+                        let sk = pk.narrow(2, eff_old_head + drop, surv);
+                        let sv = pv.narrow(2, eff_old_head + drop, surv);
+                        out_k = out_k.slice_assign([0..b, 0..h, 0..surv, 0..d], sk);
+                        out_v = out_v.slice_assign([0..b, 0..h, 0..surv, 0..d], sv);
+                    }
+                    if n > 0 {
+                        out_k = out_k.slice_assign([0..b, 0..h, surv..k_keep, 0..d], k_new);
+                        out_v = out_v.slice_assign([0..b, 0..h, surv..k_keep, 0..d], v_new);
+                    }
+                    (out_k, out_v, k_keep)
+                };
+                (buf_k, buf_v, 0, k_keep, cap)
+            }
+            _ => {
+                let write_at = eff_old_head + eff_old_len;
+                if let (Some(pk), Some(pv)) = (prev_k, prev_v) {
+                    if dims_match && write_at + n <= old_cap {
+                        let (out_k, out_v) = if n > 0 {
+                            (
+                                pk.slice_assign([0..b, 0..h, write_at..write_at + n, 0..d], k_new),
+                                pv.slice_assign([0..b, 0..h, write_at..write_at + n, 0..d], v_new),
+                            )
+                        } else {
+                            (pk, pv)
+                        };
+                        (out_k, out_v, eff_old_head, total, old_cap)
+                    } else {
+                        let new_cap = if dims_match && eff_old_head > 0 && total <= old_cap {
+                            old_cap
+                        } else {
+                            let base_cap = if dims_match { old_cap } else { 0 };
+                            let grown = total.max(base_cap.saturating_mul(2)).max(1);
+                            match keep {
+                                Some(k_keep) => grown.min(k_keep.max(total)),
+                                None => grown,
+                            }
+                        };
+                        let mut out_k = Tensor::<B, 4>::zeros([b, h, new_cap, d], &device);
+                        let mut out_v = Tensor::<B, 4>::zeros([b, h, new_cap, d], &device);
+                        if eff_old_len > 0 {
+                            let sk = pk.narrow(2, eff_old_head, eff_old_len);
+                            let sv = pv.narrow(2, eff_old_head, eff_old_len);
+                            out_k = out_k.slice_assign([0..b, 0..h, 0..eff_old_len, 0..d], sk);
+                            out_v = out_v.slice_assign([0..b, 0..h, 0..eff_old_len, 0..d], sv);
+                        }
+                        if n > 0 {
+                            out_k =
+                                out_k.slice_assign([0..b, 0..h, eff_old_len..total, 0..d], k_new);
+                            out_v =
+                                out_v.slice_assign([0..b, 0..h, eff_old_len..total, 0..d], v_new);
+                        }
+                        (out_k, out_v, 0, total, new_cap)
+                    }
+                } else {
+                    (k_new, v_new, 0, n, n)
+                }
+            }
+        };
+
+        let k_view = if new_head == 0 && new_len == new_cap {
+            k_buf.clone()
+        } else {
+            k_buf.clone().narrow(2, new_head, new_len)
+        };
+        let v_view = if new_head == 0 && new_len == new_cap {
+            v_buf.clone()
+        } else {
+            v_buf.clone().narrow(2, new_head, new_len)
+        };
+        self.key_head = new_head;
+        self.key_len = new_len;
+        self.key_cap = new_cap;
+        self.keys = Some(k_buf);
+        self.values = Some(v_buf);
+        (k_view, v_view)
     }
 
     /// The held keys and values, if any.
@@ -658,8 +955,17 @@ impl<B: Backend> LayerState<B> {
     /// `None` on a state that has never been pushed to, which is what
     /// [`Self::is_empty`] reports.
     pub fn kv(&self) -> Option<(Tensor<B, 4>, Tensor<B, 4>)> {
+        if self.key_len == 0 {
+            return None;
+        }
         match (self.keys.clone(), self.values.clone()) {
-            (Some(k), Some(v)) => Some((k, v)),
+            (Some(k), Some(v)) if self.key_head == 0 && self.key_len == self.key_cap => {
+                Some((k, v))
+            }
+            (Some(k), Some(v)) => Some((
+                k.narrow(2, self.key_head, self.key_len),
+                v.narrow(2, self.key_head, self.key_len),
+            )),
             _ => None,
         }
     }
@@ -672,15 +978,18 @@ impl<B: Backend> LayerState<B> {
             return;
         }
         let drop = total - keep;
-        let (keys, values) = (self.keys.take(), self.values.take());
-        // Keeping nothing (a sliding window of 1) is dropping the tensors:
+        // Keeping nothing (a sliding window of 1) drops the backing tensors:
         // `narrow` refuses a zero-length window, so `narrow(2, total, 0)` used
         // to abort the first decode step of every window-1 layer.
-        if keep > 0 {
-            if let (Some(k), Some(v)) = (keys, values) {
-                self.keys = Some(k.narrow(2, drop, keep));
-                self.values = Some(v.narrow(2, drop, keep));
-            }
+        if keep == 0 {
+            self.keys = None;
+            self.values = None;
+            self.key_head = 0;
+            self.key_len = 0;
+            self.key_cap = 0;
+        } else {
+            self.key_head += drop;
+            self.key_len = keep;
         }
         self.first_key_position += drop;
     }
@@ -721,6 +1030,327 @@ pub fn positions_tensor<B: Backend>(
     device: &B::Device,
 ) -> Tensor<B, 1, Int> {
     Tensor::<B, 1, Int>::arange(offset as i64..(offset + n) as i64, device)
+}
+
+/// Wave 1 certificates for `hybrid` (ready to be wired into
+/// `src/verify.rs::run_all`).
+pub fn wave1_certificate_checks() -> anyhow::Result<Vec<crate::verify::Certificate>> {
+    use crate::verify::Certificate;
+    use burn_ndarray::NdArray;
+
+    type CertB = NdArray<f32>;
+
+    let device: <CertB as burn::tensor::backend::BackendTypes>::Device = Default::default();
+    let worst = |a: f64, b: f64| -> f64 {
+        if a.is_nan() || b.is_nan() {
+            f64::NAN
+        } else {
+            a.max(b)
+        }
+    };
+    let max_diff = |a: &[f32], b: &[f32]| -> f64 {
+        if a.len() != b.len() {
+            return f64::INFINITY;
+        }
+        a.iter()
+            .zip(b)
+            .map(|(&x, &y)| {
+                if x.is_infinite()
+                    && y.is_infinite()
+                    && x.is_sign_negative() == y.is_sign_negative()
+                {
+                    0.0
+                } else {
+                    f64::from((x - y).abs())
+                }
+            })
+            .fold(0.0, worst)
+    };
+    let flat4 = |t: Tensor<CertB, 4>| -> Vec<f32> {
+        t.into_data().convert::<f32>().iter::<f32>().collect()
+    };
+
+    let mut rng = 0x9E37_79B9u32;
+    let mut next_tensor = |dims: [usize; 4]| -> Tensor<CertB, 4> {
+        let len: usize = dims.iter().product();
+        let data: Vec<f32> = (0..len)
+            .map(|_| {
+                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((rng >> 8) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0
+            })
+            .collect();
+        Tensor::<CertB, 1>::from_floats(data.as_slice(), &device).reshape(dims)
+    };
+
+    // 1. Preallocated slice_assign KV buffer matches reference Tensor::cat KV
+    //    across dense doubling, sliding trim compaction, explicit keep windows,
+    //    empty trims, and the m == 1 all-visible mask fast path.
+    let mut kv_gap = 0.0f64;
+    let mut dense_state = LayerState::<CertB>::new();
+    let mut ref_k: Option<Tensor<CertB, 4>> = None;
+    let mut ref_v: Option<Tensor<CertB, 4>> = None;
+    for step_n in [3usize, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 4, 1, 1, 1] {
+        let kn = next_tensor([2, 3, step_n, 4]);
+        let vn = next_tensor([2, 3, step_n, 4]);
+        let (gk, gv) = dense_state.push_kv(kn.clone(), vn.clone(), None);
+        let rk = match ref_k.take() {
+            Some(prev) => Tensor::cat(vec![prev, kn], 2),
+            None => kn,
+        };
+        let rv = match ref_v.take() {
+            Some(prev) => Tensor::cat(vec![prev, vn], 2),
+            None => vn,
+        };
+        kv_gap = worst(kv_gap, max_diff(&flat4(gk), &flat4(rk.clone())));
+        kv_gap = worst(kv_gap, max_diff(&flat4(gv), &flat4(rv.clone())));
+        if let Some((sk, sv)) = dense_state.kv() {
+            kv_gap = worst(kv_gap, max_diff(&flat4(sk), &flat4(rk.clone())));
+            kv_gap = worst(kv_gap, max_diff(&flat4(sv), &flat4(rv.clone())));
+        } else {
+            kv_gap = f64::INFINITY;
+        }
+        if dense_state.len() != rk.dims()[2] || dense_state.first_key_position != 0 {
+            kv_gap = f64::INFINITY;
+        }
+        ref_k = Some(rk);
+        ref_v = Some(rv);
+    }
+    // Sliding push + trim(3) across compaction boundaries.
+    let mut slide_state = LayerState::<CertB>::new();
+    let mut ref_sk: Option<Tensor<CertB, 4>> = None;
+    let mut ref_sv: Option<Tensor<CertB, 4>> = None;
+    let mut ref_first = 0usize;
+    for step_n in [2usize, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 1, 1, 1, 1] {
+        let kn = next_tensor([1, 2, step_n, 4]);
+        let vn = next_tensor([1, 2, step_n, 4]);
+        let (gk, gv) = slide_state.push_kv(kn.clone(), vn.clone(), None);
+        let rk = match ref_sk.take() {
+            Some(prev) => Tensor::cat(vec![prev, kn], 2),
+            None => kn,
+        };
+        let rv = match ref_sv.take() {
+            Some(prev) => Tensor::cat(vec![prev, vn], 2),
+            None => vn,
+        };
+        kv_gap = worst(kv_gap, max_diff(&flat4(gk), &flat4(rk.clone())));
+        kv_gap = worst(kv_gap, max_diff(&flat4(gv), &flat4(rv.clone())));
+        slide_state.trim(3);
+        let total = rk.dims()[2];
+        let (rk, rv) = if 3 < total {
+            let drop = total - 3;
+            ref_first += drop;
+            (rk.narrow(2, drop, 3), rv.narrow(2, drop, 3))
+        } else {
+            (rk, rv)
+        };
+        if let Some((sk, sv)) = slide_state.kv() {
+            kv_gap = worst(kv_gap, max_diff(&flat4(sk), &flat4(rk.clone())));
+            kv_gap = worst(kv_gap, max_diff(&flat4(sv), &flat4(rv.clone())));
+        } else {
+            kv_gap = f64::INFINITY;
+        }
+        if slide_state.len() != rk.dims()[2] || slide_state.first_key_position != ref_first {
+            kv_gap = f64::INFINITY;
+        }
+        ref_sk = Some(rk);
+        ref_sv = Some(rv);
+    }
+    // Explicit keep = Some(3), including n = 5 > keep and keep = Some(0).
+    let mut keep_state = LayerState::<CertB>::new();
+    let mut ref_kk: Option<Tensor<CertB, 4>> = None;
+    let mut ref_kv: Option<Tensor<CertB, 4>> = None;
+    let mut ref_kfirst = 0usize;
+    for (step_n, keep) in [
+        (1usize, Some(3usize)),
+        (1, Some(3)),
+        (1, Some(3)),
+        (2, Some(3)),
+        (5, Some(3)),
+        (1, Some(3)),
+        (1, Some(0)),
+        (2, Some(3)),
+    ] {
+        let kn = next_tensor([1, 2, step_n, 4]);
+        let vn = next_tensor([1, 2, step_n, 4]);
+        let (gk, gv) = keep_state.push_kv(kn.clone(), vn.clone(), keep);
+        let rk = match ref_kk.take() {
+            Some(prev) => Tensor::cat(vec![prev, kn], 2),
+            None => kn,
+        };
+        let rv = match ref_kv.take() {
+            Some(prev) => Tensor::cat(vec![prev, vn], 2),
+            None => vn,
+        };
+        let total = rk.dims()[2];
+        let (rk, rv) = match keep {
+            Some(0) => {
+                ref_kfirst += total;
+                (
+                    Tensor::<CertB, 4>::empty([1, 2, 0, 4], &device),
+                    Tensor::<CertB, 4>::empty([1, 2, 0, 4], &device),
+                )
+            }
+            Some(k) if k < total => {
+                let drop = total - k;
+                ref_kfirst += drop;
+                (rk.narrow(2, drop, k), rv.narrow(2, drop, k))
+            }
+            _ => (rk, rv),
+        };
+        kv_gap = worst(kv_gap, max_diff(&flat4(gk), &flat4(rk.clone())));
+        kv_gap = worst(kv_gap, max_diff(&flat4(gv), &flat4(rv.clone())));
+        if keep_state.len() != rk.dims()[2] || keep_state.first_key_position != ref_kfirst {
+            kv_gap = f64::INFINITY;
+        }
+        ref_kk = if rk.dims()[2] == 0 { None } else { Some(rk) };
+        ref_kv = if rv.dims()[2] == 0 { None } else { Some(rv) };
+    }
+    // Check m == 1 mask fast path against explicit host-loop values.
+    let mask_all_vis = flat4(attention_mask::<CertB>(1, 6, 5, 0, None, &device));
+    let mask_shifted_vis = flat4(attention_mask::<CertB>(1, 3, 5, 3, None, &device));
+    let mask_shifted_fut = flat4(attention_mask::<CertB>(1, 5, 2, 0, None, &device));
+    let want_fut = [0.0f32, 0.0, 0.0, f32::NEG_INFINITY, f32::NEG_INFINITY];
+    kv_gap = worst(kv_gap, max_diff(&mask_all_vis, &[0.0f32; 6]));
+    kv_gap = worst(kv_gap, max_diff(&mask_shifted_vis, &[0.0f32; 3]));
+    kv_gap = worst(kv_gap, max_diff(&mask_shifted_fut, &want_fut));
+
+    // 2. Cached (cos, sin) RoPE tables match freshly built tables bit-for-bit
+    //    across cache growth, multiple dims/bases, partial RoPE, and past-cap fallback.
+    let mut rope_gap = 0.0f64;
+    for &(offset, n, dim, base) in &[
+        (0usize, 1usize, 4usize, ROTARY_BASE),
+        (0, 8, 8, ROTARY_BASE),
+        (7, 5, 8, ROTARY_BASE),
+        (63, 4, 8, ROTARY_BASE),
+        (129, 3, 8, ROTARY_BASE),
+        (200, 6, 12, 10_000_000.0),
+        (ROPE_CACHE_MAX_POS + 3, 2, 4, ROTARY_BASE),
+    ] {
+        // First call populates/grows the cache; second call exercises the hit path.
+        drop(rotary_tables::<CertB>(offset, n, dim, base, &device));
+        let (got_cos, got_sin) = rotary_tables::<CertB>(offset, n, dim, base, &device);
+        let (fresh_cos, fresh_sin) = build_rotary_tables::<CertB>(offset, n, dim, base, &device);
+        rope_gap = worst(
+            rope_gap,
+            max_diff(&flat4(got_cos), &flat4(fresh_cos.clone())),
+        );
+        rope_gap = worst(
+            rope_gap,
+            max_diff(&flat4(got_sin), &flat4(fresh_sin.clone())),
+        );
+
+        let x = next_tensor([2, 2, n, dim + 4]);
+        let got_rot = apply_rotary_partial(x.clone(), offset, base, dim);
+        let rot = x.clone().narrow(3, 0, dim);
+        let half = dim / 2;
+        let x1 = rot.clone().narrow(3, 0, half);
+        let x2 = rot.clone().narrow(3, half, half);
+        let rotated = Tensor::cat(vec![x2.neg(), x1], 3);
+        let done = rot * fresh_cos + rotated * fresh_sin;
+        let want_rot = Tensor::cat(vec![done, x.narrow(3, dim, 4)], 3);
+        rope_gap = worst(rope_gap, max_diff(&flat4(got_rot), &flat4(want_rot)));
+    }
+
+    // 3. keep_top_k (via topk_indices_no_sort) matches sort-based topk_with_indices
+    //    across small-k masked argmax, large-k fallback, ties, -inf, and k >= width.
+    let ref_keep_top_k = |scores: Tensor<CertB, 4>, k: usize| -> Tensor<CertB, 4> {
+        let [b, h, m, total] = scores.dims();
+        if k >= total {
+            return scores;
+        }
+        let (_, idx) = scores.clone().topk_with_indices(k, 3);
+        let ones = Tensor::<CertB, 4>::ones([b, h, m, k], &device);
+        let keep = Tensor::<CertB, 4>::zeros([b, h, m, total], &device).scatter(
+            3,
+            idx,
+            ones,
+            IndexingUpdateOp::Add,
+        );
+        let dropped: Tensor<CertB, 4, Bool> = keep.equal_elem(0.0);
+        scores.mask_fill(dropped, f32::NEG_INFINITY)
+    };
+    let mut topk_gap = 0.0f64;
+    let special_rows = [
+        0.1f32,
+        5.0,
+        -2.0,
+        3.0,
+        f32::NEG_INFINITY,
+        0.5,
+        -1.0,
+        4.0,
+        2.0,
+        5.0,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+        -3.0,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+        2.0,
+        2.0,
+        1.0,
+        2.0,
+        f32::NEG_INFINITY,
+        0.0,
+        2.0,
+        -5.0,
+        2.0,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    let special =
+        Tensor::<CertB, 1>::from_floats(special_rows.as_slice(), &device).reshape([1, 1, 4, 9]);
+    let random_scores = next_tensor([2, 2, 3, 9]);
+    for k in [1usize, 2, 3, 4, 5, 6, 9, 12] {
+        topk_gap = worst(
+            topk_gap,
+            max_diff(
+                &flat4(keep_top_k(special.clone(), k)),
+                &flat4(ref_keep_top_k(special.clone(), k)),
+            ),
+        );
+        topk_gap = worst(
+            topk_gap,
+            max_diff(
+                &flat4(keep_top_k(random_scores.clone(), k)),
+                &flat4(ref_keep_top_k(random_scores.clone(), k)),
+            ),
+        );
+    }
+
+    Ok(vec![
+        Certificate {
+            group: "hybrid",
+            name: "kv_ring_matches_cat_kv",
+            theorem: "Preallocated slice_assign LayerState KV buffer (doubling capacity, logical head/len/trim compaction, keep windows, and m == 1 all-visible mask fast path) matches reference Tensor::cat KV bit-for-bit.",
+            residual: kv_gap,
+            tolerance: 0.0,
+        },
+        Certificate {
+            group: "hybrid",
+            name: "cached_rope_matches_fresh",
+            theorem: "Cached (cos, sin) RoPE tables keyed by (backend, device, rotary_dim, base_bits) with doubling capacity and fallback past ROPE_CACHE_MAX_POS match freshly computed tables bit-for-bit.",
+            residual: rope_gap,
+            tolerance: 0.0,
+        },
+        Certificate {
+            group: "hybrid",
+            name: "keep_top_k_matches_sort_with_neginf",
+            theorem: "keep_top_k using topk_indices_no_sort (reused-mask iterative argmax for small k, guarded fallback for large k and k >= width) matches sort-based topk_with_indices bit-for-bit including ties and -inf rows.",
+            residual: topk_gap,
+            tolerance: 0.0,
+        },
+    ])
 }
 
 #[cfg(test)]
@@ -973,7 +1603,7 @@ mod tests {
         }
         assert_eq!(state.len(), 2);
         assert_eq!(state.first_key_position, 3);
-        let kept = to_vec(state.keys.clone().context("expected keys")?);
+        let kept = to_vec(state.kv().context("expected keys")?.0);
         assert_eq!(kept, vec![3.0, 3.0, 4.0, 4.0]);
         assert!(state.resident_floats() == 8);
         // Trimming to nothing forgets every key but keeps counting positions.
@@ -996,6 +1626,23 @@ mod tests {
         );
         assert_eq!(keys_read_per_query(AttentionMode::Linear, 100), 0);
         assert_eq!(keys_read_per_query(AttentionMode::Dense, 100), 100);
+        Ok(())
+    }
+
+    #[test]
+    fn test_wave1_certificates_pass() -> anyhow::Result<()> {
+        let certs = wave1_certificate_checks()?;
+        assert_eq!(certs.len(), 3);
+        for c in certs {
+            assert!(
+                c.passed(),
+                "cert {}/{} failed: residual={} tol={}",
+                c.group,
+                c.name,
+                c.residual,
+                c.tolerance
+            );
+        }
         Ok(())
     }
 }
