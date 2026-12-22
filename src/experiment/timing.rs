@@ -18,10 +18,33 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Every timed update this process saw, in arrival order.
+fn check_non_negative_finite(value: f64, label: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        value.is_finite() && value >= 0.0,
+        "a {label} must be a finite non-negative number, got {value}"
+    );
+    Ok(())
+}
+
+fn nearest_rank(samples: &[f64], quantile: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let rank = (quantile.clamp(0.0, 1.0) * sorted.len() as f64).ceil() as usize;
+    let index = rank.saturating_sub(1).min(sorted.len() - 1);
+    sorted[index]
+}
+
+/// Every timed update this process saw, in arrival order, with evaluation and
+/// checkpoint wall times tracked separately so periodic eval/checkpoint spikes
+/// do not distort step-time percentiles or p95 alerts.
 #[derive(Clone, Debug, Default)]
 pub struct StepTimes {
     samples: Vec<f64>,
+    eval_ms: Vec<f64>,
+    ckpt_ms: Vec<f64>,
 }
 
 impl StepTimes {
@@ -30,11 +53,51 @@ impl StepTimes {
     /// sample would make every percentile NaN and every later alert silent,
     /// which is the failure this module exists to catch.
     pub fn push(&mut self, secs: f64) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            secs.is_finite() && secs >= 0.0,
-            "a step time must be a finite non-negative number of seconds, got {secs}"
-        );
+        check_non_negative_finite(secs, "step time")?;
         self.samples.push(secs);
+        Ok(())
+    }
+
+    /// Record one evaluation phase duration in milliseconds, separately from
+    /// per-step update times.
+    pub fn push_eval_ms(&mut self, ms: f64) -> anyhow::Result<()> {
+        check_non_negative_finite(ms, "eval_ms duration")?;
+        self.eval_ms.push(ms);
+        Ok(())
+    }
+
+    /// Record one checkpoint write duration in milliseconds, separately from
+    /// per-step update times.
+    pub fn push_ckpt_ms(&mut self, ms: f64) -> anyhow::Result<()> {
+        check_non_negative_finite(ms, "ckpt_ms duration")?;
+        self.ckpt_ms.push(ms);
+        Ok(())
+    }
+
+    /// Record a step whose `total_secs` includes `eval_ms` and `ckpt_ms`,
+    /// splitting pure step time into `samples` and positive phase durations
+    /// into `eval_ms` / `ckpt_ms` atomically.
+    pub fn push_step_with_phases(
+        &mut self,
+        total_secs: f64,
+        eval_ms: f64,
+        ckpt_ms: f64,
+    ) -> anyhow::Result<()> {
+        check_non_negative_finite(total_secs, "step time")?;
+        check_non_negative_finite(eval_ms, "eval_ms duration")?;
+        check_non_negative_finite(ckpt_ms, "ckpt_ms duration")?;
+        let phase_secs = (eval_ms + ckpt_ms) * 1e-3;
+        anyhow::ensure!(
+            phase_secs <= total_secs + 1e-12,
+            "phase durations ({phase_secs} s) exceed total step time ({total_secs} s)"
+        );
+        self.samples.push((total_secs - phase_secs).max(0.0));
+        if eval_ms > 0.0 {
+            self.eval_ms.push(eval_ms);
+        }
+        if ckpt_ms > 0.0 {
+            self.ckpt_ms.push(ckpt_ms);
+        }
         Ok(())
     }
 
@@ -43,32 +106,74 @@ impl StepTimes {
         self.samples.len()
     }
 
+    /// Number of recorded evaluation events.
+    pub fn eval_count(&self) -> usize {
+        self.eval_ms.len()
+    }
+
+    /// Number of recorded checkpoint events.
+    pub fn ckpt_count(&self) -> usize {
+        self.ckpt_ms.len()
+    }
+
+    /// Total evaluation wall time in milliseconds.
+    pub fn eval_total_ms(&self) -> f64 {
+        self.eval_ms.iter().sum()
+    }
+
+    /// Total checkpoint wall time in milliseconds.
+    pub fn ckpt_total_ms(&self) -> f64 {
+        self.ckpt_ms.iter().sum()
+    }
+
     /// The nearest-rank percentile of the folded step times: the smallest
     /// sample at or above `quantile` of the samples, `0.0` with none.
     pub fn percentile(&self, quantile: f64) -> f64 {
-        if self.samples.is_empty() {
-            return 0.0;
-        }
-        let mut sorted = self.samples.clone();
-        sorted.sort_by(|a, b| a.total_cmp(b));
-        let rank = (quantile.clamp(0.0, 1.0) * sorted.len() as f64).ceil() as usize;
-        let index = rank.saturating_sub(1).min(sorted.len() - 1);
-        sorted[index]
+        nearest_rank(&self.samples, quantile)
     }
 
-    /// The percentiles, mean and max a run record stores.
+    /// Nearest-rank percentile of recorded evaluation durations in ms.
+    pub fn eval_percentile_ms(&self, quantile: f64) -> f64 {
+        nearest_rank(&self.eval_ms, quantile)
+    }
+
+    /// Nearest-rank percentile of recorded checkpoint durations in ms.
+    pub fn ckpt_percentile_ms(&self, quantile: f64) -> f64 {
+        nearest_rank(&self.ckpt_ms, quantile)
+    }
+
+    /// The percentiles, mean, max and separated eval/checkpoint phase totals
+    /// a run record stores.
     pub fn summary(&self) -> StepTimeSummary {
         let updates = self.samples.len();
-        if updates == 0 {
+        let eval_events = self.eval_ms.len();
+        let ckpt_events = self.ckpt_ms.len();
+        if updates == 0 && eval_events == 0 && ckpt_events == 0 {
             return StepTimeSummary::default();
         }
-        let sum: f64 = self.samples.iter().sum();
+        let (mean_secs, p50_secs, p95_secs, max_secs) = if updates == 0 {
+            (None, None, None, None)
+        } else {
+            let sum: f64 = self.samples.iter().sum();
+            (
+                Some(sum / updates as f64), // audit-allow: update counts are far below 2^53
+                Some(self.percentile(0.5)),
+                Some(self.percentile(0.95)),
+                Some(self.percentile(1.0)),
+            )
+        };
         StepTimeSummary {
             updates,
-            mean_secs: Some(sum / updates as f64), // audit-allow: update counts are far below 2^53
-            p50_secs: Some(self.percentile(0.5)),
-            p95_secs: Some(self.percentile(0.95)),
-            max_secs: Some(self.percentile(1.0)),
+            mean_secs,
+            p50_secs,
+            p95_secs,
+            max_secs,
+            eval_ms: (eval_events > 0).then(|| self.eval_total_ms()),
+            ckpt_ms: (ckpt_events > 0).then(|| self.ckpt_total_ms()),
+            eval_p95_ms: (eval_events > 0).then(|| self.eval_percentile_ms(0.95)),
+            ckpt_p95_ms: (ckpt_events > 0).then(|| self.ckpt_percentile_ms(0.95)),
+            eval_events,
+            ckpt_events,
         }
     }
 
@@ -106,6 +211,24 @@ pub struct StepTimeSummary {
     pub p95_secs: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_secs: Option<f64>,
+    /// Total evaluation wall time in milliseconds, split out from step times.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_ms: Option<f64>,
+    /// Total checkpoint wall time in milliseconds, split out from step times.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ckpt_ms: Option<f64>,
+    /// Nearest-rank p95 duration of individual evaluation events (ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_p95_ms: Option<f64>,
+    /// Nearest-rank p95 duration of individual checkpoint events (ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ckpt_p95_ms: Option<f64>,
+    /// Number of recorded evaluation events.
+    #[serde(default)]
+    pub eval_events: usize,
+    /// Number of recorded checkpoint events.
+    #[serde(default)]
+    pub ckpt_events: usize,
 }
 
 /// A run whose p95 step time is over its declared budget: the number a job
@@ -220,6 +343,63 @@ mod tests {
         let parsed: StepTimeSummary = serde_json::from_str("{}")?;
         assert_eq!(parsed.updates, 0);
         assert!(parsed.p95_secs.is_none());
+        assert!(parsed.eval_ms.is_none());
+        assert!(parsed.ckpt_ms.is_none());
+        assert_eq!(parsed.eval_events, 0);
+        assert_eq!(parsed.ckpt_events, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn eval_and_ckpt_ms_are_tracked_separately_from_step_times() -> Result<()> {
+        let mut times = series(&vec![1.0; 100])?;
+        times.push_eval_ms(500.0)?;
+        times.push_eval_ms(1_500.0)?;
+        times.push_ckpt_ms(2_000.0)?;
+        assert_eq!(times.updates(), 100);
+        assert_eq!(times.eval_count(), 2);
+        assert_eq!(times.ckpt_count(), 1);
+        assert_eq!(times.percentile(0.95), 1.0);
+        assert!(times.alert(1.5).is_none());
+        let summary = times.summary();
+        assert_eq!(summary.eval_ms, Some(2_000.0));
+        assert_eq!(summary.ckpt_ms, Some(2_000.0));
+        assert_eq!(summary.eval_p95_ms, Some(1_500.0));
+        assert_eq!(summary.ckpt_p95_ms, Some(2_000.0));
+        assert_eq!(summary.eval_events, 2);
+        assert_eq!(summary.ckpt_events, 1);
+        let text = serde_json::to_string(&summary)?;
+        assert_eq!(serde_json::from_str::<StepTimeSummary>(&text)?, summary);
+        Ok(())
+    }
+
+    #[test]
+    fn push_step_with_phases_subtracts_phases_and_refuses_invalid_inputs() -> Result<()> {
+        let mut times = StepTimes::default();
+        times.push_step_with_phases(3.5, 500.0, 2_000.0)?;
+        assert_eq!(times.updates(), 1);
+        assert!((times.percentile(1.0) - 1.0).abs() < 1e-12);
+        assert_eq!(times.eval_total_ms(), 500.0);
+        assert_eq!(times.ckpt_total_ms(), 2_000.0);
+        assert!(times.push_step_with_phases(1.0, 600.0, 600.0).is_err());
+        assert!(times.push_step_with_phases(1.0, f64::NAN, 0.0).is_err());
+        assert!(times.push_step_with_phases(1.0, 0.0, -1.0).is_err());
+        assert_eq!(times.updates(), 1);
+        assert_eq!(times.eval_count(), 1);
+        assert_eq!(times.ckpt_count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn eval_only_summary_preserves_phase_totals() -> Result<()> {
+        let mut times = StepTimes::default();
+        times.push_eval_ms(42.0)?;
+        let summary = times.summary();
+        assert_eq!(summary.updates, 0);
+        assert!(summary.p95_secs.is_none());
+        assert_eq!(summary.eval_ms, Some(42.0));
+        assert_eq!(summary.eval_events, 1);
+        assert_eq!(summary.ckpt_events, 0);
         Ok(())
     }
 }
