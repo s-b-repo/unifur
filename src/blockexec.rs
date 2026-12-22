@@ -51,8 +51,7 @@
 //! that holds it to that.
 
 use anyhow::Context;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// How to execute a batch of independent block computations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -429,14 +428,14 @@ where
     let slots: Arc<Vec<Mutex<Option<T>>>> =
         Arc::new((0..items).map(|_| Mutex::new(None)).collect());
     let failures: Arc<Mutex<Vec<(usize, anyhow::Error)>>> = Arc::new(Mutex::new(Vec::new()));
-    let done = Arc::new(AtomicUsize::new(0));
+    let completion = Arc::new((Mutex::new(0usize), Condvar::new()));
     let f = Arc::new(f);
 
     for index in 0..items {
         let job: Job = {
             let slots = Arc::clone(&slots);
             let failures = Arc::clone(&failures);
-            let done = Arc::clone(&done);
+            let completion = Arc::clone(&completion);
             let f = Arc::clone(&f);
             Box::new(move || {
                 // The outcome is turned into a value the *pooled* path can
@@ -452,7 +451,14 @@ where
                     Ok(value) => *lock(&slots[index], "slot lock") = Some(value),
                     Err(e) => lock(&failures, "failure lock").push((index, e)),
                 }
-                done.fetch_add(1, Ordering::Release);
+                let notify = {
+                    let mut finished = lock(&completion.0, "completion lock");
+                    *finished += 1;
+                    *finished >= items
+                };
+                if notify {
+                    completion.1.notify_one();
+                }
             })
         };
         // Round-robin across the workers. With one job per item and no
@@ -466,24 +472,43 @@ where
                 index,
                 anyhow::anyhow!("worker {index} was not accepting work: {e}"),
             ));
-            done.fetch_add(1, Ordering::Release);
+            let notify = {
+                let mut finished = lock(&completion.0, "completion lock");
+                *finished += 1;
+                *finished >= items
+            };
+            if notify {
+                completion.1.notify_one();
+            }
         }
     }
-    // Wait for every item to report, however the work was distributed.
-    // Polling with a short sleep is deliberate: it avoids a second
-    // synchronization channel whose only job would be to say "done", and the
-    // cost is one sleep per batch rather than one per item.
+    // Wait on the condvar until every item reports or the deadline expires,
+    // avoiding polling sleeps while keeping exact completion and error timing.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
-    while done.load(Ordering::Acquire) < items {
-        if std::time::Instant::now() > deadline {
+    let (done_mu, done_cv) = &*completion;
+    let mut finished = lock(done_mu, "completion lock");
+    while *finished < items {
+        let now = std::time::Instant::now();
+        if now >= deadline {
             return Err(anyhow::anyhow!(
                 "the worker pool did not finish {items} items within the deadline; \
                  {} had not reported",
-                items - done.load(Ordering::Acquire)
+                items - *finished
             ));
         }
-        std::thread::sleep(std::time::Duration::from_micros(50));
+        let (guard, timeout) = done_cv
+            .wait_timeout(finished, deadline.duration_since(now))
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        finished = guard;
+        if timeout.timed_out() && *finished < items {
+            return Err(anyhow::anyhow!(
+                "the worker pool did not finish {items} items within the deadline; \
+                 {} had not reported",
+                items - *finished
+            ));
+        }
     }
+    drop(finished);
 
     // The contents are *taken* under their locks rather than by unwrapping the
     // `Arc`s: a worker bumps `done` before its job closure -- and the `Arc`
@@ -512,6 +537,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// The module's central guarantee: all three modes return the same values
     /// in the same order. Run on an item count that does not divide the worker

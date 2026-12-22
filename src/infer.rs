@@ -21,7 +21,7 @@ use crate::{
     quality::{LayerGates, QualityGateConfig},
     solver::SolverKind,
 };
-use burn::tensor::{activation::softmax, backend::Backend, Tensor};
+use burn::tensor::{backend::Backend, Tensor};
 use rand::Rng;
 
 /// How an engine runs inference.
@@ -216,23 +216,19 @@ impl<B: Backend<FloatElem = f32>> InferenceEngine<B> {
             merge_stats(&mut stats, batch_stats);
 
             let num_labels = logits.dims()[1];
-            let probs: Vec<f32> = softmax(logits.clone(), 1)
-                .into_data()
-                .convert::<f32>()
-                .iter::<f32>()
-                .collect();
             let raw: Vec<f32> = logits.into_data().convert::<f32>().iter::<f32>().collect();
 
             for row in 0..take {
                 let span = row * num_labels..(row + 1) * num_labels;
-                let row_probs = &probs[span.clone()];
+                let row_logits = &raw[span];
+                let row_probs = softmax_row(row_logits);
                 let (best, conf) = row_probs.iter().enumerate().fold(
                     (0usize, f32::NEG_INFINITY),
                     |acc, (i, &p)| if p > acc.1 { (i, p) } else { acc },
                 );
                 labels.push(best);
                 confidence.push(conf);
-                logits_out.push(raw[span].to_vec());
+                logits_out.push(row_logits.to_vec());
             }
             offset += take;
         }
@@ -439,6 +435,68 @@ mod tests {
             assert!(
                 preds.stats.ledger.rejected(block) <= preds.stats.ledger.evaluated(block),
                 "more rejections than evaluations in block {block}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_softmax_row_matches_device_softmax() -> anyhow::Result<()> {
+        let device = Default::default();
+        let rows: Vec<Vec<f32>> = vec![
+            vec![0.1, -0.4, 2.3, 0.0, -1.7, 0.8],
+            vec![1000.0, 999.0, 998.5, 997.0, 996.0, -1000.0],
+            vec![0.0; 6],
+            vec![-5.0, -3.0, -1.0, -2.0, -4.0, -6.0],
+        ];
+        let flat: Vec<f32> = rows.iter().flatten().copied().collect();
+        let t = Tensor::<B, 1>::from_floats(flat.as_slice(), &device).reshape([rows.len(), 6]);
+        let dev: Vec<f32> = burn::tensor::activation::softmax(t, 1)
+            .into_data()
+            .convert::<f32>()
+            .iter::<f32>()
+            .collect();
+        for (r, row) in rows.iter().enumerate() {
+            let host = softmax_row(row);
+            for c in 0..6 {
+                let got = host[c];
+                let want = dev[r * 6 + c];
+                assert!(
+                    (got - want).abs() <= 1e-6,
+                    "row {r} col {c}: host {got} vs device {want}"
+                );
+            }
+        }
+
+        // End-to-end check: classify's confidence matches device softmax of its
+        // returned raw logits (now downloaded once per batch).
+        let e = engine(2)?;
+        let preds = e.classify(inputs(5), &mut StdRng::seed_from_u64(9))?;
+        for r in 0..preds.len() {
+            let cols = preds.logits[r].len();
+            let lt =
+                Tensor::<B, 1>::from_floats(preds.logits[r].as_slice(), &device).reshape([1, cols]);
+            let dev_probs: Vec<f32> = burn::tensor::activation::softmax(lt, 1)
+                .into_data()
+                .convert::<f32>()
+                .iter::<f32>()
+                .collect();
+            let (want_label, want_conf) =
+                dev_probs
+                    .iter()
+                    .enumerate()
+                    .fold((0usize, f32::NEG_INFINITY), |acc, (i, &p)| {
+                        if p > acc.1 {
+                            (i, p)
+                        } else {
+                            acc
+                        }
+                    });
+            assert_eq!(preds.labels[r], want_label, "row {r} label mismatch");
+            assert!(
+                (preds.confidence[r] - want_conf).abs() <= 1e-6,
+                "row {r} confidence {} vs device {want_conf}",
+                preds.confidence[r]
             );
         }
         Ok(())

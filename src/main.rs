@@ -6361,6 +6361,11 @@ enum TblockAction {
         hidden: usize,
         #[arg(long, default_value_t = 3)]
         layers: usize,
+        /// Treat the checkpoint as a legacy unscaled-attention model
+        /// (`TbConfig::scaled_attn = false`). Defaults to false, matching
+        /// `TbConfig::default()` (`scaled_attn = true`).
+        #[arg(long, default_value_t = false)]
+        unscaled_attn: bool,
     },
 }
 
@@ -6465,6 +6470,7 @@ fn cmd_tblock(action: TblockAction) -> Result<()> {
             context,
             hidden,
             layers,
+            unscaled_attn,
         } => {
             // Built exactly as `tblock train` builds it from the same flags.
             let config = TbConfig {
@@ -6473,6 +6479,7 @@ fn cmd_tblock(action: TblockAction) -> Result<()> {
                 num_layers: layers,
                 num_heads: 4,
                 intermediate_size: hidden * 2,
+                scaled_attn: !unscaled_attn,
                 ..TbConfig::default()
             };
             config.validate()?;
@@ -13326,5 +13333,27 @@ mod cuda_cli_tests {
             "o",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn tblock_bench_unscaled_attn_flag_parses() -> anyhow::Result<()> {
+        let default_cli = Cli::try_parse_from(["dblocks", "tblock", "bench"])?;
+        let Command::Tblock {
+            action: TblockAction::Bench { unscaled_attn, .. },
+        } = default_cli.command
+        else {
+            anyhow::bail!("expected tblock bench");
+        };
+        assert!(!unscaled_attn);
+
+        let legacy_cli = Cli::try_parse_from(["dblocks", "tblock", "bench", "--unscaled-attn"])?;
+        let Command::Tblock {
+            action: TblockAction::Bench { unscaled_attn, .. },
+        } = legacy_cli.command
+        else {
+            anyhow::bail!("expected tblock bench --unscaled-attn");
+        };
+        assert!(unscaled_attn);
+        Ok(())
     }
 }

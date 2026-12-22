@@ -103,12 +103,39 @@ pub fn normalise_tokens(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Deterministic, collision-resistant 128-bit hash of one token n-gram.
+///
+/// Feeds each token's byte length (little-endian `u64`) followed by its UTF-8
+/// bytes directly into SHA-256 without allocating a joined `String`, and keeps
+/// the leading 128 bits. Length-prefixing makes the encoding injective across
+/// all token boundaries.
+pub fn hash_ngram(window: &[String]) -> u128 {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for token in window {
+        hasher.update((token.len() as u64).to_le_bytes());
+        hasher.update(token.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut word = [0u8; 16];
+    word.copy_from_slice(&digest[..16]);
+    u128::from_be_bytes(word)
+}
+
+/// All n-grams of `tokens`, hashed to deterministic 128-bit digests.
+pub fn ngram_hashes(tokens: &[String], n: usize) -> HashSet<u128> {
+    if n == 0 || tokens.len() < n {
+        return HashSet::new();
+    }
+    tokens.windows(n).map(hash_ngram).collect()
+}
+
 /// All n-grams of `tokens`, as a set.
 ///
 /// A set, not a list: a task repeated verbatim in the corpus ten times is one
 /// contaminated task, not ten.
 pub fn ngrams(tokens: &[String], n: usize) -> HashSet<String> {
-    if tokens.len() < n {
+    if n == 0 || tokens.len() < n {
         return HashSet::new();
     }
     tokens.windows(n).map(|w| w.join("\u{1}")).collect()
@@ -139,9 +166,14 @@ impl Contamination {
 }
 
 /// Overlap of one task's n-grams with a prebuilt corpus index.
+///
+/// Stores 128-bit SHA-256 digests (`HashSet<u128>`) instead of joined 13-gram
+/// strings (~10–20× smaller in RAM on typical code/prose corpora). Example
+/// spans for human inspection are recovered directly from the queried text in
+/// [`Self::example`].
 #[derive(Debug, Clone, Default)]
 pub struct CorpusIndex {
-    grams: HashSet<String>,
+    grams: HashSet<u128>,
     grams_by_task: BTreeMap<String, usize>,
 }
 
@@ -160,7 +192,7 @@ impl CorpusIndex {
         let mut grams = HashSet::new();
         let mut grams_by_task = BTreeMap::new();
         for (label, text) in samples {
-            let g = ngrams(&normalise_tokens(text), NGRAM);
+            let g = ngram_hashes(&normalise_tokens(text), NGRAM);
             grams_by_task.insert(label.to_string(), g.len());
             grams.extend(g);
         }
@@ -185,7 +217,7 @@ impl CorpusIndex {
 
     /// Fraction of `text`'s n-grams that also occur in the corpus.
     pub fn overlap_fraction(&self, text: &str) -> f64 {
-        let task = ngrams(&normalise_tokens(text), NGRAM);
+        let task = ngram_hashes(&normalise_tokens(text), NGRAM);
         if task.is_empty() {
             // A task shorter than one n-gram cannot be checked. That is a
             // reason to reject it, not to score it clean.
@@ -197,10 +229,14 @@ impl CorpusIndex {
 
     /// One shared n-gram, for a human to judge the flag.
     pub fn example(&self, text: &str) -> Option<String> {
-        ngrams(&normalise_tokens(text), NGRAM)
-            .into_iter()
-            .find(|g| self.grams.contains(g))
-            .map(|g| g.replace('\u{1}', " "))
+        let tokens = normalise_tokens(text);
+        if tokens.len() < NGRAM {
+            return None;
+        }
+        tokens
+            .windows(NGRAM)
+            .find(|w| self.grams.contains(&hash_ngram(w)))
+            .map(|w| w.join(" "))
     }
 }
 
@@ -368,7 +404,7 @@ pub fn admit(tasks: &[Task], index: &CorpusIndex) -> EvalReport {
             (tests_text.as_str(), "tests"),
         ];
         let flagged = parts.iter().enumerate().find_map(|(i, (part, what))| {
-            if i > 0 && ngrams(&normalise_tokens(part), NGRAM).is_empty() {
+            if i > 0 && normalise_tokens(part).len() < NGRAM {
                 return None;
             }
             let c = decontaminate(index, part, "training corpus n-gram index");
@@ -448,6 +484,69 @@ impl TaskOutcome {
     }
 }
 
+/// 95% Wilson score confidence interval for `passed` out of `total` trials.
+///
+/// Returns `(0.0, 1.0)` when `total == 0`, matching [`crate::nina::science::stats::wilson`]
+/// and [`crate::hrouter::wilson_interval`].
+pub fn wilson_interval(passed: usize, total: usize) -> (f64, f64) {
+    if total == 0 {
+        return (0.0, 1.0);
+    }
+    let nf = total as f64;
+    let p = passed.min(total) as f64 / nf;
+    let z = crate::stats::norm_ppf(0.975);
+    let z2 = z * z;
+    let denom = 1.0 + z2 / nf;
+    let centre = (p + z2 / (2.0 * nf)) / denom;
+    let half = z * (p * (1.0 - p) / nf + z2 / (4.0 * nf * nf)).sqrt() / denom;
+    ((centre - half).max(0.0), (centre + half).min(1.0))
+}
+
+/// Unbiased `pass@k` estimator (Chen et al., 2021):
+/// `1 - C(n - c, k) / C(n, k)` for `n` drawn samples, `c` passing samples, and
+/// budget `k`.
+///
+/// Rejects `n == 0`, `c > n`, or `k > n`. When `k == 0`, returns `0.0`; when
+/// `n - c < k`, every subset of size `k` contains at least one pass, so
+/// returns `1.0`.
+pub fn pass_at_k(n: usize, c: usize, k: usize) -> Result<f64> {
+    if n == 0 {
+        bail!("pass@{k} requires n >= 1 samples, got n = 0");
+    }
+    if c > n {
+        bail!("pass@{k} requires c <= n, got c = {c}, n = {n}");
+    }
+    if k > n {
+        bail!("pass@{k} requires k <= n, got k = {k}, n = {n}");
+    }
+    if k == 0 || c == 0 {
+        return Ok(0.0);
+    }
+    if n - c < k {
+        return Ok(1.0);
+    }
+    // Evaluate whichever equivalent product has fewer factors, keeping exact
+    // integer numerators and denominators to avoid cancellation near i == k.
+    let fail_prob = if c <= k {
+        ((n - c + 1)..=n).fold(1.0f64, |acc, i| acc * ((i - k) as f64 / i as f64))
+    } else {
+        (0..k).fold(1.0f64, |acc, j| acc * ((n - c - j) as f64 / (n - j) as f64))
+    };
+    Ok((1.0 - fail_prob).clamp(0.0, 1.0))
+}
+
+/// Mean unbiased `pass@k` across `(n, c)` per-task sample outcomes.
+pub fn mean_pass_at_k(samples: &[(usize, usize)], k: usize) -> Result<f64> {
+    if samples.is_empty() {
+        return Ok(0.0);
+    }
+    let mut sum = 0.0f64;
+    for (idx, &(n, c)) in samples.iter().enumerate() {
+        sum += pass_at_k(n, c, k).with_context(|| format!("task sample {idx}"))?;
+    }
+    Ok(sum / samples.len() as f64)
+}
+
 /// Aggregate outcomes. Mean of the binary scores, which is also the pass rate.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Scorecard {
@@ -476,6 +575,11 @@ impl Scorecard {
 
     pub fn is_empty(&self) -> bool {
         self.scored == 0
+    }
+
+    /// 95% Wilson score confidence interval around [`Self::pass_rate`].
+    pub fn wilson_95(&self) -> (f64, f64) {
+        wilson_interval(self.passed, self.scored)
     }
 
     /// Failures grouped by gate, for a training log that has to say *why*.
@@ -579,6 +683,161 @@ pub fn index_sft(path: &Path) -> Result<CorpusIndex> {
         );
     }
     Ok(index)
+}
+
+/// Wave 1 certificates for `codegen_eval` (ready to be wired into
+/// `src/verify.rs::run_all`).
+pub fn wave1_certificate_checks() -> Result<Vec<crate::verify::Certificate>> {
+    fn worst(a: f64, b: f64) -> f64 {
+        if a.is_nan() || b.is_nan() {
+            f64::NAN
+        } else {
+            a.max(b)
+        }
+    }
+
+    fn comb(n: usize, k: usize) -> f64 {
+        if k > n {
+            return 0.0;
+        }
+        let k = k.min(n - k);
+        let mut acc = 1.0f64;
+        for i in 1..=k {
+            acc = acc * (n - k + i) as f64 / i as f64;
+        }
+        acc
+    }
+
+    let corpus: &[(&str, &str)] = &[
+        (
+            "search",
+            "implement a binary search over a sorted slice of integers and return the index \
+             of the target value or none when it is absent",
+        ),
+        (
+            "search_dup",
+            "IMPLEMENT A BINARY SEARCH; over a sorted slice of integers, and return the \
+             index of the target value or none when it is absent!",
+        ),
+        (
+            "csv",
+            "parse a csv file with a header row and group every record by the categorical \
+             value that appears in its second column",
+        ),
+        ("short", "too short to form thirteen tokens"),
+        (
+            "exact13",
+            "one two three four five six seven eight nine ten eleven twelve thirteen",
+        ),
+        (
+            "unicode",
+            "calculer la somme réduite des valeurs numériques pour chaque ligne valide du \
+             fichier de configuration local",
+        ),
+    ];
+
+    let hashed = CorpusIndex::build(corpus.iter().copied());
+    let mut string_grams = HashSet::new();
+    for &(_, text) in corpus {
+        string_grams.extend(ngrams(&normalise_tokens(text), NGRAM));
+    }
+
+    let mut hash_residual = (hashed.gram_count() as f64 - string_grams.len() as f64).abs();
+    let queries = [
+        corpus[0].1,
+        // Shares 12 tokens with exact13 (below 13-gram match), not 13.
+        "one two three four five six seven eight nine ten eleven twelve fourteen fifteen",
+        // Shares exact13 verbatim plus extra tokens.
+        "prefix one two three four five six seven eight nine ten eleven twelve thirteen suffix",
+        corpus[5].1,
+        // Completely disjoint.
+        "track the population of several coral reef species across a series of annual \
+         surveys and report the growth rate for each one",
+        // Shorter than one 13-gram.
+        "sort",
+    ];
+    for q in queries {
+        let got_overlap = hashed.overlap_fraction(q);
+        let q_str = ngrams(&normalise_tokens(q), NGRAM);
+        let want_overlap = if q_str.is_empty() {
+            1.0
+        } else {
+            let hits = q_str.iter().filter(|g| string_grams.contains(*g)).count();
+            hits as f64 / q_str.len() as f64
+        };
+        hash_residual = worst(hash_residual, (got_overlap - want_overlap).abs());
+        let got_hit = hashed.example(q).is_some();
+        let want_hit = q_str.iter().any(|g| string_grams.contains(g));
+        if got_hit != want_hit {
+            hash_residual = worst(hash_residual, 1.0);
+        }
+    }
+    // Boundary injectivity: length-prefixing separates shifted token boundaries
+    // and embedded separator bytes.
+    let w1 = vec!["ab".to_string(), "c".to_string()];
+    let w2 = vec!["a".to_string(), "bc".to_string()];
+    let w3 = vec!["a\u{1}b".to_string(), "c".to_string()];
+    let w4 = vec!["a".to_string(), "b\u{1}c".to_string()];
+    if hash_ngram(&w1) == hash_ngram(&w2) || hash_ngram(&w3) == hash_ngram(&w4) {
+        hash_residual = worst(hash_residual, 1.0);
+    }
+
+    let mut pass_residual = 0.0f64;
+    for n in 1usize..=12 {
+        for c in 0..=n {
+            let p1 = pass_at_k(n, c, 1)?;
+            pass_residual = worst(pass_residual, (p1 - c as f64 / n as f64).abs());
+            let pn = pass_at_k(n, c, n)?;
+            let want_pn = if c >= 1 { 1.0 } else { 0.0 };
+            pass_residual = worst(pass_residual, (pn - want_pn).abs());
+            let p0 = pass_at_k(n, c, 0)?;
+            pass_residual = worst(pass_residual, p0.abs());
+            for k in 1..=n {
+                let got = pass_at_k(n, c, k)?;
+                let want = if n - c < k {
+                    1.0
+                } else {
+                    1.0 - comb(n - c, k) / comb(n, k)
+                };
+                pass_residual = worst(pass_residual, (got - want).abs());
+            }
+        }
+    }
+    if pass_at_k(0, 0, 1).is_ok() || pass_at_k(5, 6, 1).is_ok() || pass_at_k(5, 1, 6).is_ok() {
+        pass_residual = worst(pass_residual, 1.0);
+    }
+    // Check Wilson CI invariants alongside pass@k.
+    let (lo0, hi0) = wilson_interval(0, 0);
+    pass_residual = worst(pass_residual, lo0.abs().max((hi0 - 1.0).abs()));
+    let (lo_half, hi_half) = wilson_interval(5, 10);
+    let z = crate::stats::norm_ppf(0.975);
+    let z2 = z * z;
+    let denom = 1.0 + z2 / 10.0;
+    let centre = (0.5 + z2 / 20.0) / denom;
+    let half = z * (0.25 / 10.0 + z2 / 400.0).sqrt() / denom;
+    pass_residual = worst(pass_residual, (lo_half - (centre - half)).abs());
+    pass_residual = worst(pass_residual, (hi_half - (centre + half)).abs());
+
+    Ok(vec![
+        crate::verify::Certificate {
+            group: "codegen_eval",
+            name: "hashed_ngrams_match_string_index",
+            theorem: "128-bit SHA-256 length-prefixed n-gram index agrees exactly with the \
+                      string HashSet reference on gram count, overlap fraction, and hit detection \
+                      across adversarial boundaries.",
+            residual: hash_residual,
+            tolerance: 0.0,
+        },
+        crate::verify::Certificate {
+            group: "codegen_eval",
+            name: "pass_at_k_identities",
+            theorem: "Unbiased pass@k satisfies pass@1 = c/n, pass@n = 1[c>=1], pass@k = 1 when \
+                      n-c < k, and exact 1 - C(n-c,k)/C(n,k) for all 1 <= n <= 12; Wilson CI \
+                      matches its closed form.",
+            residual: pass_residual,
+            tolerance: 1e-12,
+        },
+    ])
 }
 
 #[cfg(test)]
@@ -900,5 +1159,41 @@ mod tests {
         let tasks = vec![task("bad", SEARCH), task("good", MARINE)];
         let report = admit(&tasks, &index);
         assert!((report.yield_rate() - 0.5).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn wilson_and_pass_at_k_handle_edge_cases() -> Result<()> {
+        assert_eq!(wilson_interval(0, 0), (0.0, 1.0));
+        let card = Scorecard::new(vec![
+            TaskOutcome::new("a", true, true, true, true),
+            TaskOutcome::new("b", false, true, true, true),
+        ]);
+        let (lo, hi) = card.wilson_95();
+        assert!(lo < 0.5 && hi > 0.5 && lo >= 0.0 && hi <= 1.0);
+
+        assert!(pass_at_k(0, 0, 1).is_err());
+        assert!(pass_at_k(5, 6, 1).is_err());
+        assert!(pass_at_k(5, 2, 6).is_err());
+        assert_eq!(pass_at_k(5, 2, 0)?, 0.0);
+        assert!((pass_at_k(5, 2, 2)? - 0.7).abs() < 1e-12);
+        assert_eq!(mean_pass_at_k(&[], 1)?, 0.0);
+        let mean = mean_pass_at_k(&[(5, 0), (5, 5)], 2)?;
+        assert!((mean - 0.5).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn wave1_certificate_checks_pass() -> Result<()> {
+        for c in wave1_certificate_checks()? {
+            assert!(
+                c.passed(),
+                "{}/{} failed: residual {} > tolerance {}",
+                c.group,
+                c.name,
+                c.residual,
+                c.tolerance
+            );
+        }
+        Ok(())
     }
 }

@@ -419,20 +419,21 @@ pub fn geodesic_attention<B: Backend>(
     k: Tensor<B, 3>,
     tau: f32,
 ) -> Tensor<B, 3> {
-    let [batch, q_n, dim] = q.dims();
-    let [_, k_n, _] = k.dims();
-    let diff = q
-        .unsqueeze_dim::<4>(2)
-        .sub(k.unsqueeze_dim::<4>(1))
-        .reshape([batch * q_n * k_n, dim]);
-    let transformed = diff
+    let [_, _, dim] = q.dims();
+    // Expand `(q - k)^T G (q - k) = q^T G_sym q + k^T G_sym k - 2 q^T G_sym k`
+    // so peak intermediate storage is O(B * Q * K) instead of O(B * Q * K * D).
+    // Symmetrizing G preserves the quadratic form for any square matrix and
+    // absorbs last-bit asymmetry from L L^T.
+    let g_sym = metric
         .clone()
-        .matmul(metric.clone())
-        .reshape([batch, q_n, k_n, dim]);
-    let d2 = transformed
-        .mul(diff.reshape([batch, q_n, k_n, dim]))
-        .sum_dim(3)
-        .reshape([batch, q_n, k_n]);
+        .add(metric.clone().transpose())
+        .mul_scalar(0.5);
+    let q_g = matmul_g3(q.clone(), &g_sym);
+    let q2 = q_g.clone().mul(q).sum_dim(2);
+    let k_g = matmul_g3(k.clone(), &g_sym);
+    let k2 = k_g.mul(k.clone()).sum_dim(2).swap_dims(1, 2);
+    let cross = q_g.matmul(k.swap_dims(1, 2)).mul_scalar(2.0);
+    let d2 = q2.add(k2).sub(cross).clamp_min(0.0);
     let tau = tau.max(1e-3).min(temperature_cap(dim));
     softmax(d2.mul_scalar(-1.0 / tau), 2)
 }
@@ -523,11 +524,7 @@ pub(crate) fn energy_grad_step_t<B: Backend>(
         .mul_scalar(2.0)
         .unsqueeze_dim::<2>(0)
         .unsqueeze_dim::<3>(0);
-    let rep = z
-        .clone()
-        .mul_scalar(slots as f32)
-        .sub(sums)
-        .mul(two_lambda);
+    let rep = z.clone().mul_scalar(slots as f32).sub(sums).mul(two_lambda);
     let total = z.clone().sub(context.clone()).add(rep);
     let grad = matmul_g3(total, g);
     z.clone().sub(grad.mul_scalar(2.0 * eta))
@@ -553,12 +550,17 @@ pub(crate) fn gather_answer_columns<B: Backend>(
     device: &B::Device,
 ) -> Tensor<B, 2> {
     let batch = logits.dims()[0];
-    let mut columns = Vec::with_capacity(set.len());
-    for &token in set {
-        let index = Tensor::<B, 2, Int>::ones([batch, 1], device).mul_scalar(i64::from(token));
-        columns.push(logits.clone().gather(1, index));
+    let cols = set.len();
+    if batch == 0 || cols == 0 {
+        return Tensor::<B, 2>::empty([batch, cols], device);
     }
-    Tensor::cat(columns, 1)
+    let ids: Vec<i64> = set.iter().map(|&t| i64::from(t)).collect();
+    // Tiling `[1, cols]` along dim 0 produces `batch` identical rows of answer
+    // column indices so one `gather` replaces `|set|` gathers plus `cat`.
+    let index = Tensor::<B, 1, Int>::from_ints(ids.as_slice(), device)
+        .unsqueeze_dim::<2>(0)
+        .repeat_dim(0, batch);
+    logits.clone().gather(1, index)
 }
 
 /// The cross-entropy on the answer token: the loss tensor (for the
@@ -811,6 +813,20 @@ impl<B: Backend<FloatElem = f32>> GeomBlock<B> {
         sigma: f64,
         refine_override: Option<usize>,
     ) -> (Tensor<B, 3>, Tensor<B, 3>, RefineTrace) {
+        self.refine_with_trace(h, z_in, sigma, refine_override, true)
+    }
+
+    /// [`Self::refine`] with optional trace recording. Setting
+    /// `record_trace` to `false` skips per-step `energy_value` and
+    /// displacement host syncs while leaving `(h, z)` bitwise identical.
+    pub fn refine_with_trace(
+        &self,
+        h: Tensor<B, 3>,
+        z_in: Tensor<B, 3>,
+        sigma: f64,
+        refine_override: Option<usize>,
+        record_trace: bool,
+    ) -> (Tensor<B, 3>, Tensor<B, 3>, RefineTrace) {
         let steps = refine_override.unwrap_or(self.refine_steps);
 
         let Landscape {
@@ -836,26 +852,28 @@ impl<B: Backend<FloatElem = f32>> GeomBlock<B> {
         let context = softmax(d2.clone().mul(neg_inv_tau.clone()), 2).matmul(values);
 
         let mut z = z_in;
-        let mut energy_trace = Vec::with_capacity(steps);
-        let mut displacement_trace = Vec::with_capacity(steps);
+        let mut energy_trace = Vec::with_capacity(if record_trace { steps } else { 0 });
+        let mut displacement_trace = Vec::with_capacity(if record_trace { steps } else { 0 });
         for _ in 0..steps {
-            let z_old = z.clone();
+            let z_old = record_trace.then(|| z.clone());
             z = energy_grad_step_t(&g, &z, &context, &lambda_t, self.slots, eta);
             let d2_refined = self.metric.sq_dist(z.clone(), keys.clone());
             let read_weights = softmax(d2_refined.swap_dims(1, 2).mul(neg_inv_tau.clone()), 2);
             let read = read_weights.matmul(self.writer_in.forward(z.clone()));
             h = h.add(self.writer_out.forward(read));
-            let z_detached = z.clone().detach();
-            let context_detached = context.clone().detach();
-            energy_trace.push(energy_value(
-                &g,
-                &z_detached,
-                &context_detached,
-                lambda,
-                self.slots,
-            ));
-            let dz = z_detached.sub(z_old.detach());
-            displacement_trace.push(dz.clone().mul(dz).mean().into_scalar());
+            if let Some(z_prev) = z_old {
+                let z_detached = z.clone().detach();
+                let context_detached = context.clone().detach();
+                energy_trace.push(energy_value(
+                    &g,
+                    &z_detached,
+                    &context_detached,
+                    lambda,
+                    self.slots,
+                ));
+                let dz = z_detached.sub(z_prev.detach());
+                displacement_trace.push(dz.clone().mul(dz).mean().into_scalar());
+            }
         }
         (
             h,
@@ -1339,7 +1357,7 @@ impl<B: Backend<FloatElem = f32>> GeometricReasoner<B> {
         let mut h = h0;
         let mut z = z0;
         for (block, sigma) in self.blocks[..span.start].iter().zip(&sigmas[..span.start]) {
-            let (h_next, z_next, _) = block.refine(h, z, *sigma, None);
+            let (h_next, z_next, _) = block.refine_with_trace(h, z, *sigma, None, false);
             h = h_next.detach();
             z = z_next.detach();
         }
@@ -2851,6 +2869,186 @@ pub fn evaluate_geom_answers<B: Backend<FloatElem = f32>>(
     Ok((answers, seen))
 }
 
+/// Wave 1 certificates for `geom` (ready to be wired into
+/// `src/verify.rs::run_all`).
+pub fn wave1_certificate_checks() -> anyhow::Result<Vec<crate::verify::Certificate>> {
+    use burn_ndarray::NdArray;
+
+    type CertB = NdArray<f32>;
+
+    fn worst(a: f64, b: f64) -> f64 {
+        if a.is_nan() || b.is_nan() {
+            f64::NAN
+        } else {
+            a.max(b)
+        }
+    }
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f64 {
+        if a.len() != b.len() {
+            return f64::INFINITY;
+        }
+        a.iter()
+            .zip(b.iter())
+            .fold(0.0f64, |acc, (&x, &y)| worst(acc, f64::from((x - y).abs())))
+    }
+
+    fn geodesic_attention_diff_ref(
+        metric: &Tensor<CertB, 2>,
+        q: Tensor<CertB, 3>,
+        k: Tensor<CertB, 3>,
+        tau: f32,
+    ) -> Tensor<CertB, 3> {
+        let [batch, q_n, dim] = q.dims();
+        let [_, k_n, _] = k.dims();
+        let diff = q
+            .unsqueeze_dim::<4>(2)
+            .sub(k.unsqueeze_dim::<4>(1))
+            .reshape([batch * q_n * k_n, dim]);
+        let transformed = diff
+            .clone()
+            .matmul(metric.clone())
+            .reshape([batch, q_n, k_n, dim]);
+        let d2 = transformed
+            .mul(diff.reshape([batch, q_n, k_n, dim]))
+            .sum_dim(3)
+            .reshape([batch, q_n, k_n]);
+        let tau = tau.max(1e-3).min(temperature_cap(dim));
+        softmax(d2.mul_scalar(-1.0 / tau), 2)
+    }
+
+    fn gather_answer_columns_loop_ref(
+        logits: &Tensor<CertB, 2>,
+        set: &[u16],
+        device: &<CertB as burn::tensor::backend::BackendTypes>::Device,
+    ) -> Tensor<CertB, 2> {
+        let batch = logits.dims()[0];
+        let mut columns = Vec::with_capacity(set.len());
+        for &token in set {
+            let index =
+                Tensor::<CertB, 2, Int>::ones([batch, 1], device).mul_scalar(i64::from(token));
+            columns.push(logits.clone().gather(1, index));
+        }
+        Tensor::cat(columns, 1)
+    }
+
+    let device: <CertB as burn::tensor::backend::BackendTypes>::Device = Default::default();
+    <CertB as Backend>::seed(&device, 2026);
+
+    let mut attn_residual = 0.0f64;
+    for &(batch, q_n, k_n, dim, tau) in &[
+        (1usize, 1usize, 1usize, 1usize, 0.5f32),
+        (2, 4, 7, 5, 0.7),
+        (3, 6, 3, 8, 2.0),
+    ] {
+        let mut mf = MetricField::<CertB>::new(dim, &device);
+        let lower =
+            Tensor::<CertB, 2>::random([dim, dim], Distribution::Uniform(-0.4, 0.4), &device);
+        let log_diag = Tensor::<CertB, 1>::random([dim], Distribution::Uniform(-0.5, 0.5), &device);
+        mf.lower = Param::from_tensor(lower);
+        mf.log_diag = Param::from_tensor(log_diag);
+        let g = mf.metric();
+        let q =
+            Tensor::<CertB, 3>::random([batch, q_n, dim], Distribution::Normal(0.0, 1.0), &device);
+        let k =
+            Tensor::<CertB, 3>::random([batch, k_n, dim], Distribution::Normal(0.0, 1.0), &device);
+        let got: Vec<f32> = geodesic_attention(&g, q.clone(), k.clone(), tau)
+            .into_data()
+            .convert::<f32>()
+            .iter::<f32>()
+            .collect();
+        let want: Vec<f32> = geodesic_attention_diff_ref(&g, q, k.clone(), tau)
+            .into_data()
+            .convert::<f32>()
+            .iter::<f32>()
+            .collect();
+        attn_residual = worst(attn_residual, max_abs_diff(&got, &want));
+
+        // Identical q == k checks cancellation clamping near d2 = 0.
+        let same: Vec<f32> = geodesic_attention(&g, k_clone_first(&k, q_n, k_n), k.clone(), tau)
+            .into_data()
+            .convert::<f32>()
+            .iter::<f32>()
+            .collect();
+        let same_ref: Vec<f32> =
+            geodesic_attention_diff_ref(&g, k_clone_first(&k, q_n, k_n), k, tau)
+                .into_data()
+                .convert::<f32>()
+                .iter::<f32>()
+                .collect();
+        attn_residual = worst(attn_residual, max_abs_diff(&same, &same_ref));
+
+        // Non-symmetric matrix with PSD symmetric part (`G + skew`): tests
+        // symmetrization directly while keeping `(q - k)^T G (q - k) >= 0`.
+        let r = Tensor::<CertB, 2>::random([dim, dim], Distribution::Uniform(-0.3, 0.3), &device);
+        let asym = g.clone().add(r.clone().sub(r.transpose()));
+        let qa =
+            Tensor::<CertB, 3>::random([batch, q_n, dim], Distribution::Normal(0.0, 0.7), &device);
+        let ka =
+            Tensor::<CertB, 3>::random([batch, k_n, dim], Distribution::Normal(0.0, 0.7), &device);
+        let got_a: Vec<f32> = geodesic_attention(&asym, qa.clone(), ka.clone(), tau)
+            .into_data()
+            .convert::<f32>()
+            .iter::<f32>()
+            .collect();
+        let want_a: Vec<f32> = geodesic_attention_diff_ref(&asym, qa, ka, tau)
+            .into_data()
+            .convert::<f32>()
+            .iter::<f32>()
+            .collect();
+        attn_residual = worst(attn_residual, max_abs_diff(&got_a, &want_a));
+    }
+
+    fn k_clone_first<B: Backend>(k: &Tensor<B, 3>, q_n: usize, k_n: usize) -> Tensor<B, 3> {
+        let [batch, _, dim] = k.dims();
+        let take = q_n.min(k_n);
+        k.clone().narrow(1, 0, take).reshape([batch, take, dim])
+    }
+
+    let mut gather_residual = 0.0f64;
+    let cases: &[(usize, usize, &[u16])] = &[
+        (1, 16, &[0]),
+        (3, 259, &[258, 0, 17, 65, 17, 128]),
+        (4, 12, &[11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]),
+    ];
+    for &(batch, vocab, set) in cases {
+        let logits =
+            Tensor::<CertB, 2>::random([batch, vocab], Distribution::Normal(0.0, 3.0), &device);
+        let got: Vec<f32> = gather_answer_columns(&logits, set, &device)
+            .into_data()
+            .convert::<f32>()
+            .iter::<f32>()
+            .collect();
+        let want: Vec<f32> = gather_answer_columns_loop_ref(&logits, set, &device)
+            .into_data()
+            .convert::<f32>()
+            .iter::<f32>()
+            .collect();
+        gather_residual = worst(gather_residual, max_abs_diff(&got, &want));
+    }
+
+    Ok(vec![
+        crate::verify::Certificate {
+            group: "geom",
+            name: "geodesic_attention_expanded_matches_diff",
+            theorem: "Expanded O(BQK) geodesic attention qGq + kGk - 2qGk matches the explicit \
+                      O(BQKD) (q-k)G(q-k) reference across PSD, identical-point, and \
+                      asymmetric (PSD + skew) matrices within 1e-5.",
+            residual: attn_residual,
+            tolerance: 1e-5,
+        },
+        crate::verify::Certificate {
+            group: "geom",
+            name: "gather_answer_columns_batched_exact",
+            theorem: "Single batched gather_answer_columns produces exact bit-level agreement \
+                      with the per-column gather+cat loop for arbitrary, duplicate, and full \
+                      answer sets.",
+            residual: gather_residual,
+            tolerance: 0.0,
+        },
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3278,7 +3476,7 @@ mod tests {
     }
 
     #[test]
-    fn test_attn_tau_and_repulsion_receive_gradients() {
+    fn test_attn_tau_and_repulsion_receive_gradients() -> anyhow::Result<()> {
         type AB = burn_autodiff::Autodiff<B>;
         let device = Default::default();
         let cfg = GeomConfig {
@@ -3308,12 +3506,12 @@ mod tests {
         let tau_g = block
             .attn_tau
             .grad(&grads)
-            .expect("attn_tau must receive gradients")
+            .ok_or_else(|| anyhow::anyhow!("attn_tau must receive gradients"))?
             .into_scalar();
         let rep_g = block
             .repulsion
             .grad(&grads)
-            .expect("repulsion must receive gradients")
+            .ok_or_else(|| anyhow::anyhow!("repulsion must receive gradients"))?
             .into_scalar();
         assert!(
             tau_g.is_finite() && tau_g.abs() > 0.0,
@@ -3323,5 +3521,66 @@ mod tests {
             rep_g.is_finite() && rep_g.abs() > 0.0,
             "repulsion grad must be finite and non-zero, got {rep_g}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_refine_without_trace_matches_traced_output_bitwise() {
+        let device = Default::default();
+        <B as Backend>::seed(&device, 19);
+        let cfg = GeomConfig {
+            hidden_size: 16,
+            dim: 6,
+            slots: 4,
+            refine_steps: 3,
+            cond_hidden_size: 8,
+            frequency_embedding_size: 8,
+            ..Default::default()
+        };
+        let block = GeomBlock::<B>::new(&cfg, &device);
+        let h = Tensor::<B, 3>::random([2, 5, 16], Distribution::Normal(0.0, 1.0), &device);
+        let z0 = Tensor::<B, 3>::random([2, 4, 6], Distribution::Normal(0.0, 1.0), &device);
+        let (h_traced, z_traced, trace) =
+            block.refine_with_trace(h.clone(), z0.clone(), 0.25, None, true);
+        let (h_fast, z_fast, empty_trace) = block.refine_with_trace(h, z0, 0.25, None, false);
+        assert_eq!(trace.energy.len(), 3);
+        assert_eq!(trace.displacement.len(), 3);
+        assert!(empty_trace.energy.is_empty());
+        assert!(empty_trace.displacement.is_empty());
+        let h_a: Vec<f32> = h_traced
+            .into_data()
+            .convert::<f32>()
+            .iter::<f32>()
+            .collect();
+        let h_b: Vec<f32> = h_fast.into_data().convert::<f32>().iter::<f32>().collect();
+        let z_a: Vec<f32> = z_traced
+            .into_data()
+            .convert::<f32>()
+            .iter::<f32>()
+            .collect();
+        let z_b: Vec<f32> = z_fast.into_data().convert::<f32>().iter::<f32>().collect();
+        assert!(h_a
+            .iter()
+            .zip(h_b.iter())
+            .all(|(x, y)| x.to_bits() == y.to_bits()));
+        assert!(z_a
+            .iter()
+            .zip(z_b.iter())
+            .all(|(x, y)| x.to_bits() == y.to_bits()));
+    }
+
+    #[test]
+    fn wave1_certificate_checks_pass() -> anyhow::Result<()> {
+        for c in wave1_certificate_checks()? {
+            assert!(
+                c.passed(),
+                "{}/{} failed: residual {} > tolerance {}",
+                c.group,
+                c.name,
+                c.residual,
+                c.tolerance
+            );
+        }
+        Ok(())
     }
 }
