@@ -2596,11 +2596,12 @@ fn integration_a_geometric_reasoner_trains_and_answers() -> anyhow::Result<()> {
     // from (seed, step) after that).
     <B as burn::tensor::backend::Backend>::seed(&device, 3311);
     let model = GeometricReasoner::<B>::new(&config, &device)?;
-    // 600 steps x 16 scenes: the readout needs of order ten thousand scenes
-    // to ground the byte layout in the metric (the 1000-step CLI probe sits
-    // at mean accuracy 0.34 over chance 0.25); 200 steps ends at chance.
+    // 1000 steps x 16 scenes: the readout needs of order ten thousand+ scenes
+    // to clear the ~500-step symmetry-breaking plateau once attn_tau and
+    // repulsion also receive gradients (the 1000-step CLI probe hits ~0.36
+    // train / ~0.30 val over chance 0.25); 200 steps ends at chance.
     let train_config = GeomTrainConfig {
-        steps: 600,
+        steps: 1000,
         batch_size: 16,
         lr: 1e-3,
         seed: 23,
@@ -2616,7 +2617,7 @@ fn integration_a_geometric_reasoner_trains_and_answers() -> anyhow::Result<()> {
         "this test trains the clean reasoning path"
     );
     let (model, report) = train_geom(model, &mut corpus, &meta, &train_config, &device)?;
-    assert_eq!(report.steps_taken, 600);
+    assert_eq!(report.steps_taken, 1000);
     assert_eq!(report.steps_skipped, 0);
     assert!(
         report.last_loss < report.first_loss,

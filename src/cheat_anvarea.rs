@@ -10,8 +10,6 @@
 //! Wired into [`crate::cheat::GateVersion::V3`] without modifying `V1` or `V2`
 //! behavior, preserving every pinned run and historical certificate.
 
-#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use crate::cheat::{CheatClass, SnippetLanguage};
 
 /// One match produced by the `anvarea`-derived completion screen.

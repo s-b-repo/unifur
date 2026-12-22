@@ -1490,7 +1490,7 @@ pub fn train_model<B: AutodiffBackend<FloatElem = f32>>(
 }
 
 /// Mean denoising loss over the validation windows on the inner (no-grad)
-/// backend, batched in chunks of [`EVAL_BATCH_SIZE`], deterministic corruption.
+/// backend, batched in chunks of `EVAL_BATCH_SIZE`, deterministic corruption.
 pub fn evaluate_loss<B: AutodiffBackend<FloatElem = f32>>(
     config: &TbConfig,
     model: &TokenBlockModel<B>,

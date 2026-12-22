@@ -388,6 +388,7 @@ pub fn rope_cost(heads: usize, kv_heads: usize, rotary_dim: usize) -> LayerCost 
 /// The full table holds `vocab_size * hidden` resident parameters, while one
 /// token lookup touches `hidden` active floats and performs zero arithmetic
 /// FLOPs.
+// audit-allow: _vocab_size preserves signature symmetry with lm_head_cost; one lookup touches hidden floats only
 pub fn embed_cost(_vocab_size: usize, hidden: usize) -> LayerCost {
     LayerCost {
         active_params: hidden,

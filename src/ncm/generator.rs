@@ -4636,7 +4636,7 @@ fn mbr_select(samples: &[Vec<Vec<u32>>], batch: usize) -> Result<MbrChoice> {
 
 /// Select the highest-scoring trajectory per prompt using an external
 /// deterministic verifier (e.g. compiler, AST parser, unit test, AntiCheat V3)
-/// rather than consensus-only [`mbr_select`].
+/// rather than consensus-only `mbr_select`.
 ///
 /// Ties among equally verified trajectories break by lower mean Hamming
 /// distance (preferring agreement only *after* external verification passes);

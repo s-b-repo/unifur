@@ -1950,7 +1950,7 @@ impl<B: Backend<FloatElem = f32>> GeometricStudent<B> {
     }
 
     /// [`Self::forward_cached`] returning only the logits tensor, skipping
-    /// [`Self::route_languages_from_hidden`], the trunk's `balance_loss` host
+    /// `Self::route_languages_from_hidden`, the trunk's `balance_loss` host
     /// readout, and the geometric stream's per-step [`RefineTrace`] host
     /// syncs.
     ///
@@ -4233,7 +4233,9 @@ mod tests {
         );
         let cost = default.cost()?;
         assert_eq!(cost.total_params, 33_800_768);
-        assert_eq!(cost.active_params, 7_990_584);
+        // Exact GQA K/V bias accounting (`cost.rs`) dropped the old
+        // 8 * 2 * (512 - 128) = 6_144 bias overcount from 7_990_584.
+        assert_eq!(cost.active_params, 7_984_440);
         assert_eq!(cost.trunk_flops_per_token, 19_812_352.0);
 
         assert_eq!(
@@ -4243,7 +4245,8 @@ mod tests {
         );
         let tiny_cost = tiny_config().cost()?;
         assert_eq!(tiny_cost.total_params, 217_004);
-        assert_eq!(tiny_cost.active_params, 96_800);
+        // Exact GQA K/V bias accounting dropped 4 * 2 * (64 - 32) = 256 from 96_800.
+        assert_eq!(tiny_cost.active_params, 96_544);
 
         // A sidecar from before `coding_boxes` existed recovers the default.
         let mut old_wire = serde_json::to_value(&default)?;

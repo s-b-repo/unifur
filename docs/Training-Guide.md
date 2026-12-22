@@ -50,8 +50,8 @@ two native checkpoints. Profile the 4B shape on a registered discrete
 accelerator worker before starting a corpus-scale run.
 [Worker workflow](https://github.com/s-b-repo/unifur/blob/training/model-matrix/.github/workflows/nina-worker.yml)
 
-In the integrated workspace, the [Nina runbook](../../nina-local/README.md)
-tracks data, commands and measured results. The direct Omni route reads
+In the integrated workspace, the Nina runbook (`../../nina-local/README.md`,
+external to this repository) tracks data, commands and measured results. The direct Omni route reads
 Subnext evidence outside the model and supplies one bounded prompt to
 Unifur. The generator retains request-local latent thinking.
 
