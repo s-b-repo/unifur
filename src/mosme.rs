@@ -315,6 +315,77 @@ pub struct BalanceBreakdown<B: Backend> {
     pub total: Tensor<B, 1>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MaskCacheKey {
+    box_mask_id: Option<burn::module::ParamId>,
+    mask_ids: Vec<burn::module::ParamId>,
+}
+
+#[derive(Debug, Clone)]
+struct MaskCacheValue {
+    key: MaskCacheKey,
+    enabled_boxes: Vec<bool>,
+    layout: BoxLayout,
+}
+
+/// Host-side cache of per-box and per-expert enabled flags derived from a
+/// [`HierarchicalRouter`]'s non-trainable mask tensors.
+///
+/// Keyed by the mask parameters' random 64-bit `ParamId`s so any
+/// `load_record` (including on a parent module) or `Param::from_tensor`
+/// replacement automatically invalidates stale entries without adding a host
+/// sync on cache hits. `set_enabled`, `set_box_enabled`, and `grown` refresh
+/// it eagerly. Wrapped in `RwLock` so `HierarchicalRouter` stays `Sync`.
+#[derive(Debug)]
+struct MaskCache(std::sync::RwLock<Option<MaskCacheValue>>);
+
+impl Default for MaskCache {
+    fn default() -> Self {
+        Self(std::sync::RwLock::new(None))
+    }
+}
+
+impl Clone for MaskCache {
+    fn clone(&self) -> Self {
+        let value = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        Self(std::sync::RwLock::new(value))
+    }
+}
+
+impl MaskCache {
+    fn new(key: MaskCacheKey, enabled_boxes: Vec<bool>, layout: BoxLayout) -> Self {
+        Self(std::sync::RwLock::new(Some(MaskCacheValue {
+            key,
+            enabled_boxes,
+            layout,
+        })))
+    }
+
+    fn set(&self, key: MaskCacheKey, enabled_boxes: Vec<bool>, layout: BoxLayout) {
+        let mut guard = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(MaskCacheValue {
+            key,
+            enabled_boxes,
+            layout,
+        });
+    }
+
+    fn clear(&self) {
+        let mut guard = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = None;
+    }
+}
+
 /// Two-level router: boxes, then experts within them.
 #[derive(Module, Debug)]
 pub struct HierarchicalRouter<B: Backend> {
@@ -332,6 +403,8 @@ pub struct HierarchicalRouter<B: Backend> {
     /// (`crate::modules`): `exp(-inf - max) == 0`, so the box's gate is exactly
     /// zero and every other box's gate is untouched.
     box_mask: Option<Param<Tensor<B, 2>>>,
+    #[module(skip)]
+    mask_cache: MaskCache,
     top_box: usize,
     top_expert: usize,
     route_on_tokens: bool,
@@ -349,7 +422,7 @@ impl<B: Backend> HierarchicalRouter<B> {
         let expert_routers = (0..num_boxes)
             .map(|i| TopKRouter::new(input, layout.experts_in(i), device))
             .collect();
-        let masks = (0..num_boxes)
+        let masks: Vec<Param<Tensor<B, 2>>> = (0..num_boxes)
             .map(|i| mask_param(&layout, i, device))
             .collect();
 
@@ -358,11 +431,17 @@ impl<B: Backend> HierarchicalRouter<B> {
             .iter()
             .any(|enabled| !enabled)
             .then(|| box_mask_param(&box_enabled, device));
+        let key = MaskCacheKey {
+            box_mask_id: box_mask.as_ref().map(|m| m.id),
+            mask_ids: masks.iter().map(|m| m.id).collect(),
+        };
+        let mask_cache = MaskCache::new(key, box_enabled, layout);
         let mut router = Self {
             box_router: TopKRouter::new(input, num_boxes, device),
             expert_routers,
             masks,
             box_mask,
+            mask_cache,
             top_box: config.spec.top_box.max(1),
             top_expert: config.spec.top_expert.max(1),
             route_on_tokens: config.route_on_tokens,
@@ -459,10 +538,27 @@ impl<B: Backend> HierarchicalRouter<B> {
         )
     }
 
-    /// Older trainers could update enabled masks. A finite additive offset
-    /// still participates in the dense softmax. Preserve that offset and
-    /// dispatch the same experts on both sparse paths.
-    pub fn layout(&self) -> BoxLayout {
+    fn mask_cache_key(&self) -> MaskCacheKey {
+        MaskCacheKey {
+            box_mask_id: self.box_mask.as_ref().map(|m| m.id),
+            mask_ids: self.masks.iter().map(|m| m.id).collect(),
+        }
+    }
+
+    fn read_box_enabled_uncached(&self) -> Vec<bool> {
+        match &self.box_mask {
+            None => vec![true; self.num_boxes()],
+            Some(mask) => mask
+                .val()
+                .into_data()
+                .convert::<f32>()
+                .iter::<f32>()
+                .map(f32::is_finite)
+                .collect(),
+        }
+    }
+
+    fn read_layout_uncached(&self) -> BoxLayout {
         BoxLayout::new(
             self.masks
                 .iter()
@@ -476,6 +572,48 @@ impl<B: Backend> HierarchicalRouter<B> {
                 })
                 .collect(),
         )
+    }
+
+    fn with_mask_cache<R>(&self, f: impl FnOnce(&[bool], &BoxLayout) -> R) -> R {
+        let key = self.mask_cache_key();
+        {
+            let guard = self
+                .mask_cache
+                .0
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = guard.as_ref() {
+                if entry.key == key {
+                    return f(&entry.enabled_boxes, &entry.layout);
+                }
+            }
+        }
+        let enabled_boxes = self.read_box_enabled_uncached();
+        let layout = self.read_layout_uncached();
+        let out = f(&enabled_boxes, &layout);
+        self.mask_cache.set(key, enabled_boxes, layout);
+        out
+    }
+
+    fn mask_state(&self) -> (Vec<bool>, BoxLayout) {
+        self.with_mask_cache(|boxes, layout| (boxes.to_vec(), layout.clone()))
+    }
+
+    /// Clear the cached per-box and per-expert enabled flags.
+    ///
+    /// Replacements via `set_enabled`, `set_box_enabled`, `grown`, and
+    /// `load_record` invalidate or refresh automatically via `ParamId`; call
+    /// this only after an in-place `Param::map` mutation that preserves the
+    /// mask's `ParamId`.
+    pub fn invalidate_mask_cache(&self) {
+        self.mask_cache.clear();
+    }
+
+    /// Older trainers could update enabled masks. A finite additive offset
+    /// still participates in the dense softmax. Preserve that offset and
+    /// dispatch the same experts on both sparse paths.
+    pub fn layout(&self) -> BoxLayout {
+        self.with_mask_cache(|_, layout| layout.clone())
     }
 
     /// Assemble the router input from rank-3 token features, exactly as
@@ -529,13 +667,14 @@ impl<B: Backend> HierarchicalRouter<B> {
 
     /// Two-level routing decision for an assembled input `[T, R]`.
     ///
-    /// Every box's expert router runs for every token, following the same
-    /// dense-evaluation convention as [`MoELayer`]: the box gate is exactly
-    /// zero for unselected boxes, so their contribution vanishes, the autodiff
-    /// graph stays static, and the reduction to the flat path is exact rather
-    /// than approximate.
+    /// Enabled boxes run their expert router for every token, matching
+    /// [`MoELayer`]'s dense-within-box convention. Disabled boxes (whose box
+    /// mask entry is `-inf`, so their box probability and gate are exactly
+    /// zero) skip their expert router completely and emit finite zero tensors
+    /// of the expected shapes, avoiding both wasted work and `0 * NaN`.
     pub fn route(&self, input: Tensor<B, 2>) -> HierarchicalGates<B> {
         let num_boxes = self.num_boxes();
+        let enabled_boxes = self.box_enabled();
 
         let box_logits = self.box_router.logits(input.clone()); // [T, K]
                                                                 // A router without a box mask takes exactly its historical path: no
@@ -551,6 +690,8 @@ impl<B: Backend> HierarchicalRouter<B> {
         let box_gates = scatter_gates(box_vals / box_sum, box_idx.clone(), num_boxes);
         let top_box_idx = box_idx.narrow(1, 0, 1);
 
+        let t = input.dims()[0];
+        let device = input.device();
         let mut expert_gates = Vec::with_capacity(num_boxes);
         let mut expert_probs = Vec::with_capacity(num_boxes);
         let mut expert_logits = Vec::with_capacity(num_boxes);
@@ -558,6 +699,13 @@ impl<B: Backend> HierarchicalRouter<B> {
 
         for i in 0..num_boxes {
             let width = self.expert_routers[i].width();
+            if !enabled_boxes.get(i).copied().unwrap_or(false) {
+                expert_gates.push(Tensor::<B, 2>::zeros([t, width], &device));
+                expert_probs.push(Tensor::<B, 2>::zeros([t, width], &device));
+                expert_logits.push(Tensor::<B, 2>::zeros([t, width], &device));
+                top_expert_idx.push(Tensor::<B, 2, Int>::zeros([t, 1], &device));
+                continue;
+            }
             // Adding the mask before the softmax is what makes a disabled
             // expert's gate exactly zero rather than merely small.
             let logits = self.expert_routers[i].logits(input.clone()) + self.masks[i].val();
@@ -597,7 +745,7 @@ impl<B: Backend> HierarchicalRouter<B> {
         expert_idx: usize,
         enabled: bool,
     ) -> anyhow::Result<()> {
-        let mut layout = self.layout();
+        let (box_enabled, mut layout) = self.mask_state();
         if box_idx >= layout.num_boxes() || expert_idx >= layout.experts_in(box_idx) {
             anyhow::bail!("no expert at box {box_idx}, index {expert_idx}");
         }
@@ -612,22 +760,15 @@ impl<B: Backend> HierarchicalRouter<B> {
         layout = BoxLayout::new(flags);
         let device = self.masks[box_idx].val().device();
         self.masks[box_idx] = mask_param(&layout, box_idx, &device);
+        self.mask_cache
+            .set(self.mask_cache_key(), box_enabled, layout);
         Ok(())
     }
 
-    /// Per-box enabled flags read back from the box mask; all `true` when the
-    /// router has none.
+    /// Per-box enabled flags read from the cached box mask; all `true` when
+    /// the router has none.
     pub fn box_enabled(&self) -> Vec<bool> {
-        match &self.box_mask {
-            None => vec![true; self.num_boxes()],
-            Some(mask) => mask
-                .val()
-                .into_data()
-                .convert::<f32>()
-                .iter::<f32>()
-                .map(f32::is_finite)
-                .collect(),
-        }
+        self.with_mask_cache(|boxes, _| boxes.to_vec())
     }
 
     /// Whether the router carries a box mask at all.
@@ -653,7 +794,10 @@ impl<B: Backend> HierarchicalRouter<B> {
         if self.box_mask.is_none() && flags.iter().all(|enabled| *enabled) {
             return Ok(());
         }
+        let layout = self.layout();
         self.box_mask = Some(box_mask_param(flags, device));
+        self.mask_cache
+            .set(self.mask_cache_key(), flags.to_vec(), layout);
         Ok(())
     }
 
@@ -667,6 +811,7 @@ impl<B: Backend> HierarchicalRouter<B> {
         if layout.num_boxes() < self.num_boxes() {
             anyhow::bail!("cannot shrink the box count");
         }
+        let mut flags = self.box_enabled();
 
         for i in 0..self.num_boxes() {
             let old = self.expert_routers[i].width();
@@ -685,7 +830,6 @@ impl<B: Backend> HierarchicalRouter<B> {
         // Whole new boxes widen the box router too.
         if layout.num_boxes() > self.num_boxes() {
             let input = self.box_router.weight_dims()?[0];
-            let mut flags = self.box_enabled();
             self.box_router = grow_router(&self.box_router, layout.num_boxes(), device)?;
             for i in self.expert_routers.len()..layout.num_boxes() {
                 self.expert_routers
@@ -694,11 +838,13 @@ impl<B: Backend> HierarchicalRouter<B> {
             }
             // An existing box mask widens with enabled entries, the historical
             // meaning of a grown box; a router without one stays without one.
+            flags.resize(layout.num_boxes(), true);
             if self.box_mask.is_some() {
-                flags.resize(layout.num_boxes(), true);
                 self.box_mask = Some(box_mask_param(&flags, device));
             }
         }
+        self.mask_cache
+            .set(self.mask_cache_key(), flags, layout.clone());
         Ok(self)
     }
 }
@@ -765,6 +911,16 @@ fn grow_router<B: Backend>(
     Ok(TopKRouter::from_parts(weight, bias).with_balance_bias(balance_bias))
 }
 
+/// Whether `token_sparse` may pull routing gates and `valid` masks back to
+/// the host for index-based gather/scatter dispatch.
+///
+/// On `NdArray` (CPU), host readback is in-memory and stall-free. On GPU/device
+/// backends (CUDA, WGPU, Fusion, etc.), calling `.into_data()` per box per
+/// layer forces a blocking D2H sync on every forward pass, so `token_sparse`
+/// falls back to the zero-sync cached-mask skipping loop instead.
+fn supports_host_token_gather<B: Backend>(device: &B::Device) -> bool {
+    B::name(device).to_ascii_lowercase().contains("ndarray")
+}
 /// Broadcast a per-example condition `[b, cond]` to per-token `[b * n, cond]`.
 fn broadcast_cond<B: Backend>(cond: &Tensor<B, 2>, n: usize) -> Tensor<B, 2> {
     let [b, c] = cond.dims();
@@ -1171,23 +1327,62 @@ impl<B: Backend> MosmeFeedForward<B> {
         self.forward_with_state_options(x, cond, state, None, false)
     }
 
-    /// True token-gather/scatter sparse forward: skips disabled boxes/experts
-    /// and evaluates each active expert MLP **only** on the subset of tokens
-    /// routed to it (`gate > 0`), scattering results back by index.
+    /// True token-gather/scatter sparse forward on CPU (`NdArray`): skips
+    /// disabled boxes/experts and evaluates each active expert MLP **only** on
+    /// the subset of tokens routed to it (`gate > 0`), scattering results back
+    /// by index.
     ///
     /// Reduces expert FFN FLOPs by `enabled_experts / (top_box * top_expert)`
     /// (up to `2x` on a single 2-expert box and `10x-24x` on multi-box trunks)
     /// while matching [`Self::forward`] in both outputs and autodiff gradients
     /// up to f32 GEMM blocking order.
+    ///
+    /// On non-CPU backends (e.g. CUDA, WGPU), host-sync token gathering is
+    /// guarded off to avoid blocking D2H stalls on every box and layer; this
+    /// falls back to skipping disabled boxes and disabled experts using the
+    /// cached mask state (matching [`Self::forward_sparse`] and dense
+    /// [`Self::forward`] with zero host syncs).
     pub fn forward_token_sparse(&self, x: Tensor<B, 3>, cond: Tensor<B, 2>) -> MosmeOutput<B> {
         let state = Tensor::<B, 3>::empty([1, 1, 0], &x.device());
         self.forward_with_state_options(x, cond, &state, None, true)
     }
 
+    /// Run only enabled boxes and enabled experts using the cached mask state,
+    /// with zero host sync on routing gates or `valid` masks.
+    fn accumulate_mask_skipped(
+        &self,
+        x_flat: &Tensor<B, 2>,
+        composed: &[Tensor<B, 2>],
+        box_enabled: &[bool],
+        expert_enabled: &[Vec<bool>],
+        mut out: Tensor<B, 2>,
+    ) -> Tensor<B, 2> {
+        for (i, experts) in self.boxes.iter().enumerate() {
+            if !box_enabled.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            for (j, expert) in experts.iter().enumerate() {
+                let used = expert_enabled
+                    .get(i)
+                    .and_then(|row| row.get(j))
+                    .copied()
+                    .unwrap_or(false);
+                if !used {
+                    continue;
+                }
+                let gate = composed[i].clone().narrow(1, j, 1); // [T, 1]
+                out = out + expert.forward(x_flat.clone()) * gate;
+            }
+        }
+        out
+    }
+
     /// Unified hierarchical forward supporting an optional per-row valid token
     /// mask (`valid`: `[b, n]`, 1.0 on real tokens and 0.0 on padding, routed
     /// through [`HierarchicalGates::balance_loss_rows`]) and optional
-    /// token-gather/scatter sparse expert dispatch (`token_sparse`).
+    /// token-gather/scatter sparse expert dispatch (`token_sparse`, enabled on
+    /// CPU `NdArray` and falling back to zero-sync cached-mask skipping on
+    /// non-CPU backends).
     pub(crate) fn forward_with_state_options(
         &self,
         x: Tensor<B, 3>,
@@ -1213,101 +1408,107 @@ impl<B: Backend> MosmeFeedForward<B> {
         }
 
         if token_sparse {
-            let box_enabled = self.router.box_enabled();
-            let layout = self.router.layout();
+            let (box_enabled, layout) = self.router.mask_state();
             let expert_enabled = layout.enabled();
-            let valid_vals: Option<Vec<f32>> = valid.map(|mask| {
-                mask.clone()
-                    .into_data()
-                    .convert::<f32>()
-                    .iter::<f32>()
-                    .collect()
-            });
-            let total_enabled: usize = self
-                .boxes
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| box_enabled.get(*i).copied().unwrap_or(false))
-                .map(|(i, experts)| {
-                    (0..experts.len())
-                        .filter(|&j| {
-                            expert_enabled
+            if !supports_host_token_gather::<B>(&device) {
+                out = self.accumulate_mask_skipped(
+                    &x_flat,
+                    &composed,
+                    &box_enabled,
+                    expert_enabled,
+                    out,
+                );
+            } else {
+                let valid_vals: Option<Vec<f32>> = valid.map(|mask| {
+                    mask.clone()
+                        .into_data()
+                        .convert::<f32>()
+                        .iter::<f32>()
+                        .collect()
+                });
+                let total_enabled: usize = self
+                    .boxes
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| box_enabled.get(*i).copied().unwrap_or(false))
+                    .map(|(i, experts)| {
+                        (0..experts.len())
+                            .filter(|&j| {
+                                expert_enabled
+                                    .get(i)
+                                    .and_then(|row| row.get(j))
+                                    .copied()
+                                    .unwrap_or(false)
+                            })
+                            .count()
+                    })
+                    .sum();
+                let active_per_token = self
+                    .router
+                    .top_box()
+                    .saturating_mul(self.router.top_expert());
+                let use_gather = total_enabled > active_per_token || valid_vals.is_some();
+
+                if !use_gather {
+                    out = self.accumulate_mask_skipped(
+                        &x_flat,
+                        &composed,
+                        &box_enabled,
+                        expert_enabled,
+                        out,
+                    );
+                } else {
+                    for (i, experts) in self.boxes.iter().enumerate() {
+                        if !box_enabled.get(i).copied().unwrap_or(false) {
+                            continue;
+                        }
+                        let width = experts.len();
+                        let mut per_expert: Vec<Vec<i64>> =
+                            (0..width).map(|_| Vec::new()).collect();
+                        let box_vals: Vec<f32> = composed[i]
+                            .clone()
+                            .into_data()
+                            .convert::<f32>()
+                            .iter::<f32>()
+                            .collect();
+                        for (row_i64, (row_idx, row)) in
+                            (0i64..).zip(box_vals.chunks_exact(width).enumerate())
+                        {
+                            let row_valid = valid_vals
+                                .as_ref()
+                                .and_then(|vals| vals.get(row_idx).copied())
+                                .is_none_or(|v| v > 0.0);
+                            if row_valid {
+                                for (bucket, &weight) in per_expert.iter_mut().zip(row.iter()) {
+                                    if weight > 0.0 {
+                                        bucket.push(row_i64);
+                                    }
+                                }
+                            }
+                        }
+
+                        for (j, (expert, active_rows)) in experts.iter().zip(per_expert).enumerate()
+                        {
+                            let used = expert_enabled
                                 .get(i)
                                 .and_then(|row| row.get(j))
                                 .copied()
-                                .unwrap_or(false)
-                        })
-                        .count()
-                })
-                .sum();
-            let active_per_token = self
-                .router
-                .top_box()
-                .saturating_mul(self.router.top_expert());
-            let use_gather = total_enabled > active_per_token || valid_vals.is_some();
-
-            for (i, experts) in self.boxes.iter().enumerate() {
-                if !box_enabled.get(i).copied().unwrap_or(false) {
-                    continue;
-                }
-                if !use_gather {
-                    for (j, expert) in experts.iter().enumerate() {
-                        let used = expert_enabled
-                            .get(i)
-                            .and_then(|row| row.get(j))
-                            .copied()
-                            .unwrap_or(false);
-                        if !used {
-                            continue;
-                        }
-                        let gate = composed[i].clone().narrow(1, j, 1); // [T, 1]
-                        out = out + expert.forward(x_flat.clone()) * gate;
-                    }
-                    continue;
-                }
-
-                let width = experts.len();
-                let mut per_expert: Vec<Vec<i64>> = (0..width).map(|_| Vec::new()).collect();
-                let box_vals: Vec<f32> = composed[i]
-                    .clone()
-                    .into_data()
-                    .convert::<f32>()
-                    .iter::<f32>()
-                    .collect();
-                for (row_i64, (row_idx, row)) in
-                    (0i64..).zip(box_vals.chunks_exact(width).enumerate())
-                {
-                    let row_valid = valid_vals
-                        .as_ref()
-                        .and_then(|vals| vals.get(row_idx).copied())
-                        .is_none_or(|v| v > 0.0);
-                    if row_valid {
-                        for (bucket, &weight) in per_expert.iter_mut().zip(row.iter()) {
-                            if weight > 0.0 {
-                                bucket.push(row_i64);
+                                .unwrap_or(false);
+                            if !used || active_rows.is_empty() {
+                                continue;
+                            }
+                            let gate = composed[i].clone().narrow(1, j, 1); // [T, 1]
+                            if active_rows.len() == t {
+                                out = out + expert.forward(x_flat.clone()) * gate;
+                            } else {
+                                let idx =
+                                    Tensor::<B, 1, Int>::from_ints(active_rows.as_slice(), &device);
+                                let x_sel = x_flat.clone().select(0, idx.clone());
+                                let g_sel = gate.select(0, idx.clone());
+                                let delta = expert.forward(x_sel) * g_sel;
+                                out = out.select_assign(0, idx, delta, IndexingUpdateOp::Add);
                             }
                         }
-                    }
-                }
-
-                for (j, (expert, active_rows)) in experts.iter().zip(per_expert).enumerate() {
-                    let used = expert_enabled
-                        .get(i)
-                        .and_then(|row| row.get(j))
-                        .copied()
-                        .unwrap_or(false);
-                    if !used || active_rows.is_empty() {
-                        continue;
-                    }
-                    let gate = composed[i].clone().narrow(1, j, 1); // [T, 1]
-                    if active_rows.len() == t {
-                        out = out + expert.forward(x_flat.clone()) * gate;
-                    } else {
-                        let idx = Tensor::<B, 1, Int>::from_ints(active_rows.as_slice(), &device);
-                        let x_sel = x_flat.clone().select(0, idx.clone());
-                        let g_sel = gate.select(0, idx.clone());
-                        let delta = expert.forward(x_sel) * g_sel;
-                        out = out.select_assign(0, idx, delta, IndexingUpdateOp::Add);
                     }
                 }
             }
@@ -1352,8 +1553,7 @@ impl<B: Backend> MosmeFeedForward<B> {
         let input = self.router.router_input_with(&x, &cond, &state);
         let gates = self.router.route(input);
         let composed = gates.composed();
-        let box_enabled = self.router.box_enabled();
-        let layout = self.router.layout();
+        let (box_enabled, layout) = self.router.mask_state();
         let enabled = layout.enabled();
 
         let x_flat = x.reshape([t, h]);
@@ -1363,23 +1563,7 @@ impl<B: Backend> MosmeFeedForward<B> {
                 out = out + expert.forward(x_flat.clone());
             }
         }
-        for (i, experts) in self.boxes.iter().enumerate() {
-            if !box_enabled.get(i).copied().unwrap_or(false) {
-                continue;
-            }
-            for (j, expert) in experts.iter().enumerate() {
-                let used = enabled
-                    .get(i)
-                    .and_then(|row| row.get(j))
-                    .copied()
-                    .unwrap_or(false);
-                if !used {
-                    continue;
-                }
-                let gate = composed[i].clone().narrow(1, j, 1); // [T, 1]
-                out = out + expert.forward(x_flat.clone()) * gate;
-            }
-        }
+        out = self.accumulate_mask_skipped(&x_flat, &composed, &box_enabled, enabled, out);
 
         let balance = gates.balance_loss(self.balance);
         MosmeOutput {
@@ -2279,6 +2463,268 @@ impl<B: Backend> MosmeFeedForward<B> {
             }
         })
     }
+}
+
+/// Wave 1 certificates for `mosme` (ready to be wired into
+/// `src/verify.rs::run_all`).
+pub fn wave1_certificate_checks() -> anyhow::Result<Vec<crate::verify::Certificate>> {
+    use crate::expert_index::{BoxSpec, ExpertSpec};
+    use crate::verify::Certificate;
+    use burn::module::ModuleMapper;
+    use burn::tensor::Distribution;
+    use burn_ndarray::NdArray;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    type CertB = NdArray<f32>;
+
+    let device: <CertB as burn::tensor::backend::BackendTypes>::Device = Default::default();
+    <CertB as Backend>::seed(&device, 101);
+
+    let worst = |a: f64, b: f64| -> f64 {
+        if a.is_nan() || b.is_nan() {
+            f64::NAN
+        } else {
+            a.max(b)
+        }
+    };
+    let bools_gap = |a: &[bool], b: &[bool]| -> f64 {
+        if a == b {
+            0.0
+        } else {
+            1.0
+        }
+    };
+    let layout_gap = |a: &BoxLayout, b: &BoxLayout| -> f64 {
+        if a == b {
+            0.0
+        } else {
+            1.0
+        }
+    };
+    let tensor_gap = |a: &[f32], b: &[f32]| -> f64 {
+        if a.len() != b.len() {
+            return f64::INFINITY;
+        }
+        a.iter()
+            .zip(b)
+            .map(|(&x, &y)| {
+                let d = (f64::from(x) - f64::from(y)).abs();
+                if x.is_nan() || y.is_nan() {
+                    f64::NAN
+                } else {
+                    d
+                }
+            })
+            .fold(0.0, worst)
+    };
+    let vals2 = |t: Tensor<CertB, 2>| -> Vec<f32> {
+        t.into_data().convert::<f32>().iter::<f32>().collect()
+    };
+    let vals3 = |t: Tensor<CertB, 3>| -> Vec<f32> {
+        t.into_data().convert::<f32>().iter::<f32>().collect()
+    };
+    let vals1 = |t: Tensor<CertB, 1>| -> Vec<f32> {
+        t.into_data().convert::<f32>().iter::<f32>().collect()
+    };
+    let check_cache = |r: &HierarchicalRouter<CertB>| -> f64 {
+        worst(
+            bools_gap(&r.box_enabled(), &r.read_box_enabled_uncached()),
+            layout_gap(&r.layout(), &r.read_layout_uncached()),
+        )
+    };
+
+    let mut spec = MosmeSpec {
+        boxes: vec![
+            BoxSpec::new(
+                "coding",
+                "Code",
+                vec![
+                    ExpertSpec::new("coding/rust", "Rust"),
+                    ExpertSpec::new("coding/python", "Python"),
+                    ExpertSpec::new("coding/secure", "Secure"),
+                ],
+            ),
+            BoxSpec::new(
+                "cyber",
+                "Cyber",
+                vec![
+                    ExpertSpec::new("cyber/net", "Net"),
+                    ExpertSpec::new("cyber/rev", "Rev"),
+                ],
+            ),
+        ],
+        top_box: 1,
+        top_expert: 2,
+        route_on_tokens: true,
+        balance: BalanceWeights::default(),
+    };
+    let cfg = MosmeConfig::new(8, 4, spec.clone()).with_intermediate_size(12);
+    let mut residual = 0.0f64;
+
+    // 1. Fresh router, set_enabled, and set_box_enabled transitions match uncached.
+    let mut router = HierarchicalRouter::<CertB>::new(&cfg, &device);
+    crate::tensor_ext::force_initialization(&router);
+    residual = worst(residual, check_cache(&router));
+
+    router.set_enabled(0, 1, false)?;
+    residual = worst(residual, check_cache(&router));
+    router.set_box_enabled(&[true, false], &device)?;
+    residual = worst(residual, check_cache(&router));
+    router.set_box_enabled(&[false, true], &device)?;
+    residual = worst(residual, check_cache(&router));
+    router.set_enabled(1, 0, false)?;
+    residual = worst(residual, check_cache(&router));
+
+    // 2. Reload invalidation: load a masked record into a fresh all-enabled router,
+    //    then load an all-enabled record back into a masked router.
+    let dir = std::env::temp_dir().join(format!(
+        "mosme-wave1-cert-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let masked_save =
+        crate::checkpoint::save_record::<CertB, _>(router.clone().into_record(), &dir, "masked");
+    let reloaded_res = masked_save.and_then(|_| {
+        let fresh = HierarchicalRouter::<CertB>::new(&cfg, &device);
+        // Prime the fresh router's cache as all-enabled before load_record.
+        drop(fresh.box_enabled());
+        drop(fresh.layout());
+        let loaded = crate::checkpoint::load(fresh, &dir.join("masked.mpk"), &device)?;
+        let gap1 = check_cache(&loaded);
+        let unmasked = HierarchicalRouter::<CertB>::new(&cfg, &device);
+        crate::checkpoint::save_record::<CertB, _>(unmasked.into_record(), &dir, "unmasked")?;
+        let reloaded_unmasked =
+            crate::checkpoint::load(loaded, &dir.join("unmasked.mpk"), &device)?;
+        let gap2 = check_cache(&reloaded_unmasked);
+        Ok((gap1, gap2))
+    });
+    if dir.exists() {
+        // Cleanup result is discarded so the certificate reports the load error if one occurred.
+        drop(std::fs::remove_dir_all(&dir));
+    }
+    let (gap1, gap2) = reloaded_res?;
+    residual = worst(residual, worst(gap1, gap2));
+
+    // 3. Explicit invalidate_mask_cache and grown refresh keep cache exact.
+    router.invalidate_mask_cache();
+    residual = worst(residual, check_cache(&router));
+    let grown_spec = spec.extended_with("coding", ExpertSpec::new("coding/go", "Go"))?;
+    let grown_router = router.clone().grown(&grown_spec.layout(), &device)?;
+    residual = worst(residual, check_cache(&grown_router));
+
+    // 4. Disabled-box expert router skip preserves exact outputs and avoids
+    //    evaluating the disabled box's expert router (poisoning it with NaN
+    //    must leave every output, gate, probability, and loss bit-identical).
+    spec.boxes[1].enabled = false;
+    let layer_cfg = MosmeConfig::new(8, 4, spec).with_intermediate_size(12);
+    let layer = MosmeFeedForward::<CertB>::new(&layer_cfg, &device);
+    crate::tensor_ext::force_initialization(&layer);
+    let x = Tensor::<CertB, 3>::random([2, 3, 8], Distribution::Uniform(-1.0, 1.0), &device);
+    let cond = Tensor::<CertB, 2>::random([2, 4], Distribution::Uniform(-1.0, 1.0), &device);
+
+    let clean = layer.forward(x.clone(), cond.clone());
+    let clean_sparse = layer.forward_sparse(x.clone(), cond.clone());
+    let clean_token_sparse = layer.forward_token_sparse(x.clone(), cond.clone());
+    residual = worst(
+        residual,
+        tensor_gap(
+            &vals3(clean.output.clone()),
+            &vals3(clean_sparse.output.clone()),
+        ),
+    );
+    residual = worst(
+        residual,
+        tensor_gap(
+            &vals2(clean.gates.box_gates.clone().narrow(1, 1, 1)),
+            &[0.0; 6],
+        ),
+    );
+
+    struct PoisonAll;
+    impl ModuleMapper<CertB> for PoisonAll {
+        fn map_float<const D: usize>(
+            &mut self,
+            param: Param<Tensor<CertB, D>>,
+        ) -> Param<Tensor<CertB, D>> {
+            param.map(|v| v.full_like(f32::NAN))
+        }
+    }
+    let mut poisoned = layer.clone();
+    poisoned.router.expert_routers[1] = poisoned.router.expert_routers[1]
+        .clone()
+        .map(&mut PoisonAll);
+    for expert in &mut poisoned.boxes[1] {
+        *expert = expert.clone().map(&mut PoisonAll);
+    }
+
+    let got = poisoned.forward(x.clone(), cond.clone());
+    let got_sparse = poisoned.forward_sparse(x.clone(), cond.clone());
+    let got_token_sparse = poisoned.forward_token_sparse(x.clone(), cond.clone());
+
+    residual = worst(
+        residual,
+        tensor_gap(
+            &vals2(clean.gates.composed_flat()),
+            &vals2(got.gates.composed_flat()),
+        ),
+    );
+    residual = worst(
+        residual,
+        tensor_gap(
+            &vals2(clean.gates.composed_probs_flat()),
+            &vals2(got.gates.composed_probs_flat()),
+        ),
+    );
+    residual = worst(
+        residual,
+        tensor_gap(&vals1(clean.balance.box_loss), &vals1(got.balance.box_loss)),
+    );
+    residual = worst(
+        residual,
+        tensor_gap(
+            &vals1(clean.balance.expert_loss),
+            &vals1(got.balance.expert_loss),
+        ),
+    );
+    residual = worst(
+        residual,
+        tensor_gap(&vals1(clean.balance.z_loss), &vals1(got.balance.z_loss)),
+    );
+    residual = worst(
+        residual,
+        tensor_gap(&vals1(clean.balance.total), &vals1(got.balance.total)),
+    );
+    residual = worst(
+        residual,
+        tensor_gap(&vals3(clean_sparse.output), &vals3(got_sparse.output)),
+    );
+    residual = worst(
+        residual,
+        tensor_gap(
+            &vals3(clean_token_sparse.output),
+            &vals3(got_token_sparse.output),
+        ),
+    );
+    // Clean boxes with only the disabled box's expert router poisoned: dense
+    // forward() must also stay bit-identical.
+    let mut poisoned_router_only = layer;
+    poisoned_router_only.router.expert_routers[1] = poisoned_router_only.router.expert_routers[1]
+        .clone()
+        .map(&mut PoisonAll);
+    let got_router_only = poisoned_router_only.forward(x, cond);
+    residual = worst(
+        residual,
+        tensor_gap(&vals3(clean.output), &vals3(got_router_only.output)),
+    );
+
+    Ok(vec![Certificate {
+        group: "mosme",
+        name: "mask_cache_matches_uncached_after_toggle_and_reload",
+        theorem: "HierarchicalRouter's skipped ParamId-keyed mask cache matches uncached device readback bit-for-bit after construction, set_enabled, set_box_enabled, load_record in both directions, explicit invalidation, and grown; disabled boxes skip their expert router completely so poisoning a disabled box's expert router leaves gates, probabilities, losses, and sparse outputs bit-identical.",
+        residual,
+        tolerance: 0.0,
+    }])
 }
 
 #[cfg(test)]
@@ -3444,5 +3890,22 @@ mod tests {
         let dense = layer.forward(x.clone(), cond.clone()).output;
         let sparse = layer.forward_sparse(x.clone(), cond.clone()).output;
         assert_eq!((dense - sparse).abs().max().into_scalar(), 0.0);
+    }
+
+    #[test]
+    fn wave1_certificates_pass() -> anyhow::Result<()> {
+        let certs = wave1_certificate_checks()?;
+        assert_eq!(certs.len(), 1);
+        for cert in certs {
+            assert!(
+                cert.residual <= cert.tolerance,
+                "{}/{}: residual {} exceeds tolerance {}",
+                cert.group,
+                cert.name,
+                cert.residual,
+                cert.tolerance
+            );
+        }
+        Ok(())
     }
 }

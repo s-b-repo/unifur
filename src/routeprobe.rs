@@ -132,18 +132,14 @@ impl<B: Backend<FloatElem = f32>> RoutingTracer for LanguageModel<B> {
 
 impl<B: Backend<FloatElem = f32>> RoutingTracer for GeometricStudent<B> {
     /// The trunk's routed layers and layer outputs, the probe router's two
-    /// levels on the trunk's last hidden state, and the student's own
-    /// post-geometric hidden state and logits from [`GeometricStudent::forward`].
-    ///
-    /// The probe reading is recomputed through the probe router's public
-    /// `router_input` and `route`, then checked against the student's own
-    /// `routing.top_box`. If the two disagree, the trace is refused rather than
-    /// reporting a reading the student would not give.
+    /// levels on the trunk's last pre-norm hidden state, and the student's
+    /// post-geometric hidden state and logits computed directly from that
+    /// same hidden state (one trunk forward pass, not two).
     fn routing_trace(&self, tokens: &[u32]) -> Result<RoutingTrace> {
         let trunk = self.trunk();
         let ids = lm_tokens(trunk, tokens)?;
         let n = tokens.len();
-        let (out, states) = trunk.forward_span_states(ids.clone(), 0..trunk.num_layers(), None);
+        let (out, states) = trunk.forward_span_states(ids, 0..trunk.num_layers(), None);
         let mut layers = trunk_layers(out.balance_loss.as_ref(), n)?;
         let mut taps = layer_taps(&states)?;
         let hidden = states
@@ -155,14 +151,8 @@ impl<B: Backend<FloatElem = f32>> RoutingTracer for GeometricStudent<B> {
         let cond = Tensor::<B, 2>::zeros([b, self.config().cond_hidden_size], &hidden.device());
         let probe = self.probe_router();
         let gates = probe.route(probe.router_input(&hidden, &cond));
-        let own = self.forward(ids)?;
-        let ours: Vec<usize> = host_ints(gates.box_gates.clone().argmax(1))?;
-        anyhow::ensure!(
-            ours == own.routing.top_box,
-            "the probe-router reading {ours:?} disagrees with the student's own routing readout \
-             {:?}; the trace would report a routing the student does not give",
-            own.routing.top_box
-        );
+        let (student_hidden, _, _) = self.geometric_pass(&hidden, None)?;
+        let student_logits = trunk.logits_from_hidden(student_hidden.clone());
 
         layers.push(gated_layer(
             "probe.box".to_string(),
@@ -183,8 +173,8 @@ impl<B: Backend<FloatElem = f32>> RoutingTracer for GeometricStudent<B> {
                 n,
             )?);
         }
-        taps.push(tap("student.hidden", own.hidden)?);
-        taps.push(tap("student.logits", own.logits)?);
+        taps.push(tap("student.hidden", student_hidden)?);
+        taps.push(tap("student.logits", student_logits)?);
         Ok(RoutingTrace {
             positions: n,
             layers,
@@ -1246,6 +1236,70 @@ mod tests {
             0.0,
             "the student leaks future tokens into earlier positions: {report:#?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn student_trace_reusing_hidden_matches_student_forward_bitwise() -> anyhow::Result<()> {
+        let device = Default::default();
+        let config = StudentConfig {
+            hidden_size: 32,
+            num_layers: 2,
+            num_heads: 2,
+            num_kv_heads: 1,
+            context: 24,
+            intermediate_size: 16,
+            cond_hidden_size: 8,
+            frequency_embedding_size: 8,
+            attention: "dense".into(),
+            experts_per_box: 2,
+            geom_slots: 2,
+            geom_dim: 4,
+            geom_refine_steps: 2,
+            geom_cond_hidden: 8,
+            geom_frequency: 4,
+            ..StudentConfig::default()
+        };
+        let mut student = GeometricStudent::<B>::new(&config, &device)?;
+        crate::tensor_ext::force_initialization(&student);
+        student.set_geom_readout(
+            burn_nn::LinearConfig::new(config.geom_dim, config.hidden_size)
+                .with_bias(true)
+                .init(&device),
+        );
+        let tokens = marker_tokens("let y = x + 1;");
+        let trace = student.routing_trace(&tokens)?;
+        let ids = lm_tokens(student.trunk(), &tokens)?;
+        let own = student.forward(ids)?;
+
+        let trace_hidden = trace
+            .taps
+            .iter()
+            .find(|t| t.name == "student.hidden")
+            .context("expected student.hidden tap")?;
+        let trace_logits = trace
+            .taps
+            .iter()
+            .find(|t| t.name == "student.logits")
+            .context("expected student.logits tap")?;
+        let [_, n, h] = own.hidden.dims();
+        let v = own.logits.dims()[2];
+        let own_hidden = host_rows(own.hidden.reshape([n, h]))?;
+        let own_logits = host_rows(own.logits.reshape([n, v]))?;
+        assert_eq!(trace_hidden.values, own_hidden);
+        assert_eq!(trace_logits.values, own_logits);
+
+        let probe_box = trace
+            .layers
+            .iter()
+            .find(|l| l.name == "probe.box")
+            .context("expected probe.box layer")?;
+        let probe_top1: Vec<usize> = probe_box
+            .selected
+            .iter()
+            .map(|sel| sel.first().copied().context("empty probe.box selection"))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        assert_eq!(probe_top1, own.routing.top_box);
         Ok(())
     }
 
