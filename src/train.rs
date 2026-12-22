@@ -1022,7 +1022,12 @@ where
         let (batch, origin) = dataset
             .next(&mut rng, &device)
             .with_context(|| format!("step {step}: draw a batch"))?;
-        let (loss, mut fields, routing) = compute_loss(
+        let ComputedLoss {
+            loss,
+            scalar_loss,
+            mut fields,
+            routing,
+        } = compute_loss(
             &model,
             &teacher_refs,
             &batch,
@@ -1051,7 +1056,8 @@ where
         }
 
         let mut verdict = StepVerdict::accepted();
-        let scalar_loss: f32 = loss.clone().into_scalar();
+        // `compute_loss` already read the loss to the host for its metrics;
+        // reading it again here was a second device sync per step.
         source_stats.record(&origin, scalar_loss);
 
         // Per-block loss normalization. Blocks see wildly different EDM
@@ -1078,8 +1084,12 @@ where
         }
 
         // --- Phase: gradients ---------------------------------------------
-        // The backward pass still runs on a non-finite loss: skipping it would
-        // desynchronize the autodiff graph, and the step is rejected anyway.
+        // The backward pass still runs on a non-finite loss. Skipping it would
+        // save one backward on a rare event, but it is only safe if dropping an
+        // un-backpropagated Burn 0.21 autodiff tape leaves no state behind for
+        // the next step (checkpointed activations, the per-step device seed,
+        // the head's shared graph), and no test here proves that. The step is
+        // rejected anyway, so the gradients are discarded either way.
         let mut all_grads = loss.backward();
         // The head shares the backward pass but not the optimizer state: it is
         // one scalar per noise level against a whole trunk, so folding it into
@@ -1127,59 +1137,84 @@ where
         if let Some(mut summed) = cycle.into_gradients() {
             // Clipping applies to the *accumulated* gradient, because that is
             // the step being taken -- clipping each micro-batch separately
-            // would bound k small vectors whose sum can still be large.
-            let total_norm = global_grad_norm(&model, &summed);
-            if let Some(max_norm) = config.clip_norm {
-                let scale =
-                    crate::schedule::clip_gradients(&mut summed, &model, total_norm, max_norm);
-                if scale < 1.0 {
-                    summary.steps_clipped += 1;
-                }
-            }
-
-            let lr = config.lr_schedule.at(step);
-            summary.final_lr = lr;
-            model = optim.step(lr, model, summed);
-
-            // Loss-free balancing acts *after* the step, from the load this
-            // step observed, and touches nothing the optimizer owns.
-            if config.bias_balance_rate > 0.0 && !routing.is_empty() {
-                model.nudge_balance_biases(block_idx, &routing, config.bias_balance_rate);
-            }
-
-            // `take()` only after every part is known present: evaluating it
-            // inside the tuple pattern would move the head out even when the
-            // match fails, silently disabling the feature for the rest of the
-            // run while the startup banner still claimed it was on.
-            if let (Some(head_optim), Some(head_grads)) = (logvar_optim.as_mut(), head_summed) {
-                if let Some(head) = logvar_head.take() {
-                    logvar_head = Some(head_optim.step(lr, head, head_grads));
-                }
-            }
-            if let Some(ema) = ema.as_mut() {
-                ema.update::<Autodiff<NdArray<f32>, C>>(&model);
-            }
-
-            // --- Phase: parameters ----------------------------------------
-            // A NaN that reaches the weights poisons every later step, so it
-            // is fatal rather than skippable: there is nothing left to train.
-            if config.checks.parameters_finite {
-                let bad = non_finite_parameters(&model);
-                if bad > 0 {
-                    // Unrecoverable: there is nothing left to train, and the
-                    // per-block table would only describe a poisoned model, so
-                    // the error carries everything worth reporting.
-                    anyhow::bail!(
-                        "step {step}: {} parameter tensor(s) went non-finite after the \
-                         optimizer step; the run cannot continue. Last gradient norm \
-                         {:.3e}, block {block_idx}. Try a lower learning rate or a \
-                         tighter --grad gate.",
-                        bad,
-                        verdict.grad_norm
+            // would bound k small vectors whose sum can still be large. With
+            // one micro-batch per step the accumulated gradient *is* the one
+            // just measured, so its norm is not computed (and synced) twice.
+            let total_norm = if accumulator.every() == 1 {
+                verdict.grad_norm
+            } else {
+                global_grad_norm(&model, &summed)
+            };
+            match clip_accumulated(&mut summed, &model, total_norm, config.clip_norm) {
+                ClipDecision::Reject => {
+                    // A NaN or infinite gradient would reach the weights
+                    // through the optimizer and poison every later step, and
+                    // clipping cannot rescale it into anything meaningful.
+                    verdict.reject(
+                        TrainingPhase::Gradients,
+                        format!(
+                            "accumulated gradient norm is {total_norm}; the optimizer step \
+                             was not taken"
+                        ),
                     );
+                    summary.steps_skipped += 1;
+                }
+                clip_decision => {
+                    if matches!(clip_decision, ClipDecision::Clipped(_)) {
+                        summary.steps_clipped += 1;
+                    }
+
+                    let lr = config.lr_schedule.at(step);
+                    summary.final_lr = lr;
+                    model = optim.step(lr, model, summed);
+
+                    // Loss-free balancing acts *after* the step, from the load
+                    // this step observed, and touches nothing the optimizer
+                    // owns.
+                    if config.bias_balance_rate > 0.0 && !routing.is_empty() {
+                        model.nudge_balance_biases(block_idx, &routing, config.bias_balance_rate);
+                    }
+
+                    // `take()` only after every part is known present:
+                    // evaluating it inside the tuple pattern would move the
+                    // head out even when the match fails, silently disabling
+                    // the feature for the rest of the run while the startup
+                    // banner still claimed it was on.
+                    if let (Some(head_optim), Some(head_grads)) =
+                        (logvar_optim.as_mut(), head_summed)
+                    {
+                        if let Some(head) = logvar_head.take() {
+                            logvar_head = Some(head_optim.step(lr, head, head_grads));
+                        }
+                    }
+                    if let Some(ema) = ema.as_mut() {
+                        ema.update::<Autodiff<NdArray<f32>, C>>(&model);
+                    }
+
+                    // --- Phase: parameters --------------------------------
+                    // A NaN that reaches the weights poisons every later step,
+                    // so it is fatal rather than skippable: there is nothing
+                    // left to train.
+                    if config.checks.parameters_finite {
+                        let bad = non_finite_parameters(&model);
+                        if bad > 0 {
+                            // Unrecoverable: there is nothing left to train,
+                            // and the per-block table would only describe a
+                            // poisoned model, so the error carries everything
+                            // worth reporting.
+                            anyhow::bail!(
+                                "step {step}: {} parameter tensor(s) went non-finite after the \
+                                 optimizer step; the run cannot continue. Last gradient norm \
+                                 {:.3e}, block {block_idx}. Try a lower learning rate or a \
+                                 tighter --grad gate.",
+                                bad,
+                                verdict.grad_norm
+                            );
+                        }
+                    }
+                    summary.steps_taken += 1;
                 }
             }
-            summary.steps_taken += 1;
         } else if verdict.accepted {
             summary.steps_accumulated += 1;
         } else {
@@ -1638,32 +1673,33 @@ impl<B: AutodiffBackend<FloatElem = f32>> Reweighting<'_, B> {
 
         // Synthetic negatives (roadmap 31.3): a fraction of the batch keeps a
         // deliberately wrong label and is charged for it instead of rewarded.
+        // Label relabeling stays on-device: `mask` and `offsets` are drawn on
+        // the host in the same RNG order, so `batch.labels` is never pulled
+        // back from the device, and Euclidean `remainder_scalar` leaves
+        // unmasked rows (offset 0) unchanged.
         let parts = if self.synthetic_negatives > 0.0 {
             let device = batch.pixel_values.device();
-            let labels: Vec<i64> = batch
-                .labels
-                .clone()
-                .into_data()
-                .convert::<i64>()
-                .iter::<i64>()
-                .collect();
             let num_labels = model.model().label_embedding_weight().dims()[0] as i64;
             let mut mask = vec![0.0f32; b];
-            let mut relabeled = labels.clone();
+            let mut offsets = vec![0i64; b];
             for i in 0..b {
                 if rng.random::<f64>() < self.synthetic_negatives && num_labels > 1 {
                     mask[i] = 1.0;
-                    let offset = rng.random_range(1..num_labels);
-                    relabeled[i] = (labels[i] + offset) % num_labels;
+                    offsets[i] = rng.random_range(1..num_labels);
                 }
             }
-            extra.push((
-                "negative_samples",
-                format!("{}", mask.iter().filter(|m| **m > 0.0).count()),
-            ));
+            let neg_count = mask.iter().filter(|m| **m > 0.0).count();
+            extra.push(("negative_samples", format!("{neg_count}")));
+            let relabeled = if neg_count > 0 {
+                (batch.labels.clone()
+                    + Tensor::<B, 1, burn::tensor::Int>::from_ints(offsets.as_slice(), &device))
+                .remainder_scalar(num_labels)
+            } else {
+                batch.labels.clone()
+            };
             model.training_step_negative(
                 batch.pixel_values.clone(),
-                Tensor::<B, 1, burn::tensor::Int>::from_ints(relabeled.as_slice(), &device),
+                relabeled,
                 &sigmas,
                 block_idx,
                 weights.as_deref(),
@@ -1726,20 +1762,36 @@ impl<B: AutodiffBackend<FloatElem = f32>> Reweighting<'_, B> {
         let balance = match self.global_load.as_deref_mut() {
             Some(window) if !parts.routing.is_empty() => {
                 let device = batch.pixel_values.device();
-                let mut total: Option<Tensor<B, 1>> = None;
                 let block_start = model.layer_range(block_idx).start;
+                // `GlobalLoad` in `src/schedule.rs` stores a host ring buffer,
+                // so batch all sparse layers into one D2H read and one H2D
+                // upload rather than syncing once per layer.
+                let load_parts: Vec<Tensor<B::InnerBackend, 1>> = parts
+                    .routing
+                    .iter()
+                    .map(|routing| routing.load.clone().inner().reshape([routing.experts]))
+                    .collect();
+                let load_data: Vec<f32> = Tensor::cat(load_parts, 0)
+                    .into_data()
+                    .convert::<f32>()
+                    .iter::<f32>()
+                    .collect();
+                let mut offset = 0usize;
+                let mut global_all = Vec::with_capacity(load_data.len());
                 for (layer, routing) in parts.routing.iter().enumerate() {
-                    let load: Vec<f32> = routing
-                        .load
-                        .clone()
-                        .inner()
-                        .into_data()
-                        .convert::<f32>()
-                        .iter::<f32>()
-                        .collect();
-                    let global = window.observe(block_start + layer, &load);
                     let e = routing.experts;
-                    let f = Tensor::<B, 1>::from_floats(global.as_slice(), &device).reshape([1, e]);
+                    global_all.extend(
+                        window.observe(block_start + layer, &load_data[offset..offset + e]),
+                    );
+                    offset += e;
+                }
+                let global_tensor = Tensor::<B, 1>::from_floats(global_all.as_slice(), &device);
+                let mut total: Option<Tensor<B, 1>> = None;
+                let mut offset = 0usize;
+                for routing in &parts.routing {
+                    let e = routing.experts;
+                    let f = global_tensor.clone().narrow(0, offset, e).reshape([1, e]);
+                    offset += e;
                     let p = routing.prob_mass.clone().reshape([1, e]);
                     let term = crate::moe::switch_loss_from_parts(f, p, e);
                     total = Some(match total {
@@ -1847,6 +1899,123 @@ pub type StepOutcome<B> = (
     Vec<crate::moe::RoutingStats>,
 );
 
+/// Outcome of checking and optionally clipping an accumulated gradient before
+/// handing it to the optimizer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ClipDecision {
+    /// Gradient norm is finite and within the bound; step as-is.
+    Kept,
+    /// Gradient norm was finite and exceeded the bound; scaled by this factor.
+    Clipped(f32),
+    /// Gradient norm was `NaN`, `+Inf`, or `-Inf`; reject the optimizer step
+    /// instead of passing non-finite gradients to the optimizer or counting
+    /// the step as clipped.
+    Reject,
+}
+
+fn clip_accumulated<B, M>(
+    grads: &mut GradientsParams,
+    module: &M,
+    total_norm: f32,
+    max_norm: Option<f32>,
+) -> ClipDecision
+where
+    B: AutodiffBackend<FloatElem = f32>,
+    M: AutodiffModule<B>,
+{
+    if !total_norm.is_finite() {
+        return ClipDecision::Reject;
+    }
+    let Some(bound) = max_norm else {
+        return ClipDecision::Kept;
+    };
+    let scale = crate::schedule::clip_gradients(grads, module, total_norm, bound);
+    if scale < 1.0 {
+        ClipDecision::Clipped(scale)
+    } else {
+        ClipDecision::Kept
+    }
+}
+
+/// Wave 1 certificates (group `train`) covering gradient-clipping rejection
+/// of non-finite global norms.
+pub fn wave1_certificate_checks() -> anyhow::Result<Vec<crate::verify::Certificate>> {
+    use burn_nn::LinearConfig;
+
+    let device = Default::default();
+    let module = LinearConfig::new(2, 1)
+        .with_bias(false)
+        .init::<DefaultTrainBackend>(&device);
+    let make_grads = |vals: [f32; 2]| {
+        let input = Tensor::<DefaultTrainBackend, 2>::from_floats([[vals[0], vals[1]]], &device);
+        let loss = module.forward(input).sum();
+        let all_grads = loss.backward();
+        GradientsParams::from_grads(all_grads, &module)
+    };
+    let weight_grad = |grads: &GradientsParams| -> Vec<f32> {
+        grads
+            .get::<<DefaultTrainBackend as AutodiffBackend>::InnerBackend, 2>(module.weight.id)
+            .map(|g| g.into_data().convert::<f32>().iter::<f32>().collect())
+            .unwrap_or_default()
+    };
+
+    let mut nonfinite_residual = 0.0f64;
+    for bad_norm in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for bound in [Some(1.0), None] {
+            let mut grads = make_grads([3.0, 4.0]);
+            let before = weight_grad(&grads);
+            let decision = clip_accumulated(&mut grads, &module, bad_norm, bound);
+            let after = weight_grad(&grads);
+            if decision != ClipDecision::Reject || before != after {
+                nonfinite_residual = 1.0;
+            }
+        }
+    }
+
+    // Positive control: a finite norm above the bound clips cleanly by
+    // `max_norm / total_norm` and scales every gradient entry by that factor.
+    let mut clipped = make_grads([3.0, 4.0]);
+    let before_clip = weight_grad(&clipped);
+    let clip_scale = 1.0f32 / 5.0f32;
+    let clip_ok = matches!(
+        clip_accumulated(&mut clipped, &module, 5.0, Some(1.0)),
+        ClipDecision::Clipped(scale) if scale == clip_scale
+    ) && before_clip.len() == 2
+        && weight_grad(&clipped)
+            .iter()
+            .zip(before_clip.iter())
+            .all(|(&after, &before)| after == before * clip_scale);
+    if !clip_ok {
+        nonfinite_residual = 1.0;
+    }
+
+    // Kept control: a finite norm within the bound is left untouched.
+    let mut kept = make_grads([0.3, 0.4]);
+    let before_kept = weight_grad(&kept);
+    if clip_accumulated(&mut kept, &module, 0.5, Some(1.0)) != ClipDecision::Kept
+        || weight_grad(&kept) != before_kept
+    {
+        nonfinite_residual = 1.0;
+    }
+
+    Ok(vec![crate::verify::Certificate {
+        group: "train",
+        name: "clip_rejects_nonfinite_grad_norm",
+        theorem: "clip_accumulated rejects NaN, +Inf, and -Inf norms (with or without a bound) \
+                  without mutating gradients; control: finite norm 5.0 > 1.0 clips exactly by \
+                  1.0 / 5.0 and finite norm 0.5 <= 1.0 is kept untouched.",
+        residual: nonfinite_residual,
+        tolerance: 0.0,
+    }])
+}
+
+struct ComputedLoss<B: AutodiffBackend<FloatElem = f32>> {
+    loss: Tensor<B, 1>,
+    scalar_loss: f32,
+    fields: Vec<(&'static str, String)>,
+    routing: Vec<crate::moe::RoutingStats>,
+}
+
 fn compute_loss<B, R>(
     model: &DblockClassifier<B>,
     teachers: &[(&DblockClassifier<B>, f64)],
@@ -1855,13 +2024,13 @@ fn compute_loss<B, R>(
     step: usize,
     rng: &mut R,
     reweight: &mut Reweighting<'_, B>,
-) -> anyhow::Result<StepOutcome<B>>
+) -> anyhow::Result<ComputedLoss<B>>
 where
     B: AutodiffBackend<FloatElem = f32>,
     R: Rng,
 {
     use crate::logging::jnum;
-    let (loss, fields) = match &config.objective {
+    let (loss, scalar_loss, fields) = match &config.objective {
         Objective::Dblock => {
             let (loss, m, extra) = reweight.dblock_step(model, batch, config.gamma, rng);
             let mut fields = vec![
@@ -1890,13 +2059,19 @@ where
                     fields.push(("routing_agreement", jnum(agreement)));
                 }
             }
-            return Ok((loss, fields, m.routing));
+            return Ok(ComputedLoss {
+                loss,
+                scalar_loss: m.loss,
+                fields,
+                routing: m.routing,
+            });
         }
         Objective::Consistency(cfg) => {
             let (loss, m) =
                 model.consistency_step(&batch.pixel_values, batch.labels.clone(), cfg, step, rng);
             (
                 loss,
+                m.loss,
                 vec![
                     ("loss", jnum(m.loss)),
                     ("ce_loss", jnum(m.ce_loss)),
@@ -1917,7 +2092,11 @@ where
                 rng,
             );
             let value: f32 = loss.clone().into_scalar();
-            (loss, vec![("loss", jnum(value)), ("flow_mse", jnum(value))])
+            (
+                loss,
+                value,
+                vec![("loss", jnum(value)), ("flow_mse", jnum(value))],
+            )
         }
         Objective::Distill(cfg) => {
             anyhow::ensure!(!teachers.is_empty(), "distillation requires a teacher");
@@ -1930,6 +2109,7 @@ where
             )?;
             (
                 loss,
+                m.loss,
                 vec![
                     ("loss", jnum(m.loss)),
                     ("kl", jnum(m.kl)),
@@ -1940,7 +2120,12 @@ where
             )
         }
     };
-    Ok((loss, fields, Vec::new()))
+    Ok(ComputedLoss {
+        loss,
+        scalar_loss,
+        fields,
+        routing: Vec::new(),
+    })
 }
 
 /// Sliding-window mean over the last `window` finite values.
@@ -3175,7 +3360,7 @@ pub(crate) fn lm_padding_qualified(loss: f64, gradient: f64) -> bool {
         && (0.0..=LM_PADDING_GRADIENT_TOLERANCE).contains(&gradient)
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct PaddingQualification {
     pub loss_residual: f64,
     pub gradient_residual: f64,
@@ -3184,18 +3369,145 @@ pub struct PaddingQualification {
     pub qualified: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedPaddingQualification {
+    provenance: checkpoint::BuildProvenance,
+    qualification: PaddingQualification,
+}
+
+fn padding_qualification_provenance_cacheable(p: &checkpoint::BuildProvenance) -> bool {
+    let known_rev = !p.build.git_revision.is_empty() && p.build.git_revision != "unknown";
+    let known_diff = !p.source_diff_digest.is_empty() && p.source_diff_digest != "unknown";
+    known_diff && (known_rev || p.source_diff_digest.starts_with("sha256-tree:"))
+}
+
+fn padding_qualification_cache_path(p: &checkpoint::BuildProvenance) -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+    if !padding_qualification_provenance_cacheable(p) {
+        return None;
+    }
+    let key = serde_json::to_vec(p).ok()?;
+    let hex: String = Sha256::digest(&key)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(".cache"))
+        })?;
+    Some(
+        base.join("dblocks")
+            .join("lm_padding_qualification")
+            .join(format!("{hex}.json")),
+    )
+}
+
+fn read_cached_padding_qualification(
+    path: &std::path::Path,
+    provenance: &checkpoint::BuildProvenance,
+) -> Option<PaddingQualification> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            eprintln!(
+                "warning: ignoring unreadable padding qualification cache {}: {err}",
+                path.display()
+            );
+            return None;
+        }
+    };
+    let entry: CachedPaddingQualification = match serde_json::from_str(&text) {
+        Ok(entry) => entry,
+        Err(err) => {
+            eprintln!(
+                "warning: ignoring invalid padding qualification cache {}: {err}",
+                path.display()
+            );
+            return None;
+        }
+    };
+    if entry.provenance != *provenance {
+        return None;
+    }
+    let q = entry.qualification;
+    if q.loss_tolerance != LM_PADDING_LOSS_TOLERANCE
+        || q.gradient_tolerance != LM_PADDING_GRADIENT_TOLERANCE
+        || q.qualified != lm_padding_qualified(q.loss_residual, q.gradient_residual)
+    {
+        return None;
+    }
+    Some(q)
+}
+
+fn write_cached_padding_qualification(
+    path: &std::path::Path,
+    provenance: &checkpoint::BuildProvenance,
+    qualification: PaddingQualification,
+) -> anyhow::Result<()> {
+    let parent = path
+        .parent()
+        .context("padding qualification cache path has no parent directory")?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("create cache dir {}", parent.display()))?;
+    let entry = CachedPaddingQualification {
+        provenance: provenance.clone(),
+        qualification,
+    };
+    let bytes = serde_json::to_vec(&entry).context("serialize padding qualification cache")?;
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = parent.join(format!(".tmp-{}-{unique}.json", std::process::id()));
+    std::fs::write(&tmp, bytes)
+        .with_context(|| format!("write temp cache file {}", tmp.display()))?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        drop(std::fs::remove_file(&tmp)); // best-effort temp cleanup before surfacing the rename error
+        return Err(err).with_context(|| format!("move cache file {} into place", path.display()));
+    }
+    Ok(())
+}
+
+static LM_PADDING_QUALIFICATION_CACHE: std::sync::OnceLock<PaddingQualification> =
+    std::sync::OnceLock::new();
+
 /// Check CPU parity over the padding scan envelope before using variable
 /// widths. The residuals are the scan's worst loss and gradient residuals,
 /// so the gate measures the same envelope the tolerances were derived from.
+/// Cached in-process and on disk under `XDG_CACHE_HOME` / `$HOME/.cache`
+/// keyed by [`checkpoint::BuildProvenance`] when provenance is known.
 pub fn lm_padding_qualification() -> anyhow::Result<PaddingQualification> {
+    if let Some(cached) = LM_PADDING_QUALIFICATION_CACHE.get() {
+        return Ok(*cached);
+    }
+    let provenance = checkpoint::BuildProvenance::current();
+    let cache_path = padding_qualification_cache_path(&provenance);
+    if let Some(path) = cache_path.as_deref() {
+        if let Some(cached) = read_cached_padding_qualification(path, &provenance) {
+            return Ok(*LM_PADDING_QUALIFICATION_CACHE.get_or_init(|| cached));
+        }
+    }
     let [loss, gradient] = lm_right_padding_residuals()?;
-    Ok(PaddingQualification {
+    let qualification = PaddingQualification {
         loss_residual: loss,
         gradient_residual: gradient,
         loss_tolerance: LM_PADDING_LOSS_TOLERANCE,
         gradient_tolerance: LM_PADDING_GRADIENT_TOLERANCE,
         qualified: lm_padding_qualified(loss, gradient),
-    })
+    };
+    if let Some(path) = cache_path.as_deref() {
+        if let Err(err) = write_cached_padding_qualification(path, &provenance, qualification) {
+            eprintln!(
+                "warning: could not save padding qualification cache {}: {err:#}",
+                path.display()
+            );
+        }
+    }
+    Ok(*LM_PADDING_QUALIFICATION_CACHE.get_or_init(|| qualification))
 }
 
 pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
@@ -3822,7 +4134,7 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
         let probing = log_pending;
         let probe_tokens = probing.then(|| {
             let len = width.min(128);
-            tokens.clone().narrow(0, 0, 1).narrow(1, 0, len)
+            tokens.clone().narrow(0, 0, 1).narrow(1, 0, len).inner()
         });
         let loss_mask = mask_rows
             .as_ref()
@@ -3942,12 +4254,22 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
         }
         // Clipping applies to the *accumulated* gradient, because that is the
         // step actually taken — bounding micro-batches separately says nothing
-        // about the norm of their sum.
+        // about the norm of their sum. `LmTrainConfig` has no opt-in
+        // `parameters_finite` toggle, so post-step parameter scanning is not
+        // added unconditionally here (it would add a host sync per step).
         if config.clip_norm > 0.0 {
             let total_norm = global_grad_norm(&model, &summed);
-            if total_norm > config.clip_norm {
-                crate::schedule::clip_gradients(&mut summed, &model, total_norm, config.clip_norm);
-                report.steps_clipped += 1;
+            match clip_accumulated(&mut summed, &model, total_norm, Some(config.clip_norm)) {
+                ClipDecision::Reject => {
+                    report.steps_skipped += 1;
+                    println!(
+                        "step {step}: non-finite accumulated gradient norm ({total_norm}), \
+                         optimizer step rejected"
+                    );
+                    continue;
+                }
+                ClipDecision::Clipped(_) => report.steps_clipped += 1,
+                ClipDecision::Kept => {}
             }
         }
         let lr = match &wsd {
@@ -4069,7 +4391,12 @@ pub fn train_lm_resident<B: AutodiffBackend<FloatElem = f32>>(
             }
             if let Some(probe) = probe_tokens {
                 let mut max_logit = f32::NEG_INFINITY;
-                for v in model.max_attention_logits(probe).into_iter().flatten() {
+                for v in model
+                    .valid()
+                    .max_attention_logits(probe)
+                    .into_iter()
+                    .flatten()
+                {
                     max_logit = max_logit.max(v);
                 }
                 if max_logit.is_finite() {
@@ -5037,6 +5364,73 @@ mod tests {
             summary.health.dead_blocks().is_empty(),
             "no block should be dead"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_wave1_certificate_checks_pass() -> anyhow::Result<()> {
+        let certs = wave1_certificate_checks()?;
+        assert_eq!(certs.len(), 1);
+        let cert = &certs[0];
+        assert_eq!(cert.group, "train");
+        assert_eq!(cert.name, "clip_rejects_nonfinite_grad_norm");
+        assert!(
+            cert.passed(),
+            "certificate failed: residual={} tolerance={}",
+            cert.residual,
+            cert.tolerance
+        );
+        assert_eq!(cert.residual, 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_padding_qualification_cache_round_trip() -> anyhow::Result<()> {
+        let mut provenance = checkpoint::BuildProvenance::current();
+        provenance.build.git_revision = "abc1234".into();
+        provenance.source_diff_digest = "clean".into();
+        assert!(padding_qualification_provenance_cacheable(&provenance));
+
+        let mut unknown = provenance.clone();
+        unknown.source_diff_digest = "unknown".into();
+        assert!(!padding_qualification_provenance_cacheable(&unknown));
+
+        let mut nongit = provenance.clone();
+        nongit.build.git_revision = "unknown".into();
+        nongit.source_diff_digest = "sha256-tree:deadbeef".into();
+        assert!(padding_qualification_provenance_cacheable(&nongit));
+
+        let qualification = PaddingQualification {
+            loss_residual: 1e-7,
+            gradient_residual: 2e-6,
+            loss_tolerance: LM_PADDING_LOSS_TOLERANCE,
+            gradient_tolerance: LM_PADDING_GRADIENT_TOLERANCE,
+            qualified: lm_padding_qualified(1e-7, 2e-6),
+        };
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "dblocks-padqual-cache-{}-{unique}",
+            std::process::id()
+        ));
+        let path = dir.join("entry.json");
+        write_cached_padding_qualification(&path, &provenance, qualification)?;
+
+        let hit = read_cached_padding_qualification(&path, &provenance);
+        assert_eq!(hit.map(|q| q.loss_residual), Some(1e-7));
+        assert_eq!(hit.map(|q| q.gradient_residual), Some(2e-6));
+
+        let mut other = provenance.clone();
+        other.source_diff_digest = "git-blob-sha1:0000".into();
+        assert!(read_cached_padding_qualification(&path, &other).is_none());
+
+        let mut stale = qualification;
+        stale.loss_tolerance *= 2.0;
+        write_cached_padding_qualification(&path, &provenance, stale)?;
+        assert!(read_cached_padding_qualification(&path, &provenance).is_none());
+
+        drop(std::fs::remove_dir_all(&dir)); // temp test directory cleanup
         Ok(())
     }
 
