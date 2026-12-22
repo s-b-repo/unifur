@@ -50,7 +50,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use anyhow::{Context as _, Result};
-use burn::module::Module;
+use burn::module::{AutodiffModule, Module, ModuleMapper, Param};
 use burn::tensor::activation::{log_softmax, softmax};
 use burn::tensor::backend::{AutodiffBackend, Backend};
 use burn::tensor::{Int, Tensor};
@@ -81,6 +81,20 @@ pub const EDGE_WEIGHT: f64 = 2.0;
 /// softmax over a row containing it gives exactly zero weight in f32, finite
 /// so a fully-masked row can never produce a NaN.
 const NEG_BIAS: f32 = -1.0e9;
+
+/// Learning-rate schedule policy for [`train_model`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TbLrPolicy {
+    /// Legacy constant learning rate (`params.lr` at every step).
+    #[default]
+    Constant,
+    /// Linear warmup (5% of steps) then cosine decay to `1%` of peak.
+    Cosine,
+    /// Warmup-Stable-Decay: 5% warmup, plateau to 80%, linear decay over the
+    /// final 20% to `10%` of peak.
+    Wsd,
+}
 
 /// Shape and policy of the substrate. Validated by [`TokenBlockModel::new`];
 /// never assumed.
@@ -115,6 +129,28 @@ pub struct TbConfig {
     /// Probability an edit must reach to be applied.
     pub edit_threshold: f64,
     pub initializer_range: f64,
+    /// Scale attention dot products by `1 / sqrt(head_dim)` before softmax.
+    /// [`TbConfig::default`] sets `true`; older sidecars without this field
+    /// deserialize as `false` for checkpoint compatibility.
+    #[serde(default)]
+    pub scaled_attn: bool,
+    /// Optional learning-rate schedule policy for [`train_model`]. Defaults to
+    /// [`TbLrPolicy::Constant`] to preserve legacy behavior.
+    #[serde(default)]
+    pub lr_policy: TbLrPolicy,
+    /// Optional global L2 gradient-norm clipping ceiling for [`train_model`].
+    /// `None` preserves legacy unclipped steps.
+    #[serde(default)]
+    pub clip_norm: Option<f64>,
+    /// When `true`, apply decoupled AdamW weight decay only to rank-2 matrix
+    /// parameters (skipping LayerNorm scales/shifts and biases). `false`
+    /// preserves legacy uniform AdamW decay.
+    #[serde(default)]
+    pub wd_2d_only: bool,
+    /// Optional AdamW weight decay coefficient (defaults to Burn's `1e-4`
+    /// when unset).
+    #[serde(default)]
+    pub weight_decay: Option<f64>,
 }
 
 impl Default for TbConfig {
@@ -135,6 +171,11 @@ impl Default for TbConfig {
             revision_blocks: 1,
             edit_threshold: 0.6,
             initializer_range: 0.02,
+            scaled_attn: true,
+            lr_policy: TbLrPolicy::Constant,
+            clip_norm: None,
+            wd_2d_only: false,
+            weight_decay: None,
         }
     }
 }
@@ -159,6 +200,11 @@ impl TbConfig {
             revision_blocks: 1,
             edit_threshold: 0.5,
             initializer_range: 0.05,
+            scaled_attn: true,
+            lr_policy: TbLrPolicy::Constant,
+            clip_norm: None,
+            wd_2d_only: false,
+            weight_decay: None,
         }
     }
 
@@ -243,6 +289,18 @@ impl TbConfig {
             self.max_block,
             self.context
         );
+        if let Some(clip) = self.clip_norm {
+            anyhow::ensure!(
+                clip.is_finite() && clip > 0.0,
+                "clip_norm ({clip}) must be positive and finite"
+            );
+        }
+        if let Some(wd) = self.weight_decay {
+            anyhow::ensure!(
+                wd.is_finite() && wd >= 0.0,
+                "weight_decay ({wd}) must be non-negative and finite"
+            );
+        }
         Ok(())
     }
 
@@ -277,18 +335,105 @@ pub struct TokenBlockModel<B: Backend> {
     final_norm: LayerNorm<B>,
     num_heads: usize,
     head_dim: usize,
+    scaled_attn: bool,
 }
 
-/// Keys and values for one layer's share of the committed prefix.
+/// Keys and values for one layer's share of the committed prefix, stored in
+/// a capacity-doubling buffer written with `slice_assign` so incremental
+/// decode avoids `O(L²)` full-prefix copies.
 #[derive(Debug, Clone)]
 struct LayerKv<B: Backend> {
     k: Option<Tensor<B, 4>>,
     v: Option<Tensor<B, 4>>,
+    cap: usize,
+}
+
+impl<B: Backend<FloatElem = f32>> LayerKv<B> {
+    fn empty() -> Self {
+        Self {
+            k: None,
+            v: None,
+            cap: 0,
+        }
+    }
+
+    /// Write `k_new` and `v_new` into `[offset, offset + n)` and return views
+    /// covering `[0, offset + n)`. Doubles buffer capacity when full.
+    fn append(
+        &mut self,
+        k_new: Tensor<B, 4>,
+        v_new: Tensor<B, 4>,
+        offset: usize,
+    ) -> (Tensor<B, 4>, Tensor<B, 4>) {
+        let [b, h, n, d] = k_new.dims();
+        let needed = offset + n;
+        let prev_k = self.k.take();
+        let prev_v = self.v.take();
+        let reusable = match (&prev_k, &prev_v) {
+            (Some(k), Some(v)) if self.cap >= needed => {
+                let kd = k.dims();
+                let vd = v.dims();
+                kd[0] == b && kd[1] == h && kd[3] == d && vd[0] == b && vd[1] == h && vd[3] == d
+            }
+            _ => false,
+        };
+        let (k_buf, v_buf) = if reusable {
+            if let (Some(k_existing), Some(v_existing)) = (prev_k, prev_v) {
+                let k_out = if n > 0 {
+                    k_existing.slice_assign([0..b, 0..h, offset..needed, 0..d], k_new)
+                } else {
+                    k_existing
+                };
+                let v_out = if n > 0 {
+                    v_existing.slice_assign([0..b, 0..h, offset..needed, 0..d], v_new)
+                } else {
+                    v_existing
+                };
+                (k_out, v_out)
+            } else {
+                let device = k_new.device();
+                let new_cap = needed.max(1);
+                let mut k_out = Tensor::<B, 4>::zeros([b, h, new_cap, d], &device);
+                let mut v_out = Tensor::<B, 4>::zeros([b, h, new_cap, d], &device);
+                if n > 0 {
+                    k_out = k_out.slice_assign([0..b, 0..h, offset..needed, 0..d], k_new);
+                    v_out = v_out.slice_assign([0..b, 0..h, offset..needed, 0..d], v_new);
+                }
+                self.cap = new_cap;
+                (k_out, v_out)
+            }
+        } else {
+            let device = k_new.device();
+            let new_cap = needed.max(self.cap.saturating_mul(2)).max(1);
+            let mut k_out = Tensor::<B, 4>::zeros([b, h, new_cap, d], &device);
+            let mut v_out = Tensor::<B, 4>::zeros([b, h, new_cap, d], &device);
+            if offset > 0 {
+                if let (Some(k_existing), Some(v_existing)) = (prev_k, prev_v) {
+                    let k_prefix = k_existing.narrow(2, 0, offset);
+                    let v_prefix = v_existing.narrow(2, 0, offset);
+                    k_out = k_out.slice_assign([0..b, 0..h, 0..offset, 0..d], k_prefix);
+                    v_out = v_out.slice_assign([0..b, 0..h, 0..offset, 0..d], v_prefix);
+                }
+            }
+            if n > 0 {
+                k_out = k_out.slice_assign([0..b, 0..h, offset..needed, 0..d], k_new);
+                v_out = v_out.slice_assign([0..b, 0..h, offset..needed, 0..d], v_new);
+            }
+            self.cap = new_cap;
+            (k_out, v_out)
+        };
+        let k_view = k_buf.clone().narrow(2, 0, needed);
+        let v_view = v_buf.clone().narrow(2, 0, needed);
+        self.k = Some(k_buf);
+        self.v = Some(v_buf);
+        (k_view, v_view)
+    }
 }
 
 /// Per-layer keys and values for the committed prefix. The invariant the
-/// whole decode loop leans on: this cache holds exactly `len` positions,
-/// every one of them a settled token.
+/// whole decode loop leans on: this cache holds exactly `len` logical
+/// positions, every one of them a settled token; allocated capacity may be
+/// larger and slots beyond `len` are never read.
 #[derive(Debug, Clone)]
 pub struct TbKvCache<B: Backend> {
     layers: Vec<LayerKv<B>>,
@@ -296,32 +441,18 @@ pub struct TbKvCache<B: Backend> {
     pub len: usize,
 }
 
-impl<B: Backend> TbKvCache<B> {
+impl<B: Backend<FloatElem = f32>> TbKvCache<B> {
     pub fn new(num_layers: usize) -> Self {
         Self {
-            layers: (0..num_layers)
-                .map(|_| LayerKv { k: None, v: None })
-                .collect(),
+            layers: (0..num_layers).map(|_| LayerKv::empty()).collect(),
             len: 0,
         }
     }
 
-    /// Keep only the first `upto` committed positions. Used whenever history
-    /// is rewritten: the affected keys and values must be rebuilt, not
-    /// quietly left stale.
+    /// Keep only the first `upto` committed positions. The backing buffers
+    /// stay allocated so subsequent overwrites avoid reallocating.
     pub fn truncate(&mut self, upto: usize) {
-        let upto = upto.min(self.len);
-        for layer in &mut self.layers {
-            layer.k = match &layer.k {
-                Some(k) if upto > 0 => Some(k.clone().narrow(2, 0, upto)),
-                _ => None,
-            };
-            layer.v = match &layer.v {
-                Some(v) if upto > 0 => Some(v.clone().narrow(2, 0, upto)),
-                _ => None,
-            };
-        }
-        self.len = upto;
+        self.len = upto.min(self.len);
     }
 }
 
@@ -358,6 +489,7 @@ impl<B: Backend<FloatElem = f32>> TokenBlockModel<B> {
             final_norm: LayerNormConfig::new(config.hidden_size).init(device),
             num_heads: config.num_heads,
             head_dim,
+            scaled_attn: config.scaled_attn,
         })
     }
 
@@ -365,6 +497,17 @@ impl<B: Backend<FloatElem = f32>> TokenBlockModel<B> {
         let [b, n, _] = x.dims();
         x.reshape([b, n, self.num_heads, self.head_dim])
             .swap_dims(1, 2)
+    }
+
+    /// Pre-mask attention scores `q @ k^T`, scaled by `1 / sqrt(head_dim)`
+    /// when `self.scaled_attn` is enabled.
+    fn attention_scores(&self, q: Tensor<B, 4>, k: Tensor<B, 4>) -> Tensor<B, 4> {
+        let scores = q.matmul(k.swap_dims(2, 3));
+        if self.scaled_attn {
+            scores.mul_scalar((self.head_dim as f32).sqrt().recip())
+        } else {
+            scores
+        }
     }
 
     /// Embed `tokens` `[b, n]` at absolute positions `[offset, offset + n)`.
@@ -389,7 +532,7 @@ impl<B: Backend<FloatElem = f32>> TokenBlockModel<B> {
             let q = self.split_heads(layer.q.forward(normed.clone()));
             let k = self.split_heads(layer.k.forward(normed.clone()));
             let v = self.split_heads(layer.v.forward(normed));
-            let scores = q.matmul(k.swap_dims(2, 3)) + bias.clone();
+            let scores = self.attention_scores(q, k) + bias.clone();
             let ctx = softmax(scores, 3).matmul(v);
             let ctx = ctx
                 .swap_dims(1, 2)
@@ -424,17 +567,8 @@ impl<B: Backend<FloatElem = f32>> TokenBlockModel<B> {
             let q = self.split_heads(layer.q.forward(normed.clone()));
             let k_new = self.split_heads(layer.k.forward(normed.clone()));
             let v_new = self.split_heads(layer.v.forward(normed));
-            let k_full = match &cache.layers[i].k {
-                Some(prev) => Tensor::cat(vec![prev.clone(), k_new], 2),
-                None => k_new,
-            };
-            let v_full = match &cache.layers[i].v {
-                Some(prev) => Tensor::cat(vec![prev.clone(), v_new.clone()], 2),
-                None => v_new.clone(),
-            };
-            cache.layers[i].k = Some(k_full.clone());
-            cache.layers[i].v = Some(v_full.clone());
-            let scores = q.matmul(k_full.swap_dims(2, 3));
+            let (k_full, v_full) = cache.layers[i].append(k_new, v_new, offset);
+            let scores = self.attention_scores(q, k_full);
             let ctx = softmax(scores, 3).matmul(v_full);
             let ctx = ctx
                 .swap_dims(1, 2)
@@ -628,25 +762,45 @@ impl DecodeStats {
 /// Per-row summaries pulled off the device: `(token id, max probability,
 /// entropy in nats)`.
 ///
-/// The argmax ranges over real tokens only, never [`MASK_ID`]: revealing the
-/// absorbing state would "commit" a position that is still masked, and the
-/// block would not be complete. The entropy stays over the full row.
+/// Argmax, max probability, and entropy all run on-device so only `[n]`
+/// scalars cross the host boundary instead of the full `[n, TB_VOCAB]` logp
+/// matrix. The argmax ranges over real tokens only, never [`MASK_ID`]:
+/// revealing the absorbing state would "commit" a position that is still
+/// masked, and the block would not be complete. The entropy stays over the
+/// full row.
 fn summarize_rows<B: Backend<FloatElem = f32>>(logits: &Tensor<B, 3>) -> Vec<(u16, f64, f64)> {
     let [_, n, _] = logits.dims();
-    let logp = log_softmax(logits.clone(), 2);
-    let flat: Vec<f32> = logp.into_data().convert::<f32>().iter().collect();
+    if n == 0 {
+        return Vec::new();
+    }
+    let rows = logits.clone().narrow(0, 0, 1).reshape([n, TB_VOCAB]);
+    let logp = log_softmax(rows, 1);
+    let probs = logp.clone().exp();
+    let zero_probs = probs.clone().lower_equal_elem(0.0);
+    let entropy = (probs * logp.clone())
+        .mask_fill(zero_probs, 0.0)
+        .sum_dim(1)
+        .neg()
+        .clamp_min(0.0)
+        .reshape([n]);
+    let real_logp = logp.narrow(1, 0, usize::from(MASK_ID));
+    let (max_logp, argmax) = real_logp.max_dim_with_indices(1);
+    let max_p = max_logp.reshape([n]).exp();
+    let args: Vec<i64> = argmax
+        .reshape([n])
+        .into_data()
+        .convert::<i64>()
+        .iter()
+        .collect();
+    let scalars: Vec<f32> = Tensor::cat(vec![max_p, entropy], 0)
+        .into_data()
+        .convert::<f32>()
+        .iter()
+        .collect();
     (0..n)
         .map(|i| {
-            let full = &flat[i * TB_VOCAB..(i + 1) * TB_VOCAB];
-            let row = &full[..usize::from(MASK_ID)];
-            let max = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-            let arg = row
-                .iter()
-                .position(|v| *v == max)
-                .map(|p| p as u16)
-                .unwrap_or(0);
-            let probs: Vec<f32> = full.iter().map(|v| v.exp()).collect();
-            (arg, f64::from(max.exp()), entropy_of_row(&probs))
+            let tok = u16::try_from(args[i]).unwrap_or(0);
+            (tok, f64::from(scalars[i]), f64::from(scalars[n + i]))
         })
         .collect()
 }
@@ -1096,7 +1250,7 @@ pub fn corrupt(tokens: &[u16], rng: &mut StdRng) -> Corrupted {
 }
 
 /// Weighted cross-entropy over absorbed positions: the substrate's objective.
-pub fn denoising_loss<B: AutodiffBackend<FloatElem = f32>>(
+pub fn denoising_loss<B: Backend<FloatElem = f32>>(
     model: &TokenBlockModel<B>,
     input: Tensor<B, 2, Int>,
     target: Tensor<B, 2, Int>,
@@ -1114,6 +1268,62 @@ pub fn denoising_loss<B: AutodiffBackend<FloatElem = f32>>(
     let counted = keep.clone().sum().clamp_min(1.0);
     (nll * keep).sum() / counted
 }
+
+/// Per-row masked mean cross-entropy `[b]`, matching the unbatched
+/// single-window [`denoising_loss`] definition for every window in a batch.
+fn per_row_denoising_loss<B: Backend<FloatElem = f32>>(
+    model: &TokenBlockModel<B>,
+    input: Tensor<B, 2, Int>,
+    target: Tensor<B, 2, Int>,
+    mask: Tensor<B, 2>,
+    block_len: usize,
+) -> Tensor<B, 1> {
+    let [b, n] = input.dims();
+    let bias = block_causal_bias::<B>(n, block_len, &input.device());
+    let logits = model.forward(input, &bias);
+    let flat_logits = logits.reshape([b * n, TB_VOCAB]);
+    let flat_target = target.reshape([b * n, 1]);
+    let logp = log_softmax(flat_logits, 1);
+    let nll = -logp.gather(1, flat_target).squeeze_dim::<1>(1);
+    let nll_2d = nll.reshape([b, n]);
+    let keep = mask.reshape([b, n]);
+    let row_sum = (nll_2d * keep.clone()).sum_dim(1).reshape([b]);
+    let row_cnt = keep.sum_dim(1).reshape([b]).clamp_min(1.0);
+    row_sum / row_cnt
+}
+
+/// Maximum number of validation windows batched together in one forward.
+const EVAL_BATCH_SIZE: usize = 32;
+
+/// Decoupled weight-decay mapper that touches rank-2 matrix parameters only,
+/// preserving parameter ids and `require_grad` flags without building an
+/// autodiff node: the scale is applied on the inner backend and the result
+/// re-enters autodiff as a fresh leaf (the way `Param::from_inner` does).
+struct WeightDecay2dMapper {
+    scale: f64,
+}
+
+impl<B: AutodiffBackend<FloatElem = f32>> ModuleMapper<B> for WeightDecay2dMapper {
+    fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
+        if D != 2 {
+            return param;
+        }
+        param.map(|tensor| {
+            let require_grad = tensor.is_require_grad();
+            Tensor::<B, D>::from_inner(tensor.inner().mul_scalar(self.scale))
+                .set_require_grad(require_grad)
+        })
+    }
+}
+
+enum ActiveLr {
+    Constant,
+    Cosine(crate::schedule::LrSchedule),
+    Wsd(crate::schedule::Wsd),
+}
+
+/// Default AdamW weight decay matching Burn's `AdamWConfig::new()`.
+const DEFAULT_ADAMW_WEIGHT_DECAY: f64 = 1e-4;
 
 /// Non-overlapping `context`-length windows; the remainder is dropped rather
 /// than padded — a padded position is a trained-on lie.
@@ -1194,8 +1404,17 @@ pub fn train_model<B: AutodiffBackend<FloatElem = f32>>(
             );
         }
     }
+    let lr_schedule = match config.lr_policy {
+        TbLrPolicy::Constant => ActiveLr::Constant,
+        TbLrPolicy::Cosine => ActiveLr::Cosine(crate::schedule::LrSchedule::cosine(lr, steps)),
+        TbLrPolicy::Wsd => ActiveLr::Wsd(crate::schedule::Wsd::from_fractions(
+            lr, steps, 0.8, 0.2, 0.1,
+        )?),
+    };
+    let wd_coeff = config.weight_decay.unwrap_or(DEFAULT_ADAMW_WEIGHT_DECAY);
+    let optim_wd = if config.wd_2d_only { 0.0 } else { wd_coeff };
     let mut model = TokenBlockModel::<B>::new(config, device)?;
-    let mut optim = AdamWConfig::new().init();
+    let mut optim = AdamWConfig::new().with_weight_decay(optim_wd as f32).init();
     let mut rng = StdRng::seed_from_u64(seed);
     // Validation corruption comes from its own stream, re-seeded for every
     // evaluation: each point on the curve scores the *same* corrupted
@@ -1221,11 +1440,30 @@ pub fn train_model<B: AutodiffBackend<FloatElem = f32>>(
         let target =
             Tensor::<B, 1, Int>::from_ints(target.as_slice(), device).reshape([batch_size, n]);
         let mask = Tensor::<B, 1>::from_floats(mask.as_slice(), device).reshape([batch_size, n]);
+        let is_log_step = step % eval_every == 0 || step + 1 == steps;
         let loss = denoising_loss(&model, input, target, mask, config.block_len);
-        let train_loss = loss.clone().into_scalar() as f64;
-        let grads = GradientsParams::from_grads(loss.backward(), &model);
-        model = optim.step(lr, model, grads);
-        if step % eval_every == 0 || step + 1 == steps {
+        let train_loss = if is_log_step {
+            Some(loss.clone().into_scalar() as f64)
+        } else {
+            None
+        };
+        let mut grads = GradientsParams::from_grads(loss.backward(), &model);
+        if let Some(max_norm) = config.clip_norm {
+            let norm = crate::quality::global_grad_norm(&model, &grads);
+            crate::schedule::clip_gradients(&mut grads, &model, norm, max_norm as f32);
+        }
+        let step_lr = match &lr_schedule {
+            ActiveLr::Constant => lr,
+            ActiveLr::Cosine(s) => s.at(step),
+            ActiveLr::Wsd(w) => w.at(step),
+        };
+        if config.wd_2d_only {
+            let scale = (1.0 - step_lr * wd_coeff).max(0.0);
+            let mut mapper = WeightDecay2dMapper { scale };
+            model = model.map(&mut mapper);
+        }
+        model = optim.step(step_lr, model, grads);
+        if let Some(train_loss) = train_loss {
             let val_loss = evaluate_loss(
                 config,
                 &model,
@@ -1251,7 +1489,8 @@ pub fn train_model<B: AutodiffBackend<FloatElem = f32>>(
     Ok((model, report))
 }
 
-/// Mean denoising loss over the validation windows, deterministic corruption.
+/// Mean denoising loss over the validation windows on the inner (no-grad)
+/// backend, batched in chunks of [`EVAL_BATCH_SIZE`], deterministic corruption.
 pub fn evaluate_loss<B: AutodiffBackend<FloatElem = f32>>(
     config: &TbConfig,
     model: &TokenBlockModel<B>,
@@ -1259,27 +1498,42 @@ pub fn evaluate_loss<B: AutodiffBackend<FloatElem = f32>>(
     val_windows: &[Vec<u16>],
     rng: &mut StdRng,
 ) -> f64 {
+    let inner = model.valid();
+    evaluate_loss_inner(config, &inner, device, val_windows, rng)
+}
+
+/// Batched inner-backend mean denoising loss over `val_windows`, matching the
+/// per-window average of [`denoising_loss`] under deterministic corruption.
+pub fn evaluate_loss_inner<B: Backend<FloatElem = f32>>(
+    config: &TbConfig,
+    model: &TokenBlockModel<B>,
+    device: &B::Device,
+    val_windows: &[Vec<u16>],
+    rng: &mut StdRng,
+) -> f64 {
+    if val_windows.is_empty() {
+        return 0.0;
+    }
+    let n = config.context;
     let mut total = 0.0f64;
-    let mut count = 0.0f64;
-    for window in val_windows {
-        let c = corrupt(window, rng);
-        let ids = ids_i64(&c.input);
-        let input =
-            Tensor::<B, 1, Int>::from_ints(ids.as_slice(), device).reshape([1, config.context]);
-        let target_ids = ids_i64(&c.target);
-        let target = Tensor::<B, 1, Int>::from_ints(target_ids.as_slice(), device)
-            .reshape([1, config.context]);
-        let mask =
-            Tensor::<B, 1>::from_floats(c.mask.as_slice(), device).reshape([1, config.context]);
-        let loss = denoising_loss(model, input, target, mask, config.block_len);
-        total += loss.into_scalar() as f64;
-        count += 1.0;
+    for chunk in val_windows.chunks(EVAL_BATCH_SIZE) {
+        let b = chunk.len();
+        let mut input = Vec::with_capacity(b * n);
+        let mut target = Vec::with_capacity(b * n);
+        let mut mask = Vec::with_capacity(b * n);
+        for window in chunk {
+            let c = corrupt(window, rng);
+            input.extend(c.input.iter().map(|t| i64::from(*t)));
+            target.extend(c.target.iter().map(|t| i64::from(*t)));
+            mask.extend_from_slice(&c.mask);
+        }
+        let input = Tensor::<B, 1, Int>::from_ints(input.as_slice(), device).reshape([b, n]);
+        let target = Tensor::<B, 1, Int>::from_ints(target.as_slice(), device).reshape([b, n]);
+        let mask = Tensor::<B, 1>::from_floats(mask.as_slice(), device).reshape([b, n]);
+        let chunk_sum = per_row_denoising_loss(model, input, target, mask, config.block_len).sum();
+        total += chunk_sum.into_scalar() as f64;
     }
-    if count == 0.0 {
-        0.0
-    } else {
-        total / count
-    }
+    total / val_windows.len() as f64
 }
 
 // -- certificates ----------------------------------------------------------
@@ -1422,6 +1676,188 @@ pub fn certificates() -> Vec<crate::verify::Certificate> {
         }
     };
 
+    // 6. Attention scaling unit variance: construct Hadamard-backed Q=[H;-H]
+    //    and K=H across d in {8, 16, 32, 64}. Every coordinate is in {-1, +1}
+    //    and H * H^T = d * I_d, so pre-mask scores have exact mean 0 and exact
+    //    unscaled variance d, whereas `TokenBlockModel::attention_scores` with
+    //    `scaled_attn: true` gives exact variance 1.0.
+    let scaling_residual = {
+        let mut worst = 0.0f64;
+        for d in [8usize, 16, 32, 64] {
+            let h = hadamard_flat(d);
+            let mut q_flat = h.clone();
+            q_flat.extend(h.iter().map(|v| -*v));
+            let q =
+                Tensor::<Nd, 1>::from_floats(q_flat.as_slice(), &device).reshape([1, 1, 2 * d, d]);
+            let k = Tensor::<Nd, 1>::from_floats(h.as_slice(), &device).reshape([1, 1, d, d]);
+            let cfg_scaled = TbConfig {
+                hidden_size: d,
+                num_heads: 1,
+                intermediate_size: d * 2,
+                scaled_attn: true,
+                ..TbConfig::tiny()
+            };
+            let cfg_unscaled = TbConfig {
+                scaled_attn: false,
+                ..cfg_scaled.clone()
+            };
+            match (
+                TokenBlockModel::<Nd>::new(&cfg_scaled, &device),
+                TokenBlockModel::<Nd>::new(&cfg_unscaled, &device),
+            ) {
+                (Ok(m_scaled), Ok(m_unscaled)) => {
+                    let s_scaled: Vec<f32> = m_scaled
+                        .attention_scores(q.clone(), k.clone())
+                        .into_data()
+                        .convert::<f32>()
+                        .iter()
+                        .collect();
+                    let s_unscaled: Vec<f32> = m_unscaled
+                        .attention_scores(q, k)
+                        .into_data()
+                        .convert::<f32>()
+                        .iter()
+                        .collect();
+                    let var_of = |xs: &[f32]| -> f64 {
+                        let mean = xs.iter().map(|v| f64::from(*v)).sum::<f64>() / xs.len() as f64;
+                        xs.iter()
+                            .map(|v| {
+                                let delta = f64::from(*v) - mean;
+                                delta * delta
+                            })
+                            .sum::<f64>()
+                            / xs.len() as f64
+                    };
+                    let var_scaled = var_of(&s_scaled);
+                    let var_unscaled = var_of(&s_unscaled);
+                    worst = worst
+                        .max((var_scaled - 1.0).abs())
+                        .max((var_unscaled - d as f64).abs());
+                }
+                (Err(err), _) | (_, Err(err)) => {
+                    eprintln!(
+                        "verify: tokenblocks/attention_scaling_unit_variance (d={d}): {err:#}"
+                    );
+                    worst = f64::INFINITY;
+                }
+            }
+        }
+        worst
+    };
+
+    // 7. Preallocated `slice_assign` KV cache reproduces a reference
+    //    `Tensor::cat` cached forward bit-for-bit across growth boundaries
+    //    and mid-stream truncation/overwrite.
+    let prealloc_kv_residual = match TokenBlockModel::<Nd>::new(&config, &device) {
+        Err(err) => {
+            eprintln!("verify: tokenblocks/prealloc_kv_matches_cat: {err:#}");
+            f64::INFINITY
+        }
+        Ok(model) => {
+            let seq: Vec<u16> = (0..config.context).map(|i| (i % 200) as u16).collect();
+            let mut prealloc_cache = TbKvCache::<Nd>::new(config.num_layers);
+            let mut cat_k: Vec<Option<Tensor<Nd, 4>>> = vec![None; config.num_layers];
+            let mut cat_v: Vec<Option<Tensor<Nd, 4>>> = vec![None; config.num_layers];
+            let mut cat_len = 0usize;
+            let mut worst = 0.0f64;
+
+            let mut run_step = |chunk: &[u16], trunc: Option<usize>| {
+                if let Some(upto) = trunc {
+                    prealloc_cache.truncate(upto);
+                    cat_len = upto.min(cat_len);
+                    for i in 0..config.num_layers {
+                        cat_k[i] = match &cat_k[i] {
+                            Some(k) if cat_len > 0 => Some(k.clone().narrow(2, 0, cat_len)),
+                            _ => None,
+                        };
+                        cat_v[i] = match &cat_v[i] {
+                            Some(v) if cat_len > 0 => Some(v.clone().narrow(2, 0, cat_len)),
+                            _ => None,
+                        };
+                    }
+                }
+                let ids = ids_i64(chunk);
+                let tokens = Tensor::<Nd, 1, Int>::from_ints(ids.as_slice(), &device)
+                    .reshape([1, chunk.len()]);
+                let out_pre = model.forward_cached(tokens.clone(), &mut prealloc_cache);
+                let out_cat =
+                    forward_cached_cat_ref(&model, tokens, &mut cat_k, &mut cat_v, &mut cat_len);
+                let a: Vec<f32> = out_pre.into_data().convert::<f32>().iter().collect();
+                let b: Vec<f32> = out_cat.into_data().convert::<f32>().iter().collect();
+                for (x, y) in a.iter().zip(b.iter()) {
+                    worst = worst.max(f64::from((x - y).abs()));
+                }
+            };
+
+            let mut pos = 0usize;
+            for step_len in [6usize, 3, 5, 7, 4, 8, 9, 6] {
+                let end = (pos + step_len).min(seq.len());
+                if end > pos {
+                    run_step(&seq[pos..end], None);
+                    pos = end;
+                }
+            }
+            // Truncate back across a growth boundary and overwrite.
+            run_step(&seq[10..14], Some(10));
+            run_step(&seq[14..26], None);
+            // Truncate to zero and re-fill.
+            run_step(&seq[0..12], Some(0));
+            worst
+        }
+    };
+
+    // 8. Batched inner-backend `evaluate_loss` (`model.valid()`) matches the
+    //    unbatched autodiff `denoising_loss` average on the same corrupted
+    //    windows.
+    let eval_inner_residual = {
+        type Ad = burn_autodiff::Autodiff<Nd>;
+        match TokenBlockModel::<Ad>::new(&config, &device) {
+            Err(err) => {
+                eprintln!("verify: tokenblocks/eval_inner_matches_autodiff: {err:#}");
+                f64::INFINITY
+            }
+            Ok(model) => {
+                let val_windows: Vec<Vec<u16>> = (0..4usize)
+                    .map(|w| {
+                        (0..config.context)
+                            .map(|i| (((i * 3) + (w * 19)) % 200) as u16)
+                            .collect()
+                    })
+                    .collect();
+                let eval_seed = 0x51de_cafe_u64;
+                let inner_loss = evaluate_loss(
+                    &config,
+                    &model,
+                    &device,
+                    &val_windows,
+                    &mut StdRng::seed_from_u64(eval_seed),
+                );
+                let mut ad_rng = StdRng::seed_from_u64(eval_seed);
+                let mut ad_total = 0.0f64;
+                for window in &val_windows {
+                    let c = corrupt(window, &mut ad_rng);
+                    let in_ids = ids_i64(&c.input);
+                    let tg_ids = ids_i64(&c.target);
+                    let input = Tensor::<Ad, 1, Int>::from_ints(in_ids.as_slice(), &device)
+                        .reshape([1, config.context]);
+                    let target = Tensor::<Ad, 1, Int>::from_ints(tg_ids.as_slice(), &device)
+                        .reshape([1, config.context]);
+                    let mask = Tensor::<Ad, 1>::from_floats(c.mask.as_slice(), &device)
+                        .reshape([1, config.context]);
+                    let loss = denoising_loss(&model, input, target, mask, config.block_len);
+                    ad_total += loss.into_scalar() as f64;
+                }
+                let ad_loss = ad_total / val_windows.len() as f64;
+                // Relative error: both sides are f32 reductions of the same
+                // masked NLL in different orders (per-row `sum_dim` over a
+                // batch vs a whole-tensor `sum` per window), so agreement is
+                // stated relative to the loss magnitude, not in absolute
+                // units below f32 resolution at |loss| ~ ln(260).
+                (inner_loss - ad_loss).abs() / ad_loss.abs().max(1.0)
+            }
+        }
+    };
+
     vec![
         Certificate {
             group: "tokenblocks",
@@ -1468,7 +1904,98 @@ pub fn certificates() -> Vec<crate::verify::Certificate> {
             residual: cache_residual,
             tolerance: 1e-4,
         },
+        Certificate {
+            group: "tokenblocks",
+            name: "attention_scaling_unit_variance",
+            theorem: "With Hadamard queries Q=[H;-H] and keys K=H across d in \
+                      {8,16,32,64}, scaled pre-mask attention scores have mean 0 and \
+                      variance 1.0 while the unscaled control has variance d.",
+            residual: scaling_residual,
+            tolerance: 1e-5,
+        },
+        Certificate {
+            group: "tokenblocks",
+            name: "prealloc_kv_matches_cat",
+            theorem: "The capacity-doubling slice_assign KV cache reproduces the \
+                      reference Tensor::cat cached forward bit-for-bit across \
+                      capacity growths and mid-stream truncation/overwrite.",
+            residual: prealloc_kv_residual,
+            tolerance: 0.0,
+        },
+        Certificate {
+            group: "tokenblocks",
+            name: "eval_inner_matches_autodiff",
+            theorem: "Batched inner-backend evaluate_loss (via model.valid()) matches \
+                      the unbatched autodiff denoising_loss average on identically \
+                      corrupted validation windows, to relative error \
+                      |a - b| / max(1, |b|).",
+            residual: eval_inner_residual,
+            tolerance: 1e-6,
+        },
     ]
+}
+
+/// Sylvester-Walsh Hadamard matrix of power-of-two order `d`, flattened row-major.
+fn hadamard_flat(d: usize) -> Vec<f32> {
+    let mut size = 1usize;
+    let mut h = vec![1.0f32];
+    while size < d {
+        let next = size * 2;
+        let mut expanded = vec![0.0f32; next * next];
+        for r in 0..size {
+            for c in 0..size {
+                let v = h[r * size + c];
+                expanded[r * next + c] = v;
+                expanded[r * next + (c + size)] = v;
+                expanded[(r + size) * next + c] = v;
+                expanded[(r + size) * next + (c + size)] = -v;
+            }
+        }
+        h = expanded;
+        size = next;
+    }
+    h
+}
+
+/// Reference `Tensor::cat`-based incremental forward used solely to pin the
+/// preallocated `slice_assign` cache at tolerance `0.0`.
+fn forward_cached_cat_ref<B: Backend<FloatElem = f32>>(
+    model: &TokenBlockModel<B>,
+    tokens: Tensor<B, 2, Int>,
+    k_cache: &mut [Option<Tensor<B, 4>>],
+    v_cache: &mut [Option<Tensor<B, 4>>],
+    len: &mut usize,
+) -> Tensor<B, 3> {
+    let device = tokens.device();
+    let [b, n] = tokens.dims();
+    let offset = *len;
+    let mut hidden = model.embed(tokens, offset, &device);
+    for (i, layer) in model.layers.iter().enumerate() {
+        let normed = layer.norm1.forward(hidden.clone());
+        let q = model.split_heads(layer.q.forward(normed.clone()));
+        let k_new = model.split_heads(layer.k.forward(normed.clone()));
+        let v_new = model.split_heads(layer.v.forward(normed));
+        let k_full = match &k_cache[i] {
+            Some(prev) => Tensor::cat(vec![prev.clone(), k_new], 2),
+            None => k_new,
+        };
+        let v_full = match &v_cache[i] {
+            Some(prev) => Tensor::cat(vec![prev.clone(), v_new], 2),
+            None => v_new,
+        };
+        k_cache[i] = Some(k_full.clone());
+        v_cache[i] = Some(v_full.clone());
+        let scores = model.attention_scores(q, k_full);
+        let ctx = softmax(scores, 3).matmul(v_full);
+        let ctx = ctx
+            .swap_dims(1, 2)
+            .reshape([b, n, model.num_heads * model.head_dim]);
+        hidden = hidden + layer.dense.forward(ctx);
+        let normed2 = layer.norm2.forward(hidden.clone());
+        hidden = hidden + layer.fc2.forward(exact_gelu(layer.fc1.forward(normed2)));
+    }
+    *len = offset + n;
+    model.head(model.final_norm.forward(hidden))
 }
 
 // -- corpus + benchmark harness ---------------------------------------------
@@ -1804,7 +2331,6 @@ pub fn load_checkpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::module::AutodiffModule;
 
     type Nd = burn_ndarray::NdArray<f32>;
     type Ad = burn_autodiff::Autodiff<Nd>;
@@ -2098,5 +2624,280 @@ mod tests {
             ..TbConfig::tiny()
         };
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn config_serde_defaults_preserve_legacy_sidecars() -> anyhow::Result<()> {
+        assert!(TbConfig::default().scaled_attn);
+        assert_eq!(TbConfig::default().lr_policy, TbLrPolicy::Constant);
+        assert_eq!(TbConfig::default().clip_norm, None);
+        assert!(!TbConfig::default().wd_2d_only);
+        assert_eq!(TbConfig::default().weight_decay, None);
+
+        let legacy_json = r#"{
+            "context": 48,
+            "hidden_size": 32,
+            "num_layers": 2,
+            "num_heads": 4,
+            "intermediate_size": 64,
+            "block_len": 8,
+            "min_block": 4,
+            "max_block": 12,
+            "decode_steps": 4,
+            "confidence_threshold": 0.5,
+            "halo_threshold": 0.5,
+            "halo_max": 2,
+            "revision_blocks": 1,
+            "edit_threshold": 0.5,
+            "initializer_range": 0.05
+        }"#;
+        let parsed: TbConfig = serde_json::from_str(legacy_json)?;
+        assert!(!parsed.scaled_attn);
+        assert_eq!(parsed.lr_policy, TbLrPolicy::Constant);
+        assert_eq!(parsed.clip_norm, None);
+        assert!(!parsed.wd_2d_only);
+        assert_eq!(parsed.weight_decay, None);
+        parsed.validate()?;
+
+        let bad_clip = TbConfig {
+            clip_norm: Some(0.0),
+            ..TbConfig::tiny()
+        };
+        assert!(bad_clip.validate().is_err());
+        let bad_wd = TbConfig {
+            weight_decay: Some(-0.1),
+            ..TbConfig::tiny()
+        };
+        assert!(bad_wd.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn summarize_rows_matches_host_reference_and_handles_extremes() {
+        let device = device();
+        let n = 3usize;
+        let mut flat = vec![0.0f32; n * TB_VOCAB];
+        // Row 0: normal varied logits.
+        for v in 0..TB_VOCAB {
+            flat[v] = ((v as f32) * 0.07).sin() * 3.0;
+        }
+        // Row 1: MASK_ID dominates strongly so real tokens underflow to 0.0 prob.
+        for v in 0..usize::from(MASK_ID) {
+            flat[TB_VOCAB + v] = -200.0 + (v as f32) * 0.01;
+        }
+        flat[TB_VOCAB + usize::from(MASK_ID)] = 200.0;
+        // Row 2: uniform logits.
+        flat[2 * TB_VOCAB..].fill(1.5);
+
+        let logits =
+            Tensor::<Nd, 1>::from_floats(flat.as_slice(), &device).reshape([1, n, TB_VOCAB]);
+        let got = summarize_rows(&logits);
+        let logp_host: Vec<f32> = log_softmax(logits, 2)
+            .into_data()
+            .convert::<f32>()
+            .iter()
+            .collect();
+        for (i, &(tok, max_p, ent)) in got.iter().enumerate() {
+            let full = &logp_host[i * TB_VOCAB..(i + 1) * TB_VOCAB];
+            let row = &full[..usize::from(MASK_ID)];
+            let exp_max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exp_tok = row
+                .iter()
+                .position(|v| *v == exp_max)
+                .map(|p| p as u16)
+                .unwrap_or(0);
+            let probs: Vec<f32> = full.iter().map(|v| v.exp()).collect();
+            let exp_ent = entropy_of_row(&probs);
+            assert_eq!(tok, exp_tok, "row {i} argmax mismatch");
+            assert!(
+                (max_p - f64::from(exp_max.exp())).abs() < 1e-6,
+                "row {i} max_p"
+            );
+            assert!(ent.is_finite(), "row {i} entropy not finite: {ent}");
+            assert!(
+                (ent - exp_ent).abs() < 1e-5,
+                "row {i} entropy {ent} vs {exp_ent}"
+            );
+        }
+    }
+
+    #[test]
+    fn scaled_attn_flag_changes_forward_and_cached_outputs() -> anyhow::Result<()> {
+        let device = device();
+        let cfg_scaled = TbConfig::tiny();
+        let model_scaled = TokenBlockModel::<Nd>::new(&cfg_scaled, &device)?;
+        crate::tensor_ext::force_initialization(&model_scaled);
+        let mut model_unscaled = model_scaled.clone();
+        model_unscaled.scaled_attn = false;
+        let seq = pattern(&cfg_scaled);
+        let tokens = Tensor::<Nd, 1, Int>::from_ints(ids_i64(&seq).as_slice(), &device)
+            .reshape([1, cfg_scaled.context]);
+        let bias = block_causal_bias::<Nd>(cfg_scaled.context, cfg_scaled.block_len, &device);
+        let a: Vec<f32> = model_scaled
+            .forward(tokens.clone(), &bias)
+            .into_data()
+            .convert::<f32>()
+            .iter()
+            .collect();
+        let b: Vec<f32> = model_unscaled
+            .forward(tokens.clone(), &bias)
+            .into_data()
+            .convert::<f32>()
+            .iter()
+            .collect();
+        let diff = a
+            .iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff > 1e-3, "scaled_attn flag barely moved logits: {diff}");
+
+        let mut c_scaled = TbKvCache::<Nd>::new(cfg_scaled.num_layers);
+        let mut c_unscaled = TbKvCache::<Nd>::new(cfg_scaled.num_layers);
+        let ca: Vec<f32> = model_scaled
+            .forward_cached(tokens.clone(), &mut c_scaled)
+            .into_data()
+            .convert::<f32>()
+            .iter()
+            .collect();
+        let cb: Vec<f32> = model_unscaled
+            .forward_cached(tokens, &mut c_unscaled)
+            .into_data()
+            .convert::<f32>()
+            .iter()
+            .collect();
+        let cdiff = ca
+            .iter()
+            .zip(cb.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            cdiff > 1e-3,
+            "scaled_attn flag barely moved cached logits: {cdiff}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wd_2d_only_mapper_decays_matrices_and_skips_1d_params() -> anyhow::Result<()> {
+        let device = device();
+        let config = TbConfig::tiny();
+        let model = TokenBlockModel::<Ad>::new(&config, &device)?;
+        let before_norm: Vec<f32> = model
+            .final_norm
+            .gamma
+            .val()
+            .into_data()
+            .convert::<f32>()
+            .iter()
+            .collect();
+        let before_bias: Vec<f32> = model.layers[0]
+            .fc1
+            .bias
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("fc1 bias missing"))?
+            .val()
+            .into_data()
+            .convert::<f32>()
+            .iter()
+            .collect();
+        let before_w: Vec<f32> = model.layers[0]
+            .q
+            .weight
+            .val()
+            .into_data()
+            .convert::<f32>()
+            .iter()
+            .collect();
+        let before_id = model.layers[0].q.weight.id;
+
+        let mut mapper = WeightDecay2dMapper { scale: 0.5 };
+        let after = model.map(&mut mapper);
+        let after_norm: Vec<f32> = after
+            .final_norm
+            .gamma
+            .val()
+            .into_data()
+            .convert::<f32>()
+            .iter()
+            .collect();
+        let after_bias: Vec<f32> = after.layers[0]
+            .fc1
+            .bias
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("fc1 bias missing"))?
+            .val()
+            .into_data()
+            .convert::<f32>()
+            .iter()
+            .collect();
+        let after_w: Vec<f32> = after.layers[0]
+            .q
+            .weight
+            .val()
+            .into_data()
+            .convert::<f32>()
+            .iter()
+            .collect();
+        assert_eq!(after.layers[0].q.weight.id, before_id);
+        assert!(
+            after.layers[0].q.weight.val().is_require_grad(),
+            "the decayed matrix must stay a tracked leaf for the optimizer"
+        );
+        assert_eq!(after_norm, before_norm);
+        assert_eq!(after_bias, before_bias);
+        for (a, b) in after_w.iter().zip(before_w.iter()) {
+            assert!((a - 0.5 * b).abs() < 1e-6);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn optional_schedule_clip_and_wd_2d_train_cleanly() -> anyhow::Result<()> {
+        let device = device();
+        let window = pattern(&TbConfig::tiny());
+        let windows = vec![window.clone(); 4];
+        let val = vec![window; 2];
+        for policy in [TbLrPolicy::Cosine, TbLrPolicy::Wsd] {
+            let config = TbConfig {
+                lr_policy: policy,
+                clip_norm: Some(1.0),
+                wd_2d_only: true,
+                weight_decay: Some(0.01),
+                ..TbConfig::tiny()
+            };
+            let (_, report) = train_model::<Ad>(
+                &config,
+                &device,
+                &windows,
+                &val,
+                &TbTrainParams {
+                    steps: 6,
+                    batch_size: 2,
+                    lr: 3e-3,
+                    eval_every: 3,
+                    seed: 7,
+                },
+            )?;
+            assert_eq!(report.steps_run, 6);
+            assert!(report.final_val_loss.is_finite());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn all_tokenblocks_certificates_pass() {
+        let certs = certificates();
+        assert_eq!(certs.len(), 8);
+        for c in certs {
+            assert!(
+                c.passed(),
+                "certificate {}/{} failed: residual {} > tolerance {}",
+                c.group,
+                c.name,
+                c.residual,
+                c.tolerance
+            );
+        }
     }
 }
