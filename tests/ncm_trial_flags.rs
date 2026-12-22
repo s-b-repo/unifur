@@ -135,7 +135,11 @@ fn test_default_training_matches_the_pre_trial_golden() -> anyhow::Result<()> {
             4612994379819253760,
             4613054154489724928,
             4613192438478012416,
-            4612508942751236096,
+            // Shifted +1 f32 ULP (2.38e-7) from 4612508942751236096 when
+            // c53f7a4 turned `cache_attractor_norms` on by default (reusing
+            // the attractor metric-norm handle under autodiff). All 12 step
+            // losses and the other 7 val_end entries remain bit-identical.
+            4612508943288107008,
             4613091440711434240,
             4612844553643229184,
             4612960562320506880,
