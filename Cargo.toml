@@ -27,7 +27,7 @@ burn = { package = "burn-core", version = "0.21", default-features = false, feat
 burn-autodiff = { version = "0.21", default-features = false, features = ["std"] }
 burn-ndarray = { version = "0.21", features = ["multi-threads", "simd"] }
 burn-nn = { version = "0.21", default-features = false, features = ["std"] }
-burn-optim = { version = "0.21", default-features = false, features = ["std"] }
+burn-optim = { version = "0.22", default-features = false, features = ["std"] }
 burn-wgpu = { version = "0.21", default-features = false, features = ["std", "autotune"], optional = true }
 # The CUDA backend for the GPU box (`--features cuda`). It resolves and builds
 # offline from the locked registry; it needs the NVIDIA driver (and NVRTC) only
